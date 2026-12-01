@@ -2,6 +2,54 @@ using CrossPaste.FFI;
 
 namespace CrossPaste.Core;
 
+internal sealed class NetworkInterfacesListenerBridge : NetworkInterfacesListener
+{
+    private readonly object _gate = new();
+    private readonly IUiDispatcher _dispatcher;
+    private readonly Action<NetworkInterfacesSnapshot> _onDeliver;
+    private bool _isActive = true;
+
+    public NetworkInterfacesListenerBridge(
+        IUiDispatcher dispatcher,
+        Action<NetworkInterfacesSnapshot> onDeliver)
+    {
+        _dispatcher = dispatcher;
+        _onDeliver = onDeliver;
+    }
+
+    public void Invalidate()
+    {
+        lock (_gate)
+        {
+            _isActive = false;
+        }
+    }
+
+    public void OnSnapshot(NetworkInterfacesSnapshot snapshot)
+    {
+        lock (_gate)
+        {
+            if (!_isActive)
+            {
+                return;
+            }
+        }
+
+        _dispatcher.TryEnqueue(() =>
+        {
+            lock (_gate)
+            {
+                if (!_isActive)
+                {
+                    return;
+                }
+            }
+
+            _onDeliver(snapshot);
+        });
+    }
+}
+
 /// <summary>
 /// Shared observable settings store backed by Rust's abstracted <c>ConfigStore</c> /
 /// <c>ConfigManager</c>, mirroring macOS <c>SettingsStore.swift</c>.
@@ -14,8 +62,13 @@ public sealed class SettingsStore : IDisposable
     private ICrossPasteHost? _host;
     private ISettingsSubscriptionHandle? _subscription;
     private SettingsListenerBridge? _listenerBridge;
+    private INetworkInterfacesSubscriptionHandle? _networkInterfacesSubscription;
+    private NetworkInterfacesListenerBridge? _networkInterfacesBridge;
     private SettingsSnapshot _snapshot;
     private ulong _appliedHostRevision;
+    private NetworkInterfaceViewModel[] _networkInterfaces = Array.Empty<NetworkInterfaceViewModel>();
+    private bool _isLoadingNetworkInterfaces = true;
+    private ulong _appliedNetworkInterfacesRevision;
     private string? _lastErrorMessage;
 
     public SettingsStore(
@@ -29,9 +82,12 @@ public sealed class SettingsStore : IDisposable
     }
 
     public event Action<SettingsSnapshot>? SettingsChanged;
+    public event Action? NetworkInterfacesChanged;
     public event Action<string?>? ErrorChanged;
 
     public SettingsSnapshot Snapshot => _snapshot;
+    public IReadOnlyList<NetworkInterfaceViewModel> NetworkInterfaces => _networkInterfaces;
+    public bool IsLoadingNetworkInterfaces => _isLoadingNetworkInterfaces;
     public bool IsAttached => _host is not null;
     public bool AllowOfflineMutations => _allowOfflineMutations;
 
@@ -137,6 +193,23 @@ public sealed class SettingsStore : IDisposable
         {
             // Host may already be shutting down; retain last known snapshot.
         }
+
+        _isLoadingNetworkInterfaces = true;
+        _appliedNetworkInterfacesRevision = 0;
+        _networkInterfaces = Array.Empty<NetworkInterfaceViewModel>();
+        var netBridge = new NetworkInterfacesListenerBridge(
+            _dispatcher,
+            ApplyNetworkInterfacesSnapshot);
+        _networkInterfacesBridge = netBridge;
+        try
+        {
+            _networkInterfacesSubscription = host.SubscribeNetworkInterfaces(netBridge);
+        }
+        catch
+        {
+            _isLoadingNetworkInterfaces = false;
+            NetworkInterfacesChanged?.Invoke();
+        }
     }
 
     public void Detach()
@@ -162,8 +235,32 @@ public sealed class SettingsStore : IDisposable
             _subscription = null;
         }
 
+        _networkInterfacesBridge?.Invalidate();
+        _networkInterfacesBridge = null;
+
+        if (_networkInterfacesSubscription is not null)
+        {
+            try
+            {
+                _networkInterfacesSubscription.Cancel();
+            }
+            catch
+            {
+                // Best-effort cancellation during teardown.
+            }
+
+            if (_networkInterfacesSubscription is IDisposable netDisposable)
+            {
+                netDisposable.Dispose();
+            }
+            _networkInterfacesSubscription = null;
+        }
+
         _host = null;
         _appliedHostRevision = 0;
+        _networkInterfaces = Array.Empty<NetworkInterfaceViewModel>();
+        _isLoadingNetworkInterfaces = true;
+        _appliedNetworkInterfacesRevision = 0;
     }
 
     public bool Update(SettingsPatch patch)
@@ -464,6 +561,104 @@ public sealed class SettingsStore : IDisposable
         return Update(new SettingsPatch(SourceExclusionPatterns: next));
     }
 
+    /// <summary>
+    /// Toggles "Allow discovery by new devices" matching Kotlin <c>NetworkSettingsContentView.kt</c>
+    /// and macOS <c>SettingsStore.setDiscoveryEnabled</c>:
+    /// - Enabling selects the preferred available interface (or <c>[]</c> when offline so Rust
+    ///   auto-selects once an interface comes up) and sets <c>EnableDiscovery = true</c>.
+    /// - Disabling clears <c>UseNetworkInterfaces</c> to <c>[]</c> and turns <c>EnableDiscovery</c> off.
+    /// </summary>
+    public bool SetDiscoveryEnabled(bool enabled)
+    {
+        if (enabled)
+        {
+            var preferred = _networkInterfaces.Length > 0 ? _networkInterfaces[0].Name : null;
+            var nextInterfaces = preferred is not null ? new[] { preferred } : Array.Empty<string>();
+            return Update(new SettingsPatch(
+                EnableDiscovery: true,
+                UseNetworkInterfaces: nextInterfaces));
+        }
+
+        return Update(new SettingsPatch(
+            EnableDiscovery: false,
+            UseNetworkInterfaces: Array.Empty<string>()));
+    }
+
+    /// <summary>
+    /// Toggles a single network interface checkbox matching Kotlin <c>NetworkSettingsContentView.kt</c>:
+    /// adds or removes <paramref name="name"/> from <c>UseNetworkInterfaces</c> and sets
+    /// <c>EnableDiscovery = newUseNetworkInterfaces.Length &gt; 0</c>.
+    /// </summary>
+    public bool ToggleNetworkInterface(string name, bool isChecked)
+    {
+        var list = new List<string>(_snapshot.UseNetworkInterfaces);
+        if (isChecked)
+        {
+            if (!list.Contains(name, StringComparer.Ordinal))
+            {
+                list.Add(name);
+            }
+        }
+        else
+        {
+            list.RemoveAll(existing => string.Equals(existing, name, StringComparison.Ordinal));
+        }
+
+        var next = list.ToArray();
+        return Update(new SettingsPatch(
+            EnableDiscovery: next.Length > 0,
+            UseNetworkInterfaces: next));
+    }
+
+    /// <summary>
+    /// Test/preview helper to inject network interfaces without a live host.
+    /// </summary>
+    public void SetNetworkInterfacesForTesting(NetworkInterfaceViewModel[] interfaces)
+    {
+        _networkInterfaces = interfaces;
+        _isLoadingNetworkInterfaces = false;
+        NetworkInterfacesChanged?.Invoke();
+    }
+
+    private void ApplyNetworkInterfacesSnapshot(NetworkInterfacesSnapshot next)
+    {
+        if (next.Revision < _appliedNetworkInterfacesRevision)
+        {
+            return;
+        }
+
+        var changed = _isLoadingNetworkInterfaces
+            || next.Revision != _appliedNetworkInterfacesRevision
+            || !NetworkInterfacesEqual(_networkInterfaces, next.Interfaces);
+        _appliedNetworkInterfacesRevision = next.Revision;
+        _networkInterfaces = next.Interfaces;
+        _isLoadingNetworkInterfaces = false;
+        if (changed)
+        {
+            NetworkInterfacesChanged?.Invoke();
+        }
+    }
+
+    private static bool NetworkInterfacesEqual(
+        NetworkInterfaceViewModel[] a,
+        NetworkInterfaceViewModel[] b)
+    {
+        if (a.Length != b.Length)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < a.Length; i++)
+        {
+            if (a[i] != b[i])
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private void ApplySnapshot(SettingsSnapshot next, bool enforceMonotonicRevision)
     {
         if (enforceMonotonicRevision)
@@ -508,7 +703,9 @@ public sealed class SettingsStore : IDisposable
             LargeFileDestinationPath = patch.LargeFileDestinationPath ?? _snapshot.LargeFileDestinationPath,
             Port = patch.Port ?? _snapshot.Port,
             EnableDiscovery = patch.EnableDiscovery ?? _snapshot.EnableDiscovery,
-            UseNetworkInterfaces = patch.UseNetworkInterfaces ?? _snapshot.UseNetworkInterfaces,
+            UseNetworkInterfaces = patch.UseNetworkInterfaces is not null
+                ? DedupePreservingOrder(patch.UseNetworkInterfaces)
+                : _snapshot.UseNetworkInterfaces,
             EnableEncryptSync = patch.EnableEncryptSync ?? _snapshot.EnableEncryptSync,
             EnableClipboardRelay = patch.EnableClipboardRelay ?? _snapshot.EnableClipboardRelay,
             EnableAutoPastePull = patch.EnableAutoPastePull ?? _snapshot.EnableAutoPastePull,
@@ -613,6 +810,20 @@ public sealed class SettingsStore : IDisposable
             && a.ShowInstallCliPrompt == b.ShowInstallCliPrompt
             && a.EnableMcpServer == b.EnableMcpServer
             && a.McpServerPort == b.McpServerPort;
+    }
+
+    private static string[] DedupePreservingOrder(string[] values)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var result = new List<string>(values.Length);
+        foreach (var value in values)
+        {
+            if (seen.Add(value))
+            {
+                result.Add(value);
+            }
+        }
+        return result.ToArray();
     }
 
     public void Dispose()

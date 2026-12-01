@@ -82,6 +82,14 @@ internal sealed class FakeSyncProgressSubscriptionHandle : ISyncProgressSubscrip
     public bool IsCancelled() => Cancelled;
 }
 
+internal sealed class FakeNetworkInterfacesSubscriptionHandle : INetworkInterfacesSubscriptionHandle, IDisposable
+{
+    public bool Cancelled { get; private set; }
+    public bool Disposed { get; private set; }
+    public void Cancel() => Cancelled = true;
+    public void Dispose() => Disposed = true;
+}
+
 internal sealed class FakeHost : ICrossPasteHost
 {
     public string InstanceId { get; set; } = "win-proto-instance-001";
@@ -110,11 +118,18 @@ internal sealed class FakeHost : ICrossPasteHost
     public HistoryListener? LastListener { get; private set; }
     public LocaleListener? LastLocaleListener { get; private set; }
     public SettingsListener? LastSettingsListener { get; private set; }
+    public NetworkInterfacesListener? LastNetworkInterfacesListener { get; private set; }
     public NotificationListener? LastNotificationListener { get; private set; }
     public DevicesListener? LastDevicesListener { get; private set; }
     public SyncProgressListener? LastSyncProgressListener { get; private set; }
     public FakeSubscriptionHandle? LastSubscription { get; private set; }
     public FakeSettingsSubscriptionHandle? LastSettingsSubscription { get; private set; }
+    public FakeNetworkInterfacesSubscriptionHandle? LastNetworkInterfacesSubscription { get; private set; }
+    public NetworkInterfacesSnapshot StoredNetworkInterfaces { get; set; } = new(0, Array.Empty<NetworkInterfaceViewModel>());
+    public int NotifyNetworkChangedCount { get; private set; }
+    public int NotifySystemWakeCount { get; private set; }
+    public List<DroppedPastePayload> ConsumedDroppedPayloads { get; } = new();
+    public Func<DroppedPastePayload, long?>? OnConsumeDroppedContent { get; set; }
     public FakeNotificationSubscriptionHandle? LastNotificationSubscription { get; private set; }
     public FakeDevicesSubscriptionHandle? LastDevicesSubscription { get; private set; }
     public FakeSyncProgressSubscriptionHandle? LastSyncProgressSubscription { get; private set; }
@@ -483,6 +498,20 @@ internal sealed class FakeHost : ICrossPasteHost
         LastSettingsSubscription = handle;
         return handle;
     }
+
+    public NetworkInterfacesSnapshot CurrentNetworkInterfaces() => StoredNetworkInterfaces;
+
+    public INetworkInterfacesSubscriptionHandle SubscribeNetworkInterfaces(NetworkInterfacesListener listener)
+    {
+        LastNetworkInterfacesListener = listener;
+        var handle = new FakeNetworkInterfacesSubscriptionHandle();
+        LastNetworkInterfacesSubscription = handle;
+        return handle;
+    }
+
+    public void NotifyNetworkChanged() => NotifyNetworkChangedCount++;
+
+    public void NotifySystemWake() => NotifySystemWakeCount++;
 
     public string[] DistinctPasteSources() => DistinctSources.ToArray();
 
@@ -858,6 +887,12 @@ internal sealed class FakeHost : ICrossPasteHost
         OnRunPluginOnPaste is not null
             ? OnRunPluginOnPaste(directoryPath, pasteId, actionId)
             : new PluginRunResult(OpenedUrl: null);
+
+    public long? ConsumeDroppedContent(DroppedPastePayload payload)
+    {
+        ConsumedDroppedPayloads.Add(payload);
+        return OnConsumeDroppedContent is not null ? OnConsumeDroppedContent(payload) : 42L;
+    }
 
     public void Shutdown()
     {
