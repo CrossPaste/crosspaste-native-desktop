@@ -17,7 +17,7 @@
 //! - Supports live re-registration, temporary pause during the shortcut-capture dialog
 //!   (`set_paused`), and a paste-injection suppression window (`begin_paste_suppression`).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -229,24 +229,23 @@ impl X11KeymapResolver {
         Self::from_connection(&conn)
     }
 
-    /// Resolves the preferred X11 keycode for `keysym` (prefers unshifted column 0, then other columns).
-    pub fn keycode_for_keysym(&self, keysym: u32) -> Option<u8> {
+    /// Resolves an X11 keycode for `keysym` matching only the specified X11 keymap column(s).
+    ///
+    /// Restricting columns prevents a shifted/AltGr symbol (e.g. `4` on French AZERTY keycode 13
+    /// column 1, where column 0 is `'`) from being silently collapsed into an unshifted grab.
+    pub fn keycode_for_keysym_in_columns(&self, keysym: u32, columns: &[usize]) -> Option<u8> {
         if self.keysyms_per_keycode == 0 || keysym == 0 {
             return None;
         }
         let num_codes = self.keysyms.len() / self.keysyms_per_keycode;
-        // Pass 1: column 0 (base/unshifted level)
-        for idx in 0..num_codes {
-            if self.keysyms[idx * self.keysyms_per_keycode] == keysym {
-                return u8::try_from(usize::from(self.min_keycode) + idx).ok();
+        for &col in columns {
+            if col >= self.keysyms_per_keycode {
+                continue;
             }
-        }
-        // Pass 2: any shifted/alt level (e.g. shifted ASCII letters or punctuation)
-        for idx in 0..num_codes {
-            let start = idx * self.keysyms_per_keycode;
-            let row = &self.keysyms[start..start + self.keysyms_per_keycode];
-            if row.contains(&keysym) {
-                return u8::try_from(usize::from(self.min_keycode) + idx).ok();
+            for idx in 0..num_codes {
+                if self.keysyms[idx * self.keysyms_per_keycode + col] == keysym {
+                    return u8::try_from(usize::from(self.min_keycode) + idx).ok();
+                }
             }
         }
         None
@@ -272,23 +271,36 @@ impl X11KeymapResolver {
         out
     }
 
-    /// Resolves a CrossPaste logical `VC_*` code to a live X11 keycode, falling back to standard
-    /// Linux evdev keycodes only when the live keymap is empty.
-    pub fn resolve_vc_keycode(&self, vc_code: i32) -> Option<u8> {
+    /// Resolves a CrossPaste logical `VC_*` code to a live X11 keycode respecting whether the
+    /// shortcut combination includes `Shift` (`has_shift`):
+    /// - ASCII letters (`a`–`z`) always resolve on the base column (`col 0`, matching lowercase or
+    ///   uppercase keysym) regardless of `has_shift`, because `Ctrl+V` and `Ctrl+Shift+V` target
+    ///   the same physical key.
+    /// - Non-letter symbols (digits, punctuation) require `col 0` when `has_shift` is `false` so
+    ///   symbols that need Shift or AltGr on layouts such as French AZERTY are never collapsed
+    ///   onto an unshifted keycode. When `has_shift` is `true`, prefers `col 1` (shifted level)
+    ///   and falls back to `col 0` (e.g. `Ctrl+Shift+4` on US QWERTY), never matching AltGr
+    ///   levels (`col >= 2`).
+    /// - Special/control/function/modifier keys resolve on `col 0`.
+    /// - Falls back to standard Linux evdev keycodes only when no live X11 keymap was loaded.
+    pub fn resolve_vc_keycode(&self, vc_code: i32, has_shift: bool) -> Option<u8> {
         let ks = vc_to_x11_keysym(vc_code)?;
-        if self.keysyms_per_keycode > 0 {
-            if let Some(kc) = self.keycode_for_keysym(ks) {
-                return Some(kc);
-            }
-            // For ASCII letters, also check uppercase keysym in case layout puts uppercase in col 0.
-            if (b'a' as u32..=b'z' as u32).contains(&ks)
-                && let Some(kc) = self.keycode_for_keysym(ks - 32)
-            {
-                return Some(kc);
-            }
-            return None;
+        if self.keysyms_per_keycode == 0 {
+            return evdev_fallback_keycode(vc_code);
         }
-        evdev_fallback_keycode(vc_code)
+        if (b'a' as u32..=b'z' as u32).contains(&ks) {
+            return self
+                .keycode_for_keysym_in_columns(ks, &[0])
+                .or_else(|| self.keycode_for_keysym_in_columns(ks - 32, &[0]));
+        }
+        if is_layout_shiftable_symbol_keysym(ks) {
+            return if has_shift {
+                self.keycode_for_keysym_in_columns(ks, &[1, 0])
+            } else {
+                self.keycode_for_keysym_in_columns(ks, &[0])
+            };
+        }
+        self.keycode_for_keysym_in_columns(ks, &[0])
     }
 
     /// Resolves all physical keycodes (left + right) for a modifier `VC_*` code.
@@ -553,6 +565,34 @@ pub fn x11_modifier_mask_for_key(key: &ShortcutKeyViewModel) -> Option<u16> {
     }
 }
 
+const fn is_layout_shiftable_symbol_keysym(keysym: u32) -> bool {
+    matches!(
+        keysym,
+        0x30..=0x39 /* 0..=9 */
+            | 0x27 /* ' */
+            | 0x2C /* , */
+            | 0x2D /* - */
+            | 0x2E /* . */
+            | 0x2F /* / */
+            | 0x3B /* ; */
+            | 0x3D /* = */
+            | 0x5B /* [ */
+            | 0x5C /* \ */
+            | 0x5D /* ] */
+            | 0x60 /* ` */
+    )
+}
+
+/// Output of compiling a [`ShortcutsSnapshot`] against a live [`X11KeymapResolver`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompiledX11Hotkeys {
+    pub specs: Vec<X11HotkeySpec>,
+    /// Actions that could not be mapped cleanly under the current keyboard layout (e.g. symbol
+    /// requires a modifier absent from the binding, or two bindings collapse to the same
+    /// `(keycode, modifier_mask)` on the active layout).
+    pub failed: HashSet<ShortcutAction>,
+}
+
 /// Extracts the configured system `paste` shortcut's X11 XTEST keycodes and display label using
 /// `resolver` (defaults to `Ctrl+V` when missing or empty).
 pub fn extract_paste_shortcut_with_resolver(
@@ -565,10 +605,14 @@ pub fn extract_paste_shortcut_with_resolver(
         .find(|b| b.action == ShortcutAction::Paste)
         && !binding.keys.is_empty()
     {
+        let has_shift = binding
+            .keys
+            .iter()
+            .any(|k| k.is_modifier && k.code == VC_SHIFT);
         let keycodes: Vec<u8> = binding
             .keys
             .iter()
-            .filter_map(|k| resolver.resolve_vc_keycode(k.code))
+            .filter_map(|k| resolver.resolve_vc_keycode(k.code, has_shift))
             .collect();
         let label = binding
             .keys
@@ -581,9 +625,11 @@ pub fn extract_paste_shortcut_with_resolver(
         }
     }
     let ctrl = resolver
-        .resolve_vc_keycode(VC_CONTROL)
+        .resolve_vc_keycode(VC_CONTROL, false)
         .unwrap_or(X11_KEYCODE_CTRL_L);
-    let v = resolver.resolve_vc_keycode(VC_V).unwrap_or(X11_KEYCODE_V);
+    let v = resolver
+        .resolve_vc_keycode(VC_V, false)
+        .unwrap_or(X11_KEYCODE_V);
     (vec![ctrl, v], "Ctrl+V".to_owned())
 }
 
@@ -602,22 +648,29 @@ pub fn ctrl_release_keycodes() -> Vec<u8> {
 
 /// Compiles all registerable global hotkeys from a [`ShortcutsSnapshot`] using `resolver`.
 ///
-/// Skips:
-/// - `ShortcutAction::Paste` (reserved system paste chord, never grabbed globally)
-/// - Any binding with `has_reserved_paste_conflict == true` (issue #4500)
-/// - Bare non-function keys (such as bare `Esc`, which stays local to CrossPaste windows)
-/// - Bindings whose logical key cannot be mapped onto the current X server keymap
+/// - Skips `ShortcutAction::Paste`, `has_reserved_paste_conflict`, empty bindings, and bare
+///   non-function keys (such as bare `Esc`, which stays local to CrossPaste windows).
+/// - Marks any otherwise valid binding whose primary symbol cannot be produced on the current
+///   keyboard layout with the binding's modifiers in [`CompiledX11Hotkeys::failed`].
+/// - Detects duplicate `(keycode, modifier_mask)` collisions produced by layout remapping (which
+///   X11 would otherwise silently overwrite within the same client connection), dropping colliding
+///   grabs and reporting all colliding actions in [`CompiledX11Hotkeys::failed`].
 pub fn compile_x11_hotkeys_with_resolver(
     snapshot: &ShortcutsSnapshot,
     resolver: &X11KeymapResolver,
-) -> Vec<X11HotkeySpec> {
-    let mut specs = Vec::new();
+) -> CompiledX11Hotkeys {
+    let mut candidate_specs = Vec::new();
+    let mut failed = HashSet::new();
+
     for binding in &snapshot.bindings {
-        if binding.action == ShortcutAction::Paste || binding.has_reserved_paste_conflict {
+        if binding.action == ShortcutAction::Paste
+            || binding.has_reserved_paste_conflict
+            || binding.keys.is_empty()
+        {
             continue;
         }
         let mut modifier_mask: u16 = 0;
-        let mut primary_key: Option<(i32, u8)> = None;
+        let mut primary_vc: Option<i32> = None;
         let mut invalid = false;
 
         for key in &binding.keys {
@@ -629,24 +682,18 @@ pub fn compile_x11_hotkeys_with_resolver(
                     break;
                 }
             } else {
-                if primary_key.is_some() {
+                if primary_vc.is_some() {
                     invalid = true;
                     break;
                 }
-                match resolver.resolve_vc_keycode(key.code) {
-                    Some(kc) if kc != 0 => primary_key = Some((key.code, kc)),
-                    _ => {
-                        invalid = true;
-                        break;
-                    }
-                }
+                primary_vc = Some(key.code);
             }
         }
 
         if invalid {
             continue;
         }
-        let Some((primary_vc, keycode)) = primary_key else {
+        let Some(primary_vc) = primary_vc else {
             continue;
         };
         // Require at least one modifier EXCEPT for standalone function keys (F1..F20).
@@ -654,6 +701,15 @@ pub fn compile_x11_hotkeys_with_resolver(
         if modifier_mask == 0 && !is_standalone_function_key(primary_vc) {
             continue;
         }
+
+        let has_shift = (modifier_mask & MOD_SHIFT) != 0;
+        let Some(keycode) = resolver
+            .resolve_vc_keycode(primary_vc, has_shift)
+            .filter(|&kc| kc != 0)
+        else {
+            failed.insert(binding.action);
+            continue;
+        };
 
         let mut watched_release_keycodes = vec![keycode];
         for key in &binding.keys {
@@ -666,14 +722,38 @@ pub fn compile_x11_hotkeys_with_resolver(
             }
         }
 
-        specs.push(X11HotkeySpec {
+        candidate_specs.push(X11HotkeySpec {
             action: binding.action,
             keycode,
             modifier_mask,
             watched_release_keycodes,
         });
     }
-    specs
+
+    // Detect duplicate `(keycode, modifier_mask)` pairs within our own connection: X11 allows a
+    // client to silently overwrite its own passive grab without returning `BadAccess`.
+    let mut counts: HashMap<(u8, u16), usize> = HashMap::new();
+    for spec in &candidate_specs {
+        *counts
+            .entry((spec.keycode, spec.modifier_mask))
+            .or_insert(0) += 1;
+    }
+
+    let mut specs = Vec::with_capacity(candidate_specs.len());
+    for spec in candidate_specs {
+        if counts
+            .get(&(spec.keycode, spec.modifier_mask))
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            failed.insert(spec.action);
+        } else {
+            specs.push(spec);
+        }
+    }
+
+    CompiledX11Hotkeys { specs, failed }
 }
 
 /// Matches an incoming X11 `KeyPress` `(keycode, raw_state)` against `specs`, ignoring CapsLock,
@@ -899,7 +979,8 @@ fn run_x11_hotkey_loop(
                     .unwrap_or_else(|p| p.into_inner())
                     .clone();
                 let compiled = compile_x11_hotkeys_with_resolver(&snap, &resolver);
-                let (grabbed, failed) = grab_specs_checked(&conn, root, compiled);
+                let (grabbed, mut failed) = grab_specs_checked(&conn, root, compiled.specs);
+                failed.extend(compiled.failed);
                 applied_specs = grabbed;
                 if failed != last_failed {
                     last_failed = failed.clone();
@@ -1138,16 +1219,117 @@ mod tests {
             ],
         };
 
-        let specs = compile_x11_hotkeys_with_resolver(&snapshot, &resolver);
-        assert_eq!(specs.len(), 2);
-        assert_eq!(specs[0].keycode, 36);
+        let compiled = compile_x11_hotkeys_with_resolver(&snapshot, &resolver);
+        assert!(compiled.failed.is_empty());
+        assert_eq!(compiled.specs.len(), 2);
+        assert_eq!(compiled.specs[0].keycode, 36);
         // Must include BOTH trigger primary keycode (36) and left/right Ctrl (37, 105)
-        assert_eq!(specs[0].watched_release_keycodes, vec![36, 37, 105]);
-        assert_eq!(specs[1].keycode, 119);
+        assert_eq!(
+            compiled.specs[0].watched_release_keycodes,
+            vec![36, 37, 105]
+        );
+        assert_eq!(compiled.specs[1].keycode, 119);
 
         let (paste_kcs, label) = extract_paste_shortcut_with_resolver(&snapshot, &resolver);
         assert_eq!(paste_kcs, vec![37, 36]);
         assert_eq!(label, "Ctrl+Enter");
+    }
+
+    #[test]
+    fn azerty_layout_does_not_collapse_shifted_digit_onto_unshifted_apostrophe() {
+        // Model French AZERTY keycode 13: col 0 = '\'' (apostrophe), col 1 = '4' (requires Shift).
+        let min_kc: u8 = 8;
+        let max_kc: u8 = 140;
+        let per_kc = 2usize;
+        let mut syms = vec![0u32; usize::from(max_kc - min_kc + 1) * per_kc];
+        let mut set_row = |kc: u8, col0: u32, col1: u32| {
+            let idx = usize::from(kc - min_kc) * per_kc;
+            syms[idx] = col0;
+            syms[idx + 1] = col1;
+        };
+        set_row(13, b'\'' as u32, b'4' as u32);
+        set_row(37, XK_CONTROL_L, 0);
+        set_row(50, XK_SHIFT_L, 0);
+        set_row(62, XK_SHIFT_R, 0);
+        set_row(105, XK_CONTROL_R, 0);
+        let azerty = X11KeymapResolver::from_raw(min_kc, per_kc, syms);
+
+        let snapshot = ShortcutsSnapshot {
+            revision: 3,
+            bindings: vec![
+                // Ctrl+4 (unshifted) cannot produce '4' on AZERTY -> must fail, NOT grab keycode 13!
+                ShortcutBindingViewModel {
+                    action: ShortcutAction::ShowMain,
+                    keys: vec![
+                        mk_key(VC_CONTROL, 37, "Ctrl", true),
+                        mk_key(VC_4, 13, "4", false),
+                    ],
+                    has_reserved_paste_conflict: false,
+                },
+                // Ctrl+' (unshifted) maps cleanly to keycode 13 col 0 -> ShowSearch works!
+                ShortcutBindingViewModel {
+                    action: ShortcutAction::ShowSearch,
+                    keys: vec![
+                        mk_key(VC_CONTROL, 37, "Ctrl", true),
+                        mk_key(VC_QUOTE, 48, "'", false),
+                    ],
+                    has_reserved_paste_conflict: false,
+                },
+                // Ctrl+Shift+4 matches keycode 13 col 1 with Shift -> works without colliding!
+                ShortcutBindingViewModel {
+                    action: ShortcutAction::ToggleEncrypt,
+                    keys: vec![
+                        mk_key(VC_CONTROL, 37, "Ctrl", true),
+                        mk_key(VC_SHIFT, 50, "Shift", true),
+                        mk_key(VC_4, 13, "4", false),
+                    ],
+                    has_reserved_paste_conflict: false,
+                },
+            ],
+        };
+
+        let compiled = compile_x11_hotkeys_with_resolver(&snapshot, &azerty);
+        assert!(compiled.failed.contains(&ShortcutAction::ShowMain));
+        assert!(!compiled.failed.contains(&ShortcutAction::ShowSearch));
+        assert!(!compiled.failed.contains(&ShortcutAction::ToggleEncrypt));
+        assert_eq!(compiled.specs.len(), 2);
+        assert_eq!(compiled.specs[0].action, ShortcutAction::ShowSearch);
+        assert_eq!(compiled.specs[0].keycode, 13);
+        assert_eq!(compiled.specs[0].modifier_mask, MOD_CONTROL);
+        assert_eq!(compiled.specs[1].action, ShortcutAction::ToggleEncrypt);
+        assert_eq!(compiled.specs[1].keycode, 13);
+        assert_eq!(compiled.specs[1].modifier_mask, MOD_CONTROL | MOD_SHIFT);
+
+        // If two bindings collide on the same resolved (keycode, modifier_mask) — e.g. both
+        // Ctrl+Shift+4 (col 1) and Ctrl+Shift+' (fallback col 0) on AZERTY keycode 13 — both
+        // must be flagged as failed rather than silently shadowing each other.
+        let colliding = ShortcutsSnapshot {
+            revision: 4,
+            bindings: vec![
+                ShortcutBindingViewModel {
+                    action: ShortcutAction::ShowMain,
+                    keys: vec![
+                        mk_key(VC_CONTROL, 37, "Ctrl", true),
+                        mk_key(VC_SHIFT, 50, "Shift", true),
+                        mk_key(VC_4, 13, "4", false),
+                    ],
+                    has_reserved_paste_conflict: false,
+                },
+                ShortcutBindingViewModel {
+                    action: ShortcutAction::ShowSearch,
+                    keys: vec![
+                        mk_key(VC_CONTROL, 37, "Ctrl", true),
+                        mk_key(VC_SHIFT, 50, "Shift", true),
+                        mk_key(VC_QUOTE, 48, "'", false),
+                    ],
+                    has_reserved_paste_conflict: false,
+                },
+            ],
+        };
+        let col_res = compile_x11_hotkeys_with_resolver(&colliding, &azerty);
+        assert!(col_res.specs.is_empty());
+        assert!(col_res.failed.contains(&ShortcutAction::ShowMain));
+        assert!(col_res.failed.contains(&ShortcutAction::ShowSearch));
     }
 
     #[test]
@@ -1177,12 +1359,13 @@ mod tests {
             ],
         };
 
-        let specs = compile_x11_hotkeys_with_resolver(&snapshot, &resolver);
-        assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].action, ShortcutAction::ShowSearch);
-        assert_eq!(specs[0].keycode, 74);
-        assert_eq!(specs[0].modifier_mask, 0);
-        assert_eq!(specs[0].watched_release_keycodes, vec![74]);
+        let compiled = compile_x11_hotkeys_with_resolver(&snapshot, &resolver);
+        assert!(compiled.failed.is_empty());
+        assert_eq!(compiled.specs.len(), 1);
+        assert_eq!(compiled.specs[0].action, ShortcutAction::ShowSearch);
+        assert_eq!(compiled.specs[0].keycode, 74);
+        assert_eq!(compiled.specs[0].modifier_mask, 0);
+        assert_eq!(compiled.specs[0].watched_release_keycodes, vec![74]);
     }
 
     #[test]

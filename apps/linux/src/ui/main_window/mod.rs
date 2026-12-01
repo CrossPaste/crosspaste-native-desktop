@@ -844,22 +844,23 @@ impl MainWindowController {
         if !self.window.is_visible() {
             return false;
         }
-        if self.token_overlay_host.is_visible() {
+        if self.token_overlay_host.is_visible() || widgets::has_active_native_file_chooser() {
             return false;
         }
-        let has_transient_modal = self
-            .window
-            .application()
-            .map(|app| {
-                app.windows().into_iter().any(|w| {
-                    w != self.window
-                        && w.is_visible()
-                        && w.transient_for().as_ref() == Some(&self.window)
-                })
-            })
-            .unwrap_or(false);
-        if has_transient_modal {
-            return false;
+        // Check all GTK toplevel windows (not just `app.windows()`), because modal child dialogs
+        // built with `transient_for` + `modal(true)` without `.application(...)` are not listed
+        // in `GtkApplication::windows()`.
+        let toplevels = gtk4::Window::toplevels();
+        for idx in 0..toplevels.n_items() {
+            if let Some(win) = toplevels
+                .item(idx)
+                .and_then(|obj| obj.downcast::<gtk4::Window>().ok())
+                && win != self.window
+                && win.is_visible()
+                && win.transient_for().as_ref() == Some(&self.window)
+            {
+                return false;
+            }
         }
         self.window.set_visible(false);
         self.on_window_hidden();
