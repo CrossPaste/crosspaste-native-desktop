@@ -7,12 +7,18 @@ use crosspaste_ui_core::{ThemePalette, with_alpha};
 
 use crate::color::{ArgbColor, format_css_u32};
 use crate::layout_metrics::SearchWindowMetrics;
+use crate::main_window_model::format_css_font_family;
 
 /// Progress bar fill color matching Kotlin `PasteProgressbar.kt` (`Color(0xFFC3FF93)`).
 pub const SYNC_PROGRESS_FILL_ARGB: u32 = 0xFFC3_FF93;
 
-/// Generates the complete application CSS for the active [`ThemePalette`] and [`SearchWindowMetrics`].
-pub fn build_search_window_css(palette: &ThemePalette, metrics: SearchWindowMetrics) -> String {
+/// Generates the complete application CSS for the active [`ThemePalette`], [`SearchWindowMetrics`],
+/// and optional user-configured font family.
+pub fn build_search_window_css(
+    palette: &ThemePalette,
+    metrics: SearchWindowMetrics,
+    font_family: &str,
+) -> String {
     let general_bg = format_css_u32(palette.ui.general_background);
     let general_fg = ArgbColor::from_u32(palette.ui.general_background)
         .best_text_color()
@@ -81,11 +87,30 @@ pub fn build_search_window_css(palette: &ThemePalette, metrics: SearchWindowMetr
     } else {
         "rgba(0, 0, 0, 0.20)"
     };
+    let sidebar_bg = format_css_u32(palette.ui.sidebar_background);
+    let content_bg = format_css_u32(palette.ui.content_background);
+    let card_bg = format_css_u32(palette.ui.section_card_background);
+    let card_border = format_css_u32(palette.ui.section_card_border);
+    let section_title = format_css_u32(palette.ui.section_title_color);
+    let on_surface_variant = format_css_u32(palette.scheme.on_surface_variant);
+    let surface_container = format_css_u32(palette.scheme.surface_container);
+    let surface_container_high = format_css_u32(palette.scheme.surface_container_high);
+    let success_color = format_css_u32(palette.success.color);
+    let warning_color = format_css_u32(palette.warning.color);
+    let info_color = format_css_u32(palette.info.color);
+    let font_rule = format_css_font_family(font_family)
+        .map(|fam| {
+            format!(
+                "window.cp-search-window, window.cp-main-window {{\n    font-family: {fam};\n}}\n"
+            )
+        })
+        .unwrap_or_default();
     let card_size = metrics.card_size;
     let card_title_h = metrics.card_title_height;
 
     format!(
         r#"
+{font_rule}
 window.cp-search-window {{
     background-color: {general_bg};
     color: {on_surface};
@@ -592,6 +617,443 @@ entry.cp-card-title-entry {{
 .cp-context-item.cp-destructive:hover {{
     background-color: alpha({error}, 0.12);
 }}
+
+/* ============================================================================
+ * Main Window (600x700: 160 sidebar + 1 divider + 439 content, 64 decoration)
+ * ============================================================================ */
+
+window.cp-main-window {{
+    background-color: {content_bg};
+    color: {on_surface};
+}}
+
+.cp-main-sidebar {{
+    background-color: {sidebar_bg};
+    color: {on_surface_variant};
+}}
+
+.cp-main-divider {{
+    min-width: 1px;
+    background-color: {outline_variant};
+}}
+
+.cp-main-content-pane {{
+    background-color: {content_bg};
+    color: {on_surface};
+}}
+
+.cp-main-decoration {{
+    min-height: 64px;
+    background-color: {content_bg};
+    padding: 0 12px 0 16px;
+}}
+
+.cp-main-back-btn {{
+    min-height: 40px;
+    padding: 4px 10px 4px 4px;
+    border-radius: 8px;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    color: {on_surface};
+}}
+
+.cp-main-back-btn:hover {{
+    background-color: alpha({on_surface}, 0.10);
+}}
+
+.cp-main-title {{
+    color: {on_surface};
+    font-size: 20px;
+    font-weight: 600;
+}}
+
+.cp-main-icon-btn {{
+    min-width: 32px;
+    min-height: 32px;
+    padding: 4px;
+    border-radius: 8px;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    color: {on_surface_variant};
+}}
+
+.cp-main-icon-btn:hover {{
+    background-color: alpha({on_surface}, 0.08);
+    color: {on_surface};
+}}
+
+.cp-main-icon-btn.cp-active {{
+    background-color: {primary_container};
+    color: {on_primary_container};
+}}
+
+.cp-sidebar-item {{
+    min-height: 36px;
+    padding: 0 12px;
+    border-radius: 8px;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    color: {on_surface_variant};
+    font-size: 14px;
+    font-weight: 400;
+}}
+
+.cp-sidebar-item.cp-compact {{
+    min-height: 34px;
+    font-size: 13px;
+}}
+
+.cp-sidebar-item:hover {{
+    background-color: alpha({on_surface}, 0.06);
+}}
+
+.cp-sidebar-item.cp-active {{
+    background-color: {primary_container};
+    color: {on_primary_container};
+    font-weight: 500;
+}}
+
+.cp-sidebar-item.cp-quit {{
+    color: {error};
+}}
+
+.cp-sidebar-item.cp-quit:hover {{
+    background-color: alpha({error}, 0.10);
+}}
+
+.cp-sidebar-item.cp-warning {{
+    color: {warning_color};
+}}
+
+.cp-sidebar-divider {{
+    min-height: 1px;
+    background-color: {outline_variant};
+    margin: 6px 4px;
+}}
+
+.cp-badge-dot {{
+    min-width: 6px;
+    min-height: 6px;
+    border-radius: 999px;
+    background-color: {error};
+}}
+
+.cp-section-header {{
+    color: {section_title};
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+.cp-setting-card {{
+    background-color: {card_bg};
+    border: 1px solid {card_border};
+    border-radius: 12px;
+}}
+
+.cp-setting-row {{
+    min-height: 44px;
+    padding: 8px 12px;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    border-radius: 0;
+    color: {on_surface};
+}}
+
+button.cp-setting-row:hover {{
+    background-color: alpha({on_surface}, 0.04);
+}}
+
+.cp-row-divider {{
+    min-height: 1px;
+    background-color: {outline_variant};
+}}
+
+.cp-row-title {{
+    color: {on_surface};
+    font-size: 13px;
+    font-weight: 500;
+}}
+
+.cp-row-subtitle {{
+    color: {on_surface_variant};
+    font-size: 11px;
+    font-weight: 400;
+}}
+
+.cp-row-subtitle.cp-error-text {{
+    color: {error};
+}}
+
+.cp-icon-badge {{
+    min-width: 28px;
+    min-height: 28px;
+    border-radius: 7px;
+}}
+
+.cp-primary-btn {{
+    min-height: 32px;
+    padding: 4px 14px;
+    border-radius: 8px;
+    background-color: {primary};
+    color: {on_primary};
+    border: none;
+    font-size: 13px;
+    font-weight: 600;
+}}
+
+.cp-primary-btn:hover {{
+    background-color: alpha({primary}, 0.88);
+}}
+
+.cp-tonal-btn {{
+    min-height: 30px;
+    padding: 4px 12px;
+    border-radius: 8px;
+    background-color: {surface_container_high};
+    color: {on_surface};
+    border: 1px solid {outline_variant};
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+.cp-tonal-btn:hover {{
+    background-color: {primary_container};
+    color: {on_primary_container};
+    border-color: {primary};
+}}
+
+.cp-text-btn {{
+    min-height: 28px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: transparent;
+    color: {primary};
+    border: none;
+    box-shadow: none;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+.cp-text-btn:hover {{
+    background-color: alpha({primary}, 0.10);
+}}
+
+.cp-destructive-btn {{
+    min-height: 30px;
+    padding: 4px 12px;
+    border-radius: 8px;
+    background-color: {error_bg};
+    color: {error_fg};
+    border: 1px solid alpha({error}, 0.35);
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+.cp-destructive-btn:hover {{
+    background-color: {error};
+    color: {on_error};
+}}
+
+.cp-segmented {{
+    background-color: {surface_container};
+    border: 1px solid {outline_variant};
+    border-radius: 8px;
+    padding: 2px;
+}}
+
+.cp-segmented-item {{
+    min-height: 26px;
+    padding: 2px 10px;
+    border-radius: 6px;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    color: {on_surface_variant};
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+.cp-segmented-item.cp-active {{
+    background-color: {primary_container};
+    color: {on_primary_container};
+    font-weight: 600;
+}}
+
+.cp-status-pill {{
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+.cp-status-success {{
+    background-color: {success_bg};
+    color: {success_fg};
+}}
+
+.cp-status-info {{
+    background-color: {info_bg};
+    color: {info_fg};
+}}
+
+.cp-status-warn {{
+    background-color: {warning_bg};
+    color: {warning_fg};
+}}
+
+.cp-status-error {{
+    background-color: {error_bg};
+    color: {error_fg};
+}}
+
+.cp-status-neutral {{
+    background-color: {surface_container_high};
+    color: {on_surface_variant};
+}}
+
+.cp-status-dot-online {{
+    min-width: 8px;
+    min-height: 8px;
+    border-radius: 999px;
+    background-color: {success_color};
+}}
+
+.cp-status-dot-info {{
+    min-width: 8px;
+    min-height: 8px;
+    border-radius: 999px;
+    background-color: {info_color};
+}}
+
+.cp-status-dot-warn {{
+    min-width: 8px;
+    min-height: 8px;
+    border-radius: 999px;
+    background-color: {warning_color};
+}}
+
+.cp-status-dot-offline {{
+    min-width: 8px;
+    min-height: 8px;
+    border-radius: 999px;
+    background-color: {on_surface_variant};
+}}
+
+.cp-keycap {{
+    min-height: 24px;
+    min-width: 24px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background-color: {surface_container};
+    color: {on_surface};
+    border: 1px solid {outline_variant};
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+.cp-pin-display {{
+    font-size: 28px;
+    font-weight: 700;
+    letter-spacing: 6px;
+    color: {primary};
+    padding: 12px 20px;
+    border-radius: 10px;
+    background-color: {primary_container};
+}}
+
+.cp-mono-box {{
+    font-family: monospace;
+    font-size: 12px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background-color: {surface_container};
+    border: 1px solid {outline_variant};
+    color: {on_surface};
+}}
+
+.cp-social-circle {{
+    min-width: 40px;
+    min-height: 40px;
+    padding: 0;
+    border-radius: 999px;
+    background-color: {surface_container};
+    color: {on_surface_variant};
+    border: 1px solid {outline_variant};
+}}
+
+.cp-social-circle:hover {{
+    background-color: {primary_container};
+    color: {on_primary_container};
+}}
+
+.cp-drop-overlay {{
+    background-color: alpha({primary}, 0.14);
+    border: 2px dashed {primary};
+    border-radius: 12px;
+    margin: 12px;
+}}
+
+.cp-modal-scrim {{
+    background-color: rgba(0, 0, 0, 0.42);
+}}
+
+.cp-modal-card {{
+    background-color: {card_bg};
+    border: 1px solid {card_border};
+    border-radius: 14px;
+    padding: 18px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.30);
+}}
+
+.cp-qr-frame {{
+    background-color: #FFFFFF;
+    border-radius: 12px;
+    padding: 12px;
+    border: 1px solid {outline_variant};
+}}
+
+.cp-about-title {{
+    font-size: 22px;
+    font-weight: 700;
+    color: {on_surface};
+}}
+
+.cp-muted {{
+    color: {on_surface_variant};
+    font-size: 12px;
+}}
+
+.cp-alert-card-info {{
+    background-color: {info_bg};
+    color: {info_fg};
+    border-radius: 10px;
+    padding: 10px 12px;
+}}
+
+.cp-alert-card-warn {{
+    background-color: {warning_bg};
+    color: {warning_fg};
+    border-radius: 10px;
+    padding: 10px 12px;
+}}
+
+.cp-alert-card-error {{
+    background-color: {error_bg};
+    color: {error_fg};
+    border-radius: 10px;
+    padding: 10px 12px;
+}}
+
+.cp-alert-card-success {{
+    background-color: {success_bg};
+    color: {success_fg};
+    border-radius: 10px;
+    padding: 10px 12px;
+}}
 "#
     )
 }
@@ -618,14 +1080,19 @@ mod tests {
     #[test]
     fn generates_valid_light_and_dark_css_with_card_metrics() {
         let light_css =
-            build_search_window_css(&theme_palette(false), SearchWindowMetrics::default());
+            build_search_window_css(&theme_palette(false), SearchWindowMetrics::default(), "");
         assert!(light_css.contains("min-width: 252px;"));
         assert!(light_css.contains("min-height: 60px;"));
         assert!(light_css.contains("rgba(195, 255, 147, 1.000)"));
+        assert!(!light_css.contains("font-family: \""));
 
-        let dark_css =
-            build_search_window_css(&theme_palette(true), SearchWindowMetrics::from_height(400));
+        let dark_css = build_search_window_css(
+            &theme_palette(true),
+            SearchWindowMetrics::from_height(400),
+            "Inter",
+        );
         assert!(dark_css.contains("min-width: 320px;"));
+        assert!(dark_css.contains("font-family: \"Inter\", sans-serif;"));
     }
 
     #[test]

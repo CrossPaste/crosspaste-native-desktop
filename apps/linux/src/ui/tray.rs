@@ -2,7 +2,8 @@
 //!
 //! Uses `ksni` (pure-Rust D-Bus SNI) so it works on KDE Plasma, X11 trays, and GNOME with
 //! AppIndicator without requiring C AppIndicator libraries. Left-clicking (activating) the tray
-//! icon toggles the search window; right-clicking opens the context menu.
+//! icon toggles the search window; right-clicking opens the full Kotlin 1:1 context menu
+//! (`TrayView.kt` + `MenuHelper.kt`).
 
 use std::sync::Arc;
 
@@ -13,17 +14,59 @@ use ksni::menu::StandardItem;
 use ksni::{Icon, MenuItem, Tray};
 use tracing::warn;
 
+use crate::main_window_model::MainWindowRoute;
+
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icons/app/crosspaste.png");
 const TRAY_ICON_SIZES: [i32; 2] = [32, 64];
+
+/// Localized menu item labels matching Kotlin `TrayView.kt` + `MenuHelper.kt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayLabels {
+    pub open_search_window: String,
+    pub devices: String,
+    pub settings: String,
+    pub extension: String,
+    pub shortcut_keys: String,
+    pub about: String,
+    pub check_for_updates: String,
+    pub faq: String,
+    pub quit: String,
+}
+
+impl Default for TrayLabels {
+    fn default() -> Self {
+        Self {
+            open_search_window: "Open search window".into(),
+            devices: "Devices".into(),
+            settings: "Settings".into(),
+            extension: "Extension".into(),
+            shortcut_keys: "Shortcuts".into(),
+            about: "About".into(),
+            check_for_updates: "Check for updates".into(),
+            faq: "FAQ".into(),
+            quit: "Quit".into(),
+        }
+    }
+}
 
 /// User action dispatched from the StatusNotifierItem tray onto the GTK main thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
     /// Primary (left) click on the tray icon: toggle the search window.
     ToggleWindow { activation_token: Option<String> },
-    /// Context menu "Open Search Window" item.
+    /// Context menu "Open search window" item.
     OpenWindow { activation_token: Option<String> },
-    /// Context menu "Quit CrossPaste" item.
+    /// Context menu item navigating to a Main Window root route (`Devices`, `Settings`,
+    /// `Extension`, `ShortcutKeys`, `About`).
+    OpenMainRoute {
+        route: MainWindowRoute,
+        activation_token: Option<String>,
+    },
+    /// Context menu "Check for updates" item.
+    CheckForUpdates,
+    /// Context menu "FAQ" item.
+    OpenFaq,
+    /// Context menu "Quit" item.
     Quit,
 }
 
@@ -31,7 +74,7 @@ type ActionCallback = Arc<dyn Fn(TrayAction) + Send + Sync>;
 
 struct CrossPasteTray {
     pixmaps: Vec<Icon>,
-    sync_status_label: String,
+    labels: TrayLabels,
     on_action: ActionCallback,
 }
 
@@ -57,9 +100,15 @@ impl Tray for CrossPasteTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
+        // Exact Kotlin `TrayView.kt` + `MenuHelper.kt` Linux item order:
+        // 1. Open Search Window
+        // 2. Separator
+        // 3. Devices, Settings, Extension, Shortcut Keys, About, Check for Updates, FAQ
+        // 4. Separator
+        // 5. Quit
         vec![
             StandardItem {
-                label: "Open Search Window".into(),
+                label: self.labels.open_search_window.clone(),
                 activate: Box::new(|tray: &mut Self| {
                     let activation_token = ksni::current_xdg_activation_token();
                     (tray.on_action)(TrayAction::OpenWindow { activation_token });
@@ -67,15 +116,31 @@ impl Tray for CrossPasteTray {
                 ..Default::default()
             }
             .into(),
+            MenuItem::Separator,
+            route_menu_item(&self.labels.devices, MainWindowRoute::Devices),
+            route_menu_item(&self.labels.settings, MainWindowRoute::Settings),
+            route_menu_item(&self.labels.extension, MainWindowRoute::Extension),
+            route_menu_item(&self.labels.shortcut_keys, MainWindowRoute::ShortcutKeys),
+            route_menu_item(&self.labels.about, MainWindowRoute::About),
             StandardItem {
-                label: self.sync_status_label.clone(),
-                enabled: false,
+                label: self.labels.check_for_updates.clone(),
+                activate: Box::new(|tray: &mut Self| {
+                    (tray.on_action)(TrayAction::CheckForUpdates);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: self.labels.faq.clone(),
+                activate: Box::new(|tray: &mut Self| {
+                    (tray.on_action)(TrayAction::OpenFaq);
+                }),
                 ..Default::default()
             }
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Quit CrossPaste".into(),
+                label: self.labels.quit.clone(),
                 activate: Box::new(|tray: &mut Self| {
                     (tray.on_action)(TrayAction::Quit);
                 }),
@@ -86,15 +151,30 @@ impl Tray for CrossPasteTray {
     }
 }
 
+fn route_menu_item(label: &str, route: MainWindowRoute) -> MenuItem<CrossPasteTray> {
+    StandardItem {
+        label: label.to_owned(),
+        activate: Box::new(move |tray: &mut CrossPasteTray| {
+            let activation_token = ksni::current_xdg_activation_token();
+            (tray.on_action)(TrayAction::OpenMainRoute {
+                route,
+                activation_token,
+            });
+        }),
+        ..Default::default()
+    }
+    .into()
+}
+
 /// Handle to the active StatusNotifierItem tray service.
 pub struct TrayHandle {
     handle: Handle<CrossPasteTray>,
 }
 
 impl TrayHandle {
-    pub fn update_sync_status(&self, label: String) {
+    pub fn update_labels(&self, labels: TrayLabels) {
         self.handle.update(|tray| {
-            tray.sync_status_label = label;
+            tray.labels = labels;
         });
     }
 
@@ -107,11 +187,11 @@ impl TrayHandle {
 ///
 /// Returns `None` if D-Bus / SNI registration fails (for example on headless environments or
 /// sessions without a D-Bus session bus), allowing the normal GTK window to continue running.
-pub fn spawn_tray(on_action: ActionCallback) -> Option<TrayHandle> {
+pub fn spawn_tray(labels: TrayLabels, on_action: ActionCallback) -> Option<TrayHandle> {
     let pixmaps = decode_tray_icon_pixmaps();
     let tray = CrossPasteTray {
         pixmaps,
-        sync_status_label: "Sync: starting…".into(),
+        labels,
         on_action,
     };
 
@@ -200,7 +280,6 @@ mod tests {
 
     #[test]
     fn rgba_to_argb32_converts_alpha_and_handles_rowstride_padding() {
-        // 2x2 RGBA image with 2 bytes of row padding (rowstride = 10).
         let pixels = vec![
             10, 20, 30, 40, 50, 60, 70, 80, 0xAA, 0xBB, // row 0 + padding
             1, 2, 3, 255, 9, 8, 7, 0, 0xCC, 0xDD, // row 1 + padding
@@ -232,7 +311,20 @@ mod tests {
         assert_eq!(icons[1].width, 64);
         assert_eq!(icons[1].height, 64);
         assert_eq!(icons[1].data.len(), 64 * 64 * 4);
-        // Must contain non-transparent pixels.
         assert!(icons[0].data.as_chunks::<4>().0.iter().any(|px| px[0] > 0));
+    }
+
+    #[test]
+    fn tray_menu_matches_kotlin_linux_item_order() {
+        let tray = CrossPasteTray {
+            pixmaps: Vec::new(),
+            labels: TrayLabels::default(),
+            on_action: Arc::new(|_| {}),
+        };
+        let items = tray.menu();
+        // Open Search | Sep | Devices, Settings, Extension, Shortcuts, About, CheckUpdate, FAQ | Sep | Quit
+        assert_eq!(items.len(), 11);
+        assert!(matches!(items[1], MenuItem::Separator));
+        assert!(matches!(items[9], MenuItem::Separator));
     }
 }
