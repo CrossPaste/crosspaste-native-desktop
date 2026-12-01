@@ -48,6 +48,7 @@ use crate::main_window_model::{
 use crate::session::DisplayServer;
 use crate::ui::icons::icon_image;
 use crate::ui::paste_card::sanitize_for_gtk_label;
+use crate::wayland_shortcuts::WaylandShortcutsSnapshot;
 use crate::x11_window;
 
 pub const MAIN_WINDOW_TITLE: &str = "CrossPaste";
@@ -61,6 +62,7 @@ pub struct MainWindowCallbacks {
     pub on_end_preview_search_height: Rc<dyn Fn()>,
     pub on_check_for_updates: Rc<dyn Fn()>,
     pub on_set_hotkeys_paused: Rc<dyn Fn(bool)>,
+    pub on_configure_wayland_shortcuts: Rc<dyn Fn() -> bool>,
 }
 
 pub enum MainEvent {
@@ -286,6 +288,7 @@ pub struct MainWindowController {
     pub network_interfaces: RefCell<Option<NetworkInterfacesSnapshot>>,
     pub shortcuts: RefCell<ShortcutsSnapshot>,
     pub hotkey_conflicts: RefCell<std::collections::HashSet<ShortcutAction>>,
+    pub wayland_shortcuts: RefCell<WaylandShortcutsSnapshot>,
     pub saved_notifications: RefCell<Option<NotificationCenterSnapshot>>,
     pub plugins: RefCell<Option<PluginListSnapshot>>,
     pub storage_stats: RefCell<Option<StorageStatisticsViewModel>>,
@@ -475,6 +478,7 @@ impl MainWindowController {
             network_interfaces: RefCell::new(None),
             shortcuts: RefCell::new(default_shortcuts_snapshot()),
             hotkey_conflicts: RefCell::new(std::collections::HashSet::new()),
+            wayland_shortcuts: RefCell::new(WaylandShortcutsSnapshot::default()),
             saved_notifications: RefCell::new(None),
             plugins: RefCell::new(None),
             storage_stats: RefCell::new(None),
@@ -830,6 +834,20 @@ impl MainWindowController {
             return;
         }
         *self.hotkey_conflicts.borrow_mut() = conflicts;
+        if self.window.is_visible()
+            && self.router.borrow().current_route() == MainWindowRoute::ShortcutKeys
+        {
+            self.render_content();
+        }
+    }
+
+    /// Updates compositor-reported Wayland `GlobalShortcuts` portal state and refreshes the
+    /// Shortcuts page if currently visible.
+    pub fn on_wayland_shortcuts_updated(self: &Rc<Self>, state: WaylandShortcutsSnapshot) {
+        if *self.wayland_shortcuts.borrow() == state {
+            return;
+        }
+        *self.wayland_shortcuts.borrow_mut() = state;
         if self.window.is_visible()
             && self.router.borrow().current_route() == MainWindowRoute::ShortcutKeys
         {

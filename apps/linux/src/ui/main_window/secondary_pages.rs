@@ -21,6 +21,7 @@ use crate::main_window_model::{
     SharePlatform, capture_shortcut_keys, is_valid_shortcut_combination, parse_changelog_inline,
     select_changelog_entries,
 };
+use crate::session::DisplayServer;
 use crate::ui::icons::icon_image;
 use crate::ui::main_window::MainWindowController;
 use crate::ui::main_window::widgets::{
@@ -38,9 +39,39 @@ pub fn build_shortcuts_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     let snapshot = ctrl.shortcuts.borrow().clone();
     let conflicts = ctrl.hotkey_conflicts.borrow().clone();
+    let is_wayland = ctrl.display_server == DisplayServer::Wayland;
+    let wayland_state = ctrl.wayland_shortcuts.borrow().clone();
     let unassigned = ctrl.translate("unassigned");
 
-    if !conflicts.is_empty() {
+    if is_wayland {
+        let info_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        info_box.add_css_class("cp-alert-card-warn");
+        let text = if wayland_state.portal_active {
+            if wayland_state.supports_configure {
+                "Global shortcuts on Wayland are managed by your desktop compositor (GlobalShortcuts portal). The bindings below show what the compositor currently assigns; the Paste chord remains editable in-app."
+            } else {
+                "Global shortcuts on Wayland are managed by your desktop compositor (GlobalShortcuts portal). Configure them in your desktop system settings; the Paste chord remains editable in-app."
+            }
+        } else {
+            "This Wayland compositor does not expose the GlobalShortcuts portal. Configure global shortcuts in your desktop system settings or open CrossPaste from the tray/launcher; the Paste chord remains editable in-app."
+        };
+        let lbl = gtk4::Label::new(Some(text));
+        lbl.set_wrap(true);
+        lbl.set_xalign(0.0);
+        info_box.append(&lbl);
+
+        if wayland_state.portal_active && wayland_state.supports_configure {
+            let cfg_btn = gtk4::Button::with_label("Configure System Shortcuts");
+            cfg_btn.add_css_class("cp-tonal-btn");
+            cfg_btn.set_halign(gtk4::Align::Start);
+            let on_cfg = ctrl.callbacks.on_configure_wayland_shortcuts.clone();
+            cfg_btn.connect_clicked(move |_| {
+                let _ = on_cfg();
+            });
+            info_box.append(&cfg_btn);
+        }
+        root.append(&info_box);
+    } else if !conflicts.is_empty() {
         let warn_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         warn_box.add_css_class("cp-alert-card-warn");
         let warn_lbl = gtk4::Label::new(Some(
@@ -55,13 +86,54 @@ pub fn build_shortcuts_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let build_group = |actions: &[ShortcutAction]| -> gtk4::Box {
         let mut rows = Vec::with_capacity(actions.len());
         for &action in actions {
+            if is_wayland && action != ShortcutAction::Paste {
+                let trailing_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                trailing_box.set_valign(gtk4::Align::Center);
+                let bound_text = if wayland_state.portal_active {
+                    wayland_state
+                        .bindings
+                        .get(&action)
+                        .map(String::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                } else {
+                    None
+                };
+                if let Some(trigger_desc) = bound_text {
+                    let cap = gtk4::Label::new(Some(trigger_desc));
+                    cap.add_css_class("cp-keycap");
+                    trailing_box.append(&cap);
+                } else {
+                    let lbl = gtk4::Label::new(Some(&unassigned));
+                    lbl.add_css_class("cp-muted");
+                    trailing_box.append(&lbl);
+                }
+                let on_click: Option<Box<dyn Fn()>> =
+                    if wayland_state.portal_active && wayland_state.supports_configure {
+                        let on_cfg = ctrl.callbacks.on_configure_wayland_shortcuts.clone();
+                        Some(Box::new(move || {
+                            let _ = on_cfg();
+                        }))
+                    } else {
+                        None
+                    };
+                rows.push(setting_list_item(
+                    None,
+                    &ctrl.translate(action.as_key()),
+                    None,
+                    Some(trailing_box.upcast()),
+                    false,
+                    on_click,
+                ));
+                continue;
+            }
+
             let keys = snapshot
                 .bindings
                 .iter()
                 .find(|b| b.action == action)
                 .map(|b| b.keys.clone())
                 .unwrap_or_default();
-            let has_conflict = conflicts.contains(&action);
+            let has_conflict = !is_wayland && conflicts.contains(&action);
             let trailing_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
             trailing_box.set_valign(gtk4::Align::Center);
             if has_conflict {

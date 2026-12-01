@@ -77,7 +77,7 @@ use crate::ui::paste_panel::{PastePanelCallbacks, PastePanelController};
 use crate::ui::theme_css::build_search_window_css;
 use crate::ui::top_bar::{SearchTopBar, TopBarCallbacks};
 use crate::wayland_portal::{RemoteDesktopPortalKeyboard, RestoreTokenStore};
-use crate::wayland_shortcuts::WaylandGlobalShortcutsListener;
+use crate::wayland_shortcuts::{WaylandGlobalShortcutsListener, WaylandShortcutsSnapshot};
 use crate::x11_hotkeys::{
     GlobalHotkeyTrigger, HotkeySuppression, X11_KEYCODE_CTRL_L, X11HotkeyService,
     ctrl_release_keycodes, extract_paste_shortcut,
@@ -147,6 +147,7 @@ enum UiEvent {
     Plugins(PluginListSnapshot),
     GlobalHotkey(GlobalHotkeyTrigger),
     HotkeyConflicts(HashSet<ShortcutAction>),
+    WaylandShortcutsState(WaylandShortcutsSnapshot),
     HideSearchForAutoPaste,
     OcrFinished(Result<Option<OcrOutcome>, OcrFailure>),
     PluginFinished(Result<PluginRunResult, UiError>),
@@ -343,6 +344,7 @@ struct ShellController {
     tray_handle: RefCell<Option<tray::TrayHandle>>,
     hotkey_service: RefCell<Option<Arc<X11HotkeyService>>>,
     wayland_shortcuts: RefCell<Option<WaylandGlobalShortcutsListener>>,
+    wayland_shortcuts_state: RefCell<WaylandShortcutsSnapshot>,
     wayland_suppression: Option<Arc<HotkeySuppression>>,
     network_monitor: RefCell<Option<LinuxNetworkWakeMonitor>>,
     paste_panel: RefCell<Option<Rc<PastePanelController>>>,
@@ -709,6 +711,7 @@ impl ShellController {
             tray_handle: RefCell::new(tray_handle),
             hotkey_service: RefCell::new(hotkey_service),
             wayland_shortcuts: RefCell::new(None),
+            wayland_shortcuts_state: RefCell::new(WaylandShortcutsSnapshot::default()),
             wayland_suppression,
             network_monitor: RefCell::new(None),
             paste_panel: RefCell::new(None),
@@ -840,6 +843,7 @@ impl ShellController {
         let shell_end = Rc::downgrade(self);
         let shell_upd = Rc::downgrade(self);
         let shell_pause = Rc::downgrade(self);
+        let shell_cfg_ws = Rc::downgrade(self);
 
         let callbacks = MainWindowCallbacks {
             on_quit: Rc::new(move || {
@@ -887,6 +891,18 @@ impl ShellController {
                     svc.set_paused(paused);
                 }
             }),
+            on_configure_wayland_shortcuts: Rc::new(move || {
+                shell_cfg_ws
+                    .upgrade()
+                    .and_then(|shell| {
+                        shell
+                            .wayland_shortcuts
+                            .borrow()
+                            .as_ref()
+                            .map(WaylandGlobalShortcutsListener::configure_shortcuts)
+                    })
+                    .unwrap_or(false)
+            }),
         };
 
         let mw = MainWindowController::new(
@@ -897,6 +913,7 @@ impl ShellController {
             self.locale_code.borrow().clone(),
             callbacks,
         );
+        mw.on_wayland_shortcuts_updated(self.wayland_shortcuts_state.borrow().clone());
         *self.main_window.borrow_mut() = Some(mw);
     }
 
@@ -1477,9 +1494,17 @@ impl ShellController {
                 .current_shortcuts()
                 .unwrap_or_else(|_| self.shortcuts_snapshot.borrow().clone());
             let events_for_wayland = self.events.clone();
-            let listener = WaylandGlobalShortcutsListener::start(snapshot, sup, move |trigger| {
-                events_for_wayland.post(UiEvent::GlobalHotkey(trigger));
-            });
+            let events_for_state = self.events.clone();
+            let listener = WaylandGlobalShortcutsListener::start(
+                snapshot,
+                sup,
+                move |trigger| {
+                    events_for_wayland.post(UiEvent::GlobalHotkey(trigger));
+                },
+                move |state| {
+                    events_for_state.post(UiEvent::WaylandShortcutsState(state));
+                },
+            );
             *self.wayland_shortcuts.borrow_mut() = Some(listener);
         }
         if self.network_monitor.borrow().is_none() {
@@ -1743,6 +1768,12 @@ impl ShellController {
                     }
                     if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
                         mw.on_hotkey_conflicts_updated(conflicts);
+                    }
+                }
+                UiEvent::WaylandShortcutsState(state) => {
+                    *self.wayland_shortcuts_state.borrow_mut() = state.clone();
+                    if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
+                        mw.on_wayland_shortcuts_updated(state);
                     }
                 }
                 UiEvent::HideSearchForAutoPaste => {
@@ -2667,10 +2698,14 @@ impl ShellController {
         match trigger.action {
             ShortcutAction::Paste => {}
             ShortcutAction::ShowSearch => {
-                self.toggle_window(None);
+                self.toggle_window(trigger.activation_token);
             }
             ShortcutAction::ShowMain => {
-                self.open_main_window(MainWindowRoute::Devices, MainWindowTrigger::User, None);
+                self.open_main_window(
+                    MainWindowRoute::Devices,
+                    MainWindowTrigger::User,
+                    trigger.activation_token,
+                );
                 if self.capabilities.display_server == DisplayServer::X11 {
                     let pid = std::process::id();
                     glib::idle_add_local_once(move || {

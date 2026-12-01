@@ -876,12 +876,13 @@ impl AppHost {
                 &self.app_instance_id,
                 &app_name,
             )
-            && !icon.is_cached().unwrap_or(false)
+            && matches!(icon.is_cached(), Ok(false))
+            && let Some(bytes) =
+                crosspaste_platform::linux::app_icon::read_desktop_file_icon_png_default(
+                    desktop_path,
+                )
         {
-            let _ = crosspaste_platform::linux::app_icon::save_app_icon_from_desktop_file(
-                desktop_path,
-                icon.path(),
-            );
+            let _ = icon.store(&bytes);
         }
         Some(app_name)
     }

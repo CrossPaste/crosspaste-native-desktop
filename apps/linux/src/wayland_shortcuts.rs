@@ -27,7 +27,7 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
 use crate::wayland_portal::{
     PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, PORTAL_SESSION_IFACE, PortalError, PortalHandles,
-    extract_string_result, portal_request,
+    extract_string_result, portal_request, register_portal_app_id,
 };
 use crate::x11_hotkeys::{GlobalHotkeyTrigger, HotkeySuppression};
 
@@ -35,6 +35,8 @@ pub const GLOBAL_SHORTCUTS_IFACE: &str = "org.freedesktop.portal.GlobalShortcuts
 
 const PORTAL_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const BIND_TIMEOUT: Duration = Duration::from_secs(60);
+const STOP_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
+const SHORT_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// All global shortcut actions exposed to `org.freedesktop.portal.GlobalShortcuts`
 /// (excluding `ShortcutAction::Paste`, which is the system paste chord).
@@ -251,11 +253,50 @@ pub fn build_portal_shortcut_specs(snapshot: &ShortcutsSnapshot) -> Vec<PortalSh
         .collect()
 }
 
+/// Live snapshot of Wayland `GlobalShortcuts` portal state and compositor-owned bindings.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WaylandShortcutsSnapshot {
+    /// True once a `GlobalShortcuts` portal session is active and streaming `Activated` signals.
+    pub portal_active: bool,
+    /// True when the portal advertises `version >= 2` (`ConfigureShortcuts` support).
+    pub supports_configure: bool,
+    /// Compositor-reported `trigger_description` for each action (empty string = unassigned).
+    pub bindings: HashMap<ShortcutAction, String>,
+}
+
+/// Extracts `(action -> trigger_description)` from a portal `a(sa{sv})` shortcuts list.
+pub fn parse_portal_shortcuts_entries(
+    entries: &[(String, HashMap<String, OwnedValue>)],
+) -> (HashSet<String>, HashMap<ShortcutAction, String>) {
+    let mut ids = HashSet::with_capacity(entries.len());
+    let mut bindings = HashMap::new();
+    for (id, props) in entries {
+        ids.insert(id.clone());
+        if let Some(action) = action_from_portal_shortcut_id(id) {
+            let desc = extract_string_result(props, "trigger_description")
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default();
+            bindings.insert(action, desc);
+        }
+    }
+    (ids, bindings)
+}
+
+/// Extracts optional `activation_token` from `GlobalShortcuts.Activated` signal options.
+pub fn extract_activation_token(opts: &HashMap<String, OwnedValue>) -> Option<String> {
+    extract_string_result(opts, "activation_token")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 /// Background listener for Wayland `org.freedesktop.portal.GlobalShortcuts`.
 pub struct WaylandGlobalShortcutsListener {
     stop_flag: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
+    configure_notify: Arc<Notify>,
     active: Arc<AtomicBool>,
+    supports_configure: Arc<AtomicBool>,
+    done_rx: Option<std::sync::mpsc::Receiver<()>>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -264,48 +305,62 @@ impl WaylandGlobalShortcutsListener {
     ///
     /// Never blocks the caller: if the compositor does not implement the portal, the background
     /// task logs once and exits cleanly without disturbing the UI.
-    pub fn start<F>(
+    pub fn start<F, S>(
         initial_snapshot: ShortcutsSnapshot,
         suppression: Arc<HotkeySuppression>,
         on_trigger: F,
+        on_state_changed: S,
     ) -> Self
     where
         F: Fn(GlobalHotkeyTrigger) + Send + Sync + 'static,
+        S: Fn(WaylandShortcutsSnapshot) + Send + Sync + 'static,
     {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_notify = Arc::new(Notify::new());
+        let configure_notify = Arc::new(Notify::new());
         let active = Arc::new(AtomicBool::new(false));
+        let supports_configure = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
 
         let stop_flag_bg = stop_flag.clone();
         let stop_notify_bg = stop_notify.clone();
+        let configure_notify_bg = configure_notify.clone();
         let active_bg = active.clone();
+        let supports_configure_bg = supports_configure.clone();
         let specs = build_portal_shortcut_specs(&initial_snapshot);
 
         let join_handle = std::thread::Builder::new()
             .name("crosspaste-wayland-shortcuts".into())
             .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                else {
+                {
+                    rt.block_on(run_global_shortcuts_loop(
+                        specs,
+                        suppression,
+                        stop_flag_bg,
+                        stop_notify_bg,
+                        configure_notify_bg,
+                        active_bg,
+                        supports_configure_bg,
+                        on_trigger,
+                        on_state_changed,
+                    ));
+                } else {
                     tracing::warn!("Failed to build tokio runtime for Wayland GlobalShortcuts");
-                    return;
-                };
-                rt.block_on(run_global_shortcuts_loop(
-                    specs,
-                    suppression,
-                    stop_flag_bg,
-                    stop_notify_bg,
-                    active_bg,
-                    on_trigger,
-                ));
+                }
+                let _ = done_tx.try_send(());
             })
             .ok();
 
         Self {
             stop_flag,
             stop_notify,
+            configure_notify,
             active,
+            supports_configure,
+            done_rx: Some(done_rx),
             join_handle,
         }
     }
@@ -315,11 +370,29 @@ impl WaylandGlobalShortcutsListener {
         self.active.load(Ordering::Acquire)
     }
 
-    /// Stops the background listener and closes the portal session.
+    /// Requests the compositor's native global shortcut configuration dialog (Portal v2
+    /// `ConfigureShortcuts`). Returns `true` if the request was queued on an active v2 session.
+    pub fn configure_shortcuts(&self) -> bool {
+        if self.active.load(Ordering::Acquire) && self.supports_configure.load(Ordering::Acquire) {
+            self.configure_notify.notify_one();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancels any pending portal request, closes the session, and performs a bounded wait so
+    /// shutting down the GTK main thread can never stall for a 60-second authorization dialog.
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
         self.stop_notify.notify_waiters();
-        if let Some(handle) = self.join_handle.take() {
+        let finished = self
+            .done_rx
+            .take()
+            .is_some_and(|rx| rx.recv_timeout(STOP_JOIN_TIMEOUT).is_ok());
+        if let Some(handle) = self.join_handle.take()
+            && finished
+        {
             let _ = handle.join();
         }
     }
@@ -331,29 +404,47 @@ impl Drop for WaylandGlobalShortcutsListener {
     }
 }
 
-async fn run_global_shortcuts_loop<F>(
+#[allow(clippy::too_many_arguments)]
+async fn run_global_shortcuts_loop<F, S>(
     specs: Vec<PortalShortcutSpec>,
     suppression: Arc<HotkeySuppression>,
     stop_flag: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
+    configure_notify: Arc<Notify>,
     active_flag: Arc<AtomicBool>,
+    supports_configure_flag: Arc<AtomicBool>,
     on_trigger: F,
+    on_state_changed: S,
 ) where
     F: Fn(GlobalHotkeyTrigger) + Send + Sync + 'static,
+    S: Fn(WaylandShortcutsSnapshot) + Send + Sync + 'static,
 {
+    if stop_flag.load(Ordering::Acquire) {
+        return;
+    }
+
     let Ok(conn) = zbus::Connection::session().await else {
         tracing::debug!("Session D-Bus unavailable; skipping Wayland GlobalShortcuts portal");
         return;
     };
+    // Register com.crosspaste.desktop before the first portal call so terminal and portable
+    // launches succeed on xdg-desktop-portal >= 1.21.
+    register_portal_app_id(&conn).await;
+
     let Some(unique_name) = conn.unique_name().map(|n| n.as_str().to_owned()) else {
         return;
     };
+
+    let supports_configure = query_global_shortcuts_version(&conn).await >= 2;
+    supports_configure_flag.store(supports_configure, Ordering::Release);
 
     let counter = AtomicU32::new(0);
     let next_token = || {
         let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
         format!("crosspaste_gs_{n}")
     };
+
+    let cancel_pair = Some((stop_flag.as_ref(), stop_notify.as_ref()));
 
     let session_token = next_token();
     let create_req_token = next_token();
@@ -362,6 +453,7 @@ async fn run_global_shortcuts_loop<F>(
         &unique_name,
         &create_req_token,
         PORTAL_CALL_TIMEOUT,
+        cancel_pair,
         |req_token| {
             let conn = conn.clone();
             let session_token = session_token.clone();
@@ -391,6 +483,7 @@ async fn run_global_shortcuts_loop<F>(
 
     let (code, results) = match create_res {
         Ok(res) => res,
+        Err(PortalError::Cancelled) => return,
         Err(err) => {
             tracing::info!(
                 "Wayland GlobalShortcuts portal unavailable on this compositor ({err}); \
@@ -415,14 +508,16 @@ async fn run_global_shortcuts_loop<F>(
         return;
     }
 
-    // Check which shortcut IDs are already bound by the compositor before calling BindShortcuts.
+    // Check which shortcut IDs and trigger descriptions are already bound by the compositor.
     let mut existing_ids: HashSet<String> = HashSet::new();
+    let mut compositor_bindings: HashMap<ShortcutAction, String> = HashMap::new();
     let list_req_token = next_token();
     if let Ok((0, list_results)) = portal_request(
         &conn,
         &unique_name,
         &list_req_token,
         PORTAL_CALL_TIMEOUT,
+        cancel_pair,
         |req_token| {
             let conn = conn.clone();
             let session_obj = session_obj.clone();
@@ -451,9 +546,9 @@ async fn run_global_shortcuts_loop<F>(
         && let Some(val) = list_results.get("shortcuts")
         && let Ok(entries) = <Vec<(String, HashMap<String, OwnedValue>)>>::try_from(val.clone())
     {
-        for (id, _) in entries {
-            existing_ids.insert(id);
-        }
+        let (ids, bindings) = parse_portal_shortcuts_entries(&entries);
+        existing_ids = ids;
+        compositor_bindings = bindings;
     }
 
     let needs_bind = specs.iter().any(|s| !existing_ids.contains(s.id));
@@ -465,6 +560,7 @@ async fn run_global_shortcuts_loop<F>(
             &unique_name,
             &bind_req_token,
             BIND_TIMEOUT,
+            cancel_pair,
             |req_token| {
                 let conn = conn.clone();
                 let session_obj = session_obj.clone();
@@ -504,11 +600,22 @@ async fn run_global_shortcuts_loop<F>(
         )
         .await
         {
-            Ok((0, _)) => {
+            Ok((0, bind_results)) => {
                 tracing::info!("Wayland GlobalShortcuts bound successfully");
+                if let Some(val) = bind_results.get("shortcuts")
+                    && let Ok(entries) =
+                        <Vec<(String, HashMap<String, OwnedValue>)>>::try_from(val.clone())
+                {
+                    let (_, bindings) = parse_portal_shortcuts_entries(&entries);
+                    compositor_bindings = bindings;
+                }
             }
             Ok((code, _)) => {
                 tracing::info!("Wayland GlobalShortcuts BindShortcuts declined ({code})");
+            }
+            Err(PortalError::Cancelled) => {
+                close_portal_session(&conn, &session_path).await;
+                return;
             }
             Err(err) => {
                 tracing::warn!("Wayland GlobalShortcuts BindShortcuts failed ({err})");
@@ -521,10 +628,10 @@ async fn run_global_shortcuts_loop<F>(
         return;
     }
 
+    // Subscribe to all GlobalShortcuts signals (`Activated` and `ShortcutsChanged`).
     let Ok(rule) = MatchRule::builder()
         .msg_type(MessageType::Signal)
         .interface(GLOBAL_SHORTCUTS_IFACE)
-        .and_then(|b| b.member("Activated"))
         .map(zbus::match_rule::Builder::build)
     else {
         close_portal_session(&conn, &session_path).await;
@@ -537,12 +644,43 @@ async fn run_global_shortcuts_loop<F>(
     };
 
     active_flag.store(true, Ordering::Release);
-    tracing::info!(session = %session_path, "Listening for Wayland GlobalShortcuts signals");
+    on_state_changed(WaylandShortcutsSnapshot {
+        portal_active: true,
+        supports_configure,
+        bindings: compositor_bindings,
+    });
+    tracing::info!(
+        session = %session_path,
+        supports_configure,
+        "Listening for Wayland GlobalShortcuts signals"
+    );
 
     loop {
         tokio::select! {
             _ = stop_notify.notified() => {
                 break;
+            }
+            _ = configure_notify.notified() => {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                if supports_configure {
+                    let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
+                    let res = tokio::time::timeout(
+                        SHORT_CALL_TIMEOUT,
+                        conn.call_method(
+                            Some(PORTAL_BUS_NAME),
+                            PORTAL_OBJECT_PATH,
+                            Some(GLOBAL_SHORTCUTS_IFACE),
+                            "ConfigureShortcuts",
+                            &(session_obj.clone(), "", empty_opts),
+                        ),
+                    )
+                    .await;
+                    if let Ok(Err(err)) = res {
+                        tracing::warn!("GlobalShortcuts.ConfigureShortcuts failed: {err}");
+                    }
+                }
             }
             maybe_msg = stream.next() => {
                 let Some(msg) = maybe_msg else {
@@ -554,22 +692,45 @@ async fn run_global_shortcuts_loop<F>(
                 let Ok(msg) = msg else {
                     continue;
                 };
-                let Ok((sig_session, shortcut_id, _timestamp, _opts)) =
-                    msg.body().deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
-                else {
-                    continue;
-                };
-                if sig_session.as_str() != session_path {
-                    continue;
-                }
-                if suppression.is_suppressed() {
-                    continue;
-                }
-                if let Some(action) = action_from_portal_shortcut_id(&shortcut_id) {
-                    on_trigger(GlobalHotkeyTrigger {
-                        action,
-                        watched_release_keycodes: Vec::new(),
-                    });
+                let member = msg.header().member().map(|m| m.as_str().to_owned());
+                match member.as_deref() {
+                    Some("Activated") => {
+                        let Ok((sig_session, shortcut_id, _timestamp, opts)) =
+                            msg.body().deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
+                        else {
+                            continue;
+                        };
+                        if sig_session.as_str() != session_path {
+                            continue;
+                        }
+                        if suppression.is_suppressed() {
+                            continue;
+                        }
+                        if let Some(action) = action_from_portal_shortcut_id(&shortcut_id) {
+                            on_trigger(GlobalHotkeyTrigger {
+                                action,
+                                watched_release_keycodes: Vec::new(),
+                                activation_token: extract_activation_token(&opts),
+                            });
+                        }
+                    }
+                    Some("ShortcutsChanged") => {
+                        let Ok((sig_session, entries)) =
+                            msg.body().deserialize::<(OwnedObjectPath, Vec<(String, HashMap<String, OwnedValue>)>)>()
+                        else {
+                            continue;
+                        };
+                        if sig_session.as_str() != session_path {
+                            continue;
+                        }
+                        let (_, bindings) = parse_portal_shortcuts_entries(&entries);
+                        on_state_changed(WaylandShortcutsSnapshot {
+                            portal_active: true,
+                            supports_configure,
+                            bindings,
+                        });
+                    }
+                    _ => {}
                 }
             }
         }
@@ -579,17 +740,40 @@ async fn run_global_shortcuts_loop<F>(
     close_portal_session(&conn, &session_path).await;
 }
 
+async fn query_global_shortcuts_version(conn: &zbus::Connection) -> u32 {
+    let Ok(Ok(reply)) = tokio::time::timeout(
+        SHORT_CALL_TIMEOUT,
+        conn.call_method(
+            Some(PORTAL_BUS_NAME),
+            PORTAL_OBJECT_PATH,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(GLOBAL_SHORTCUTS_IFACE, "version"),
+        ),
+    )
+    .await
+    else {
+        return 1;
+    };
+    let Ok(val) = reply.body().deserialize::<OwnedValue>() else {
+        return 1;
+    };
+    u32::try_from(&val).unwrap_or(1)
+}
+
 async fn close_portal_session(conn: &zbus::Connection, session_path: &str) {
     if let Ok(obj) = ObjectPath::try_from(session_path) {
-        let _ = conn
-            .call_method(
+        let _ = tokio::time::timeout(
+            STOP_JOIN_TIMEOUT,
+            conn.call_method(
                 Some(PORTAL_BUS_NAME),
                 obj,
                 Some(PORTAL_SESSION_IFACE),
                 "Close",
                 &(),
-            )
-            .await;
+            ),
+        )
+        .await;
     }
 }
 
@@ -667,5 +851,50 @@ mod tests {
         assert_eq!(specs.len(), PORTAL_SHORTCUT_ACTIONS.len());
         assert!(specs.iter().any(|s| s.id == "show_search"));
         assert!(specs.iter().all(|s| s.id != "paste"));
+    }
+
+    #[test]
+    fn parses_portal_shortcut_trigger_descriptions_and_activation_token() {
+        let mut search_props: HashMap<String, OwnedValue> = HashMap::new();
+        search_props.insert(
+            "trigger_description".into(),
+            OwnedValue::from(zbus::zvariant::Str::from("Ctrl+Alt+V")),
+        );
+        let mut empty_props: HashMap<String, OwnedValue> = HashMap::new();
+        empty_props.insert(
+            "trigger_description".into(),
+            OwnedValue::from(zbus::zvariant::Str::from("")),
+        );
+        let entries = vec![
+            ("show_search".to_owned(), search_props),
+            ("show_main".to_owned(), empty_props),
+            ("unknown_action".to_owned(), HashMap::new()),
+        ];
+
+        let (ids, bindings) = parse_portal_shortcuts_entries(&entries);
+        assert!(ids.contains("show_search"));
+        assert!(ids.contains("show_main"));
+        assert_eq!(
+            bindings
+                .get(&ShortcutAction::ShowSearch)
+                .map(String::as_str),
+            Some("Ctrl+Alt+V")
+        );
+        assert_eq!(
+            bindings.get(&ShortcutAction::ShowMain).map(String::as_str),
+            Some("")
+        );
+        assert!(!bindings.contains_key(&ShortcutAction::Paste));
+
+        let mut opts: HashMap<String, OwnedValue> = HashMap::new();
+        assert_eq!(extract_activation_token(&opts), None);
+        opts.insert(
+            "activation_token".into(),
+            OwnedValue::from(zbus::zvariant::Str::from("  kwin-token-123  ")),
+        );
+        assert_eq!(
+            extract_activation_token(&opts).as_deref(),
+            Some("kwin-token-123")
+        );
     }
 }

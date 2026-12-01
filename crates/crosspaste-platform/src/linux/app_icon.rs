@@ -103,19 +103,12 @@ pub fn read_desktop_file_icon_png(desktop_file: &Path, data_dirs: &[PathBuf]) ->
     std::fs::read(path).ok()
 }
 
-/// Extracts the PNG icon referenced by `desktop_file` and writes it to `dest_icon_path`.
-/// Returns `true` when an icon PNG was found and saved.
-pub fn save_app_icon_from_desktop_file(desktop_file: &Path, dest_icon_path: &Path) -> bool {
+/// Reads the PNG icon bytes referenced by `desktop_file` using the process's XDG data directories.
+/// Callers persist the returned bytes through `SourceIcon::store` so managed-directory, size, and
+/// atomic-publish invariants stay enforced.
+pub fn read_desktop_file_icon_png_default(desktop_file: &Path) -> Option<Vec<u8>> {
     let dirs = data_dirs(|key| std::env::var(key).ok());
-    let Some(bytes) = read_desktop_file_icon_png(desktop_file, &dirs) else {
-        return false;
-    };
-    if let Some(parent) = dest_icon_path.parent()
-        && std::fs::create_dir_all(parent).is_err()
-    {
-        return false;
-    }
-    std::fs::write(dest_icon_path, bytes).is_ok()
+    read_desktop_file_icon_png(desktop_file, &dirs)
 }
 
 /// Reads `_NET_WM_ICON` from an X11 window and encodes the largest valid frame as PNG bytes.

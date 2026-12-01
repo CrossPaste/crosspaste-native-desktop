@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use tokio::sync::Notify;
 use zbus::MatchRule;
 use zbus::message::Type as MessageType;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
@@ -29,6 +30,11 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 pub const PORTAL_BUS_NAME: &str = "org.freedesktop.portal.Desktop";
 /// Freedesktop xdg-desktop-portal object path.
 pub const PORTAL_OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
+/// Host portal Registry D-Bus interface (xdg-desktop-portal >= 1.19) for associating unsandboxed
+/// processes (terminal / portable tarball launches) with their `.desktop` application ID.
+pub const PORTAL_REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
+/// Application ID matching `apps/linux/data/com.crosspaste.desktop.desktop` and GTK Application ID.
+pub const CROSSPASTE_DESKTOP_APP_ID: &str = "com.crosspaste.desktop";
 /// RemoteDesktop portal D-Bus interface.
 pub const REMOTE_DESKTOP_IFACE: &str = "org.freedesktop.portal.RemoteDesktop";
 /// Portal Request D-Bus interface.
@@ -53,6 +59,8 @@ pub const WAYLAND_FOCUS_RETURN_DELAY: Duration = Duration::from_millis(150);
 const CREATE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `Start` may wait on a desktop consent dialog the user needs time to read.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
+const REGISTRY_TIMEOUT: Duration = Duration::from_secs(2);
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Pure path and keycode helpers matching Kotlin `PortalHandles`.
 pub struct PortalHandles;
@@ -96,6 +104,8 @@ pub enum PortalError {
     Timeout(String),
     /// User declined the desktop permission prompt (`Start` response != 0).
     Denied(String),
+    /// Request was cancelled because CrossPaste is shutting down.
+    Cancelled,
     /// Portal unavailable, D-Bus error, or session revoked.
     Unavailable(String),
 }
@@ -104,6 +114,7 @@ impl std::fmt::Display for PortalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Timeout(msg) | Self::Denied(msg) | Self::Unavailable(msg) => f.write_str(msg),
+            Self::Cancelled => f.write_str("portal request cancelled during shutdown"),
         }
     }
 }
@@ -156,10 +167,12 @@ pub struct DbusRemoteDesktopBackend {
     token_counter: AtomicU32,
     closed_flag: Arc<AtomicBool>,
     closed_watcher: Option<tokio::task::JoinHandle<()>>,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
 }
 
 impl DbusRemoteDesktopBackend {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(cancel_flag: Arc<AtomicBool>, cancel_notify: Arc<Notify>) -> Result<Self, String> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -170,6 +183,8 @@ impl DbusRemoteDesktopBackend {
             token_counter: AtomicU32::new(0),
             closed_flag: Arc::new(AtomicBool::new(false)),
             closed_watcher: None,
+            cancel_flag,
+            cancel_notify,
         })
     }
 
@@ -207,15 +222,23 @@ impl RemoteDesktopBackend for DbusRemoteDesktopBackend {
             .map(ToOwned::to_owned);
 
         let closed_flag = self.closed_flag.clone();
+        let cancel_flag = self.cancel_flag.clone();
+        let cancel_notify = self.cancel_notify.clone();
         let existing_conn = self.connection.clone();
+
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(PortalError::Cancelled);
+        }
 
         let conn = match existing_conn {
             Some(c) => c,
             None => {
                 let c = self.runtime.block_on(async {
-                    zbus::Connection::session()
-                        .await
-                        .map_err(|e| PortalError::Unavailable(format!("session bus connect: {e}")))
+                    let c = zbus::Connection::session().await.map_err(|e| {
+                        PortalError::Unavailable(format!("session bus connect: {e}"))
+                    })?;
+                    register_portal_app_id(&c).await;
+                    Ok::<_, PortalError>(c)
                 })?;
                 self.connection = Some(c.clone());
                 c
@@ -239,6 +262,7 @@ impl RemoteDesktopBackend for DbusRemoteDesktopBackend {
                 &unique_name,
                 &create_req_token,
                 CREATE_TIMEOUT,
+                Some((cancel_flag.as_ref(), cancel_notify.as_ref())),
                 |req_token| {
                     let conn = conn.clone();
                     let session_token = session_token.clone();
@@ -288,6 +312,7 @@ impl RemoteDesktopBackend for DbusRemoteDesktopBackend {
                     &unique_name,
                     &select_req_token,
                     CREATE_TIMEOUT,
+                    Some((cancel_flag.as_ref(), cancel_notify.as_ref())),
                     |req_token| {
                         let conn = conn.clone();
                         let session_obj = session_obj.clone();
@@ -336,6 +361,7 @@ impl RemoteDesktopBackend for DbusRemoteDesktopBackend {
                     &unique_name,
                     &start_req_token,
                     START_TIMEOUT,
+                    Some((cancel_flag.as_ref(), cancel_notify.as_ref())),
                     |req_token| {
                         let conn = conn.clone();
                         let session_obj = session_obj.clone();
@@ -440,21 +466,67 @@ impl Drop for DbusRemoteDesktopBackend {
     }
 }
 
+/// Best-effort registers `com.crosspaste.desktop` via `org.freedesktop.host.portal.Registry`
+/// before the first portal call on a newly opened D-Bus connection.
+///
+/// Required by xdg-desktop-portal >= 1.21 (notably `GlobalShortcuts.CreateSession`) when launched
+/// from a terminal or portable tarball where the portal cannot infer an app ID from a systemd unit
+/// or Flatpak sandbox. Older portal versions without `Registry` simply return an error that is
+/// ignored so compatibility is preserved.
+pub(crate) async fn register_portal_app_id(conn: &zbus::Connection) {
+    let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
+    let res = tokio::time::timeout(
+        REGISTRY_TIMEOUT,
+        conn.call_method(
+            Some(PORTAL_BUS_NAME),
+            PORTAL_OBJECT_PATH,
+            Some(PORTAL_REGISTRY_IFACE),
+            "Register",
+            &(CROSSPASTE_DESKTOP_APP_ID, empty_opts),
+        ),
+    )
+    .await;
+    match res {
+        Ok(Ok(_)) => {
+            tracing::debug!(
+                app_id = CROSSPASTE_DESKTOP_APP_ID,
+                "Registered app ID with xdg-desktop-portal Registry"
+            );
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(
+                "xdg-desktop-portal Registry.Register skipped ({err}); continuing without explicit registration"
+            );
+        }
+        Err(_) => {
+            tracing::debug!("xdg-desktop-portal Registry.Register timed out; continuing");
+        }
+    }
+}
+
 /// Runs a portal method returning a `Request` object path and awaits its `Response` signal.
 ///
 /// Arms the `Request.Response` match rule **before** invoking `call` so a fast portal reply can
-/// never race ahead of the listener. On timeout, calls `org.freedesktop.portal.Request.Close`.
+/// never race ahead of the listener. On timeout or shutdown cancellation, calls
+/// `org.freedesktop.portal.Request.Close` so pending desktop consent dialogs are dismissed cleanly.
 pub(crate) async fn portal_request<F, Fut>(
     conn: &zbus::Connection,
     unique_name: &str,
     request_token: &str,
     timeout: Duration,
+    cancel: Option<(&AtomicBool, &Notify)>,
     call: F,
 ) -> Result<(u32, HashMap<String, OwnedValue>), PortalError>
 where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<OwnedObjectPath, PortalError>>,
 {
+    if let Some((flag, _)) = cancel
+        && flag.load(Ordering::Acquire)
+    {
+        return Err(PortalError::Cancelled);
+    }
+
     let expected_path = PortalHandles::request_path(unique_name, request_token);
     let rule = MatchRule::builder()
         .msg_type(MessageType::Signal)
@@ -476,7 +548,14 @@ where
         );
     }
 
-    let wait_res = tokio::time::timeout(timeout, async {
+    if let Some((flag, _)) = cancel
+        && flag.load(Ordering::Acquire)
+    {
+        close_request_async(conn, handle.as_ref()).await;
+        return Err(PortalError::Cancelled);
+    }
+
+    let wait_response = async {
         while let Some(msg) = stream.next().await {
             let Ok(msg) = msg else {
                 continue;
@@ -497,27 +576,52 @@ where
         Err(PortalError::Unavailable(
             "D-Bus signal stream ended before Request.Response arrived".into(),
         ))
-    })
-    .await;
+    };
 
-    match wait_res {
-        Ok(res) => res,
-        Err(_) => {
-            // Dismiss any pending portal dialog so a late answer does not land nowhere.
-            let _ = conn
-                .call_method(
-                    Some(PORTAL_BUS_NAME),
-                    handle.as_ref(),
-                    Some(PORTAL_REQUEST_IFACE),
-                    "Close",
-                    &(),
-                )
-                .await;
-            Err(PortalError::Timeout(format!(
-                "no portal response within {timeout:?}"
-            )))
+    let wait_cancel = async {
+        match cancel {
+            Some((flag, notify)) => {
+                let notified = notify.notified();
+                if flag.load(Ordering::Acquire) {
+                    return;
+                }
+                notified.await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+
+    tokio::select! {
+        _ = wait_cancel => {
+            close_request_async(conn, handle.as_ref()).await;
+            Err(PortalError::Cancelled)
+        }
+        timed = tokio::time::timeout(timeout, wait_response) => {
+            match timed {
+                Ok(res) => res,
+                Err(_) => {
+                    close_request_async(conn, handle.as_ref()).await;
+                    Err(PortalError::Timeout(format!(
+                        "no portal response within {timeout:?}"
+                    )))
+                }
+            }
         }
     }
+}
+
+async fn close_request_async(conn: &zbus::Connection, handle: ObjectPath<'_>) {
+    let _ = tokio::time::timeout(
+        CLOSE_TIMEOUT,
+        conn.call_method(
+            Some(PORTAL_BUS_NAME),
+            handle,
+            Some(PORTAL_REQUEST_IFACE),
+            "Close",
+            &(),
+        ),
+    )
+    .await;
 }
 
 pub(crate) fn extract_string_result(
@@ -536,15 +640,17 @@ pub(crate) fn extract_string_result(
 
 async fn close_session_async(conn: &zbus::Connection, session_path: &str) {
     if let Ok(obj) = ObjectPath::try_from(session_path) {
-        let _ = conn
-            .call_method(
+        let _ = tokio::time::timeout(
+            CLOSE_TIMEOUT,
+            conn.call_method(
                 Some(PORTAL_BUS_NAME),
                 obj,
                 Some(PORTAL_SESSION_IFACE),
                 "Close",
                 &(),
-            )
-            .await;
+            ),
+        )
+        .await;
     }
 }
 
@@ -589,15 +695,28 @@ struct PortalState<B: RemoteDesktopBackend> {
 /// Thread-safe Wayland `RemoteDesktop` keyboard injector (1:1 port of Kotlin
 /// `RemoteDesktopPortalKeyboard`).
 pub struct RemoteDesktopPortalKeyboard<B: RemoteDesktopBackend = DbusRemoteDesktopBackend> {
-    state: Mutex<PortalState<B>>,
+    state: Arc<Mutex<PortalState<B>>>,
     token_store: Arc<dyn RestoreTokenStore>,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
 }
 
 impl RemoteDesktopPortalKeyboard<DbusRemoteDesktopBackend> {
     /// Creates a production portal keyboard backed by the user session D-Bus.
     pub fn new(token_store: Arc<dyn RestoreTokenStore>) -> Option<Self> {
-        match DbusRemoteDesktopBackend::new() {
-            Ok(backend) => Some(Self::with_backend(backend, token_store)),
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
+        match DbusRemoteDesktopBackend::new(cancel_flag.clone(), cancel_notify.clone()) {
+            Ok(backend) => Some(Self {
+                state: Arc::new(Mutex::new(PortalState {
+                    backend,
+                    session_path: None,
+                    given_up: false,
+                })),
+                token_store,
+                cancel_flag,
+                cancel_notify,
+            }),
             Err(err) => {
                 tracing::warn!("{err}");
                 None
@@ -609,12 +728,14 @@ impl RemoteDesktopPortalKeyboard<DbusRemoteDesktopBackend> {
 impl<B: RemoteDesktopBackend> RemoteDesktopPortalKeyboard<B> {
     pub fn with_backend(backend: B, token_store: Arc<dyn RestoreTokenStore>) -> Self {
         Self {
-            state: Mutex::new(PortalState {
+            state: Arc::new(Mutex::new(PortalState {
                 backend,
                 session_path: None,
                 given_up: false,
-            }),
+            })),
             token_store,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -630,14 +751,14 @@ impl<B: RemoteDesktopBackend> RemoteDesktopPortalKeyboard<B> {
     /// Presses all `evdev_keycodes` in order, holds for [`PORTAL_KEY_HOLD`], and releases them in
     /// reverse order. Returns `true` iff every key press succeeded.
     pub fn press_and_release(&self, evdev_keycodes: &[i32]) -> bool {
-        if evdev_keycodes.is_empty() {
+        if evdev_keycodes.is_empty() || self.cancel_flag.load(Ordering::Acquire) {
             return false;
         }
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.given_up {
+        if guard.given_up || self.cancel_flag.load(Ordering::Acquire) {
             return false;
         }
 
@@ -654,8 +775,17 @@ impl<B: RemoteDesktopBackend> RemoteDesktopPortalKeyboard<B> {
             match guard.backend.open_session(token_arg) {
                 Ok(started) => {
                     self.token_store.save(started.new_restore_token);
+                    if self.cancel_flag.load(Ordering::Acquire) {
+                        guard.backend.close_session(&started.session_path);
+                        guard.given_up = true;
+                        return false;
+                    }
                     guard.session_path = Some(started.session_path.clone());
                     started.session_path
+                }
+                Err(PortalError::Cancelled) => {
+                    guard.given_up = true;
+                    return false;
                 }
                 Err(PortalError::Timeout(msg)) => {
                     tracing::warn!("RemoteDesktop portal timeout: {msg}");
@@ -717,15 +847,19 @@ impl<B: RemoteDesktopBackend> RemoteDesktopPortalKeyboard<B> {
         delivered
     }
 
-    /// Closes any active portal session cleanly on app shutdown.
+    /// Signals cancellation of any in-flight portal authorization request and closes an active
+    /// session without blocking the GTK main thread.
     pub fn close(&self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(session) = guard.session_path.take() {
-            guard.backend.close_session(&session);
+        self.cancel_flag.store(true, Ordering::Release);
+        self.cancel_notify.notify_waiters();
+        if let Ok(mut guard) = self.state.try_lock() {
+            guard.given_up = true;
+            if let Some(session) = guard.session_path.take() {
+                guard.backend.close_session(&session);
+            }
         }
+        // If another thread currently holds `self.state` inside `open_session`, `cancel_notify`
+        // wakes it immediately to invoke `Request.Close` and drop the session before returning.
     }
 }
 
@@ -954,5 +1088,17 @@ mod tests {
         let kb = RemoteDesktopPortalKeyboard::with_backend(backend, store);
         assert!(!kb.press_and_release(&[29, 47]));
         assert_eq!(*events.lock().unwrap(), vec![(29, true), (29, false)]);
+    }
+
+    #[test]
+    fn close_cancels_without_blocking_and_preserves_restore_token() {
+        let store = Arc::new(MemoryTokenStore::new("keep_tok"));
+        let backend = FakeBackend::new(vec![Err(PortalError::Cancelled)]);
+        let kb = RemoteDesktopPortalKeyboard::with_backend(backend, store.clone());
+        assert!(!kb.press_and_release(&[29, 47]));
+        assert_eq!(store.load(), "keep_tok");
+
+        kb.close();
+        assert!(!kb.press_and_release(&[29, 47]));
     }
 }
