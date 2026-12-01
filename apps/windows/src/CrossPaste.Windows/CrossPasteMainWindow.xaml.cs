@@ -162,7 +162,13 @@ public sealed partial class CrossPasteMainWindow : Window
             isTopmostModal: () =>
                 _pluginsModalOverlay?.IsModalOpen != true
                 && _updateAndNotificationModalOverlay?.IsModalOpen != true,
-            onObscuredFocusRequested: () => TryFocusTopmostActiveModal());
+            onObscuredFocusRequested: () =>
+            {
+                if (!_allowClose && HasActiveModal)
+                {
+                    _ = TryFocusTopmostActiveModal();
+                }
+            });
         _networkWarningModalOverlay.ModalOpenChanged += OnAnyModalOpenChanged;
         NetworkWarningModalOverlayHost.Children.Add(_networkWarningModalOverlay);
 
@@ -583,14 +589,19 @@ public sealed partial class CrossPasteMainWindow : Window
         SplitGrid.IsHitTestVisible = !HasActiveModal;
         if (HasActiveModal)
         {
-            DispatcherQueue?.TryEnqueue(() =>
-            {
-                if (!_allowClose && HasActiveModal)
-                {
-                    _ = TryFocusTopmostActiveModal();
-                }
-            });
+            ScheduleFocusTopmostActiveModal();
         }
+    }
+
+    private void ScheduleFocusTopmostActiveModal()
+    {
+        DispatcherQueue?.TryEnqueue(() =>
+        {
+            if (!_allowClose && HasActiveModal)
+            {
+                _ = TryFocusTopmostActiveModal();
+            }
+        });
     }
 
     private bool TryFocusTopmostActiveModal()
@@ -631,9 +642,10 @@ public sealed partial class CrossPasteMainWindow : Window
 
     private void OnSplitGridGettingFocus(UIElement sender, GettingFocusEventArgs args)
     {
-        if (TryFocusTopmostActiveModal())
+        if (HasActiveModal)
         {
             args.TryCancel();
+            ScheduleFocusTopmostActiveModal();
         }
     }
 

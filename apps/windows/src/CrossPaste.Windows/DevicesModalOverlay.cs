@@ -31,6 +31,7 @@ internal sealed partial class DevicesModalOverlay : Grid
     private PairingV3DialogController? _activePairingController;
     private DevicesDialog? _renderedActiveDialog;
     private DevicesDialog? _busyAddDeviceDialog;
+    private Border? _addDeviceCard;
     private Border? _addDeviceBlockedBanner;
     private Control? _previouslyFocusedControl;
     private bool _isModalOpen;
@@ -82,14 +83,14 @@ internal sealed partial class DevicesModalOverlay : Grid
 
     private void OnOverlaySizeChanged(object sender, SizeChangedEventArgs e)
     {
-        UpdateCardHostMaxHeight();
+        UpdateAddDeviceCardMaxHeight();
     }
 
-    private void UpdateCardHostMaxHeight()
+    private void UpdateAddDeviceCardMaxHeight()
     {
-        if (ActualHeight > 0)
+        if (_addDeviceCard is not null && ActualHeight > 0)
         {
-            _cardHost.MaxHeight = Math.Max(200.0, ActualHeight - 32.0);
+            _addDeviceCard.MaxHeight = Math.Max(200.0, ActualHeight - 32.0);
         }
     }
 
@@ -193,6 +194,8 @@ internal sealed partial class DevicesModalOverlay : Grid
             // that triggered this unverified device can still clear its own logical dialog on
             // returning `Added`.
             _renderedActiveDialog = null;
+            _addDeviceCard = null;
+            _addDeviceBlockedBanner = null;
 
             if (string.Equals(_activePairingDeviceId, unverified.AppInstanceId, StringComparison.Ordinal)
                 && _activePairingController is not null)
@@ -229,6 +232,7 @@ internal sealed partial class DevicesModalOverlay : Grid
         {
             _renderedActiveDialog = null;
             _busyAddDeviceDialog = null;
+            _addDeviceCard = null;
             _addDeviceBlockedBanner = null;
             _cardHost.Children.Clear();
             SetModalOpen(false);
@@ -238,15 +242,17 @@ internal sealed partial class DevicesModalOverlay : Grid
         if (ReferenceEquals(_renderedActiveDialog, dialog) && _cardHost.Children.Count > 0)
         {
             RefreshNetworkWarningState();
+            UpdateAddDeviceCardMaxHeight();
             SetModalOpen(true);
             return;
         }
 
         _renderedActiveDialog = dialog;
+        _addDeviceCard = null;
         _addDeviceBlockedBanner = null;
         _cardHost.Children.Clear();
         _cardHost.Children.Add(BuildDialogCard(dialog));
-        UpdateCardHostMaxHeight();
+        UpdateAddDeviceCardMaxHeight();
         SetModalOpen(true);
     }
 
@@ -263,6 +269,7 @@ internal sealed partial class DevicesModalOverlay : Grid
         TeardownPairingController(cancelActiveSession: true);
         _renderedActiveDialog = null;
         _busyAddDeviceDialog = null;
+        _addDeviceCard = null;
         _addDeviceBlockedBanner = null;
         _cardHost.Children.Clear();
         _previouslyFocusedControl = null;
@@ -349,6 +356,8 @@ internal sealed partial class DevicesModalOverlay : Grid
         {
             var current = _renderedActiveDialog;
             _renderedActiveDialog = null;
+            _addDeviceCard = null;
+            _addDeviceBlockedBanner = null;
             _cardHost.Children.Clear();
             _cardHost.Children.Add(BuildDialogCard(current));
             _renderedActiveDialog = current;
@@ -715,6 +724,8 @@ internal sealed partial class DevicesModalOverlay : Grid
         layout.Children.Add(actions);
 
         var card = DialogComponents.CreateModalCard(_palette, layout);
+        _addDeviceCard = card;
+        UpdateAddDeviceCardMaxHeight();
         card.Loaded += (_, _) => _ = ipHandle.Input.Focus(FocusState.Programmatic);
         return card;
     }

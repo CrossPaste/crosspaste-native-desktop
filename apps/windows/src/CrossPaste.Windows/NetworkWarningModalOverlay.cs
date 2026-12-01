@@ -182,7 +182,13 @@ internal sealed partial class NetworkWarningModalOverlay : Grid
         if (!_detached && IsModalOpen && !_isTopmostModal())
         {
             args.TryCancel();
-            _onObscuredFocusRequested();
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                if (!_detached && IsModalOpen && !_isTopmostModal())
+                {
+                    _onObscuredFocusRequested();
+                }
+            });
         }
     }
 
