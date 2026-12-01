@@ -791,7 +791,8 @@ internal sealed partial class ExportRoutePageView : Grid
         _ownerHwnd = ownerHwnd;
         _palette = palette;
 
-        _storageStore.SyncDefaultExportLimitIfUnset((int)_settingsStore.Snapshot.MaxSyncFileSizeMib);
+        _storageStore.SyncDefaultExportLimitIfUnset(
+            SyncSettingsSpec.ClampExportLimitMib(_settingsStore.Snapshot.MaxSyncFileSizeMib));
 
         RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -980,7 +981,7 @@ internal sealed partial class ExportRoutePageView : Grid
                 iconColor: _palette.IconColors.Amber,
                 value: _storageStore.ExportMaxFileSizeMib,
                 min: 0,
-                max: 100_000,
+                max: SyncSettingsSpec.ExportMaxFileSizeLimitMib,
                 step: 16,
                 unit: "MB",
                 enabled: !_storageStore.IsExporting,
@@ -2489,14 +2490,14 @@ internal static class StorageViewPrimitives
         var minusBtn = CreateStepCircleButton(
             palette,
             CrossPasteIcon.Remove,
-            enabled: enabled && currentValue - step >= min,
-            onClick: () => Commit(Math.Max(min, currentValue - step)));
+            enabled: enabled && (long)currentValue - step >= min,
+            onClick: () => Commit((int)Math.Clamp((long)currentValue - step, min, max)));
 
         var plusBtn = CreateStepCircleButton(
             palette,
             CrossPasteIcon.Add,
-            enabled: enabled && currentValue + step <= max,
-            onClick: () => Commit(Math.Min(max, currentValue + step)));
+            enabled: enabled && (long)currentValue + step <= max,
+            onClick: () => Commit((int)Math.Clamp((long)currentValue + step, min, max)));
 
         var pillContent = new StackPanel
         {

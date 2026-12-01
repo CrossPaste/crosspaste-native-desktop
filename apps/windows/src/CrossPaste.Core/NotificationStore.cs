@@ -137,6 +137,28 @@ public sealed class NotificationStore : IDisposable
 
     public event Action? StateChanged;
 
+    /// <summary>
+    /// Whether sound effects are currently enabled (wired to <c>SettingsStore.Snapshot.EnableSoundEffect</c>).
+    /// </summary>
+    public Func<bool> IsSoundEnabled { get; set; } = () => false;
+
+    /// <summary>
+    /// Sound playback hook (overridable in unit tests).
+    /// </summary>
+    public Action<NotificationMessageType> SoundPlayer { get; set; } = _ => { };
+
+    /// <summary>
+    /// Returns true when at least one in-app notification overlay host (Main Window, Search Window,
+    /// or Floating Paste Panel) is currently visible on screen.
+    /// </summary>
+    public Func<bool> IsInAppOverlayVisible { get; set; } = () => true;
+
+    /// <summary>
+    /// Posts an OS-level tray/shell notification for Error/Warning alerts when no in-app overlay
+    /// is visible; returns true if delivered so the store skips queueing an unseen in-app toast.
+    /// </summary>
+    public Func<UiNotification, bool> SystemNotifier { get; set; } = _ => false;
+
     public IReadOnlyList<UiNotification> ActiveToasts => _activeToasts;
     public IReadOnlyList<SavedNotificationViewModel> SavedNotifications => _savedNotifications;
     public bool IsNotificationCenterLoaded => _isNotificationCenterLoaded;
@@ -449,6 +471,17 @@ public sealed class NotificationStore : IDisposable
 
     public void Enqueue(UiNotification notification)
     {
+        if (IsSoundEnabled())
+        {
+            SoundPlayer(notification.MessageType);
+        }
+
+        var needsSystemAlert = notification.MessageType is NotificationMessageType.Error or NotificationMessageType.Warning;
+        if (needsSystemAlert && !IsInAppOverlayVisible() && SystemNotifier(notification))
+        {
+            return;
+        }
+
         _activeToasts.RemoveAll(existing => existing.Id == notification.Id);
         _activeToasts.Insert(0, notification);
         while (_activeToasts.Count > MaxActiveToasts)
