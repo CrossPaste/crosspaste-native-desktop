@@ -3759,4 +3759,76 @@ mod tests {
         assert_eq!(with_nul.as_ref(), "abc\u{FFFD}def\u{FFFD}");
         assert!(!with_nul.contains('\0'));
     }
+
+    #[test]
+    #[ignore = "requires live GTK4 display (run under Xvfb)"]
+    fn xvfb_gtk4_menus_css_and_submenus() {
+        use crosspaste_ui_core::theme_palette;
+
+        use crate::ui::paste_card::ContextMenuCoordinator;
+
+        gtk4::init().expect("GTK4 should initialize under Xvfb");
+
+        // 1. Validate light & dark CSS parse cleanly with zero GTK4 CSS errors.
+        for is_dark in [false, true] {
+            let css = build_search_window_css(
+                &theme_palette(is_dark),
+                SearchWindowMetrics::default(),
+                "Inter",
+            );
+            let errors = Rc::new(RefCell::new(Vec::<String>::new()));
+            let errors_cb = errors.clone();
+            let provider = gtk4::CssProvider::new();
+            provider.connect_parsing_error(move |_, section, err| {
+                errors_cb
+                    .borrow_mut()
+                    .push(format!("{}: {}", section.to_str(), err.message()));
+            });
+            provider.load_from_data(&css);
+            assert!(
+                errors.borrow().is_empty(),
+                "GTK4 CSS parse errors (is_dark={is_dark}): {:?}",
+                errors.borrow()
+            );
+        }
+
+        // 2. Validate cascading submenu coordinator transitions and idempotent teardown.
+        let win = gtk4::Window::new();
+        let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        win.set_child(Some(&root_box));
+
+        let coord = Rc::new(ContextMenuCoordinator::new());
+        let make_sub = |label: &str| {
+            let trigger = gtk4::Button::with_label(label);
+            let sub = gtk4::Popover::new();
+            sub.set_has_arrow(false);
+            sub.set_autohide(false);
+            sub.set_parent(&trigger);
+            root_box.append(&trigger);
+            let idx = coord.register_submenu(trigger.clone(), sub.clone());
+            (idx, trigger, sub)
+        };
+
+        let (idx_tags, tags_btn, tags_pop) = make_sub("Tags");
+        let (idx_sync, sync_btn, sync_pop) = make_sub("Sync to");
+
+        coord.open_submenu(idx_tags);
+        assert_eq!(coord.active_index.get(), Some(idx_tags));
+        assert!(tags_btn.has_css_class("cp-submenu-open"));
+        assert!(!sync_btn.has_css_class("cp-submenu-open"));
+
+        coord.open_submenu(idx_sync);
+        assert_eq!(coord.active_index.get(), Some(idx_sync));
+        assert!(!tags_btn.has_css_class("cp-submenu-open"));
+        assert!(sync_btn.has_css_class("cp-submenu-open"));
+
+        coord.close_active_submenu();
+        assert_eq!(coord.active_index.get(), None);
+        assert!(!sync_btn.has_css_class("cp-submenu-open"));
+
+        coord.dispose();
+        coord.dispose();
+        assert!(tags_pop.parent().is_none());
+        assert!(sync_pop.parent().is_none());
+    }
 }
