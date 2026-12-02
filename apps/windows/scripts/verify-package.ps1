@@ -1,0 +1,311 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$PublishDir,
+
+    [ValidateSet("x64", "ARM64")]
+    [string]$Platform = "x64",
+
+    [string]$Version = "",
+
+    [string]$PortableZipPath = "",
+
+    [string]$InstallerPath = "",
+
+    [string]$MsixPath = "",
+
+    [string]$AppcastPath = "",
+
+    [string]$SparklePublicKey = $env:CROSSPASTE_SPARKLE_PUBLIC_ED_KEY,
+
+    [switch]$ExpectSparklePublicKey,
+
+    [switch]$RunSmoke,
+
+    [switch]$TestInstallerLifecycle,
+
+    [int]$SmokeTimeoutSeconds = 30
+)
+
+$ErrorActionPreference = "Stop"
+
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ArchTag = if ($Platform -eq "ARM64") { "arm64" } else { "x64" }
+
+function Assert-Condition {
+    param(
+        [bool]$Condition,
+        [string]$Message
+    )
+    if (-not $Condition) {
+        throw "Verification failed: $Message"
+    }
+}
+
+function Invoke-RuntimeSmoke {
+    param(
+        [string]$InstallRoot,
+        [string]$Label,
+        [int]$TimeoutSeconds
+    )
+
+    $exePath = Join-Path $InstallRoot "CrossPaste.exe"
+    $cliPath = Join-Path $InstallRoot "bin\crosspaste-cli.exe"
+    Assert-Condition (Test-Path -LiteralPath $exePath -PathType Leaf) "[$Label] missing CrossPaste.exe"
+    Assert-Condition (Test-Path -LiteralPath $cliPath -PathType Leaf) "[$Label] missing bin\crosspaste-cli.exe"
+
+    $tempDataDir = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-win-e2e-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $tempDataDir | Out-Null
+
+    $proc = $null
+    $prevDataDir = $env:CROSSPASTE_USER_DATA_DIR
+    try {
+        $env:CROSSPASTE_USER_DATA_DIR = $tempDataDir
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $exePath
+        $psi.Arguments = "--minimize"
+        $psi.WorkingDirectory = $InstallRoot
+        $psi.UseShellExecute = $false
+        $psi.Environment["CROSSPASTE_USER_DATA_DIR"] = $tempDataDir
+
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        Assert-Condition ($null -ne $proc) "[$Label] failed to launch CrossPaste.exe"
+
+        $statusJson = $null
+        $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+        while ([DateTime]::UtcNow -lt $deadline) {
+            if ($proc.HasExited) {
+                throw "[$Label] CrossPaste.exe exited prematurely with exit code $($proc.ExitCode)."
+            }
+            $cliOut = & $cliPath --json status 2>$null
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($cliOut -join ""))) {
+                $statusJson = ($cliOut -join "`n") | ConvertFrom-Json
+                break
+            }
+            Start-Sleep -Milliseconds 150
+        }
+        $sw.Stop()
+
+        Assert-Condition ($null -ne $statusJson) "[$Label] timed out waiting for crosspaste-cli status after ${TimeoutSeconds}s"
+
+        $proc.Refresh()
+        $workingSetMb = [math]::Round($proc.WorkingSet64 / 1MB, 1)
+        $privateMemMb = [math]::Round($proc.PrivateMemorySize64 / 1MB, 1)
+
+        $pidFile = Join-Path $tempDataDir "crosspaste.pid"
+        Assert-Condition (Test-Path -LiteralPath $pidFile -PathType Leaf) "[$Label] crosspaste.pid was not created"
+
+        $historyOut = & $cliPath --json history --limit 10 2>$null
+        Assert-Condition ($LASTEXITCODE -eq 0) "[$Label] crosspaste-cli history failed with exit code $LASTEXITCODE"
+
+        Write-Host "==> [$Label] Runtime smoke PASSED"
+        Write-Host "    Cold startup to CLI IPC: $($sw.ElapsedMilliseconds) ms"
+        Write-Host "    Idle memory (WorkingSet): $workingSetMb MiB (Private: $privateMemMb MiB)"
+    } finally {
+        if ($null -ne $proc -and -not $proc.HasExited) {
+            try {
+                $null = $proc.CloseMainWindow()
+                if (-not $proc.WaitForExit(5000)) {
+                    $proc.Kill($true)
+                    $null = $proc.WaitForExit(5000)
+                }
+            } catch {
+                # Best effort shutdown.
+            }
+        }
+        if ($null -ne $proc) {
+            $proc.Dispose()
+        }
+        if ($null -eq $prevDataDir) {
+            Remove-Item Env:\CROSSPASTE_USER_DATA_DIR -ErrorAction SilentlyContinue
+        } else {
+            $env:CROSSPASTE_USER_DATA_DIR = $prevDataDir
+        }
+        if (Test-Path -LiteralPath $tempDataDir) {
+            Remove-Item -LiteralPath $tempDataDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+$ResolvedPublishDir = (Resolve-Path -LiteralPath $PublishDir).Path
+Write-Host "==> Verifying published directory: $ResolvedPublishDir ($Platform)"
+
+$ExePath = Join-Path $ResolvedPublishDir "CrossPaste.exe"
+$DllPath = Join-Path $ResolvedPublishDir "crosspaste_ffi.dll"
+$CliPath = Join-Path $ResolvedPublishDir "bin\crosspaste-cli.exe"
+$LicensePath = Join-Path $ResolvedPublishDir "LICENSE"
+$IconPath = Join-Path $ResolvedPublishDir "Assets\Icons\crosspaste.ico"
+
+foreach ($required in @($ExePath, $DllPath, $CliPath, $LicensePath, $IconPath)) {
+    Assert-Condition (Test-Path -LiteralPath $required -PathType Leaf) "missing required file '$required'"
+}
+
+$verInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($ExePath)
+Write-Host "    ProductName:         $($verInfo.ProductName)"
+Write-Host "    FileVersion:         $($verInfo.FileVersion)"
+Write-Host "    ProductVersion:      $($verInfo.ProductVersion)"
+Assert-Condition ($verInfo.ProductName -eq "CrossPaste") "unexpected PE ProductName '$($verInfo.ProductName)'"
+if (-not [string]::IsNullOrWhiteSpace($Version)) {
+    Assert-Condition ($verInfo.FileVersion.StartsWith("$Version.", [StringComparison]::Ordinal)) "PE FileVersion '$($verInfo.FileVersion)' does not start with '$Version.'"
+}
+
+$SparklePubPath = Join-Path $ResolvedPublishDir "NetSparkle_Ed25519.pub"
+if ($ExpectSparklePublicKey) {
+    Assert-Condition (Test-Path -LiteralPath $SparklePubPath -PathType Leaf) "expected NetSparkle_Ed25519.pub in publish directory"
+    $keyText = (Get-Content -LiteralPath $SparklePubPath -Raw -Encoding UTF8).Trim()
+    $keyBytes = [Convert]::FromBase64String($keyText)
+    Assert-Condition ($keyBytes.Length -eq 32) "NetSparkle_Ed25519.pub must decode to 32 bytes, got $($keyBytes.Length)"
+    Write-Host "    NetSparkle key:      valid 32-byte Ed25519 public key"
+}
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+if (-not [string]::IsNullOrWhiteSpace($PortableZipPath)) {
+    Assert-Condition (Test-Path -LiteralPath $PortableZipPath -PathType Leaf) "portable ZIP not found: $PortableZipPath"
+    $ResolvedPortableZipPath = (Resolve-Path -LiteralPath $PortableZipPath).Path
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ResolvedPortableZipPath)
+    try {
+        $entries = @($zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
+        foreach ($req in @("CrossPaste.exe", "crosspaste_ffi.dll", "bin/crosspaste-cli.exe", "LICENSE")) {
+            Assert-Condition ($entries -contains $req) "portable ZIP missing '$req'"
+        }
+        Assert-Condition (-not ($entries -contains "NetSparkle_Ed25519.pub")) "portable ZIP must not contain NetSparkle_Ed25519.pub"
+        Assert-Condition (-not ($entries | Where-Object { $_.EndsWith(".pdb", [StringComparison]::OrdinalIgnoreCase) })) "portable ZIP must not contain .pdb symbols"
+    } finally {
+        $zip.Dispose()
+    }
+    $zipMb = [math]::Round((Get-Item -LiteralPath $ResolvedPortableZipPath).Length / 1MB, 2)
+    Write-Host "==> Portable ZIP static verification PASSED ($zipMb MB)"
+}
+
+if (-not [string]::IsNullOrWhiteSpace($MsixPath)) {
+    Assert-Condition (Test-Path -LiteralPath $MsixPath -PathType Leaf) "MSIX package not found: $MsixPath"
+    $ResolvedMsixPath = (Resolve-Path -LiteralPath $MsixPath).Path
+    $msix = [System.IO.Compression.ZipFile]::OpenRead($ResolvedMsixPath)
+    try {
+        $entries = @($msix.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
+        foreach ($req in @("AppxManifest.xml", "CrossPaste.exe", "crosspaste_ffi.dll", "bin/crosspaste-cli.exe", "Assets/Msix/StoreLogo.png", "Assets/Msix/Square44x44Logo.png", "Assets/Msix/Square150x150Logo.png")) {
+            Assert-Condition ($entries -contains $req) "MSIX missing '$req'"
+        }
+        Assert-Condition (-not ($entries -contains "NetSparkle_Ed25519.pub")) "Store MSIX must not contain NetSparkle_Ed25519.pub"
+
+        $manifestEntry = $msix.GetEntry("AppxManifest.xml")
+        $reader = New-Object System.IO.StreamReader($manifestEntry.Open(), [System.Text.Encoding]::UTF8)
+        try {
+            [xml]$doc = $reader.ReadToEnd()
+        } finally {
+            $reader.Dispose()
+        }
+        $ns = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+        $ns.AddNamespace("m", "http://schemas.microsoft.com/appx/manifest/foundation/windows10")
+        $ns.AddNamespace("uap3", "http://schemas.microsoft.com/appx/manifest/uap/windows10/3")
+        $ns.AddNamespace("uap8", "http://schemas.microsoft.com/appx/manifest/uap/windows10/8")
+        $ns.AddNamespace("desktop2", "http://schemas.microsoft.com/appx/manifest/desktop/windows10/2")
+
+        $identity = $doc.SelectSingleNode("/m:Package/m:Identity", $ns)
+        Assert-Condition ($identity.Attributes["ProcessorArchitecture"].Value -eq $ArchTag) "MSIX architecture mismatch"
+        if (-not [string]::IsNullOrWhiteSpace($Version)) {
+            Assert-Condition ($identity.Attributes["Version"].Value -eq "$Version.0") "Store MSIX version must be '$Version.0'"
+        }
+        $apps = $doc.SelectNodes("/m:Package/m:Applications/m:Application", $ns)
+        Assert-Condition ($apps.Count -eq 1) "MSIX must declare exactly one <Application>"
+        $aliasExt = $doc.SelectSingleNode("//uap3:Extension[@Category='windows.appExecutionAlias']", $ns)
+        Assert-Condition ($null -ne $aliasExt -and $aliasExt.Attributes["Executable"].Value -eq "bin\crosspaste-cli.exe") "MSIX execution alias must target bin\crosspaste-cli.exe"
+        $fw = $doc.SelectSingleNode("//desktop2:Extension[@Category='windows.firewallRules']/desktop2:FirewallRules", $ns)
+        Assert-Condition ($null -ne $fw -and $fw.Attributes["Executable"].Value -eq "CrossPaste.exe") "MSIX firewall rules must target CrossPaste.exe"
+    } finally {
+        $msix.Dispose()
+    }
+    $msixMb = [math]::Round((Get-Item -LiteralPath $ResolvedMsixPath).Length / 1MB, 2)
+    Write-Host "==> Store MSIX static verification PASSED ($msixMb MB)"
+}
+
+if (-not [string]::IsNullOrWhiteSpace($AppcastPath)) {
+    Assert-Condition (Test-Path -LiteralPath $AppcastPath -PathType Leaf) "appcast file not found: $AppcastPath"
+    Assert-Condition (-not [string]::IsNullOrWhiteSpace($SparklePublicKey)) "AppcastPath verification requires -SparklePublicKey or CROSSPASTE_SPARKLE_PUBLIC_ED_KEY"
+    $ResolvedAppcastPath = (Resolve-Path -LiteralPath $AppcastPath).Path
+    $EffectiveSparkleKey = $SparklePublicKey
+    if (Test-Path -LiteralPath $EffectiveSparkleKey -PathType Leaf) {
+        $EffectiveSparkleKey = (Resolve-Path -LiteralPath $EffectiveSparkleKey).Path
+    }
+    $pythonCmd = Get-Command "python3" -ErrorAction SilentlyContinue
+    if (-not $pythonCmd) {
+        $pythonCmd = Get-Command "python" -ErrorAction Stop
+    }
+    $appcastScript = Join-Path $ScriptDir "generate_appcast.py"
+    $artifactsDir = Split-Path -Parent $ResolvedAppcastPath
+    & $pythonCmd.Source $appcastScript verify --appcast $ResolvedAppcastPath --public-key $EffectiveSparkleKey --artifacts-dir $artifactsDir
+    Assert-Condition ($LASTEXITCODE -eq 0) "appcast Ed25519 signature verification failed"
+    Write-Host "==> AppCast Ed25519 signature verification PASSED"
+}
+
+if ($RunSmoke) {
+    Invoke-RuntimeSmoke -InstallRoot $ResolvedPublishDir -Label "PublishDir" -TimeoutSeconds $SmokeTimeoutSeconds
+}
+
+if ($TestInstallerLifecycle) {
+    Assert-Condition (-not [string]::IsNullOrWhiteSpace($InstallerPath) -and (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) "-TestInstallerLifecycle requires a valid -InstallerPath"
+    $ResolvedInstallerPath = (Resolve-Path -LiteralPath $InstallerPath).Path
+
+    # Guard against clobbering an existing per-user installation's uninstall entry, URL protocol, or autostart key.
+    $appUninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E4B6A18-2D9C-4A8F-B1E7-5F9D2C8A3E14}_is1"
+    $protocolKey = "HKCU:\Software\Classes\crosspaste"
+    $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+    $conflicts = @()
+    if (Test-Path -LiteralPath $appUninstallKey) {
+        $conflicts += $appUninstallKey
+    }
+    if (Test-Path -LiteralPath $protocolKey) {
+        $conflicts += $protocolKey
+    }
+    if ((Test-Path -LiteralPath $runKey) -and ($null -ne (Get-ItemProperty -LiteralPath $runKey -Name "CrossPaste" -ErrorAction SilentlyContinue))) {
+        $conflicts += "$runKey\CrossPaste"
+    }
+    if ($conflicts.Count -gt 0) {
+        throw "Refusing to run -TestInstallerLifecycle because existing per-user CrossPaste registration(s) were detected: $($conflicts -join ', '). Run installer lifecycle tests only on a clean/isolated Windows test environment."
+    }
+
+    $tempInstallDir = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-install-e2e-" + [Guid]::NewGuid().ToString("N"))
+    try {
+        Write-Host "==> Running silent Inno Setup install test -> $tempInstallDir"
+        $installProc = Start-Process -FilePath $ResolvedInstallerPath -ArgumentList @(
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/CURRENTUSER",
+            "/DIR=`"$tempInstallDir`"",
+            "/TASKS="
+        ) -PassThru -Wait
+        Assert-Condition ($installProc.ExitCode -eq 0) "silent installer exited with code $($installProc.ExitCode)"
+
+        $uninstaller = Join-Path $tempInstallDir "unins000.exe"
+        Assert-Condition (Test-Path -LiteralPath $uninstaller -PathType Leaf) "expected unins000.exe after silent install"
+
+        if ($RunSmoke) {
+            Invoke-RuntimeSmoke -InstallRoot $tempInstallDir -Label "Installed" -TimeoutSeconds $SmokeTimeoutSeconds
+        }
+
+        Write-Host "==> Running silent Inno Setup uninstall test..."
+        $uninstallProc = Start-Process -FilePath $uninstaller -ArgumentList @(
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART"
+        ) -PassThru -Wait
+        Assert-Condition ($uninstallProc.ExitCode -eq 0) "silent uninstaller exited with code $($uninstallProc.ExitCode)"
+
+        # Give Inno Setup's temporary uninstall helper a brief moment to remove the folder.
+        $cleanDeadline = [DateTime]::UtcNow.AddSeconds(10)
+        while ((Test-Path -LiteralPath (Join-Path $tempInstallDir "CrossPaste.exe")) -and [DateTime]::UtcNow -lt $cleanDeadline) {
+            Start-Sleep -Milliseconds 200
+        }
+        Assert-Condition (-not (Test-Path -LiteralPath (Join-Path $tempInstallDir "CrossPaste.exe"))) "CrossPaste.exe remained after uninstall"
+        Write-Host "==> Installer silent install/uninstall lifecycle PASSED"
+    } finally {
+        if (Test-Path -LiteralPath $tempInstallDir) {
+            Remove-Item -LiteralPath $tempInstallDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Write-Host "==> All requested Windows package verifications PASSED."

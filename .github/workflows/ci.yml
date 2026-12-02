@@ -26,6 +26,8 @@ jobs:
           python3 tools/icon-gen/sync_material.py --verify
           python3 tools/icon-gen/generate.py --check
           python3 -m unittest discover -s tools/icon-gen
+      - name: Verify Windows packaging scripts, manifests, and Ed25519 appcast tooling
+        run: python3 -m unittest discover -s apps/windows/scripts -p "test_*.py"
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       # macOS has no C toolchain that runs here, so the whole graph cannot be linted for it.
