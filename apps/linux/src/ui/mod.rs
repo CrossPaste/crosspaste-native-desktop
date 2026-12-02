@@ -3812,11 +3812,36 @@ mod tests {
         let (idx_tags, tags_btn, tags_pop) = make_sub("Tags");
         let (idx_sync, sync_btn, sync_pop) = make_sub("Sync to");
 
-        coord.open_submenu(idx_tags);
+        // Initial hover opens immediately when no submenu is active.
+        coord.hover_enter_submenu(idx_tags);
         assert_eq!(coord.active_index.get(), Some(idx_tags));
+        assert_eq!(coord.pending_target.get(), None);
         assert!(tags_btn.has_css_class("cp-submenu-open"));
         assert!(!sync_btn.has_css_class("cp-submenu-open"));
 
+        // Diagonal hover across a sibling submenu row keeps Tags open during the grace window,
+        // and entering the Tags submenu surface cancels the pending switch.
+        coord.hover_leave_submenu(idx_tags);
+        coord.hover_enter_submenu(idx_sync);
+        assert_eq!(coord.active_index.get(), Some(idx_tags));
+        assert_eq!(coord.pending_target.get(), Some(Some(idx_sync)));
+        assert!(tags_btn.has_css_class("cp-submenu-open"));
+        assert!(!sync_btn.has_css_class("cp-submenu-open"));
+
+        coord.hover_leave_submenu(idx_sync);
+        assert_eq!(coord.pending_target.get(), Some(None));
+        coord.hover_enter_submenu_surface(idx_tags);
+        assert_eq!(coord.active_index.get(), Some(idx_tags));
+        assert_eq!(coord.pending_target.get(), None);
+
+        // Hovering a non-submenu row also preserves the grace window rather than closing immediately.
+        coord.hover_enter_non_submenu();
+        assert_eq!(coord.active_index.get(), Some(idx_tags));
+        assert_eq!(coord.pending_target.get(), Some(None));
+        coord.hover_enter_submenu_surface(idx_tags);
+        assert_eq!(coord.pending_target.get(), None);
+
+        // Immediate open (click / keyboard / timer fire) switches directly.
         coord.open_submenu(idx_sync);
         assert_eq!(coord.active_index.get(), Some(idx_sync));
         assert!(!tags_btn.has_css_class("cp-submenu-open"));

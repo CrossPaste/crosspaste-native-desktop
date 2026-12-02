@@ -755,6 +755,11 @@ popover.cp-context-popover button.cp-tag-swatch-btn.cp-selected:hover {{
     border-color: {on_surface};
 }}
 
+popover.cp-context-popover button.cp-tag-swatch-btn:focus-visible {{
+    outline: 2px solid {primary};
+    outline-offset: 1px;
+}}
+
 /* ============================================================================
  * Main Window (600x700: 160 sidebar + 1 divider + 439 content, 64 decoration)
  * ============================================================================ */
@@ -1457,6 +1462,9 @@ mod tests {
             assert!(css.contains("popover.cp-context-popover button.cp-context-item"));
             assert!(css.contains("button.cp-context-item.cp-submenu-open"));
             assert!(css.contains("popover.cp-context-popover button.cp-tag-swatch-btn"));
+            assert!(
+                css.contains("popover.cp-context-popover button.cp-tag-swatch-btn:focus-visible")
+            );
             assert!(css.contains("background-image: none;"));
             assert!(css.contains("popover.cp-type-popover, popover.cp-context-popover"));
         }
