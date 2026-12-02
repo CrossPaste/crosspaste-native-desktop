@@ -10,6 +10,9 @@ pub const TOP_BAR_HEIGHT: i32 = 64;
 pub const SEARCH_WINDOW_PADDING: i32 = 16;
 /// Kotlin `DesktopAppSize.SIDE_TITLE_HEIGHT_RATIO` (60 / 252).
 const SIDE_TITLE_HEIGHT_RATIO: f32 = 60.0 / 252.0;
+/// Maximum fraction of `card_size` a top-right source icon may occupy so wide/panoramic icons
+/// still leave room for the card title and relative time (matching macOS/Windows `0.45`).
+pub const MAX_SIDE_ICON_WIDTH_RATIO: f64 = 0.45;
 
 /// Default pastel/accent tag colors matching macOS/Windows/Kotlin tag chips.
 pub const DEFAULT_TAG_COLORS: [i64; 8] = [
