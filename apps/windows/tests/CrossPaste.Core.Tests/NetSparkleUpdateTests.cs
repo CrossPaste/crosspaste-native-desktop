@@ -554,7 +554,7 @@ public sealed class NetSparkleUpdateTests
 
         var allowedDir = Path.Combine(Path.GetTempPath(), "CrossPaste Safety Test With Spaces");
         var validPath = Path.Combine(allowedDir, safeName);
-        var fakeRelaunch = Path.Combine(allowedDir, "CrossPaste.Windows.exe");
+        var fakeRelaunch = Path.Combine(allowedDir, "CrossPaste.exe");
         var psi = WindowsInstallerLaunchSafety.BuildInstallerLaunchStartInfo(
             validPath,
             allowedDir,
