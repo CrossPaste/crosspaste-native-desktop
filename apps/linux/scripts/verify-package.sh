@@ -220,11 +220,17 @@ run_xvfb_gui_cli_e2e() {
     fi
 
     # If verifying an AppImage or specific launcher, confirm any generated autostart desktop entry
-    # references the persistent outer path rather than an ephemeral /tmp mount/extraction directory.
+    # references the persistent outer path (and preserves `--appimage-extract-and-run` when
+    # launched in extract-and-run mode) rather than an ephemeral /tmp mount/extraction directory.
     local autostart_file="${e2e_home}/.config/autostart/crosspaste.desktop"
     if [[ -n "${expected_autostart_target}" && -f "${autostart_file}" ]]; then
         if ! grep -Fq "${expected_autostart_target}" "${autostart_file}"; then
             echo "error: autostart entry ${autostart_file} does not reference ${expected_autostart_target}" >&2
+            cat "${autostart_file}" >&2
+            exit 1
+        fi
+        if ! grep -Fq -- "--appimage-extract-and-run" "${autostart_file}"; then
+            echo "error: autostart entry ${autostart_file} did not preserve --appimage-extract-and-run" >&2
             cat "${autostart_file}" >&2
             exit 1
         fi

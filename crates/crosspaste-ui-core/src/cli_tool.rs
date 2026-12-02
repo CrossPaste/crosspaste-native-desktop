@@ -92,8 +92,31 @@ pub fn classify_osascript_result(exit_code: i32, stderr: &str) -> CliInstallResu
     }
 }
 
-/// Resolves the CLI executable path for the current app installation or dev build.
+/// Resolves the directly executable CLI binary path for the current app installation or dev build.
+///
+/// Always returns a binary that runs the CLI directly when invoked as `"$CROSSPASTE_CLI" ...`
+/// (including inside a Linux AppImage, where plugins execute `$CROSSPASTE_CLI` without `--cli`).
+/// For user-facing persistent CLI symlink installation on Linux, use
+/// [`resolve_installable_cli_binary`].
 pub fn resolve_default_cli_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("CROSSPASTE_CLI_BINARY") {
+        let path = PathBuf::from(explicit.trim());
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+
+    let current_exe = std::env::current_exe().ok();
+    resolve_cli_binary_from_exe(current_exe.as_deref())
+}
+
+/// Resolves the persistent CLI target used for shell/symlink installation (`inspect_cli_tool` /
+/// `install_cli_tool`).
+///
+/// Inside a Linux AppImage, returns the validated outer `$APPIMAGE` path so
+/// `~/.local/bin/crosspaste` remains valid after unmount and reuses `AppRun`'s `ARGV0=crosspaste`
+/// dispatch. Everywhere else, matches [`resolve_default_cli_binary`].
+pub fn resolve_installable_cli_binary() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("CROSSPASTE_CLI_BINARY") {
         let path = PathBuf::from(explicit.trim());
         if path.is_file() {
@@ -463,7 +486,7 @@ where
 
 /// Probes current CLI installation status and (optionally) login shell resolution.
 pub fn inspect_cli_tool(probe_shells: bool) -> CliToolStatus {
-    let binary = resolve_default_cli_binary();
+    let binary = resolve_installable_cli_binary();
     let command_name = if cfg!(windows) {
         WINDOWS_COMMAND_NAME.to_owned()
     } else {
@@ -516,7 +539,7 @@ pub fn inspect_cli_tool(probe_shells: bool) -> CliToolStatus {
 /// - Windows (non-MSIX): adds/promotes the CLI folder in `HKCU\Environment\Path`
 /// - Linux (non-system-package): creates or repairs `$HOME/.local/bin/crosspaste` symlink
 pub fn install_cli_tool() -> CliInstallResult {
-    let binary = resolve_default_cli_binary();
+    let binary = resolve_installable_cli_binary();
     #[cfg(target_os = "macos")]
     {
         let link_path = PathBuf::from(DEFAULT_MACOS_LINK_PATH);
@@ -1495,7 +1518,6 @@ mod tests {
         assert_eq!(fs::read(&user_link).unwrap(), b"foreign-script");
     }
 
-    #[cfg(unix)]
     #[test]
     fn appimage_cli_resolution_targets_outer_appimage_when_validated() {
         let dir = tempfile::tempdir().unwrap();
@@ -1510,6 +1532,7 @@ mod tests {
         let outer = dir.path().join("CrossPaste-3.0.0.AppImage");
         fs::write(&outer, b"appimage").unwrap();
 
+        // Installable symlink target resolves to outer AppImage...
         assert_eq!(
             resolve_appimage_cli_binary(
                 Some(&gui),
@@ -1518,6 +1541,10 @@ mod tests {
             ),
             Some(outer.clone())
         );
+        // ...while direct CLI resolution for plugins keeps the inner CLI executable.
+        if !cfg!(windows) {
+            assert_eq!(resolve_cli_binary_from_exe(Some(&gui)), Some(cli.clone()));
+        }
 
         // Non-AppImage binary must ignore stale APPIMAGE/APPDIR env vars
         let outside = dir.path().join("outside/crosspaste-linux");

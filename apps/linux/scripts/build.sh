@@ -49,6 +49,10 @@ binaries and stages distributable packages under `apps/linux/dist/`:
   - `--appimage`:   builds a distro-independent `.AppImage` (requires `appimagetool` or `$APPIMAGETOOL`)
   - `--skip-build`: reuse already-compiled binaries in `target/<profile>/`
 
+Environment variables:
+  - `CROSSPASTE_APPIMAGE_MAX_GLIBC`: optional upper bound (e.g. `2.34`) enforced against all
+    ELF files bundled into the AppImage; fail if the build host's system libraries exceed it.
+
 When no format flag is passed, builds `--tarball` plus every format whose
 packaging tool (`dpkg-deb`, `rpmbuild`, `appimagetool`) is available.
 EOF
@@ -486,6 +490,57 @@ bundle_appimage_runtime() {
     fi
 }
 
+check_appimage_glibc_baseline() {
+    local appdir="$1"
+    if ! command -v readelf >/dev/null 2>&1; then
+        return 0
+    fi
+
+    local max_glibc=""
+    local max_file=""
+    local elf
+    for elf in \
+        "${appdir}/usr/bin/crosspaste-linux" \
+        "${appdir}/usr/bin/crosspaste" \
+        "${appdir}/usr/lib/"*.so* \
+        "${appdir}/usr/lib/gdk-pixbuf-2.0/loaders/"*.so; do
+        [[ -f "${elf}" ]] || continue
+        local file_max
+        file_max="$(
+            LC_ALL=C readelf -V "${elf}" 2>/dev/null \
+                | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' \
+                | sed 's/^GLIBC_//' \
+                | sort -Vu \
+                | tail -n 1 || true
+        )"
+        [[ -n "${file_max}" ]] || continue
+        if [[ -z "${max_glibc}" ]]; then
+            max_glibc="${file_max}"
+            max_file="$(basename "${elf}")"
+        else
+            local highest
+            highest="$(printf '%s\n%s\n' "${max_glibc}" "${file_max}" | sort -V | tail -n 1)"
+            if [[ "${highest}" != "${max_glibc}" ]]; then
+                max_glibc="${file_max}"
+                max_file="$(basename "${elf}")"
+            fi
+        fi
+    done
+
+    if [[ -n "${max_glibc}" ]]; then
+        echo "==> AppImage bundled ELF max glibc requirement: GLIBC_${max_glibc} (${max_file})"
+        if [[ -n "${CROSSPASTE_APPIMAGE_MAX_GLIBC:-}" ]]; then
+            local limit="${CROSSPASTE_APPIMAGE_MAX_GLIBC#GLIBC_}"
+            local highest
+            highest="$(printf '%s\n%s\n' "${limit}" "${max_glibc}" | sort -V | tail -n 1)"
+            if [[ "${highest}" != "${limit}" ]]; then
+                echo "error: AppImage requires GLIBC_${max_glibc} (from ${max_file}), exceeding CROSSPASTE_APPIMAGE_MAX_GLIBC=${limit}. Build on a distro whose glibc is <= ${limit}." >&2
+                exit 1
+            fi
+        fi
+    fi
+}
+
 if [[ "${BUILD_APPIMAGE}" -eq 1 ]]; then
     APPDIR="${WORK_DIR}/CrossPaste.AppDir"
     mkdir -p \
@@ -513,6 +568,7 @@ if [[ "${BUILD_APPIMAGE}" -eq 1 ]]; then
 
     echo "==> Bundling GTK4 runtime libraries, GDK-Pixbuf loaders, and GLib schemas into AppDir..."
     bundle_appimage_runtime "${APPDIR}"
+    check_appimage_glibc_baseline "${APPDIR}"
 
     # Top-level AppImage entrypoints & metadata.
     install -m 644 "${LINUX_DIR}/data/com.crosspaste.desktop.desktop" \

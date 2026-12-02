@@ -482,6 +482,7 @@ const LINUX_AUTOSTART_REL_DIR: &str = ".config/autostart";
 pub struct LinuxAppStartUpService {
     desktop_file_path: PathBuf,
     executable_path: PathBuf,
+    appimage_extract_and_run: bool,
 }
 
 impl LinuxAppStartUpService {
@@ -492,6 +493,7 @@ impl LinuxAppStartUpService {
         Self {
             desktop_file_path,
             executable_path: executable_path.into(),
+            appimage_extract_and_run: false,
         }
     }
 
@@ -500,24 +502,33 @@ impl LinuxAppStartUpService {
         Self {
             desktop_file_path,
             executable_path: executable_path.into(),
+            appimage_extract_and_run: false,
         }
+    }
+
+    pub fn with_appimage_extract_and_run(mut self, enabled: bool) -> Self {
+        self.appimage_extract_and_run = enabled;
+        self
     }
 
     pub fn for_current_app() -> io::Result<Self> {
         let current_exe = std::env::current_exe()?;
-        let executable_path = resolve_linux_persistent_executable(
+        let resolved = resolve_linux_persistent_executable_info(
             &current_exe,
             std::env::var_os("APPIMAGE").as_deref(),
             std::env::var_os("APPDIR").as_deref(),
+            std::env::var_os("APPIMAGE_EXTRACT_AND_RUN").as_deref(),
         );
-        if let Some(xdg_config) = std::env::var_os("XDG_CONFIG_HOME")
+        let service = if let Some(xdg_config) = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
         {
-            return Ok(Self::with_config_dir(&xdg_config, executable_path));
-        }
-        let home_dir = paths::home_dir()?;
-        Ok(Self::new(&home_dir, executable_path))
+            Self::with_config_dir(&xdg_config, resolved.path)
+        } else {
+            let home_dir = paths::home_dir()?;
+            Self::new(&home_dir, resolved.path)
+        };
+        Ok(service.with_appimage_extract_and_run(resolved.appimage_extract_and_run))
     }
 
     pub fn desktop_file_path(&self) -> &Path {
@@ -544,7 +555,8 @@ impl LinuxAppStartUpService {
             path = %self.desktop_file_path.display(),
             "Make Linux auto startup"
         );
-        let content = render_linux_autostart_desktop(&self.executable_path);
+        let content =
+            render_linux_autostart_desktop(&self.executable_path, self.appimage_extract_and_run);
         if let Err(error) =
             OneFilePersist::new(self.desktop_file_path.clone()).save_bytes(content.as_bytes())
         {
@@ -578,17 +590,46 @@ impl LinuxAppStartUpService {
     }
 }
 
-/// Resolves the persistent executable path for Linux autostart entries.
+/// Resolved persistent Linux launch target plus AppImage runtime mode metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxPersistentExecutable {
+    pub path: PathBuf,
+    pub is_appimage: bool,
+    pub appimage_extract_and_run: bool,
+}
+
+/// Detects whether an AppImage process is running in extract-and-run mode (for environments
+/// without FUSE such as Ubuntu without `libfuse2` or containers), either via
+/// `APPIMAGE_EXTRACT_AND_RUN` or via the AppImage Type-2 runtime's `appimage_extracted_*` dir.
+pub fn is_appimage_extract_and_run(appdir: &Path, extract_env: Option<&std::ffi::OsStr>) -> bool {
+    if let Some(raw) = extract_env.and_then(|v| v.to_str()) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && trimmed != "0"
+            && !trimmed.eq_ignore_ascii_case("false")
+            && !trimmed.eq_ignore_ascii_case("no")
+        {
+            return true;
+        }
+    }
+    appdir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("appimage_extracted_"))
+}
+
+/// Resolves the persistent executable path and AppImage runtime flags for Linux autostart and
+/// AppImage-aware launchers.
 ///
 /// When running inside an AppImage (`APPIMAGE` and `APPDIR` are set by the AppImage runtime and
 /// `current_exe` resides inside `APPDIR`), returns the validated outer `APPIMAGE` file path so the
-/// autostart entry does not point at an ephemeral `/tmp/.mount_*` or `/tmp/appimage_extracted_*`
-/// path. Otherwise returns `current_exe` unchanged.
-pub fn resolve_linux_persistent_executable(
+/// entry does not point at an ephemeral `/tmp/.mount_*` or `/tmp/appimage_extracted_*` path.
+pub fn resolve_linux_persistent_executable_info(
     current_exe: &Path,
     appimage: Option<&std::ffi::OsStr>,
     appdir: Option<&std::ffi::OsStr>,
-) -> PathBuf {
+    extract_env: Option<&std::ffi::OsStr>,
+) -> LinuxPersistentExecutable {
     if let (Some(appimage_os), Some(appdir_os)) = (appimage, appdir)
         && !appimage_os.is_empty()
         && !appdir_os.is_empty()
@@ -602,20 +643,45 @@ pub fn resolve_linux_persistent_executable(
         {
             let exe_cmp =
                 fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
-            let dir_cmp = fs::canonicalize(&appdir_path).unwrap_or(appdir_path);
+            let dir_cmp = fs::canonicalize(&appdir_path).unwrap_or_else(|_| appdir_path.clone());
             if exe_cmp.starts_with(&dir_cmp) {
-                return appimage_path;
+                let extract_and_run = is_appimage_extract_and_run(&appdir_path, extract_env);
+                return LinuxPersistentExecutable {
+                    path: appimage_path,
+                    is_appimage: true,
+                    appimage_extract_and_run: extract_and_run,
+                };
             }
         }
     }
-    current_exe.to_path_buf()
+    LinuxPersistentExecutable {
+        path: current_exe.to_path_buf(),
+        is_appimage: false,
+        appimage_extract_and_run: false,
+    }
 }
 
-fn render_linux_autostart_desktop(executable_path: &Path) -> String {
-    let exec_cmd = format!(
-        "{} {MINIMIZE_ARG}",
-        format_desktop_exec_arg(&executable_path.to_string_lossy())
-    );
+/// Convenience wrapper returning only the persistent executable path.
+pub fn resolve_linux_persistent_executable(
+    current_exe: &Path,
+    appimage: Option<&std::ffi::OsStr>,
+    appdir: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    resolve_linux_persistent_executable_info(current_exe, appimage, appdir, None).path
+}
+
+const APPIMAGE_EXTRACT_AND_RUN_ARG: &str = "--appimage-extract-and-run";
+
+fn render_linux_autostart_desktop(
+    executable_path: &Path,
+    appimage_extract_and_run: bool,
+) -> String {
+    let exe_arg = format_desktop_exec_arg(&executable_path.to_string_lossy());
+    let exec_cmd = if appimage_extract_and_run {
+        format!("{exe_arg} {APPIMAGE_EXTRACT_AND_RUN_ARG} {MINIMIZE_ARG}")
+    } else {
+        format!("{exe_arg} {MINIMIZE_ARG}")
+    };
     let exec_value = escape_desktop_entry_string(&exec_cmd);
     format!(
         "[Desktop Entry]\n\
@@ -1432,5 +1498,49 @@ X-KDE-autostart-after=panel";
             resolve_linux_persistent_executable(&inner_bin, None, Some(appdir.as_os_str())),
             inner_bin
         );
+
+        // Extract-and-run detection: `appimage_extracted_*` dir or truthy env preserves flag,
+        // while FUSE `.mount_*` without env omits it.
+        let extracted_dir = dir.path().join("appimage_extracted_abc123");
+        let extracted_bin = extracted_dir.join("usr/bin/crosspaste-linux");
+        fs::create_dir_all(extracted_bin.parent().unwrap()).unwrap();
+        fs::write(&extracted_bin, b"inner").unwrap();
+        let extracted_info = resolve_linux_persistent_executable_info(
+            &extracted_bin,
+            Some(outer_appimage.as_os_str()),
+            Some(extracted_dir.as_os_str()),
+            None,
+        );
+        assert!(extracted_info.is_appimage);
+        assert!(extracted_info.appimage_extract_and_run);
+
+        let mount_dir = dir.path().join(".mount_CrossP123");
+        let mount_bin = mount_dir.join("usr/bin/crosspaste-linux");
+        fs::create_dir_all(mount_bin.parent().unwrap()).unwrap();
+        fs::write(&mount_bin, b"inner").unwrap();
+        let mount_info = resolve_linux_persistent_executable_info(
+            &mount_bin,
+            Some(outer_appimage.as_os_str()),
+            Some(mount_dir.as_os_str()),
+            None,
+        );
+        assert!(mount_info.is_appimage);
+        assert!(!mount_info.appimage_extract_and_run);
+
+        let mount_with_env = resolve_linux_persistent_executable_info(
+            &mount_bin,
+            Some(outer_appimage.as_os_str()),
+            Some(mount_dir.as_os_str()),
+            Some(std::ffi::OsStr::new("1")),
+        );
+        assert!(mount_with_env.appimage_extract_and_run);
+
+        // Autostart desktop entry includes `--appimage-extract-and-run` only when enabled.
+        let cfg = tempfile::tempdir().unwrap();
+        let svc = LinuxAppStartUpService::with_config_dir(cfg.path(), &outer_appimage)
+            .with_appimage_extract_and_run(true);
+        svc.make_auto_start_up();
+        let content = fs::read_to_string(svc.desktop_file_path()).unwrap();
+        assert!(content.contains("--appimage-extract-and-run --minimize"));
     }
 }

@@ -42,6 +42,8 @@ apps/linux/scripts/build.sh release [--tarball] [--deb] [--rpm] [--appimage] [--
 apps/linux/scripts/verify-package.sh apps/linux/dist/crosspaste_3.0.0_arm64.deb
 ```
 
+> **AppImage glibc baseline note**: `--appimage` bundles the build host's GTK4 and supporting shared libraries into the AppDir, so the resulting AppImage requires a target host glibc at least as new as those bundled libraries (for example, a Debian 12 build requires glibc >= 2.36; to ship an EL9/Rocky 9 glibc 2.34-compatible AppImage, run `build.sh --appimage` inside an EL9/glibc <= 2.34 build environment). `build.sh` logs the highest required `GLIBC_*` symbol across bundled ELFs and supports enforcing an upper bound via `CROSSPASTE_APPIMAGE_MAX_GLIBC=2.34`.
+
 ## Controls
 
 - `Tab` / `Shift+Tab`: cycle the 5 Search Window focus zones (`Search Input` → `Type Filter` → `Tag Bar` → `Settings` → `Paste List`)
