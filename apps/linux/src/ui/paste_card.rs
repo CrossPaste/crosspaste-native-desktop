@@ -149,13 +149,26 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
     overlay.set_hexpand(true);
     overlay.set_vexpand(true);
 
+    // Use a bare spacer as the sole measured child of `overlay` and place the card content
+    // as a non-measured, clipped overlay. In GTK4, `set_size_request` only sets a minimum size,
+    // so without this guard any overflowing child (e.g., multi-paragraph text or HTML) would
+    // inflate the card and propagate upward into the Search Window height.
+    let card_spacer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    card_spacer.set_hexpand(true);
+    card_spacer.set_vexpand(true);
+    overlay.set_child(Some(&card_spacer));
+
     let mut progress_fill = None;
     let mut progress_track = None;
     let mut shimmer_bar = None;
 
     if card.is_loading {
         let (loading_view, track, fill, shimmer) = build_loading_skeleton(ctx);
-        overlay.set_child(Some(&loading_view));
+        loading_view.set_halign(gtk4::Align::Fill);
+        loading_view.set_valign(gtk4::Align::Fill);
+        overlay.add_overlay(&loading_view);
+        overlay.set_measure_overlay(&loading_view, false);
+        overlay.set_clip_overlay(&loading_view, true);
         progress_track = Some(track);
         progress_fill = Some(fill);
         shimmer_bar = Some(shimmer);
@@ -163,6 +176,8 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
         let card_col = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         card_col.set_hexpand(true);
         card_col.set_vexpand(true);
+        card_col.set_halign(gtk4::Align::Fill);
+        card_col.set_valign(gtk4::Align::Fill);
 
         let header = build_card_header(ctx);
         card_col.append(&header);
@@ -172,7 +187,9 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
         body.set_hexpand(true);
         card_col.append(&body);
 
-        overlay.set_child(Some(&card_col));
+        overlay.add_overlay(&card_col);
+        overlay.set_measure_overlay(&card_col, false);
+        overlay.set_clip_overlay(&card_col, true);
     }
 
     // Top-9 quick paste badge (`#1..#9`, bottom-left overlay, 20x16, padding start=16 bottom=8).
@@ -662,6 +679,7 @@ fn build_loading_skeleton(
     // Top bar slot (card_title_height): switches between shimmer and #C3FF93 progress bar.
     let top_slot = gtk4::Overlay::new();
     top_slot.set_size_request(-1, ctx.metrics.card_title_height);
+    top_slot.set_vexpand(false);
 
     let shimmer_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     shimmer_bar.add_css_class("cp-shimmer-bar");
@@ -724,6 +742,9 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> gtk4::Box {
     header.add_css_class("cp-card-header");
     header.set_size_request(-1, ctx.metrics.card_title_height);
     header.set_hexpand(true);
+    // Prevent `icon_box.set_vexpand(true)` from propagating upward and expanding the
+    // header to half the card height on cards using the default type icon badge.
+    header.set_vexpand(false);
     apply_inline_css(
         &header,
         &format!(
@@ -923,19 +944,63 @@ fn build_card_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     }
 }
 
+/// Maximum newline-separated paragraphs passed to a card preview `gtk4::Label`.
+/// Pango's `gtk_label_set_lines()` caps lines *per paragraph*, not across `\n` breaks,
+/// so bounding paragraphs prevents multi-line text/HTML cards from requesting thousands
+/// of pixels of layout height or wasting Pango shaping work off-screen.
+const MAX_CARD_PREVIEW_PARAGRAPHS: usize = 12;
+
+/// Maximum Unicode scalar values rendered into a single rich-text card preview label.
+const MAX_CARD_RICH_PREVIEW_CHARS: usize = 600;
+
+/// Truncates `text` to at most `max_lines` newline-separated lines for card preview rendering.
+fn truncate_card_preview_lines(text: &str, max_lines: usize) -> Cow<'_, str> {
+    if max_lines == 0 {
+        return Cow::Borrowed("");
+    }
+    let mut lines_seen = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if ch == '\n' {
+            lines_seen += 1;
+            if lines_seen >= max_lines {
+                let mut out = String::with_capacity(idx + '…'.len_utf8());
+                out.push_str(&text[..idx]);
+                if !out.ends_with('…') {
+                    out.push('…');
+                }
+                return Cow::Owned(out);
+            }
+        }
+    }
+    Cow::Borrowed(text)
+}
+
 /// 1. TEXT (`TextSidePreviewView.kt`)
 fn build_text_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     let overlay = gtk4::Overlay::new();
-    let pad = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    overlay.set_hexpand(true);
+    overlay.set_vexpand(true);
+
+    // Host the wrapped label as a non-measured, clipped overlay inside a spacer-backed
+    // Overlay so its preferred height never pushes `bottom_gradient` off-card or grows
+    // the card beyond `metrics.card_size`.
+    let pad = gtk4::Overlay::new();
     pad.set_margin_top(12);
     pad.set_margin_bottom(12);
     pad.set_margin_start(12);
     pad.set_margin_end(12);
     pad.set_hexpand(true);
     pad.set_vexpand(true);
+    pad.set_overflow(gtk4::Overflow::Hidden);
+
+    let pad_spacer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    pad_spacer.set_hexpand(true);
+    pad_spacer.set_vexpand(true);
+    pad.set_child(Some(&pad_spacer));
 
     let safe_text = sanitize_for_gtk_label(&ctx.card.preview);
-    let label = gtk4::Label::new(Some(safe_text.as_ref()));
+    let bounded_text = truncate_card_preview_lines(safe_text.as_ref(), MAX_CARD_PREVIEW_PARAGRAPHS);
+    let label = gtk4::Label::new(Some(bounded_text.as_ref()));
     // Auto-shrink 16px -> 15px for longer snippets (matching Kotlin `previewAutoSize`).
     if ctx.card.preview.chars().count() > 110 {
         label.add_css_class("cp-text-preview-compact");
@@ -944,13 +1009,15 @@ fn build_text_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     }
     label.set_xalign(0.0);
     label.set_yalign(0.0);
+    label.set_halign(gtk4::Align::Fill);
+    label.set_valign(gtk4::Align::Start);
     label.set_wrap(true);
     label.set_wrap_mode(pango::WrapMode::WordChar);
     label.set_lines(9);
     label.set_ellipsize(pango::EllipsizeMode::End);
-    label.set_vexpand(true);
-    label.set_hexpand(true);
-    pad.append(&label);
+    pad.add_overlay(&label);
+    pad.set_measure_overlay(&label, false);
+    pad.set_clip_overlay(&label, true);
 
     overlay.set_child(Some(&pad));
 
@@ -985,9 +1052,13 @@ fn build_rich_text_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     };
 
     let overlay = gtk4::Overlay::new();
+    overlay.set_hexpand(true);
+    overlay.set_vexpand(true);
+
     let container = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     container.set_hexpand(true);
     container.set_vexpand(true);
+    container.set_overflow(gtk4::Overflow::Hidden);
     apply_inline_css(
         &container,
         &format!(
@@ -997,16 +1068,25 @@ fn build_rich_text_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
         ),
     );
 
+    let label_clip = gtk4::Overlay::new();
+    label_clip.set_hexpand(true);
+    label_clip.set_vexpand(true);
+    label_clip.set_overflow(gtk4::Overflow::Hidden);
+    let label_spacer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    label_spacer.set_hexpand(true);
+    label_spacer.set_vexpand(true);
+    label_clip.set_child(Some(&label_spacer));
+
     let label = gtk4::Label::new(None);
     label.add_css_class("cp-rich-preview");
     label.set_xalign(0.0);
     label.set_yalign(0.0);
+    label.set_halign(gtk4::Align::Fill);
+    label.set_valign(gtk4::Align::Start);
     label.set_wrap(true);
     label.set_wrap_mode(pango::WrapMode::WordChar);
     label.set_lines(9);
     label.set_ellipsize(pango::EllipsizeMode::End);
-    label.set_hexpand(true);
-    label.set_vexpand(true);
 
     let rich_doc = ctx
         .card
@@ -1024,16 +1104,24 @@ fn build_rich_text_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
         let (text, attrs) = rich_text_doc_to_pango(&doc);
         let safe = sanitize_for_gtk_label(&text);
         if safe.trim().is_empty() {
-            label.set_text(sanitize_for_gtk_label(&ctx.card.preview).as_ref());
+            let fallback = sanitize_for_gtk_label(&ctx.card.preview);
+            let bounded =
+                truncate_card_preview_lines(fallback.as_ref(), MAX_CARD_PREVIEW_PARAGRAPHS);
+            label.set_text(bounded.as_ref());
         } else {
             label.set_text(safe.as_ref());
             label.set_attributes(Some(&attrs));
         }
     } else {
-        label.set_text(sanitize_for_gtk_label(&ctx.card.preview).as_ref());
+        let fallback = sanitize_for_gtk_label(&ctx.card.preview);
+        let bounded = truncate_card_preview_lines(fallback.as_ref(), MAX_CARD_PREVIEW_PARAGRAPHS);
+        label.set_text(bounded.as_ref());
     }
 
-    container.append(&label);
+    label_clip.add_overlay(&label);
+    label_clip.set_measure_overlay(&label, false);
+    label_clip.set_clip_overlay(&label, true);
+    container.append(&label_clip);
     overlay.set_child(Some(&container));
 
     let count = ctx
@@ -1045,25 +1133,60 @@ fn build_rich_text_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     overlay.upcast()
 }
 
-/// Converts a shared [`crosspaste_ui_core::RichTextDocument`] into UTF-8 text + `pango::AttrList`
-/// (WebKit-free styled rich-text preview).
+/// Converts a shared [`crosspaste_ui_core::RichTextDocument`] into bounded UTF-8 text +
+/// `pango::AttrList` (WebKit-free styled rich-text preview capped to card preview limits).
 fn rich_text_doc_to_pango(doc: &crosspaste_ui_core::RichTextDocument) -> (String, pango::AttrList) {
     let attrs = pango::AttrList::new();
     let mut out = String::new();
+    let mut chars_written = 0usize;
+    let mut lines_written = 1usize;
+    let mut truncated = false;
 
-    for (p_idx, para) in doc.paragraphs.iter().enumerate() {
+    'paras: for (p_idx, para) in doc.paragraphs.iter().enumerate() {
         if p_idx > 0 {
+            if lines_written >= MAX_CARD_PREVIEW_PARAGRAPHS
+                || chars_written >= MAX_CARD_RICH_PREVIEW_CHARS
+            {
+                truncated = true;
+                break;
+            }
             out.push('\n');
+            chars_written += 1;
+            lines_written += 1;
         }
         for run in &para.runs {
             if run.text.is_empty() {
                 continue;
             }
+            let remaining = MAX_CARD_RICH_PREVIEW_CHARS.saturating_sub(chars_written);
+            if remaining == 0 {
+                truncated = true;
+                break 'paras;
+            }
             let start = out.len() as u32;
             let sanitized = sanitize_for_gtk_label(&run.text);
-            out.push_str(sanitized.as_ref());
+            let mut run_chars = 0usize;
+            for ch in sanitized.chars() {
+                if run_chars >= remaining {
+                    truncated = true;
+                    break;
+                }
+                if ch == '\n' {
+                    if lines_written >= MAX_CARD_PREVIEW_PARAGRAPHS {
+                        truncated = true;
+                        break;
+                    }
+                    lines_written += 1;
+                }
+                out.push(ch);
+                run_chars += 1;
+            }
+            chars_written += run_chars;
             let end = out.len() as u32;
             if start >= end {
+                if truncated {
+                    break 'paras;
+                }
                 continue;
             }
             let st = run.style;
@@ -1113,7 +1236,13 @@ fn rich_text_doc_to_pango(doc: &crosspaste_ui_core::RichTextDocument) -> (String
                 attr.set_end_index(end);
                 attrs.insert(attr);
             }
+            if truncated {
+                break 'paras;
+            }
         }
+    }
+    if truncated && !out.ends_with('…') {
+        out.push('…');
     }
     (out, attrs)
 }
@@ -1225,6 +1354,7 @@ fn build_url_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     let bottom = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     bottom.add_css_class("cp-bottom-solid");
     bottom.set_size_request(-1, 60);
+    bottom.set_vexpand(false);
     bottom.set_valign(gtk4::Align::End);
 
     let inner_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
@@ -1443,7 +1573,8 @@ fn build_file_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     // Bottom solid 60px bar (`FileBottomSolid.kt`).
     let bottom = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     bottom.add_css_class("cp-bottom-solid");
-    bottom.set_size_request(-1, 60);
+    bottom.set_size_request(-1, FILE_BOTTOM_BAR_HEIGHT);
+    bottom.set_vexpand(false);
     bottom.set_valign(gtk4::Align::End);
 
     let inner_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
@@ -1514,6 +1645,29 @@ fn build_file_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     vbox.upcast()
 }
 
+/// Height of the solid bottom bar on URL and File cards (`FileBottomSolid.kt`).
+const FILE_BOTTOM_BAR_HEIGHT: i32 = 60;
+/// Safety margin reserved for inner card borders and taller header label metrics at small heights.
+const FILE_ICON_VERTICAL_RESERVE: i32 = 16;
+/// Vertical offsets used by the multi-file stacked icon (`MultiFileIcon`).
+const MULTI_FILE_PRIMARY_MARGIN_TOP: i32 = 6;
+const MULTI_FILE_BACK_MARGIN_BOTTOM: i32 = 10;
+
+/// Computes `(primary_px, back_px)` for file preview icons so the icon slot never pushes
+/// the 60 px `FileBottomSolid` bar past the bottom of the card even at minimum window height (250 px).
+fn file_icon_pixel_sizes(metrics: SearchWindowMetrics, is_multi_file: bool) -> (i32, i32) {
+    let available =
+        (metrics.card_content_height - FILE_BOTTOM_BAR_HEIGHT - FILE_ICON_VERTICAL_RESERVE).max(24);
+    if is_multi_file {
+        let primary_px = (available - MULTI_FILE_PRIMARY_MARGIN_TOP).clamp(24, 84);
+        let back_px = (available - MULTI_FILE_BACK_MARGIN_BOTTOM).clamp(20, 76);
+        (primary_px, back_px)
+    } else {
+        let primary_px = available.clamp(24, 84);
+        (primary_px, 76)
+    }
+}
+
 fn build_file_icon_widget(ctx: &CardRenderContext<'_>, file_count: u32) -> gtk4::Box {
     let holder = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     holder.set_hexpand(true);
@@ -1521,18 +1675,20 @@ fn build_file_icon_widget(ctx: &CardRenderContext<'_>, file_count: u32) -> gtk4:
     holder.set_halign(gtk4::Align::Center);
     holder.set_valign(gtk4::Align::Center);
 
-    let primary_icon = resolve_file_gtk_image(ctx, 84);
-    if file_count > 1 {
+    let is_multi_file = file_count > 1;
+    let (primary_px, back_px) = file_icon_pixel_sizes(ctx.metrics, is_multi_file);
+    let primary_icon = resolve_file_gtk_image(ctx, primary_px);
+    if is_multi_file {
         // Multi-file stacked look matching Kotlin `MultiFileIcon`.
         let stack_overlay = gtk4::Overlay::new();
-        let back_icon = resolve_file_gtk_image(ctx, 76);
+        let back_icon = resolve_file_gtk_image(ctx, back_px);
         back_icon.set_opacity(0.45);
         back_icon.set_margin_start(14);
-        back_icon.set_margin_bottom(10);
+        back_icon.set_margin_bottom(MULTI_FILE_BACK_MARGIN_BOTTOM);
         stack_overlay.set_child(Some(&back_icon));
 
         primary_icon.set_margin_end(8);
-        primary_icon.set_margin_top(6);
+        primary_icon.set_margin_top(MULTI_FILE_PRIMARY_MARGIN_TOP);
         stack_overlay.add_overlay(&primary_icon);
         holder.append(&stack_overlay);
     } else {
@@ -1768,5 +1924,86 @@ pub fn sanitize_for_gtk_label(text: &str) -> Cow<'_, str> {
         Cow::Owned(text.replace('\0', "\u{FFFD}"))
     } else {
         Cow::Borrowed(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_card_preview_lines_preserves_short_text_and_caps_many_paragraphs() {
+        let short = "line1\nline2\nline3";
+        assert_eq!(
+            truncate_card_preview_lines(short, MAX_CARD_PREVIEW_PARAGRAPHS),
+            short
+        );
+
+        let many: String = (1..=66)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let capped = truncate_card_preview_lines(&many, MAX_CARD_PREVIEW_PARAGRAPHS);
+        assert!(capped.ends_with('…'));
+        assert_eq!(capped.lines().count(), MAX_CARD_PREVIEW_PARAGRAPHS);
+    }
+
+    #[test]
+    fn rich_text_doc_to_pango_caps_multi_break_html_and_long_runs() {
+        let mut html = String::from("<pre>");
+        for i in 1..=66 {
+            html.push_str(&format!("<b>row {i}</b><br>"));
+        }
+        html.push_str("</pre>");
+        let doc = parse_html_to_rich_text(&html);
+        let (text, _attrs) = rich_text_doc_to_pango(&doc);
+        assert!(text.ends_with('…'));
+        assert!(
+            text.lines().count() <= MAX_CARD_PREVIEW_PARAGRAPHS,
+            "expected <= {MAX_CARD_PREVIEW_PARAGRAPHS} lines, got {}",
+            text.lines().count()
+        );
+
+        let long_html = format!("<p>{}</p>", "汉".repeat(MAX_CARD_RICH_PREVIEW_CHARS + 100));
+        let long_doc = parse_html_to_rich_text(&long_html);
+        let (long_text, _) = rich_text_doc_to_pango(&long_doc);
+        assert!(long_text.ends_with('…'));
+        assert_eq!(long_text.chars().count(), MAX_CARD_RICH_PREVIEW_CHARS + 1);
+    }
+
+    #[test]
+    fn file_icon_pixel_sizes_fit_within_card_budget_at_minimum_height() {
+        let min_metrics = SearchWindowMetrics::from_height(250);
+        let inner_card_budget = min_metrics.card_size - 2; // 1px top + 1px bottom inner card border
+
+        let (single_px, _) = file_icon_pixel_sizes(min_metrics, false);
+        assert!(
+            min_metrics.card_title_height + single_px + FILE_BOTTOM_BAR_HEIGHT <= inner_card_budget,
+            "single file card ({} + {} + {}) exceeds inner card budget {}",
+            min_metrics.card_title_height,
+            single_px,
+            FILE_BOTTOM_BAR_HEIGHT,
+            inner_card_budget
+        );
+
+        let (multi_primary, multi_back) = file_icon_pixel_sizes(min_metrics, true);
+        let multi_slot_h = (multi_primary + MULTI_FILE_PRIMARY_MARGIN_TOP)
+            .max(multi_back + MULTI_FILE_BACK_MARGIN_BOTTOM);
+        assert!(
+            min_metrics.card_title_height + multi_slot_h + FILE_BOTTOM_BAR_HEIGHT
+                <= inner_card_budget,
+            "multi-file card ({} + {} + {}) exceeds inner card budget {}",
+            min_metrics.card_title_height,
+            multi_slot_h,
+            FILE_BOTTOM_BAR_HEIGHT,
+            inner_card_budget
+        );
+
+        // At default (332) and max (420) heights, full 84/76 px icons are preserved.
+        for h in [332, 420] {
+            let m = SearchWindowMetrics::from_height(h);
+            assert_eq!(file_icon_pixel_sizes(m, false).0, 84);
+            assert_eq!(file_icon_pixel_sizes(m, true), (84, 76));
+        }
     }
 }
