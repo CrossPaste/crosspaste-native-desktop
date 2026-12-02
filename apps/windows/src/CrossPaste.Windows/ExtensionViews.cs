@@ -691,8 +691,10 @@ internal sealed partial class McpSettingsPageView : Grid
             enabled: !_isUpdatingServer && displayPort > McpExtensionConfig.MinPort,
             onClick: () => StepPort(-1));
 
+        var counterTextBoxStyle = Application.Current.Resources["CrossPasteCounterTextBoxStyle"] as Style;
         _portTextBox = new TextBox
         {
+            Style = counterTextBoxStyle,
             Text = displayPort.ToString(),
             FontFamily = new FontFamily("Consolas, Cascadia Mono, Courier New"),
             FontSize = 13,
@@ -702,7 +704,7 @@ internal sealed partial class McpSettingsPageView : Grid
             MinWidth = 68,
             MinHeight = 28,
             Height = 28,
-            Padding = new Thickness(4, 3, 4, 3),
+            Padding = new Thickness(4, 0, 4, 0),
             CornerRadius = new CornerRadius(6),
             Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface),
             Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SurfaceContainerHighest),
@@ -710,6 +712,7 @@ internal sealed partial class McpSettingsPageView : Grid
             BorderThickness = new Thickness(1),
             IsEnabled = !_isUpdatingServer,
             VerticalAlignment = VerticalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
         };
         _portTextBox.GotFocus += (_, _) => _isPortFieldFocused = true;
         _portTextBox.LostFocus += (_, _) =>
