@@ -1,4 +1,4 @@
-//! Minimal GTK4 desktop shell prototype for CrossPaste on Linux.
+//! Native GTK4 desktop shell for CrossPaste on Linux.
 //!
 //! Only depends on `crosspaste-ui-core` among CrossPaste workspace crates, enforcing the same
 //! query/command/subscription boundary as the macOS and Windows shells.
@@ -21,6 +21,7 @@ pub mod search_keys;
 pub mod session;
 pub mod sound;
 pub mod ui;
+pub mod update_check;
 pub mod wayland_portal;
 pub mod wayland_shortcuts;
 pub mod x11_hotkeys;

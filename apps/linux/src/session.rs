@@ -59,10 +59,10 @@ impl WindowPlacementMode {
     pub fn description(self) -> &'static str {
         match self {
             Self::NormalWindow => {
-                "Normal GTK4 window (layer-shell unavailable on this display server/compositor)"
+                "Normal GTK4 window (X11 bottom-docked via EWMH; standard window on compositors without edge positioning)"
             }
             Self::LayerShellCandidateFallbackNormal => {
-                "Normal GTK4 window (compositor may support layer-shell in a later milestone)"
+                "Normal GTK4 window (Wayland compositor supports layer-shell; standard window used for broad distro compatibility)"
             }
         }
     }
@@ -104,13 +104,13 @@ pub enum TraySupport {
 impl TraySupport {
     pub fn description(self) -> &'static str {
         match self {
-            Self::StatusNotifierCandidate => {
-                "Normal window in prototype (StatusNotifierItem tray candidate)"
-            }
+            Self::StatusNotifierCandidate => "StatusNotifierItem (SNI) system tray active",
             Self::RequiresExtensionOrLauncher => {
-                "No built-in tray on GNOME (use normal window or desktop launcher entry)"
+                "No built-in tray on GNOME without AppIndicator extension (use desktop launcher entry)"
             }
-            Self::LauncherFallback => "Normal window / desktop launcher entry",
+            Self::LauncherFallback => {
+                "StatusNotifierItem tray with desktop launcher entry fallback"
+            }
         }
     }
 }

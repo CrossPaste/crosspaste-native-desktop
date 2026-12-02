@@ -33,11 +33,8 @@ use crosspaste_ui_core::{
     PluginsSubscriptionHandle, SettingsListener, SettingsPatch, SettingsSnapshot,
     SettingsSubscriptionHandle, ShortcutAction, ShortcutPasteKind, ShortcutsListener,
     ShortcutsSnapshot, ShortcutsSubscriptionHandle, SyncProgressListener, SyncProgressSnapshot,
-    SyncProgressSubscriptionHandle, TextArg, ThemeMode, ThemePalette,
-    UPDATE_METADATA_PROPERTIES_URL, UPDATE_VERSION_API_URL, UiError, UiNotification,
-    UpdateCheckEvaluation, default_shortcuts_snapshot, evaluate_release_metadata,
-    normalize_proxy_type, parse_desktop_version_json, parse_metadata_properties,
-    resolve_theme_palette, translate_for_locale,
+    SyncProgressSubscriptionHandle, TextArg, ThemeMode, ThemePalette, UiError, UiNotification,
+    UpdateCheckEvaluation, default_shortcuts_snapshot, resolve_theme_palette, translate_for_locale,
 };
 use gtk4::gdk;
 use gtk4::gio;
@@ -76,6 +73,10 @@ use crate::ui::paste_card::{
 use crate::ui::paste_panel::{PastePanelCallbacks, PastePanelController};
 use crate::ui::theme_css::build_search_window_css;
 use crate::ui::top_bar::{SearchTopBar, TopBarCallbacks};
+use crate::update_check::{
+    PERIODIC_UPDATE_CHECK_INTERVAL, STARTUP_UPDATE_CHECK_DELAY, UpdateCheckMode,
+    build_manual_proxy_url, check_latest_release,
+};
 use crate::wayland_portal::{RemoteDesktopPortalKeyboard, RestoreTokenStore};
 use crate::wayland_shortcuts::{WaylandGlobalShortcutsListener, WaylandShortcutsSnapshot};
 use crate::x11_hotkeys::{
@@ -309,9 +310,45 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
         glib::ExitCode::SUCCESS.into()
     });
 
+    // Handle SIGTERM / SIGINT cleanly on the GLib main loop so desktop session logout, systemd,
+    // and package verification trigger graceful host shutdown (releasing `app.lock` and removing
+    // `crosspaste.pid`) instead of abrupt default signal termination.
+    let mut signal_sources: Vec<Rc<RefCell<Option<glib::SourceId>>>> = Vec::new();
+    for signum in [libc::SIGTERM, libc::SIGINT] {
+        let app_for_sig = app.clone();
+        let slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+        let slot_for_cb = slot.clone();
+        let src = glib::unix_signal_add_local(signum, move || {
+            slot_for_cb.borrow_mut().take();
+            info!(
+                signal = signum,
+                "Received termination signal; shutting down CrossPaste cleanly"
+            );
+            let handled = ACTIVE_SHELL.with(|slot| {
+                if let Some(shell) = slot.borrow().as_ref().cloned() {
+                    shell.quit_application();
+                    true
+                } else {
+                    false
+                }
+            });
+            if !handled {
+                app_for_sig.quit();
+            }
+            glib::ControlFlow::Break
+        });
+        *slot.borrow_mut() = Some(src);
+        signal_sources.push(slot);
+    }
+
     let lifecycle_for_shutdown = lifecycle.clone();
     let hold_for_shutdown = hold_guard.clone();
     app.connect_shutdown(move |_| {
+        for slot in &signal_sources {
+            if let Some(src) = slot.borrow_mut().take() {
+                src.remove();
+            }
+        }
         ACTIVE_SHELL.with(|slot| {
             if let Some(shell) = slot.borrow_mut().take() {
                 shell.shutdown_system_services();
@@ -386,6 +423,9 @@ struct ShellController {
     height_preview_override: Cell<Option<u32>>,
     first_launch_completed: Cell<bool>,
     last_settings: RefCell<Option<SettingsSnapshot>>,
+    update_check_in_flight: Cell<Option<UpdateCheckMode>>,
+    update_startup_source: RefCell<Option<glib::SourceId>>,
+    update_periodic_source: RefCell<Option<glib::SourceId>>,
 }
 
 impl ShellController {
@@ -749,6 +789,9 @@ impl ShellController {
             height_preview_override: Cell::new(None),
             first_launch_completed: Cell::new(false),
             last_settings: RefCell::new(None),
+            update_check_in_flight: Cell::new(None),
+            update_startup_source: RefCell::new(None),
+            update_periodic_source: RefCell::new(None),
         });
 
         *shell_weak.borrow_mut() = Some(Rc::downgrade(&controller));
@@ -881,7 +924,7 @@ impl ShellController {
             }),
             on_check_for_updates: Rc::new(move || {
                 if let Some(shell) = shell_upd.upgrade() {
-                    shell.trigger_check_for_updates();
+                    shell.trigger_check_for_updates(UpdateCheckMode::Manual);
                 }
             }),
             on_set_hotkeys_paused: Rc::new(move |paused| {
@@ -1181,6 +1224,12 @@ impl ShellController {
         if let Some(mon) = self.network_monitor.borrow_mut().take() {
             mon.stop();
         }
+        if let Some(src) = self.update_startup_source.borrow_mut().take() {
+            src.remove();
+        }
+        if let Some(src) = self.update_periodic_source.borrow_mut().take() {
+            src.remove();
+        }
     }
 
     fn capture_prev_target_window(&self) {
@@ -1357,7 +1406,50 @@ impl ShellController {
         }
     }
 
-    fn trigger_check_for_updates(&self) {
+    fn start_periodic_update_checks(self: &Rc<Self>) {
+        if self.update_periodic_source.borrow().is_some() {
+            return;
+        }
+        let weak_startup = Rc::downgrade(self);
+        let startup_src = glib::timeout_add_local_once(STARTUP_UPDATE_CHECK_DELAY, move || {
+            if let Some(shell) = weak_startup.upgrade() {
+                shell.update_startup_source.borrow_mut().take();
+                shell.trigger_check_for_updates(UpdateCheckMode::Background);
+            }
+        });
+        *self.update_startup_source.borrow_mut() = Some(startup_src);
+
+        let weak_periodic = Rc::downgrade(self);
+        let periodic_src = glib::timeout_add_local(PERIODIC_UPDATE_CHECK_INTERVAL, move || {
+            let Some(shell) = weak_periodic.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            shell.trigger_check_for_updates(UpdateCheckMode::Background);
+            glib::ControlFlow::Continue
+        });
+        *self.update_periodic_source.borrow_mut() = Some(periodic_src);
+    }
+
+    fn trigger_check_for_updates(&self, mode: UpdateCheckMode) {
+        if let Some(active_mode) = self.update_check_in_flight.get() {
+            let promoted = active_mode.merge(mode);
+            self.update_check_in_flight.set(Some(promoted));
+            if mode == UpdateCheckMode::Manual {
+                let checking = self.translate("update_checking");
+                if self.window.is_visible() {
+                    self.show_toast(&checking, None, NotificationMessageType::Info, 2_500);
+                }
+                if let Some(mw) = self.main_window.borrow().as_ref()
+                    && mw.window.is_visible()
+                {
+                    mw.show_toast(&checking, None, NotificationMessageType::Info, 2_500);
+                }
+            }
+            return;
+        }
+
+        self.update_check_in_flight.set(Some(mode));
+
         let current_version = self
             .last_settings
             .borrow()
@@ -1371,33 +1463,24 @@ impl ShellController {
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
         let proxy_arg = self.last_settings.borrow().as_ref().and_then(|s| {
-            if s.use_manual_proxy
-                && !s.proxy_host.trim().is_empty()
-                && !s.proxy_port.trim().is_empty()
-            {
-                let scheme = if normalize_proxy_type(&s.proxy_type).eq_ignore_ascii_case("SOCKS") {
-                    "socks5h"
-                } else {
-                    "http"
-                };
-                Some(format!(
-                    "{scheme}://{}:{}",
-                    s.proxy_host.trim(),
-                    s.proxy_port.trim()
-                ))
-            } else {
-                None
-            }
+            build_manual_proxy_url(
+                s.use_manual_proxy,
+                &s.proxy_type,
+                &s.proxy_host,
+                &s.proxy_port,
+            )
         });
 
-        let checking = self.translate("update_checking");
-        if self.window.is_visible() {
-            self.show_toast(&checking, None, NotificationMessageType::Info, 2_500);
-        }
-        if let Some(mw) = self.main_window.borrow().as_ref()
-            && mw.window.is_visible()
-        {
-            mw.show_toast(&checking, None, NotificationMessageType::Info, 2_500);
+        if mode == UpdateCheckMode::Manual {
+            let checking = self.translate("update_checking");
+            if self.window.is_visible() {
+                self.show_toast(&checking, None, NotificationMessageType::Info, 2_500);
+            }
+            if let Some(mw) = self.main_window.borrow().as_ref()
+                && mw.window.is_visible()
+            {
+                mw.show_toast(&checking, None, NotificationMessageType::Info, 2_500);
+            }
         }
 
         let events = self.events.clone();
@@ -1691,7 +1774,7 @@ impl ShellController {
                         self.open_main_window(route, MainWindowTrigger::User, activation_token);
                     }
                     tray::TrayAction::CheckForUpdates => {
-                        self.trigger_check_for_updates();
+                        self.trigger_check_for_updates(UpdateCheckMode::Manual);
                     }
                     tray::TrayAction::OpenFaq => {
                         let url = CrossPasteWebUrl::faq_url(&self.locale_code.borrow());
@@ -1701,40 +1784,58 @@ impl ShellController {
                         self.quit_application();
                     }
                 },
-                UiEvent::UpdateCheckFinished(result) => match result {
-                    Ok(Some(eval)) => {
-                        if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
-                            if !mw.window.is_visible() {
-                                mw.show_route(
-                                    MainWindowRoute::About,
-                                    MainWindowTrigger::User,
+                UiEvent::UpdateCheckFinished(result) => {
+                    let mode = self
+                        .update_check_in_flight
+                        .take()
+                        .unwrap_or(UpdateCheckMode::Manual);
+                    match result {
+                        Ok(Some(eval)) => {
+                            if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
+                                mw.set_latest_update(Some(eval.clone()));
+                                if mode == UpdateCheckMode::Manual {
+                                    if !mw.window.is_visible() {
+                                        mw.show_route(
+                                            MainWindowRoute::About,
+                                            MainWindowTrigger::User,
+                                            None,
+                                        );
+                                    }
+                                    mw.show_update_dialog(eval);
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
+                                mw.set_latest_update(None);
+                            }
+                            if mode == UpdateCheckMode::Manual {
+                                let msg = self.translate("no_new_version_available");
+                                self.notify_visible_or_desktop(
+                                    "update-check",
+                                    &msg,
                                     None,
+                                    NotificationMessageType::Info,
+                                    3_000,
                                 );
                             }
-                            mw.show_update_dialog(eval);
+                        }
+                        Err(err) => {
+                            if mode == UpdateCheckMode::Manual {
+                                let title = self.translate("update_check_failed");
+                                self.notify_visible_or_desktop(
+                                    "update-check",
+                                    &title,
+                                    Some(&err),
+                                    NotificationMessageType::Error,
+                                    4_000,
+                                );
+                            } else {
+                                warn!("Periodic background update check failed: {err}");
+                            }
                         }
                     }
-                    Ok(None) => {
-                        let msg = self.translate("no_new_version_available");
-                        self.notify_visible_or_desktop(
-                            "update-check",
-                            &msg,
-                            None,
-                            NotificationMessageType::Info,
-                            3_000,
-                        );
-                    }
-                    Err(err) => {
-                        let title = self.translate("update_check_failed");
-                        self.notify_visible_or_desktop(
-                            "update-check",
-                            &title,
-                            Some(&err),
-                            NotificationMessageType::Error,
-                            4_000,
-                        );
-                    }
-                },
+                }
                 UiEvent::Shortcuts(snapshot) => {
                     if let Some(svc) = self.hotkey_service.borrow().as_ref() {
                         svc.update_shortcuts(&snapshot);
@@ -1912,6 +2013,7 @@ impl ShellController {
                 if !self.start_minimized || self.window.is_visible() {
                     self.attach_history();
                 }
+                self.start_periodic_update_checks();
             }
             HostLifecycleState::AlreadyRunning { running_pid } => {
                 let message = match running_pid {
@@ -3586,38 +3688,6 @@ fn gdk_key_to_logical(key: gdk::Key) -> LogicalKey {
             .map(LogicalKey::Char)
             .unwrap_or(LogicalKey::Other),
     }
-}
-
-fn check_latest_release(
-    current_version: &str,
-    proxy: Option<&str>,
-) -> Result<Option<UpdateCheckEvaluation>, String> {
-    if let Ok(body) = fetch_url_with_curl(UPDATE_METADATA_PROPERTIES_URL, proxy)
-        && let Some(meta) = parse_metadata_properties(&body)
-    {
-        let eval = evaluate_release_metadata(current_version, &meta);
-        return Ok(eval.has_update.then_some(eval));
-    }
-
-    let body = fetch_url_with_curl(UPDATE_VERSION_API_URL, proxy)?;
-    let meta = parse_desktop_version_json(&body)
-        .ok_or_else(|| "Unable to parse release metadata".to_owned())?;
-    let eval = evaluate_release_metadata(current_version, &meta);
-    Ok(eval.has_update.then_some(eval))
-}
-
-fn fetch_url_with_curl(url: &str, proxy: Option<&str>) -> Result<String, String> {
-    let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "--max-time", "8"]);
-    if let Some(p) = proxy {
-        cmd.args(["--proxy", p]);
-    }
-    cmd.arg(url);
-    let output = cmd.output().map_err(|err| format!("curl failed: {err}"))?;
-    if !output.status.success() {
-        return Err(format!("HTTP check exited with status {}", output.status));
-    }
-    String::from_utf8(output.stdout).map_err(|err| format!("Invalid UTF-8 response: {err}"))
 }
 
 #[cfg(test)]

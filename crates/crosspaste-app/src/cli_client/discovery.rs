@@ -355,6 +355,84 @@ pub(crate) fn resolve_gui_launch_target_from_exe(resolved_exe: &Path) -> Option<
     }
 }
 
+/// Resolved Linux GUI launch command for CLI auto-start (`crosspaste --start`).
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LinuxGuiLaunchSpec {
+    pub executable: PathBuf,
+    pub args: Vec<String>,
+    pub clear_argv0: bool,
+}
+
+/// Resolves the Linux GUI launch command from the running CLI binary.
+///
+/// Inside a validated AppImage, routes GUI auto-start through the outer `$APPIMAGE` (preserving
+/// `--appimage-extract-and-run` when active and clearing `ARGV0`) so `AppRun` initializes the
+/// bundled GTK4 runtime, GLib schemas, and GDK-Pixbuf loaders regardless of `patchelf`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn resolve_linux_gui_launch_spec(
+    resolved_exe: &Path,
+    appimage: Option<&std::ffi::OsStr>,
+    appdir: Option<&std::ffi::OsStr>,
+    extract_env: Option<&std::ffi::OsStr>,
+) -> Option<LinuxGuiLaunchSpec> {
+    let persistent = crate::app_startup::resolve_linux_persistent_executable_info(
+        resolved_exe,
+        appimage,
+        appdir,
+        extract_env,
+    );
+    if persistent.is_appimage {
+        // Confirm the AppImage actually bundles the Linux GUI binary before launching it.
+        let has_gui = resolve_linux_gui_binary_from_exe(resolved_exe).is_some();
+        if has_gui {
+            let mut args = Vec::new();
+            if persistent.appimage_extract_and_run {
+                args.push("--appimage-extract-and-run".to_owned());
+            }
+            return Some(LinuxGuiLaunchSpec {
+                executable: persistent.path,
+                args,
+                clear_argv0: true,
+            });
+        }
+    }
+    let gui_bin = resolve_linux_gui_binary_from_exe(resolved_exe)?;
+    Some(LinuxGuiLaunchSpec {
+        executable: gui_bin,
+        args: Vec::new(),
+        clear_argv0: false,
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_linux_gui_binary_from_exe(resolved_exe: &Path) -> Option<PathBuf> {
+    let bin_dir = resolved_exe.parent()?;
+    // Linux GUI shell binary is `crosspaste-linux`. Never fall back to the CLI binary itself.
+    for ancestor in [
+        Some(bin_dir),
+        bin_dir.parent(),
+        bin_dir.parent().and_then(Path::parent),
+        bin_dir
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let direct = ancestor.join("crosspaste-linux");
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let in_bin = ancestor.join("bin").join("crosspaste-linux");
+        if in_bin.is_file() {
+            return Some(in_bin);
+        }
+    }
+    None
+}
+
 pub fn launch_app(gui_environment: bool) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -374,15 +452,27 @@ pub fn launch_app(gui_environment: bool) -> bool {
     #[cfg(target_os = "linux")]
     {
         if gui_environment {
-            let Some(target) = resolve_gui_launch_target() else {
+            let Ok(exe) = std::env::current_exe() else {
                 return false;
             };
-            Command::new(&target)
+            let resolved_exe = fs::canonicalize(&exe).unwrap_or(exe);
+            let Some(spec) = resolve_linux_gui_launch_spec(
+                &resolved_exe,
+                std::env::var_os("APPIMAGE").as_deref(),
+                std::env::var_os("APPDIR").as_deref(),
+                std::env::var_os("APPIMAGE_EXTRACT_AND_RUN").as_deref(),
+            ) else {
+                return false;
+            };
+            let mut cmd = Command::new(&spec.executable);
+            cmd.args(&spec.args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .is_ok()
+                .stderr(Stdio::null());
+            if spec.clear_argv0 {
+                cmd.env_remove("ARGV0");
+            }
+            cmd.spawn().is_ok()
         } else {
             let Ok(exe) = std::env::current_exe() else {
                 return false;
@@ -511,5 +601,59 @@ mod tests {
             fs::write(&gui_bin, b"gui").unwrap();
             assert_eq!(resolve_gui_launch_target_from_exe(&cli_bin), Some(gui_bin));
         }
+    }
+
+    #[test]
+    fn linux_appimage_cli_launches_gui_through_outer_appimage() {
+        let dir = tempfile::tempdir().unwrap();
+        let extracted = dir.path().join("appimage_extracted_xyz");
+        let usr_bin = extracted.join("usr/bin");
+        fs::create_dir_all(&usr_bin).unwrap();
+        let cli = usr_bin.join("crosspaste");
+        let gui = usr_bin.join("crosspaste-linux");
+        fs::write(&cli, b"cli").unwrap();
+        fs::write(&gui, b"gui").unwrap();
+
+        let outer = dir.path().join("crosspaste-3.0.0-linux-arm64.AppImage");
+        fs::write(&outer, b"appimage").unwrap();
+
+        // Extract-and-run AppImage routes via outer AppImage with --appimage-extract-and-run and clears ARGV0.
+        let spec = resolve_linux_gui_launch_spec(
+            &cli,
+            Some(outer.as_os_str()),
+            Some(extracted.as_os_str()),
+            None,
+        )
+        .expect("appimage gui launch spec");
+        assert_eq!(spec.executable, outer);
+        assert_eq!(spec.args, vec!["--appimage-extract-and-run"]);
+        assert!(spec.clear_argv0);
+
+        // FUSE-mounted AppImage omits --appimage-extract-and-run unless env requests it.
+        let mount_dir = dir.path().join(".mount_CrossP123");
+        let mount_bin = mount_dir.join("usr/bin");
+        fs::create_dir_all(&mount_bin).unwrap();
+        let mount_cli = mount_bin.join("crosspaste");
+        let mount_gui = mount_bin.join("crosspaste-linux");
+        fs::write(&mount_cli, b"cli").unwrap();
+        fs::write(&mount_gui, b"gui").unwrap();
+
+        let fuse_spec = resolve_linux_gui_launch_spec(
+            &mount_cli,
+            Some(outer.as_os_str()),
+            Some(mount_dir.as_os_str()),
+            None,
+        )
+        .expect("fuse appimage gui launch spec");
+        assert_eq!(fuse_spec.executable, outer);
+        assert!(fuse_spec.args.is_empty());
+        assert!(fuse_spec.clear_argv0);
+
+        // Standard (non-AppImage) install launches sibling `crosspaste-linux` directly.
+        let direct_spec =
+            resolve_linux_gui_launch_spec(&cli, None, None, None).expect("direct gui launch spec");
+        assert_eq!(direct_spec.executable, gui);
+        assert!(direct_spec.args.is_empty());
+        assert!(!direct_spec.clear_argv0);
     }
 }

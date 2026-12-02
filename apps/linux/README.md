@@ -1,6 +1,6 @@
-# CrossPaste Linux Shell Prototype (`apps/linux`)
+# CrossPaste Linux Desktop Shell (`apps/linux`)
 
-Minimal native GTK4 (`gtk4-rs`) prototype for CrossPaste Desktop on Linux, wired directly to `crosspaste-ui-core`.
+Native GTK4 (`gtk4-rs`) desktop client for CrossPaste on Linux, wired directly to `crosspaste-ui-core` with 1:1 parity against Kotlin Desktop across Search Window, 7 Paste Cards, Main Window, Bubble Editor, Color Picker, Floating Paste Panel, System Tray, X11/Wayland portals, OCR, Plugins, and CLI integration.
 
 ## Workspace & Dependency Boundary
 
@@ -34,9 +34,15 @@ cargo run -p crosspaste-linux
 
 # Launch minimized (starts service host without opening the window)
 cargo run -p crosspaste-linux -- --minimize
-# Build portable .tar.gz and Debian .deb packages (outputs under apps/linux/dist/)
-apps/linux/scripts/build.sh release
+
+# Build portable .tar.gz, Debian .deb, RPM .rpm, and AppImage packages under apps/linux/dist/
+apps/linux/scripts/build.sh release [--tarball] [--deb] [--rpm] [--appimage] [--skip-build]
+
+# Verify any built package end-to-end (metadata, AppStream XML, desktop entry, CLI, --probe-session, Xvfb + D-Bus E2E)
+apps/linux/scripts/verify-package.sh apps/linux/dist/crosspaste_3.0.0_arm64.deb
 ```
+
+> **AppImage glibc baseline note**: `--appimage` bundles the build host's GTK4 and supporting shared libraries into the AppDir, so the resulting AppImage requires a target host glibc at least as new as those bundled libraries (for example, a Debian 12 build requires glibc >= 2.36; to ship an EL9/Rocky 9 glibc 2.34-compatible AppImage, run `build.sh --appimage` inside an EL9/glibc <= 2.34 build environment). `build.sh` logs the highest required `GLIBC_*` symbol across bundled ELFs and supports enforcing an upper bound via `CROSSPASTE_APPIMAGE_MAX_GLIBC=2.34`.
 
 ## Controls
 
