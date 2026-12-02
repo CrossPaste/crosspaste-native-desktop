@@ -1427,6 +1427,51 @@ pub fn build_notification_center_page(ctrl: &Rc<MainWindowController>) -> gtk4::
 
 pub fn build_changelog_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+
+    if let Some(eval) = ctrl.latest_update.borrow().clone()
+        && eval.has_update
+    {
+        let banner = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        banner.add_css_class("cp-alert-card-info");
+
+        let title = gtk4::Label::new(Some(&format!(
+            "{} (v{})",
+            ctrl.translate("update_available"),
+            sanitize_for_gtk_label(&eval.latest_version)
+        )));
+        title.add_css_class("cp-row-title");
+        title.set_xalign(0.0);
+        title.set_wrap(true);
+        banner.append(&title);
+
+        let desc = gtk4::Label::new(Some(&ctrl.translate("update_available_dialog_desc")));
+        desc.add_css_class("cp-row-subtitle");
+        desc.set_xalign(0.0);
+        desc.set_wrap(true);
+        banner.append(&desc);
+
+        let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let ver_lbl = gtk4::Label::new(Some(&format!(
+            "v{} → v{}",
+            sanitize_for_gtk_label(&eval.current_version),
+            sanitize_for_gtk_label(&eval.latest_version)
+        )));
+        ver_lbl.add_css_class("cp-muted");
+        ver_lbl.set_xalign(0.0);
+        ver_lbl.set_hexpand(true);
+        footer.append(&ver_lbl);
+
+        let dl_btn = gtk4::Button::with_label(&ctrl.translate("update_download"));
+        dl_btn.add_css_class("cp-primary-btn");
+        let open_ext = ctrl.callbacks.on_open_external.clone();
+        let url = eval.release_url;
+        dl_btn.connect_clicked(move |_| open_ext(&url));
+        footer.append(&dl_btn);
+
+        banner.append(&footer);
+        root.append(&banner);
+    }
+
     let entries = ctrl
         .lifecycle
         .active_host()

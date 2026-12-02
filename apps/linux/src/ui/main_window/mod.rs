@@ -296,6 +296,7 @@ pub struct MainWindowController {
     pub ocr_env: RefCell<Option<crate::ocr::LinuxOcrEnvironment>>,
     pub cli_installing: Cell<bool>,
     pub distinct_sources: RefCell<Vec<String>>,
+    pub latest_update: RefCell<Option<UpdateCheckEvaluation>>,
 
     // UI transient state
     pub always_on_top: Cell<bool>,
@@ -486,6 +487,7 @@ impl MainWindowController {
             ocr_env: RefCell::new(None),
             cli_installing: Cell::new(false),
             distinct_sources: RefCell::new(Vec::new()),
+            latest_update: RefCell::new(None),
             always_on_top: Cell::new(false),
             show_offline_devices: Cell::new(false),
             proxy_expanded: Cell::new(false),
@@ -982,6 +984,19 @@ impl MainWindowController {
                 stack.remove(&c);
             }
         });
+    }
+
+    /// Updates the cached latest-release evaluation from periodic or manual update checks,
+    /// refreshing the sidebar indicator and ChangeLog update banner when visible.
+    pub fn set_latest_update(self: &Rc<Self>, eval: Option<UpdateCheckEvaluation>) {
+        let changed = *self.latest_update.borrow() != eval;
+        *self.latest_update.borrow_mut() = eval;
+        if changed {
+            self.render_sidebar();
+            if self.router.borrow().current_route() == MainWindowRoute::ChangeLog {
+                self.render_content();
+            }
+        }
     }
 
     /// Shows the in-app Update Available dialog when a newer release is found.
@@ -1743,15 +1758,20 @@ impl MainWindowController {
             bottom_group.append(&btn);
         }
 
-        // Check for updates
+        // Check for updates (red badge dot when a newer release is known)
         {
+            let show_update_badge = self
+                .latest_update
+                .borrow()
+                .as_ref()
+                .is_some_and(|e| e.has_update);
             let cb = self.callbacks.on_check_for_updates.clone();
             let btn = build_sidebar_button(
                 &self.translate("check_for_updates"),
                 CrossPasteIcon::Refresh,
                 false,
                 true,
-                false,
+                show_update_badge,
                 false,
                 Box::new(move || cb()),
             );

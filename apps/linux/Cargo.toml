@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Minimal GTK4 native desktop shell prototype for CrossPaste on Linux"
+description = "Native GTK4 desktop shell for CrossPaste on Linux"
 
 [dependencies]
 crosspaste-ui-core = { path = "../../crates/crosspaste-ui-core" }

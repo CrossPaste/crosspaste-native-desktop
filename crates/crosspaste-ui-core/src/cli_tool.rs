@@ -92,7 +92,12 @@ pub fn classify_osascript_result(exit_code: i32, stderr: &str) -> CliInstallResu
     }
 }
 
-/// Resolves the CLI executable path for the current app installation or dev build.
+/// Resolves the directly executable CLI binary path for the current app installation or dev build.
+///
+/// Always returns a binary that runs the CLI directly when invoked as `"$CROSSPASTE_CLI" ...`
+/// (including inside a Linux AppImage, where plugins execute `$CROSSPASTE_CLI` without `--cli`).
+/// For user-facing persistent CLI symlink installation on Linux, use
+/// [`resolve_installable_cli_binary`].
 pub fn resolve_default_cli_binary() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("CROSSPASTE_CLI_BINARY") {
         let path = PathBuf::from(explicit.trim());
@@ -103,6 +108,78 @@ pub fn resolve_default_cli_binary() -> Option<PathBuf> {
 
     let current_exe = std::env::current_exe().ok();
     resolve_cli_binary_from_exe(current_exe.as_deref())
+}
+
+/// Resolves the persistent CLI target used for shell/symlink installation (`inspect_cli_tool` /
+/// `install_cli_tool`).
+///
+/// Inside a Linux AppImage, returns the validated outer `$APPIMAGE` path so
+/// `~/.local/bin/crosspaste` remains valid after unmount and reuses `AppRun`'s `ARGV0=crosspaste`
+/// dispatch. Everywhere else, matches [`resolve_default_cli_binary`].
+pub fn resolve_installable_cli_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("CROSSPASTE_CLI_BINARY") {
+        let path = PathBuf::from(explicit.trim());
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+
+    let current_exe = std::env::current_exe().ok();
+    #[cfg(target_os = "linux")]
+    if let Some(appimage) = resolve_appimage_cli_binary(
+        current_exe.as_deref(),
+        std::env::var_os("APPIMAGE").as_deref(),
+        std::env::var_os("APPDIR").as_deref(),
+    ) {
+        return Some(appimage);
+    }
+
+    resolve_cli_binary_from_exe(current_exe.as_deref())
+}
+
+/// When running inside a Linux AppImage, resolves the persistent outer `$APPIMAGE` path so
+/// `~/.local/bin/crosspaste` symlinks to the outer AppImage (reusing `AppRun`'s `ARGV0=crosspaste`
+/// dispatch) instead of an ephemeral `/tmp` mount/extraction path.
+#[cfg(any(target_os = "linux", test))]
+fn resolve_appimage_cli_binary(
+    current_exe: Option<&Path>,
+    appimage: Option<&std::ffi::OsStr>,
+    appdir: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let exe = current_exe?;
+    let appimage_os = appimage.filter(|v| !v.is_empty())?;
+    let appdir_os = appdir.filter(|v| !v.is_empty())?;
+
+    let appimage_path = PathBuf::from(appimage_os);
+    let appdir_path = PathBuf::from(appdir_os);
+    if !appimage_path.is_absolute()
+        || !appimage_path.is_file()
+        || !appdir_path.is_absolute()
+        || !appdir_path.is_dir()
+    {
+        return None;
+    }
+
+    let exe_cmp = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let dir_cmp = fs::canonicalize(&appdir_path).unwrap_or_else(|_| appdir_path.clone());
+    if !exe_cmp.starts_with(&dir_cmp) {
+        return None;
+    }
+
+    // Confirm this AppImage bundles the CLI helper before exposing the outer AppImage as CLI.
+    let bundled_cli = [
+        appdir_path.join("usr/bin/crosspaste"),
+        appdir_path.join("usr/bin/crosspaste-cli"),
+        appdir_path.join("bin/crosspaste"),
+    ];
+    if bundled_cli
+        .iter()
+        .any(|candidate| is_usable_cli_candidate(candidate, Some(exe)))
+    {
+        Some(appimage_path)
+    } else {
+        None
+    }
 }
 
 /// Returns `true` when `a` and `b` refer to the exact same underlying file on disk.
@@ -409,7 +486,7 @@ where
 
 /// Probes current CLI installation status and (optionally) login shell resolution.
 pub fn inspect_cli_tool(probe_shells: bool) -> CliToolStatus {
-    let binary = resolve_default_cli_binary();
+    let binary = resolve_installable_cli_binary();
     let command_name = if cfg!(windows) {
         WINDOWS_COMMAND_NAME.to_owned()
     } else {
@@ -462,7 +539,7 @@ pub fn inspect_cli_tool(probe_shells: bool) -> CliToolStatus {
 /// - Windows (non-MSIX): adds/promotes the CLI folder in `HKCU\Environment\Path`
 /// - Linux (non-system-package): creates or repairs `$HOME/.local/bin/crosspaste` symlink
 pub fn install_cli_tool() -> CliInstallResult {
-    let binary = resolve_default_cli_binary();
+    let binary = resolve_installable_cli_binary();
     #[cfg(target_os = "macos")]
     {
         let link_path = PathBuf::from(DEFAULT_MACOS_LINK_PATH);
@@ -1439,5 +1516,58 @@ mod tests {
             CliInstallResult::Failure
         );
         assert_eq!(fs::read(&user_link).unwrap(), b"foreign-script");
+    }
+
+    #[test]
+    fn appimage_cli_resolution_targets_outer_appimage_when_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let appdir = dir.path().join("CrossPaste.AppDir");
+        let usr_bin = appdir.join("usr/bin");
+        fs::create_dir_all(&usr_bin).unwrap();
+        let gui = usr_bin.join("crosspaste-linux");
+        let cli = usr_bin.join("crosspaste");
+        fs::write(&gui, b"gui").unwrap();
+        fs::write(&cli, b"cli").unwrap();
+
+        let outer = dir.path().join("CrossPaste-3.0.0.AppImage");
+        fs::write(&outer, b"appimage").unwrap();
+
+        // Installable symlink target resolves to outer AppImage...
+        assert_eq!(
+            resolve_appimage_cli_binary(
+                Some(&gui),
+                Some(outer.as_os_str()),
+                Some(appdir.as_os_str()),
+            ),
+            Some(outer.clone())
+        );
+        // ...while direct CLI resolution for plugins keeps the inner CLI executable.
+        if !cfg!(windows) {
+            assert_eq!(resolve_cli_binary_from_exe(Some(&gui)), Some(cli.clone()));
+        }
+
+        // Non-AppImage binary must ignore stale APPIMAGE/APPDIR env vars
+        let outside = dir.path().join("outside/crosspaste-linux");
+        fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        fs::write(&outside, b"outside").unwrap();
+        assert_eq!(
+            resolve_appimage_cli_binary(
+                Some(&outside),
+                Some(outer.as_os_str()),
+                Some(appdir.as_os_str()),
+            ),
+            None
+        );
+
+        // AppImage without bundled CLI binary returns None
+        fs::remove_file(&cli).unwrap();
+        assert_eq!(
+            resolve_appimage_cli_binary(
+                Some(&gui),
+                Some(outer.as_os_str()),
+                Some(appdir.as_os_str()),
+            ),
+            None
+        );
     }
 }

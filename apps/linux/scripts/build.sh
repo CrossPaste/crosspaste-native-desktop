@@ -8,6 +8,9 @@ REPO_ROOT="$(cd "${LINUX_DIR}/../.." && pwd)"
 PROFILE="release"
 BUILD_TARBALL=0
 BUILD_DEB=0
+BUILD_RPM=0
+BUILD_APPIMAGE=0
+SKIP_BUILD=0
 EXPLICIT_FORMAT=0
 
 for arg in "$@"; do
@@ -23,17 +26,35 @@ for arg in "$@"; do
             BUILD_DEB=1
             EXPLICIT_FORMAT=1
             ;;
+        --rpm)
+            BUILD_RPM=1
+            EXPLICIT_FORMAT=1
+            ;;
+        --appimage)
+            BUILD_APPIMAGE=1
+            EXPLICIT_FORMAT=1
+            ;;
+        --skip-build)
+            SKIP_BUILD=1
+            ;;
         -h|--help)
             cat <<'EOF'
-Usage: apps/linux/scripts/build.sh [debug|release] [--tarball] [--deb]
+Usage: apps/linux/scripts/build.sh [debug|release] [--tarball] [--deb] [--rpm] [--appimage] [--skip-build]
 
 Builds the native Linux GTK4 GUI (`crosspaste-linux`) and CLI (`crosspaste`)
-binaries and stages distributable archives under `apps/linux/dist/`:
-  - `--tarball`: builds a self-contained portable `.tar.gz` bundle
-  - `--deb`:     builds a Debian/Ubuntu `.deb` package (requires `dpkg-deb`)
+binaries and stages distributable packages under `apps/linux/dist/`:
+  - `--tarball`:    builds a self-contained portable `.tar.gz` bundle
+  - `--deb`:        builds a Debian/Ubuntu `.deb` package (requires `dpkg-deb`)
+  - `--rpm`:        builds an RPM package for Fedora/RHEL/openSUSE (requires `rpmbuild`)
+  - `--appimage`:   builds a distro-independent `.AppImage` (requires `appimagetool` or `$APPIMAGETOOL`)
+  - `--skip-build`: reuse already-compiled binaries in `target/<profile>/`
 
-When neither `--tarball` nor `--deb` is passed, builds `--tarball` and also
-builds `--deb` if `dpkg-deb` is available on PATH.
+Environment variables:
+  - `CROSSPASTE_APPIMAGE_MAX_GLIBC`: optional upper bound (e.g. `2.34`) enforced against all
+    ELF files bundled into the AppImage; fail if the build host's system libraries exceed it.
+
+When no format flag is passed, builds `--tarball` plus every format whose
+packaging tool (`dpkg-deb`, `rpmbuild`, `appimagetool`) is available.
 EOF
             exit 0
             ;;
@@ -44,16 +65,45 @@ EOF
     esac
 done
 
+resolve_appimagetool() {
+    if [[ -n "${APPIMAGETOOL:-}" && -x "${APPIMAGETOOL}" ]]; then
+        printf '%s\n' "${APPIMAGETOOL}"
+        return 0
+    fi
+    if command -v appimagetool >/dev/null 2>&1; then
+        command -v appimagetool
+        return 0
+    fi
+    return 1
+}
+
 if [[ "${EXPLICIT_FORMAT}" -eq 0 ]]; then
     BUILD_TARBALL=1
     if command -v dpkg-deb >/dev/null 2>&1; then
         BUILD_DEB=1
+    fi
+    if command -v rpmbuild >/dev/null 2>&1; then
+        BUILD_RPM=1
+    fi
+    if resolve_appimagetool >/dev/null 2>&1; then
+        BUILD_APPIMAGE=1
     fi
 fi
 
 if [[ "${BUILD_DEB}" -eq 1 ]] && ! command -v dpkg-deb >/dev/null 2>&1; then
     echo "error: --deb requested but dpkg-deb is not installed" >&2
     exit 1
+fi
+if [[ "${BUILD_RPM}" -eq 1 ]] && ! command -v rpmbuild >/dev/null 2>&1; then
+    echo "error: --rpm requested but rpmbuild is not installed" >&2
+    exit 1
+fi
+APPIMAGETOOL_BIN=""
+if [[ "${BUILD_APPIMAGE}" -eq 1 ]]; then
+    if ! APPIMAGETOOL_BIN="$(resolve_appimagetool)"; then
+        echo "error: --appimage requested but appimagetool is not installed (set APPIMAGETOOL or add to PATH)" >&2
+        exit 1
+    fi
 fi
 
 VERSION="${CROSSPASTE_APP_VERSION:-}"
@@ -64,33 +114,42 @@ if [[ -z "${VERSION}" ]]; then
     echo "error: failed to determine workspace version from Cargo.toml" >&2
     exit 1
 fi
+REVISION="${CROSSPASTE_APP_REVISION:-1}"
 
 UNAME_ARCH="$(uname -m)"
 case "${UNAME_ARCH}" in
     x86_64|amd64)
         ARCH_LABEL="x86_64"
         DEB_ARCH="amd64"
+        RPM_ARCH="x86_64"
+        APPIMAGE_ARCH="x86_64"
         ;;
     aarch64|arm64)
         ARCH_LABEL="arm64"
         DEB_ARCH="arm64"
+        RPM_ARCH="aarch64"
+        APPIMAGE_ARCH="aarch64"
         ;;
     *)
         ARCH_LABEL="${UNAME_ARCH}"
         DEB_ARCH="${UNAME_ARCH}"
+        RPM_ARCH="${UNAME_ARCH}"
+        APPIMAGE_ARCH="${UNAME_ARCH}"
         ;;
 esac
 
-CARGO_FLAGS=()
-if [[ "${PROFILE}" == "release" ]]; then
-    CARGO_FLAGS+=(--release)
+if [[ "${SKIP_BUILD}" -eq 0 ]]; then
+    CARGO_FLAGS=()
+    if [[ "${PROFILE}" == "release" ]]; then
+        CARGO_FLAGS+=(--release)
+    fi
+
+    echo "==> Building crosspaste-linux (${PROFILE})..."
+    (cd "${REPO_ROOT}" && cargo build -p crosspaste-linux "${CARGO_FLAGS[@]}")
+
+    echo "==> Building crosspaste CLI (${PROFILE})..."
+    (cd "${REPO_ROOT}" && cargo build -p crosspaste-app --bin crosspaste "${CARGO_FLAGS[@]}")
 fi
-
-echo "==> Building crosspaste-linux (${PROFILE})..."
-(cd "${REPO_ROOT}" && cargo build -p crosspaste-linux "${CARGO_FLAGS[@]}")
-
-echo "==> Building crosspaste CLI (${PROFILE})..."
-(cd "${REPO_ROOT}" && cargo build -p crosspaste-app --bin crosspaste "${CARGO_FLAGS[@]}")
 
 TARGET_ROOT="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 GUI_BIN="${TARGET_ROOT}/${PROFILE}/crosspaste-linux"
@@ -107,33 +166,38 @@ mkdir -p "${DIST_DIR}"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
-if [[ "${BUILD_TARBALL}" -eq 1 ]]; then
-    BUNDLE_NAME="crosspaste-${VERSION}-linux-${ARCH_LABEL}"
-    STAGE="${WORK_DIR}/${BUNDLE_NAME}"
+BUNDLE_NAME="crosspaste-${VERSION}-linux-${ARCH_LABEL}"
+TARBALL_PATH="${DIST_DIR}/${BUNDLE_NAME}.tar.gz"
+
+stage_portable_bundle() {
+    local stage="$1"
     mkdir -p \
-        "${STAGE}/bin" \
-        "${STAGE}/share/applications" \
-        "${STAGE}/share/icons/hicolor/512x512/apps" \
-        "${STAGE}/share/icons/hicolor/scalable/actions"
+        "${stage}/bin" \
+        "${stage}/share/applications" \
+        "${stage}/share/metainfo" \
+        "${stage}/share/icons/hicolor/512x512/apps" \
+        "${stage}/share/icons/hicolor/scalable/actions"
 
-    install -m 755 "${GUI_BIN}" "${STAGE}/bin/crosspaste-linux"
-    install -m 755 "${CLI_BIN}" "${STAGE}/bin/crosspaste"
-    install -m 755 "${LINUX_DIR}/data/linux_start.sh" "${STAGE}/bin/start.sh"
+    install -m 755 "${GUI_BIN}" "${stage}/bin/crosspaste-linux"
+    install -m 755 "${CLI_BIN}" "${stage}/bin/crosspaste"
+    install -m 755 "${LINUX_DIR}/data/linux_start.sh" "${stage}/bin/start.sh"
     install -m 644 "${LINUX_DIR}/data/com.crosspaste.desktop.desktop" \
-        "${STAGE}/share/applications/com.crosspaste.desktop.desktop"
+        "${stage}/share/applications/com.crosspaste.desktop.desktop"
+    install -m 644 "${LINUX_DIR}/data/com.crosspaste.desktop.metainfo.xml" \
+        "${stage}/share/metainfo/com.crosspaste.desktop.metainfo.xml"
     install -m 644 "${LINUX_DIR}/data/icons/hicolor/512x512/apps/com.crosspaste.desktop.png" \
-        "${STAGE}/share/icons/hicolor/512x512/apps/com.crosspaste.desktop.png"
+        "${stage}/share/icons/hicolor/512x512/apps/com.crosspaste.desktop.png"
     cp "${LINUX_DIR}/data/icons/hicolor/scalable/actions/"*.svg \
-        "${STAGE}/share/icons/hicolor/scalable/actions/"
-    install -m 644 "${REPO_ROOT}/LICENSE" "${STAGE}/LICENSE"
+        "${stage}/share/icons/hicolor/scalable/actions/"
+    install -m 644 "${REPO_ROOT}/LICENSE" "${stage}/LICENSE"
     install -m 644 "${REPO_ROOT}/assets/icons/material/LICENSE" \
-        "${STAGE}/LICENSE-material-symbols.txt"
+        "${stage}/LICENSE-material-symbols.txt"
 
-    cat > "${STAGE}/install-user.sh" <<'EOF'
+    cat > "${stage}/install-user.sh" <<'EOF'
 #!/bin/sh
-# Installs the portable CrossPaste desktop entry, icons, and user-level bin symlinks into XDG
-# directories so Wayland xdg-desktop-portal (>= 1.21 Registry / GlobalShortcuts) and desktop
-# launchers can resolve `com.crosspaste.desktop`.
+# Installs the portable CrossPaste desktop entry, AppStream metainfo, icons, and user-level bin
+# symlinks into XDG directories so Wayland xdg-desktop-portal (>= 1.21 Registry / GlobalShortcuts)
+# and desktop launchers can resolve `com.crosspaste.desktop`.
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -144,6 +208,7 @@ CLI_BIN="${SCRIPT_DIR}/bin/crosspaste"
 
 mkdir -p \
     "${DATA_HOME}/applications" \
+    "${DATA_HOME}/metainfo" \
     "${DATA_HOME}/icons/hicolor/512x512/apps" \
     "${DATA_HOME}/icons/hicolor/scalable/actions" \
     "${BIN_HOME}"
@@ -153,6 +218,11 @@ install -m 644 \
     "${DATA_HOME}/icons/hicolor/512x512/apps/com.crosspaste.desktop.png"
 cp "${SCRIPT_DIR}/share/icons/hicolor/scalable/actions/"*.svg \
     "${DATA_HOME}/icons/hicolor/scalable/actions/"
+if [ -f "${SCRIPT_DIR}/share/metainfo/com.crosspaste.desktop.metainfo.xml" ]; then
+    install -m 644 \
+        "${SCRIPT_DIR}/share/metainfo/com.crosspaste.desktop.metainfo.xml" \
+        "${DATA_HOME}/metainfo/com.crosspaste.desktop.metainfo.xml"
+fi
 
 # Escape GUI_BIN per Desktop Entry Exec quoting rules when rewriting Exec=.
 escape_desktop_exec() {
@@ -198,11 +268,19 @@ fi
 
 printf 'Installed CrossPaste desktop entry to %s\n' "${DESKTOP_DEST}"
 EOF
-    chmod 755 "${STAGE}/install-user.sh"
+    chmod 755 "${stage}/install-user.sh"
+}
 
-    TARBALL_PATH="${DIST_DIR}/${BUNDLE_NAME}.tar.gz"
-    tar -C "${WORK_DIR}" -czf "${TARBALL_PATH}" "${BUNDLE_NAME}"
-    echo "==> Built portable tarball: ${TARBALL_PATH}"
+if [[ "${BUILD_TARBALL}" -eq 1 || "${BUILD_RPM}" -eq 1 ]]; then
+    STAGE="${WORK_DIR}/${BUNDLE_NAME}"
+    stage_portable_bundle "${STAGE}"
+    if [[ "${BUILD_TARBALL}" -eq 1 ]]; then
+        tar -C "${WORK_DIR}" -czf "${TARBALL_PATH}" "${BUNDLE_NAME}"
+        echo "==> Built portable tarball: ${TARBALL_PATH}"
+    else
+        TARBALL_PATH="${WORK_DIR}/${BUNDLE_NAME}.tar.gz"
+        tar -C "${WORK_DIR}" -czf "${TARBALL_PATH}" "${BUNDLE_NAME}"
+    fi
 fi
 
 if [[ "${BUILD_DEB}" -eq 1 ]]; then
@@ -212,6 +290,7 @@ if [[ "${BUILD_DEB}" -eq 1 ]]; then
         "${DEB_ROOT}/usr/bin" \
         "${DEB_ROOT}/usr/lib/crosspaste/bin" \
         "${DEB_ROOT}/usr/share/applications" \
+        "${DEB_ROOT}/usr/share/metainfo" \
         "${DEB_ROOT}/usr/share/doc/crosspaste" \
         "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps" \
         "${DEB_ROOT}/usr/share/icons/hicolor/scalable/actions"
@@ -224,6 +303,8 @@ if [[ "${BUILD_DEB}" -eq 1 ]]; then
 
     install -m 644 "${LINUX_DIR}/data/com.crosspaste.desktop.desktop" \
         "${DEB_ROOT}/usr/share/applications/com.crosspaste.desktop.desktop"
+    install -m 644 "${LINUX_DIR}/data/com.crosspaste.desktop.metainfo.xml" \
+        "${DEB_ROOT}/usr/share/metainfo/com.crosspaste.desktop.metainfo.xml"
     install -m 644 "${LINUX_DIR}/data/icons/hicolor/512x512/apps/com.crosspaste.desktop.png" \
         "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps/com.crosspaste.desktop.png"
     cp "${LINUX_DIR}/data/icons/hicolor/scalable/actions/"*.svg \
@@ -241,7 +322,7 @@ Section: utils
 Priority: optional
 Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
-Depends: libgtk-4-1, libc6, libglib2.0-0, libdbus-1-3
+Depends: libgtk-4-1, libc6, libglib2.0-0, libdbus-1-3, hicolor-icon-theme, curl
 Recommends: tesseract-ocr
 Suggests: tesseract-ocr-eng, tesseract-ocr-chi-sim
 Maintainer: CrossPaste <support@crosspaste.com>
@@ -284,4 +365,281 @@ EOF
     DEB_PATH="${DIST_DIR}/crosspaste_${VERSION}_${DEB_ARCH}.deb"
     dpkg-deb --build --root-owner-group "${DEB_ROOT}" "${DEB_PATH}"
     echo "==> Built Debian package: ${DEB_PATH}"
+fi
+
+if [[ "${BUILD_RPM}" -eq 1 ]]; then
+    RPM_TOP="${WORK_DIR}/rpmbuild"
+    mkdir -p "${RPM_TOP}"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
+    ARCHIVE_NAME="$(basename "${TARBALL_PATH}")"
+    cp "${TARBALL_PATH}" "${RPM_TOP}/SOURCES/${ARCHIVE_NAME}"
+    RPM_VERSION="${VERSION//-/\~}"
+
+    rpmbuild -bb "${LINUX_DIR}/packaging/crosspaste.spec" \
+        --target "${RPM_ARCH}" \
+        --define "_topdir ${RPM_TOP}" \
+        --define "_tmppath ${WORK_DIR}" \
+        --define "app_version ${RPM_VERSION}" \
+        --define "app_revision ${REVISION}" \
+        --define "archive_name ${ARCHIVE_NAME}"
+
+    RPM_SRC="${RPM_TOP}/RPMS/${RPM_ARCH}/crosspaste-${RPM_VERSION}-${REVISION}.${RPM_ARCH}.rpm"
+    if [[ ! -f "${RPM_SRC}" ]]; then
+        echo "error: expected built RPM at ${RPM_SRC}" >&2
+        exit 1
+    fi
+    RPM_PATH="${DIST_DIR}/$(basename "${RPM_SRC}")"
+    cp "${RPM_SRC}" "${RPM_PATH}"
+    echo "==> Built RPM package: ${RPM_PATH}"
+fi
+
+is_appimage_excluded_lib() {
+    case "$1" in
+        ld-linux*.so*|\
+        libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|\
+        libresolv.so.*|libutil.so.*|libanl.so.*|libcrypt.so.*|libnsl.so.*|libnss_*.so.*|\
+        libgcc_s.so.*|libstdc++.so.*|\
+        libGL.so.*|libGLX.so.*|libGLdispatch.so.*|libEGL.so.*|\
+        libGLESv1_CM.so.*|libGLESv2.so.*|libOpenGL.so.*|\
+        libdrm.so.*|libgbm.so.*|libvulkan.so.*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+bundle_appimage_runtime() {
+    local appdir="$1"
+    local lib_dir="${appdir}/usr/lib"
+    local loaders_dir="${lib_dir}/gdk-pixbuf-2.0/loaders"
+    local schemas_dir="${appdir}/usr/share/glib-2.0/schemas"
+    mkdir -p "${lib_dir}" "${loaders_dir}" "${schemas_dir}"
+
+    # Bundle GDK-Pixbuf loaders (including SVG/PNG/GIF/TIFF) and generate a relocatable cache template.
+    local host_loaders_cache=""
+    host_loaders_cache="$(find /usr/lib /usr/lib64 -maxdepth 5 -path '*/gdk-pixbuf-2.0/*/loaders.cache' 2>/dev/null | head -n 1 || true)"
+    if [[ -n "${host_loaders_cache}" && -f "${host_loaders_cache}" ]]; then
+        local host_loaders_dir
+        host_loaders_dir="$(dirname "${host_loaders_cache}")/loaders"
+        if [[ -d "${host_loaders_dir}" ]]; then
+            find "${host_loaders_dir}" -maxdepth 1 -type f -name '*.so' -exec cp -L {} "${loaders_dir}/" \;
+            sed "s|${host_loaders_dir}|@APPDIR_LOADERS@|g" "${host_loaders_cache}" \
+                > "${lib_dir}/gdk-pixbuf-2.0/loaders.cache.in"
+        fi
+    fi
+
+    # Bundle GLib compiled schemas (required by GTK4 dialogs/settings on hosts without GTK4).
+    if [[ -f /usr/share/glib-2.0/schemas/gschemas.compiled ]]; then
+        cp -L /usr/share/glib-2.0/schemas/gschemas.compiled "${schemas_dir}/gschemas.compiled"
+    fi
+
+    # Fixed-point ldd closure for GUI binary and bundled GDK-Pixbuf loader modules.
+    local scan_targets=("${appdir}/usr/bin/crosspaste-linux")
+    local loader
+    for loader in "${loaders_dir}"/*.so; do
+        [[ -f "${loader}" ]] && scan_targets+=("${loader}")
+    done
+
+    local changed=1
+    while [[ "${changed}" -eq 1 ]]; do
+        changed=0
+        local target
+        for target in "${scan_targets[@]}"; do
+            [[ -f "${target}" ]] || continue
+            while IFS= read -r line; do
+                # Parse lines of the form: "libfoo.so.1 => /path/to/libfoo.so.1 (0x...)"
+                case "${line}" in
+                    *" => /"*)
+                        local soname resolved
+                        soname="$(printf '%s\n' "${line}" | awk '{ print $1 }')"
+                        resolved="$(printf '%s\n' "${line}" | awk '{ print $3 }')"
+                        [[ -n "${soname}" && -f "${resolved}" ]] || continue
+                        if is_appimage_excluded_lib "${soname}"; then
+                            continue
+                        fi
+                        if [[ ! -f "${lib_dir}/${soname}" ]]; then
+                            cp -L "${resolved}" "${lib_dir}/${soname}"
+                            chmod 0644 "${lib_dir}/${soname}"
+                            scan_targets+=("${lib_dir}/${soname}")
+                            changed=1
+                        fi
+                        ;;
+                esac
+            done < <(ldd "${target}" 2>/dev/null || true)
+        done
+    done
+
+    if [[ ! -f "${lib_dir}/libgtk-4.so.1" ]]; then
+        echo "error: failed to bundle libgtk-4.so.1 into AppDir (${lib_dir})" >&2
+        exit 1
+    fi
+
+    # Prefer ELF RUNPATH when patchelf is installed so bundled GTK4 libs never pollute
+    # LD_LIBRARY_PATH for child host processes (curl, xdg-open, tesseract, plugins).
+    if command -v patchelf >/dev/null 2>&1; then
+        patchelf --set-rpath '$ORIGIN/../lib' "${appdir}/usr/bin/crosspaste-linux"
+        local lib_file
+        for lib_file in "${lib_dir}"/*.so*; do
+            [[ -f "${lib_file}" ]] && patchelf --set-rpath '$ORIGIN' "${lib_file}" || true
+        done
+        for loader in "${loaders_dir}"/*.so; do
+            [[ -f "${loader}" ]] && patchelf --set-rpath '$ORIGIN/../..' "${loader}" || true
+        done
+        touch "${lib_dir}/.rpath-patched"
+    fi
+}
+
+check_appimage_glibc_baseline() {
+    local appdir="$1"
+    local limit="${CROSSPASTE_APPIMAGE_MAX_GLIBC:-}"
+    limit="${limit#GLIBC_}"
+
+    if [[ -n "${limit}" ]]; then
+        if [[ ! "${limit}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "error: invalid CROSSPASTE_APPIMAGE_MAX_GLIBC value: ${CROSSPASTE_APPIMAGE_MAX_GLIBC} (expected e.g. 2.34)" >&2
+            exit 1
+        fi
+        if ! command -v readelf >/dev/null 2>&1; then
+            echo "error: CROSSPASTE_APPIMAGE_MAX_GLIBC=${limit} requested, but readelf is not installed" >&2
+            exit 1
+        fi
+    elif ! command -v readelf >/dev/null 2>&1; then
+        return 0
+    fi
+
+    local max_glibc=""
+    local max_file=""
+    local elf
+    for elf in \
+        "${appdir}/usr/bin/crosspaste-linux" \
+        "${appdir}/usr/bin/crosspaste" \
+        "${appdir}/usr/lib/"*.so* \
+        "${appdir}/usr/lib/gdk-pixbuf-2.0/loaders/"*.so; do
+        [[ -f "${elf}" ]] || continue
+        local readelf_out
+        if ! readelf_out="$(LC_ALL=C readelf -V "${elf}" 2>/dev/null)"; then
+            if [[ -n "${limit}" ]]; then
+                echo "error: readelf failed while scanning ${elf} for CROSSPASTE_APPIMAGE_MAX_GLIBC=${limit}" >&2
+                exit 1
+            fi
+            continue
+        fi
+        local file_max
+        file_max="$(
+            printf '%s\n' "${readelf_out}" \
+                | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' \
+                | sed 's/^GLIBC_//' \
+                | sort -Vu \
+                | tail -n 1 || true
+        )"
+        [[ -n "${file_max}" ]] || continue
+        if [[ -z "${max_glibc}" ]]; then
+            max_glibc="${file_max}"
+            max_file="$(basename "${elf}")"
+        else
+            local highest
+            highest="$(printf '%s\n%s\n' "${max_glibc}" "${file_max}" | sort -V | tail -n 1)"
+            if [[ "${highest}" != "${max_glibc}" ]]; then
+                max_glibc="${file_max}"
+                max_file="$(basename "${elf}")"
+            fi
+        fi
+    done
+
+    if [[ -z "${max_glibc}" ]]; then
+        if [[ -n "${limit}" ]]; then
+            echo "error: unable to determine GLIBC version requirements while enforcing CROSSPASTE_APPIMAGE_MAX_GLIBC=${limit}" >&2
+            exit 1
+        fi
+        return 0
+    fi
+
+    echo "==> AppImage bundled ELF max glibc requirement: GLIBC_${max_glibc} (${max_file})"
+    if [[ -n "${limit}" ]]; then
+        local highest
+        highest="$(printf '%s\n%s\n' "${limit}" "${max_glibc}" | sort -V | tail -n 1)"
+        if [[ "${highest}" != "${limit}" ]]; then
+            echo "error: AppImage requires GLIBC_${max_glibc} (from ${max_file}), exceeding CROSSPASTE_APPIMAGE_MAX_GLIBC=${limit}. Build on a distro whose glibc is <= ${limit}." >&2
+            exit 1
+        fi
+    fi
+}
+
+if [[ "${BUILD_APPIMAGE}" -eq 1 ]]; then
+    APPDIR="${WORK_DIR}/CrossPaste.AppDir"
+    mkdir -p \
+        "${APPDIR}/usr/bin" \
+        "${APPDIR}/usr/share/applications" \
+        "${APPDIR}/usr/share/metainfo" \
+        "${APPDIR}/usr/share/icons/hicolor/512x512/apps" \
+        "${APPDIR}/usr/share/icons/hicolor/scalable/actions" \
+        "${APPDIR}/usr/share/licenses/crosspaste"
+
+    install -m 755 "${GUI_BIN}" "${APPDIR}/usr/bin/crosspaste-linux"
+    install -m 755 "${CLI_BIN}" "${APPDIR}/usr/bin/crosspaste"
+    install -m 755 "${LINUX_DIR}/data/linux_start.sh" "${APPDIR}/usr/bin/start.sh"
+    install -m 644 "${LINUX_DIR}/data/com.crosspaste.desktop.desktop" \
+        "${APPDIR}/usr/share/applications/com.crosspaste.desktop.desktop"
+    install -m 644 "${LINUX_DIR}/data/com.crosspaste.desktop.metainfo.xml" \
+        "${APPDIR}/usr/share/metainfo/com.crosspaste.desktop.metainfo.xml"
+    install -m 644 "${LINUX_DIR}/data/icons/hicolor/512x512/apps/com.crosspaste.desktop.png" \
+        "${APPDIR}/usr/share/icons/hicolor/512x512/apps/com.crosspaste.desktop.png"
+    cp "${LINUX_DIR}/data/icons/hicolor/scalable/actions/"*.svg \
+        "${APPDIR}/usr/share/icons/hicolor/scalable/actions/"
+    install -m 644 "${REPO_ROOT}/LICENSE" "${APPDIR}/usr/share/licenses/crosspaste/LICENSE"
+    install -m 644 "${REPO_ROOT}/assets/icons/material/LICENSE" \
+        "${APPDIR}/usr/share/licenses/crosspaste/LICENSE-material-symbols.txt"
+
+    echo "==> Bundling GTK4 runtime libraries, GDK-Pixbuf loaders, and GLib schemas into AppDir..."
+    bundle_appimage_runtime "${APPDIR}"
+    check_appimage_glibc_baseline "${APPDIR}"
+
+    # Top-level AppImage entrypoints & metadata.
+    install -m 644 "${LINUX_DIR}/data/com.crosspaste.desktop.desktop" \
+        "${APPDIR}/com.crosspaste.desktop.desktop"
+    install -m 644 "${LINUX_DIR}/data/icons/hicolor/512x512/apps/com.crosspaste.desktop.png" \
+        "${APPDIR}/com.crosspaste.desktop.png"
+    ln -s com.crosspaste.desktop.png "${APPDIR}/.DirIcon"
+
+    cat > "${APPDIR}/AppRun" <<'EOF'
+#!/bin/sh
+set -eu
+HERE="$(dirname "$(readlink -f "$0")")"
+export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+case "$(basename "${ARGV0:-$0}")" in
+    crosspaste)
+        exec "${HERE}/usr/bin/crosspaste" "$@"
+        ;;
+esac
+if [ "${1:-}" = "--cli" ]; then
+    shift
+    exec "${HERE}/usr/bin/crosspaste" "$@"
+fi
+if [ ! -f "${HERE}/usr/lib/.rpath-patched" ]; then
+    export LD_LIBRARY_PATH="${HERE}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
+if [ -d "${HERE}/usr/share/glib-2.0/schemas" ]; then
+    export GSETTINGS_SCHEMA_DIR="${HERE}/usr/share/glib-2.0/schemas${GSETTINGS_SCHEMA_DIR:+:${GSETTINGS_SCHEMA_DIR}}"
+fi
+if [ -f "${HERE}/usr/lib/gdk-pixbuf-2.0/loaders.cache.in" ]; then
+    CACHE_BASE="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/crosspaste"
+    if mkdir -p "${CACHE_BASE}" 2>/dev/null; then
+        CACHE_FILE="${CACHE_BASE}/appimage-pixbuf-loaders.cache"
+        CACHE_TMP="${CACHE_FILE}.tmp.$$"
+        if sed "s|@APPDIR_LOADERS@|${HERE}/usr/lib/gdk-pixbuf-2.0/loaders|g" \
+            "${HERE}/usr/lib/gdk-pixbuf-2.0/loaders.cache.in" > "${CACHE_TMP}" 2>/dev/null; then
+            mv -f "${CACHE_TMP}" "${CACHE_FILE}" 2>/dev/null && export GDK_PIXBUF_MODULE_FILE="${CACHE_FILE}"
+        fi
+        rm -f "${CACHE_TMP}" 2>/dev/null || true
+    fi
+fi
+exec "${HERE}/usr/bin/crosspaste-linux" "$@"
+EOF
+    chmod 755 "${APPDIR}/AppRun"
+
+    APPIMAGE_PATH="${DIST_DIR}/crosspaste-${VERSION}-linux-${ARCH_LABEL}.AppImage"
+    APPIMAGE_EXTRACT_AND_RUN=1 ARCH="${APPIMAGE_ARCH}" "${APPIMAGETOOL_BIN}" \
+        "${APPDIR}" "${APPIMAGE_PATH}"
+    echo "==> Built AppImage: ${APPIMAGE_PATH}"
 fi
