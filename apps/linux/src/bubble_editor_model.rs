@@ -116,22 +116,48 @@ pub fn bubble_window_bounds(
     )
 }
 
-/// Converts screen-space bubble `bounds` (already clamped against `usable_top` by
-/// [`bubble_window_bounds`]) into bottom-left layer-shell margins `(left_margin, bottom_margin)`
-/// relative to a bottom-docked Search Window `search_bounds`.
-///
-/// Computing `bottom_margin` from the monitor bottom (`search_bounds.y + search_bounds.height`)
-/// minus `bounds.y + bounds.height` preserves top-edge clamping on short displays while matching
-/// `search_bounds.height - top_bar_height + BUBBLE_GAP` when unclamped.
-pub fn bubble_layer_bottom_left_margins(
+/// Layer-shell vertical anchor and margins for the Bubble Editor on Wayland (`exclusive_zone = 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BubbleLayerPlacement {
+    /// Anchored to `Edge::Bottom | Edge::Left`, tracking the bottom-docked Search Window (both
+    /// shift upward together above any bottom panel/status bar).
+    BottomLeft {
+        left_margin: i32,
+        bottom_margin: i32,
+    },
+    /// Anchored to `Edge::Top | Edge::Left` when the bubble would rise above the top of the
+    /// compositor's usable area (accounting for bottom/top exclusive zones), pinning it flush
+    /// with the usable top edge so top text and controls are never clipped.
+    TopLeft { left_margin: i32, top_margin: i32 },
+}
+
+/// Computes the Wayland layer-shell anchor and margins for the Bubble Editor against the
+/// compositor's non-exclusive `usable_height` (output height minus top/bottom exclusive panels).
+pub fn bubble_layer_placement(
     search_bounds: WindowBounds,
-    bubble_bounds: WindowBounds,
-) -> (i32, i32) {
-    let left_margin = (bubble_bounds.x - search_bounds.x).max(0);
-    let output_bottom = search_bounds.y + search_bounds.height;
-    let bubble_bottom = bubble_bounds.y + bubble_bounds.height;
-    let bottom_margin = (output_bottom - bubble_bottom).max(0);
-    (left_margin, bottom_margin)
+    top_bar_height: i32,
+    item_center_x: Option<i32>,
+    usable_height: i32,
+) -> BubbleLayerPlacement {
+    let x = bubble_position_x(
+        search_bounds.x,
+        search_bounds.width,
+        BUBBLE_BODY_WIDTH,
+        item_center_x,
+    );
+    let left_margin = (x - search_bounds.x).max(0);
+    let desired_bottom_margin = (search_bounds.height - top_bar_height + BUBBLE_GAP).max(0);
+    if desired_bottom_margin + BUBBLE_WINDOW_HEIGHT <= usable_height {
+        BubbleLayerPlacement::BottomLeft {
+            left_margin,
+            bottom_margin: desired_bottom_margin,
+        }
+    } else {
+        BubbleLayerPlacement::TopLeft {
+            left_margin,
+            top_margin: 0,
+        }
+    }
 }
 
 /// Resolves the effective HTML editor canvas background and readable default text color,
@@ -307,38 +333,86 @@ mod tests {
         assert_eq!(bounds.height, 372);
         assert!((frac - 0.5).abs() < 1e-6);
         // Unclamped tall screen: bottom margin equals search_height - top_bar + gap = 332 - 64 + 4 = 272
-        assert_eq!(bubble_layer_bottom_left_margins(search, bounds), (720, 272));
+        assert_eq!(
+            bubble_layer_placement(search, 64, Some(960), 1080),
+            BubbleLayerPlacement::BottomLeft {
+                left_margin: 720,
+                bottom_margin: 272,
+            }
+        );
+        // Same tall screen with a 44 px bottom panel (usable height = 1036) still fits cleanly
+        assert_eq!(
+            bubble_layer_placement(search, 64, Some(960), 1036),
+            BubbleLayerPlacement::BottomLeft {
+                left_margin: 720,
+                bottom_margin: 272,
+            }
+        );
     }
 
     #[test]
-    fn bubble_layer_margins_preserve_top_clamp_on_short_displays() {
-        // 600 px tall display with a 420 px tall Search Window:
-        // raw_y = 180 - 372 - 4 + 64 = -132 -> clamped to usable_top = 0.
+    fn bubble_layer_placement_clamps_to_top_on_short_displays_with_and_without_status_bar() {
+        // 800x600 display with a 420 px tall Search Window:
+        // desired_bottom_margin = 420 - 64 + 4 = 360; 360 + 372 = 732 > 600 and > 560.
         let search = WindowBounds {
             x: 0,
             y: 180,
-            width: 1024,
+            width: 800,
             height: 420,
         };
-        let (bounds, _) = bubble_window_bounds(search, 64, Some(512), Some(0));
-        assert_eq!(bounds.y, 0);
-        let (left, bottom) = bubble_layer_bottom_left_margins(search, bounds);
-        assert_eq!(left, 272);
-        // output_bottom (600) - (0 + 372) = 228 -> top = 600 - 228 - 372 = 0 (not -132).
-        assert_eq!(bottom, 228);
+        // Without bottom status bar (usable_height = 600): pins flush to usable top (y = 0).
+        assert_eq!(
+            bubble_layer_placement(search, 64, Some(400), 600),
+            BubbleLayerPlacement::TopLeft {
+                left_margin: 160,
+                top_margin: 0,
+            }
+        );
+        // With 40 px bottom status bar (usable_height = 560): still pins flush to usable top (y = 0, never -40).
+        assert_eq!(
+            bubble_layer_placement(search, 64, Some(400), 560),
+            BubbleLayerPlacement::TopLeft {
+                left_margin: 160,
+                top_margin: 0,
+            }
+        );
 
-        // Secondary display offset vertically at y = 200 (height = 600, bottom = 800):
+        // Boundary case: 800x600 display with 260 px Search Window (desired_bottom = 200,
+        // 200 + 372 = 572 <= 600 fits without a bar, but > 560 with a 40 px bottom bar).
+        let short_search = WindowBounds {
+            x: 0,
+            y: 340,
+            width: 800,
+            height: 260,
+        };
+        assert_eq!(
+            bubble_layer_placement(short_search, 64, Some(400), 600),
+            BubbleLayerPlacement::BottomLeft {
+                left_margin: 160,
+                bottom_margin: 200,
+            }
+        );
+        assert_eq!(
+            bubble_layer_placement(short_search, 64, Some(400), 560),
+            BubbleLayerPlacement::TopLeft {
+                left_margin: 160,
+                top_margin: 0,
+            }
+        );
+
+        // Secondary display offset vertically at (1920, 200) with 48 px panel on 1280x720 (usable = 672):
         let offset_search = WindowBounds {
             x: 1920,
-            y: 380,
-            width: 1024,
-            height: 420,
+            y: 520,
+            width: 1280,
+            height: 400,
         };
-        let (offset_bounds, _) = bubble_window_bounds(offset_search, 64, Some(512), Some(200));
-        assert_eq!(offset_bounds.y, 200);
         assert_eq!(
-            bubble_layer_bottom_left_margins(offset_search, offset_bounds),
-            (272, 228)
+            bubble_layer_placement(offset_search, 64, Some(640), 672),
+            BubbleLayerPlacement::TopLeft {
+                left_margin: 400,
+                top_margin: 0,
+            }
         );
     }
 

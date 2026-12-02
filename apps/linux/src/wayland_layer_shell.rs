@@ -17,6 +17,7 @@ use gtk4::gdk;
 use gtk4::glib::translate::ToGlibPtr;
 use gtk4::prelude::*;
 
+use crate::bubble_editor_model::BubbleLayerPlacement;
 use crate::layout_metrics::WindowBounds;
 use crate::session::DisplayServer;
 
@@ -86,6 +87,11 @@ mod ffi {
             exclusive_zone: c_int,
         );
         pub fn gtk_layer_set_keyboard_mode(window: *mut gtk4::ffi::GtkWindow, mode: KeyboardMode);
+        pub fn cp_layer_query_usable_size(
+            monitor: *mut gtk4::gdk::ffi::GdkMonitor,
+            out_width: *mut c_int,
+            out_height: *mut c_int,
+        ) -> c_int;
     }
 }
 
@@ -367,32 +373,83 @@ pub fn position_top_left_layer_window(
     }
 }
 
-/// Configures a bottom-left anchored overlay window (used by Bubble Editor positioned directly
-/// above the bottom-docked Search Window).
-#[allow(clippy::too_many_arguments)]
-pub fn configure_bottom_left_floating_window(
+/// Queries the compositor's usable logical size `(width, height)` on `monitor` (output size minus
+/// positive exclusive zones such as panels/status bars) via a bufferless `zwlr_layer_surface_v1`
+/// configure roundtrip on a private Wayland event queue.
+pub fn query_usable_size(monitor: Option<&gdk::Monitor>) -> Option<(i32, i32)> {
+    #[cfg(target_os = "linux")]
+    {
+        if !is_supported() {
+            return None;
+        }
+        let mon_ptr: *mut gdk::ffi::GdkMonitor = monitor
+            .map(|m| m.to_glib_none().0)
+            .unwrap_or(std::ptr::null_mut());
+        let mut width: c_int = 0;
+        let mut height: c_int = 0;
+        // SAFETY: `cp_layer_query_usable_size` validates pointers, uses a private `wl_event_queue`
+        // without dispatching GTK's default queue, and writes `width`/`height` only when returning 1.
+        let ok = unsafe { ffi::cp_layer_query_usable_size(mon_ptr, &mut width, &mut height) };
+        if ok != 0 && width > 0 && height > 0 {
+            Some((width as i32, height as i32))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = monitor;
+        None
+    }
+}
+
+/// Applies the vertical anchor and margins for [`BubbleLayerPlacement`] on a layer-shell window.
+fn apply_bubble_placement(window: &impl IsA<gtk4::Window>, placement: BubbleLayerPlacement) {
+    set_anchor(window, Edge::Left, true);
+    set_anchor(window, Edge::Right, false);
+    match placement {
+        BubbleLayerPlacement::BottomLeft {
+            left_margin,
+            bottom_margin,
+        } => {
+            set_anchor(window, Edge::Top, false);
+            set_anchor(window, Edge::Bottom, true);
+            set_margin(window, Edge::Left, left_margin.max(0));
+            set_margin(window, Edge::Top, 0);
+            set_margin(window, Edge::Bottom, bottom_margin.max(0));
+        }
+        BubbleLayerPlacement::TopLeft {
+            left_margin,
+            top_margin,
+        } => {
+            set_anchor(window, Edge::Bottom, false);
+            set_anchor(window, Edge::Top, true);
+            set_margin(window, Edge::Left, left_margin.max(0));
+            set_margin(window, Edge::Bottom, 0);
+            set_margin(window, Edge::Top, top_margin.max(0));
+        }
+    }
+}
+
+/// Configures the Bubble Editor overlay window on Wayland layer-shell using a usable-area-aware
+/// [`BubbleLayerPlacement`], or falls back to borderless CSD / X11 chrome otherwise.
+pub fn configure_bubble_layer_window(
     window: &impl IsA<gtk4::Window>,
     display_server: DisplayServer,
     layer: Layer,
     namespace: &str,
     keyboard_mode: KeyboardMode,
     monitor: Option<&gdk::Monitor>,
-    left_margin: i32,
-    bottom_margin: i32,
+    placement: BubbleLayerPlacement,
 ) -> bool {
     if display_server == DisplayServer::Wayland && is_supported() {
         init_for_window(window);
         set_namespace(window, namespace);
         set_layer(window, layer);
         set_monitor(window, monitor);
-        set_anchor(window, Edge::Bottom, true);
-        set_anchor(window, Edge::Left, true);
-        set_anchor(window, Edge::Right, false);
-        set_anchor(window, Edge::Top, false);
         set_exclusive_zone(window, 0);
         set_keyboard_mode(window, keyboard_mode);
-        set_margin(window, Edge::Left, left_margin.max(0));
-        set_margin(window, Edge::Bottom, bottom_margin.max(0));
+        apply_bubble_placement(window, placement);
         window.set_decorated(false);
         true
     } else {
@@ -401,17 +458,15 @@ pub fn configure_bottom_left_floating_window(
     }
 }
 
-/// Updates bottom-left margins (and target output binding) of an already-configured layer-shell
-/// window.
-pub fn position_bottom_left_layer_window(
+/// Updates margins, anchor edge, and target output binding of an already-configured Bubble Editor
+/// layer-shell window.
+pub fn position_bubble_layer_window(
     window: &impl IsA<gtk4::Window>,
     monitor: Option<&gdk::Monitor>,
-    left_margin: i32,
-    bottom_margin: i32,
+    placement: BubbleLayerPlacement,
 ) {
     if is_layer_window(window) {
-        set_margin(window, Edge::Left, left_margin.max(0));
-        set_margin(window, Edge::Bottom, bottom_margin.max(0));
+        apply_bubble_placement(window, placement);
         set_monitor(window, monitor);
     }
 }
