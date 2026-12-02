@@ -87,20 +87,52 @@ else
   [[ -f "$MSIX" ]] || { echo "MSIX not found: $MSIX" >&2; exit 1; }
 fi
 
-if command -v unzip >/dev/null; then
-  IDENTITY_TAG="$(unzip -p "$MSIX" AppxManifest.xml | tr '\n' ' ' | grep -o '<Identity [^>]*>')"
-  MANIFEST_VERSION="$(printf '%s' "$IDENTITY_TAG" | grep -o ' Version="[^"]*"' | cut -d'"' -f2)"
-  MANIFEST_ARCH="$(printf '%s' "$IDENTITY_TAG" | grep -o ' ProcessorArchitecture="[^"]*"' | cut -d'"' -f2)"
-  [[ "$MANIFEST_VERSION" == "$BASE_VERSION.0" ]] || {
-    echo "Manifest Version of $MSIX is '$MANIFEST_VERSION', expected '$BASE_VERSION.0' (Store packages must use revision 0)." >&2
-    exit 1
-  }
-  [[ "$MANIFEST_ARCH" == "x64" ]] || {
-    echo "Manifest ProcessorArchitecture of $MSIX is '$MANIFEST_ARCH', expected 'x64' (multi-arch MSIX bundle tracked in issue #151)." >&2
-    exit 1
-  }
-  echo "Manifest verified: Version=$MANIFEST_VERSION, ProcessorArchitecture=$MANIFEST_ARCH"
-fi
+read_msix_manifest() {
+  local archive="$1"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -p "$archive" AppxManifest.xml
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys, zipfile; print(zipfile.ZipFile(sys.argv[1]).read("AppxManifest.xml").decode("utf-8"))' "$archive"
+    return 0
+  fi
+  if command -v powershell.exe >/dev/null 2>&1; then
+    local win_archive="$archive"
+    if command -v cygpath >/dev/null 2>&1; then
+      win_archive="$(cygpath -w "$archive")"
+    fi
+    powershell.exe -NoProfile -NonInteractive -Command '
+      Add-Type -AssemblyName System.IO.Compression.FileSystem
+      $z = [System.IO.Compression.ZipFile]::OpenRead($args[0])
+      try {
+        $r = New-Object System.IO.StreamReader($z.GetEntry("AppxManifest.xml").Open(), [System.Text.Encoding]::UTF8)
+        try { $r.ReadToEnd() } finally { $r.Dispose() }
+      } finally { $z.Dispose() }
+    ' "$win_archive"
+    return 0
+  fi
+  echo "Cannot verify AppxManifest.xml inside $archive: none of unzip, python3, or powershell.exe is available on PATH." >&2
+  return 1
+}
+
+MANIFEST_XML="$(read_msix_manifest "$MSIX")"
+IDENTITY_TAG="$(printf '%s' "$MANIFEST_XML" | tr '\n' ' ' | grep -o '<Identity [^>]*>')"
+[[ -n "$IDENTITY_TAG" ]] || {
+  echo "Failed to locate <Identity ...> in AppxManifest.xml of $MSIX." >&2
+  exit 1
+}
+MANIFEST_VERSION="$(printf '%s' "$IDENTITY_TAG" | grep -o ' Version="[^"]*"' | cut -d'"' -f2)"
+MANIFEST_ARCH="$(printf '%s' "$IDENTITY_TAG" | grep -o ' ProcessorArchitecture="[^"]*"' | cut -d'"' -f2)"
+[[ "$MANIFEST_VERSION" == "$BASE_VERSION.0" ]] || {
+  echo "Manifest Version of $MSIX is '$MANIFEST_VERSION', expected '$BASE_VERSION.0' (Store packages must use revision 0)." >&2
+  exit 1
+}
+[[ "$MANIFEST_ARCH" == "x64" ]] || {
+  echo "Manifest ProcessorArchitecture of $MSIX is '$MANIFEST_ARCH', expected 'x64' (multi-arch MSIX bundle tracked in issue #151)." >&2
+  exit 1
+}
+echo "Manifest verified: Version=$MANIFEST_VERSION, ProcessorArchitecture=$MANIFEST_ARCH"
 
 release_notes() {
   local file="$1"

@@ -320,7 +320,14 @@ if ($WantMsix) {
     $HasMsixCertPath = -not [string]::IsNullOrWhiteSpace($MsixSignCertPath)
     $HasMsixCertSha1 = -not [string]::IsNullOrWhiteSpace($MsixSignCertSha1)
     if ($HasMsixCertPath -or $HasMsixCertSha1) {
-        $msixSignArgs = @{ Files = @($MsixPath) }
+        # Explicitly clear all desktop Authenticode defaults so sign-binaries.ps1 never
+        # inherits CROSSPASTE_SIGN_CERT_PATH / PASSWORD / SHA1 from the environment.
+        $msixSignArgs = @{
+            Files        = @($MsixPath)
+            CertPath     = ""
+            CertPassword = ""
+            CertSha1     = ""
+        }
         if ($HasMsixCertPath) {
             $msixSignArgs.CertPath = $MsixSignCertPath
             if (-not [string]::IsNullOrWhiteSpace($MsixSignCertPassword)) {

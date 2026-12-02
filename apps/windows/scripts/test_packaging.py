@@ -250,6 +250,9 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         build_ps1 = (SCRIPTS_DIR / "build.ps1").read_text(encoding="utf-8")
         self.assertIn("AppVersion '$AppVersion' does not match Cargo.toml workspace version", build_ps1)
         self.assertIn("MsixSignCertPath", build_ps1)
+        self.assertIn('CertPath     = ""', build_ps1)
+        self.assertIn('CertPassword = ""', build_ps1)
+        self.assertIn('CertSha1     = ""', build_ps1)
         self.assertNotIn("& $SignScript -Files @($MsixPath)", build_ps1)
 
         verify_ps1 = (SCRIPTS_DIR / "verify-package.ps1").read_text(encoding="utf-8")
@@ -375,6 +378,32 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             )
             self.assertNotEqual(bad_arch_proc.returncode, 0)
             self.assertIn("expected 'x64'", bad_arch_proc.stderr)
+
+            # Missing all manifest reader tools (unzip/python3/powershell) must fail closed, never skip verification.
+            restricted_bin = Path(tmp) / "restricted-bin"
+            restricted_bin.mkdir()
+            for tool in ("bash", "jq", "awk", "grep", "tr", "cut", "mktemp", "rm", "dirname", "shasum", "sha256sum"):
+                resolved = shutil.which(tool)
+                if resolved:
+                    (restricted_bin / tool).symlink_to(resolved)
+            no_reader_proc = subprocess.run(
+                [
+                    str(restricted_bin / "bash"),
+                    str(script),
+                    f"{base_ver}.1",
+                    "--msix",
+                    str(arm64_msix),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                env={"PATH": str(restricted_bin)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(no_reader_proc.returncode, 0)
+            self.assertIn("Cannot verify AppxManifest.xml", no_reader_proc.stderr)
 
             # Non-zero 4th version component must be rejected for Store submissions.
             bad_msix = Path(tmp) / f"crosspaste-{base_ver}-bad.x64.msix"
