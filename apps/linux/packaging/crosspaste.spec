@@ -112,7 +112,7 @@ elif command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 
 %files
-%license LICENSE LICENSE-material-symbols.txt
+%license LICENSE LICENSE-material-symbols.txt LICENSE-gtk4-layer-shell.txt
 %if 0%{?with_repo_config}
 %config(noreplace) /etc/yum.repos.d/crosspaste.repo
 /etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste
