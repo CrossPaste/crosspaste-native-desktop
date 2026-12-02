@@ -633,7 +633,7 @@ public struct PairingCodePageView: View {
 
                     Spacer().frame(height: CrossPasteUISize.medium)
 
-                    // Elevated white QR card (`xLargeRoundedCornerShape` 24pt, 1pt outlineVariant border, soft shadow)
+                    // Elevated white QR card (`xLargeRoundedCornerShape` 24pt, soft shadow)
                     ZStack {
                         if let qrImage = cachedQrImage {
                             Image(nsImage: qrImage)
@@ -641,12 +641,7 @@ public struct PairingCodePageView: View {
                                 .resizable()
                                 .aspectRatio(contentMode: .fit)
                                 .frame(width: qrDisplaySize, height: qrDisplaySize)
-                                .clipShape(
-                                    RoundedRectangle(
-                                        cornerRadius: CrossPasteUISize.small2X,
-                                        style: .continuous
-                                    )
-                                )
+                                .clipShape(qrBoxShape)
                                 .accessibilityLabel(localeStore.t("qr_scan_title"))
                         } else {
                             QRCodeLoadingSpinner(containerSize: qrDisplaySize)
@@ -662,9 +657,6 @@ public struct PairingCodePageView: View {
                                 x: 0,
                                 y: 2
                             )
-                    )
-                    .overlay(
-                        qrBoxShape.stroke(theme.outlineVariant, lineWidth: CrossPasteUISize.tiny5X)
                     )
 
                     Spacer().frame(height: CrossPasteUISize.medium)

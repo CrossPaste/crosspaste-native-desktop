@@ -2432,28 +2432,27 @@ internal static class StorageViewPrimitives
         var fontFamily = ThemeBrushHelper.ResolveFontFamily(fontUri);
         var currentValue = value;
 
+        var counterTextBoxStyle = Application.Current.Resources["CrossPasteCounterTextBoxStyle"] as Style;
         var input = new TextBox
         {
+            Style = counterTextBoxStyle,
             Text = currentValue.ToString(),
-            FontFamily = new FontFamily("Consolas, Cascadia Mono, Courier New"),
+            FontFamily = fontFamily,
             FontSize = 12.5,
             FontWeight = FontWeights.Medium,
             Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurface),
             Background = new SolidColorBrush(Colors.Transparent),
             BorderThickness = new Thickness(0),
-            Padding = new Thickness(0, 2, 0, 0),
+            Padding = new Thickness(0),
             Width = 46,
             MinWidth = 46,
-            MinHeight = 22,
+            Height = 28,
+            MinHeight = 28,
             TextAlignment = TextAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
             IsEnabled = enabled,
         };
-        input.Resources["TextControlBackgroundPointerOver"] = new SolidColorBrush(Colors.Transparent);
-        input.Resources["TextControlBackgroundFocused"] = new SolidColorBrush(Colors.Transparent);
-        input.Resources["TextControlBorderBrush"] = new SolidColorBrush(Colors.Transparent);
-        input.Resources["TextControlBorderBrushPointerOver"] = new SolidColorBrush(Colors.Transparent);
-        input.Resources["TextControlBorderBrushFocused"] = new SolidColorBrush(Colors.Transparent);
 
         void Commit(int next)
         {

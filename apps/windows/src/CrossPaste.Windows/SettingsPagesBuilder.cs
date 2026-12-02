@@ -1691,9 +1691,11 @@ internal static class SettingsPagesBuilder
         var fontFamily = ResolveFont(ctx);
         var formattedValue = value.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
+        var counterTextBoxStyle = Application.Current.Resources["CrossPasteCounterTextBoxStyle"] as Style;
         var inputBox = new TextBox
         {
             Tag = $"counter-input:{title}",
+            Style = counterTextBoxStyle,
             Text = formattedValue,
             FontFamily = fontFamily,
             FontSize = 13,
@@ -1701,7 +1703,7 @@ internal static class SettingsPagesBuilder
             MaxWidth = 84,
             Height = 28,
             MinHeight = 28,
-            Padding = new Thickness(6, 3, 2, 3),
+            Padding = new Thickness(6, 0, 2, 0),
             BorderThickness = new Thickness(0),
             Background = new SolidColorBrush(Colors.Transparent),
             Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface),
@@ -1709,11 +1711,6 @@ internal static class SettingsPagesBuilder
             VerticalAlignment = VerticalAlignment.Center,
             VerticalContentAlignment = VerticalAlignment.Center,
         };
-        inputBox.Resources["TextControlBackgroundPointerOver"] = new SolidColorBrush(Colors.Transparent);
-        inputBox.Resources["TextControlBackgroundFocused"] = new SolidColorBrush(Colors.Transparent);
-        inputBox.Resources["TextControlBorderBrush"] = new SolidColorBrush(Colors.Transparent);
-        inputBox.Resources["TextControlBorderBrushPointerOver"] = new SolidColorBrush(Colors.Transparent);
-        inputBox.Resources["TextControlBorderBrushFocused"] = new SolidColorBrush(Colors.Transparent);
 
         void CommitDraft()
         {
@@ -1917,62 +1914,13 @@ internal static class SettingsPagesBuilder
             Margin = new Thickness(0, 8, 0, 16),
         };
 
-        var brandGradient = new LinearGradientBrush
-        {
-            StartPoint = new global::Windows.Foundation.Point(0.5, 0.0),
-            EndPoint = new global::Windows.Foundation.Point(0.5, 1.0),
-        };
-        brandGradient.GradientStops.Add(new GradientStop { Color = ThemeBrushHelper.ColorFromArgb(ctx.Palette.BrandGradient.Top), Offset = 0.0 });
-        brandGradient.GradientStops.Add(new GradientStop { Color = ThemeBrushHelper.ColorFromArgb(ctx.Palette.BrandGradient.Middle), Offset = 0.5 });
-        brandGradient.GradientStops.Add(new GradientStop { Color = ThemeBrushHelper.ColorFromArgb(ctx.Palette.BrandGradient.Bottom), Offset = 1.0 });
-
-        var logoTile = new Border
-        {
-            Width = 64,
-            Height = 64,
-            CornerRadius = new CornerRadius(16),
-            Background = brandGradient,
-            Padding = new Thickness(8),
-            Child = new CrossPasteIconView
-            {
-                Icon = CrossPasteIcon.AppLogo,
-                IconSize = 48,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-            },
-        };
-
-        var debugTapCount = 0;
-        var debugFirstTap = DateTime.MinValue;
-        var logoBtn = new Button
-        {
-            Padding = new Thickness(0),
-            BorderThickness = new Thickness(0),
-            CornerRadius = new CornerRadius(16),
-            Background = new SolidColorBrush(Colors.Transparent),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Content = logoTile,
-        };
-        logoBtn.Click += (_, _) =>
-        {
-            var now = DateTime.UtcNow;
-            if ((now - debugFirstTap).TotalSeconds > 2.0)
-            {
-                debugFirstTap = now;
-                debugTapCount = 1;
-            }
-            else
-            {
-                debugTapCount++;
-            }
-
-            if (debugTapCount >= 5)
-            {
-                debugTapCount = 0;
-                ctx.SettingsStore.Update(new SettingsPatch(EnableDebugMode: !ctx.SettingsStore.Snapshot.EnableDebugMode));
-            }
-        };
-        brandStack.Children.Add(logoBtn);
+        var logoView = new AnimatedCrossPasteLogoView(
+            ctx.Palette.BrandGradient,
+            size: 64,
+            onDebugToggle: () => ctx.SettingsStore.Update(
+                new SettingsPatch(EnableDebugMode: !ctx.SettingsStore.Snapshot.EnableDebugMode)));
+        ctx.RegisterCleanup(logoView.Detach);
+        brandStack.Children.Add(logoView);
 
         brandStack.Children.Add(new TextBlock
         {
