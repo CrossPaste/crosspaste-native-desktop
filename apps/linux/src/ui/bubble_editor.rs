@@ -27,8 +27,9 @@ use gtk4::subclass::prelude::*;
 use crate::bubble_editor_model::{
     ATTENTION_FLASH_MS, BUBBLE_BODY_WIDTH, BUBBLE_CORNER_RADIUS, BUBBLE_TAIL_HEIGHT,
     BUBBLE_TAIL_WIDTH, BUBBLE_WINDOW_HEIGHT, BUBBLE_WINDOW_TITLE, EditHistory,
-    HTML_UNDO_DEBOUNCE_MS, RichTextFormatToggle, bubble_tail_clamped_center_x,
-    bubble_window_bounds, resolve_html_editor_colors, text_edit_has_changes,
+    HTML_UNDO_DEBOUNCE_MS, RichTextFormatToggle, bubble_layer_placement,
+    bubble_tail_clamped_center_x, bubble_window_bounds, resolve_html_editor_colors,
+    text_edit_has_changes,
 };
 use crate::card_helpers::{merge_rich_text_styles, rich_text_from_styled_segments};
 use crate::color::ArgbColor;
@@ -38,6 +39,7 @@ use crate::session::DisplayServer;
 use crate::ui::icons::icon_image;
 use crate::ui::paste_card::sanitize_for_gtk_label;
 use crate::ui::top_bar::apply_inline_css;
+use crate::wayland_layer_shell;
 use crate::x11_window;
 
 const TAG_BOLD: &str = "cp_rt_bold";
@@ -76,6 +78,7 @@ pub struct BubbleEditorWindow {
     pub window: gtk4::Window,
     display_server: DisplayServer,
     scale_factor: i32,
+    layer_usable_height: Option<i32>,
     tail_fraction: Rc<Cell<f64>>,
     flash_alpha: Rc<Cell<f64>>,
     palette: Rc<Cell<ThemePalette>>,
@@ -116,6 +119,33 @@ impl BubbleEditorWindow {
             .build();
         window.add_css_class("cp-bubble-window");
         window.set_size_request(BUBBLE_BODY_WIDTH, BUBBLE_WINDOW_HEIGHT);
+        let parent_monitor = parent
+            .surface()
+            .and_then(|s| gdk::Display::default()?.monitor_at_surface(&s));
+        let layer_usable_height = if display_server == DisplayServer::Wayland {
+            wayland_layer_shell::query_usable_size(parent_monitor.as_ref()).map(|(_, h)| h)
+        } else {
+            None
+        };
+        let effective_usable_height = layer_usable_height.unwrap_or_else(|| {
+            (anchor.search_bounds.y + anchor.search_bounds.height - anchor.usable_top.unwrap_or(0))
+                .max(anchor.search_bounds.height)
+        });
+        let initial_placement = bubble_layer_placement(
+            anchor.search_bounds,
+            TOP_BAR_HEIGHT,
+            anchor.item_center_x,
+            effective_usable_height,
+        );
+        wayland_layer_shell::configure_bubble_layer_window(
+            &window,
+            display_server,
+            wayland_layer_shell::Layer::Overlay,
+            "crosspaste-bubble-editor",
+            wayland_layer_shell::interactive_keyboard_mode(),
+            parent_monitor.as_ref(),
+            initial_placement,
+        );
 
         let tail_fraction = Rc::new(Cell::new(initial_tail));
         let flash_alpha = Rc::new(Cell::new(0.0));
@@ -225,6 +255,7 @@ impl BubbleEditorWindow {
             window: window.clone(),
             display_server,
             scale_factor: scale_factor.max(1),
+            layer_usable_height,
             tail_fraction,
             flash_alpha,
             palette: palette_cell,
@@ -309,6 +340,26 @@ impl BubbleEditorWindow {
             self.tail_fraction.set(frac);
             self.canvas.queue_draw();
         }
+        let effective_usable_height = self.layer_usable_height.unwrap_or_else(|| {
+            (search_bounds.y + search_bounds.height - usable_top.unwrap_or(0))
+                .max(search_bounds.height)
+        });
+        let placement = bubble_layer_placement(
+            search_bounds,
+            TOP_BAR_HEIGHT,
+            item_center_x,
+            effective_usable_height,
+        );
+        let parent_monitor = self
+            .window
+            .transient_for()
+            .and_then(|p| p.surface())
+            .and_then(|s| gdk::Display::default()?.monitor_at_surface(&s));
+        wayland_layer_shell::position_bubble_layer_window(
+            &self.window,
+            parent_monitor.as_ref(),
+            placement,
+        );
         self.apply_x11_bounds(bounds);
     }
 

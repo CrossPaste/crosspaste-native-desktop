@@ -831,6 +831,7 @@ dependencies = [
 name = "crosspaste-linux"
 version = "3.0.0"
 dependencies = [
+ "cc",
  "crosspaste-ui-core",
  "encoding_rs",
  "futures-util",
@@ -839,6 +840,7 @@ dependencies = [
  "image",
  "ksni",
  "libc",
+ "pkg-config",
  "qrcodegen",
  "tokio",
  "tracing",

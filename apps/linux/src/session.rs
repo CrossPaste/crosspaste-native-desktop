@@ -62,7 +62,7 @@ impl WindowPlacementMode {
                 "Normal GTK4 window (X11 bottom-docked via EWMH; standard window on compositors without edge positioning)"
             }
             Self::LayerShellCandidateFallbackNormal => {
-                "Normal GTK4 window (Wayland compositor supports layer-shell; standard window used for broad distro compatibility)"
+                "Wayland zwlr-layer-shell-v1 edge-docked borderless surfaces (falls back to borderless CSD window if compositor lacks layer-shell)"
             }
         }
     }

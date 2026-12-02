@@ -48,6 +48,7 @@ use crate::sound::SoundEffect;
 use crate::ui::icons::icon_image;
 use crate::ui::paste_card::sanitize_for_gtk_label;
 use crate::ui::top_bar::apply_inline_css;
+use crate::wayland_layer_shell;
 use crate::x11_window;
 
 enum PanelAsyncEvent {
@@ -374,6 +375,18 @@ impl PastePanelController {
             .build();
         win.add_css_class("cp-paste-panel-button-window");
         win.set_size_request(size, size);
+        let (usable, monitor) = self.monitor_for_bounds(bounds);
+        let (init_left, init_top) = wayland_layer_shell::clamp_top_left_margins(bounds, usable);
+        wayland_layer_shell::configure_top_left_floating_window(
+            &win,
+            self.display_server,
+            wayland_layer_shell::Layer::Top,
+            "crosspaste-paste-button",
+            wayland_layer_shell::KeyboardMode::None,
+            monitor.as_ref(),
+            init_left,
+            init_top,
+        );
         win.set_tooltip_text(Some(&(self.callbacks.translate)("paste_panel")));
         win.set_opacity(BUTTON_IDLE_ALPHA);
 
@@ -496,6 +509,43 @@ impl PastePanelController {
                         if ctrl_u.panel_open.get() {
                             ctrl_u.reposition_panel();
                         }
+                    } else if dragging.get()
+                        && ctrl_u.display_server == DisplayServer::Wayland
+                        && let Some(btn_win) = ctrl_u.button_window.borrow().clone()
+                        && wayland_layer_shell::is_layer_window(&btn_win)
+                    {
+                        let delta_x = dx.round() as i32;
+                        let delta_y = dy.round() as i32;
+                        if delta_x != 0 || delta_y != 0 {
+                            let cur = ctrl_u
+                                .resolve_button_bounds(button_size_px(ctrl_u.button_size.get()));
+                            let (usable, monitor) = ctrl_u.monitor_for_bounds(cur);
+                            let (left, top) = wayland_layer_shell::clamp_top_left_margins(
+                                WindowBounds {
+                                    x: cur.x + delta_x,
+                                    y: cur.y + delta_y,
+                                    width: cur.width,
+                                    height: cur.height,
+                                },
+                                usable,
+                            );
+                            let next = WindowBounds {
+                                x: usable.x + left,
+                                y: usable.y + top,
+                                width: cur.width,
+                                height: cur.height,
+                            };
+                            ctrl_u.button_bounds.set(Some(next));
+                            wayland_layer_shell::position_top_left_layer_window(
+                                &btn_win,
+                                monitor.as_ref(),
+                                left,
+                                top,
+                            );
+                            if ctrl_u.panel_open.get() {
+                                ctrl_u.reposition_panel();
+                            }
+                        }
                     }
                 });
             }
@@ -567,6 +617,7 @@ impl PastePanelController {
             win.set_default_size(px, px);
             win.set_size_request(px, px);
             win.queue_resize();
+            self.apply_layer_top_left_bounds(win, next);
         }
         if let Some(canvas) = self.button_canvas.borrow().as_ref() {
             canvas.set_content_width(px);
@@ -648,8 +699,29 @@ impl PastePanelController {
             let pid = std::process::id();
             let phys = logical.scaled(self.scale_factor_for_bounds(logical));
             x11_window::prepare_x11_non_activating_window(title, pid, phys);
+        } else if wayland_layer_shell::is_layer_window(win) {
+            self.apply_layer_top_left_bounds(win, logical);
         }
         win.set_visible(true);
+    }
+
+    fn apply_layer_top_left_bounds(&self, win: &gtk4::Window, logical: WindowBounds) {
+        let (usable, monitor) = self.monitor_for_bounds(logical);
+        self.apply_layer_top_left_bounds_on(win, logical, usable, monitor.as_ref());
+    }
+
+    fn apply_layer_top_left_bounds_on(
+        &self,
+        win: &gtk4::Window,
+        logical: WindowBounds,
+        usable: WindowBounds,
+        monitor: Option<&gdk::Monitor>,
+    ) {
+        if !wayland_layer_shell::is_layer_window(win) {
+            return;
+        }
+        let (left, top) = wayland_layer_shell::clamp_top_left_margins(logical, usable);
+        wayland_layer_shell::position_top_left_layer_window(win, monitor, left, top);
     }
 
     fn apply_button_x11_bounds(&self, logical: WindowBounds) {
@@ -735,7 +807,7 @@ impl PastePanelController {
         self.hide_menu();
         let size = button_size_px(self.button_size.get());
         let anchor = self.resolve_button_bounds(size);
-        let usable = self.usable_screen_for_bounds(anchor);
+        let (usable, monitor) = self.monitor_for_bounds(anchor);
         let (init_x, init_y) = menu_position_beside(anchor, 190, 210, usable, MENU_GAP);
 
         let win = gtk4::Window::builder()
@@ -745,6 +817,25 @@ impl PastePanelController {
             .title(MENU_WINDOW_TITLE)
             .build();
         win.add_css_class("cp-paste-panel-menu-window");
+        let (menu_left, menu_top) = wayland_layer_shell::clamp_top_left_margins(
+            WindowBounds {
+                x: init_x,
+                y: init_y,
+                width: 190,
+                height: 210,
+            },
+            usable,
+        );
+        wayland_layer_shell::configure_top_left_floating_window(
+            &win,
+            self.display_server,
+            wayland_layer_shell::Layer::Overlay,
+            "crosspaste-paste-menu",
+            wayland_layer_shell::interactive_keyboard_mode(),
+            monitor.as_ref(),
+            menu_left,
+            menu_top,
+        );
         if self.rtl.get() {
             win.set_direction(gtk4::TextDirection::Rtl);
         }
@@ -840,11 +931,12 @@ impl PastePanelController {
         {
             let ctrl = self.clone();
             let scale = self.scale_factor_for_bounds(anchor);
+            let menu_monitor = monitor.clone();
             win.connect_map(move |w| {
+                let mw = w.width().max(180);
+                let mh = w.height().max(160);
+                let (mx, my) = menu_position_beside(anchor, mw, mh, usable, MENU_GAP);
                 if ctrl.display_server == DisplayServer::X11 {
-                    let mw = w.width().max(180);
-                    let mh = w.height().max(160);
-                    let (mx, my) = menu_position_beside(anchor, mw, mh, usable, MENU_GAP);
                     let phys = WindowBounds {
                         x: mx,
                         y: my,
@@ -855,6 +947,22 @@ impl PastePanelController {
                     let pid = std::process::id();
                     x11_window::configure_x11_floating_window(MENU_WINDOW_TITLE, pid, phys, false);
                     x11_window::raise_x11_window(MENU_WINDOW_TITLE, pid, true);
+                } else if wayland_layer_shell::is_layer_window(w) {
+                    let (left, top) = wayland_layer_shell::clamp_top_left_margins(
+                        WindowBounds {
+                            x: mx,
+                            y: my,
+                            width: mw,
+                            height: mh,
+                        },
+                        usable,
+                    );
+                    wayland_layer_shell::position_top_left_layer_window(
+                        w,
+                        menu_monitor.as_ref(),
+                        left,
+                        top,
+                    );
                 }
             });
         }
@@ -896,6 +1004,21 @@ impl PastePanelController {
             .build();
         win.add_css_class("cp-paste-panel-window");
         win.set_size_request(PANEL_WIDTH, PANEL_HEIGHT);
+        let btn_bounds = self.resolve_button_bounds(button_size_px(self.button_size.get()));
+        let (usable, monitor) = self.monitor_for_bounds(btn_bounds);
+        let init_panel = panel_bounds_beside(btn_bounds, usable);
+        let (panel_left, panel_top) =
+            wayland_layer_shell::clamp_top_left_margins(init_panel, usable);
+        wayland_layer_shell::configure_top_left_floating_window(
+            &win,
+            self.display_server,
+            wayland_layer_shell::Layer::Top,
+            "crosspaste-paste-panel",
+            wayland_layer_shell::KeyboardMode::None,
+            monitor.as_ref(),
+            panel_left,
+            panel_top,
+        );
         if self.rtl.get() {
             win.set_direction(gtk4::TextDirection::Rtl);
         }
@@ -1035,20 +1158,21 @@ impl PastePanelController {
     }
 
     fn reposition_panel(&self) {
-        if self.display_server != DisplayServer::X11 {
-            return;
-        }
         let size = button_size_px(self.button_size.get());
         let btn_bounds = self.resolve_button_bounds(size);
-        let usable = self.usable_screen_for_bounds(btn_bounds);
+        let (usable, monitor) = self.monitor_for_bounds(btn_bounds);
         let logical = panel_bounds_beside(btn_bounds, usable);
-        let phys = logical.scaled(self.scale_factor_for_bounds(btn_bounds));
-        let pid = std::process::id();
-        let apply = move || {
-            x11_window::configure_x11_floating_window(PANEL_WINDOW_TITLE, pid, phys, true);
-        };
-        apply();
-        glib::idle_add_local_once(apply);
+        if self.display_server == DisplayServer::X11 {
+            let phys = logical.scaled(self.scale_factor_for_bounds(btn_bounds));
+            let pid = std::process::id();
+            let apply = move || {
+                x11_window::configure_x11_floating_window(PANEL_WINDOW_TITLE, pid, phys, true);
+            };
+            apply();
+            glib::idle_add_local_once(apply);
+        } else if let Some(win) = self.panel_window.borrow().as_ref() {
+            self.apply_layer_top_left_bounds_on(win, logical, usable, monitor.as_ref());
+        }
     }
 
     fn mark_panel_scrolling(self: &Rc<Self>) {
@@ -1376,7 +1500,7 @@ impl PastePanelController {
     // Multi-Monitor Geometry Helpers
     // ========================================================================
 
-    fn list_monitors(&self) -> Vec<MonitorGeometry> {
+    fn list_gdk_monitors(&self) -> Vec<(MonitorGeometry, gdk::Monitor)> {
         let mut out = Vec::new();
         if let Some(display) = gdk::Display::default() {
             let monitors = display.monitors();
@@ -1387,17 +1511,29 @@ impl PastePanelController {
                 {
                     let g = mon.geometry();
                     if g.width() > 0 && g.height() > 0 {
-                        out.push(MonitorGeometry {
-                            x: g.x(),
-                            y: g.y(),
-                            width: g.width(),
-                            height: g.height(),
-                            scale_factor: mon.scale_factor().max(1),
-                        });
+                        out.push((
+                            MonitorGeometry {
+                                x: g.x(),
+                                y: g.y(),
+                                width: g.width(),
+                                height: g.height(),
+                                scale_factor: mon.scale_factor().max(1),
+                            },
+                            mon,
+                        ));
                     }
                 }
             }
         }
+        out
+    }
+
+    fn list_monitors(&self) -> Vec<MonitorGeometry> {
+        let mut out: Vec<MonitorGeometry> = self
+            .list_gdk_monitors()
+            .into_iter()
+            .map(|(geom, _)| geom)
+            .collect();
         if out.is_empty() {
             out.push(MonitorGeometry {
                 x: 0,
@@ -1411,12 +1547,18 @@ impl PastePanelController {
     }
 
     fn handle_monitors_changed(&self) {
-        if self.ensure_button_bounds_on_display() {
+        let bounds_changed = self.ensure_button_bounds_on_display();
+        if bounds_changed || self.display_server == DisplayServer::Wayland {
             self.hide_menu();
             if self.button_enabled.get() && !self.fullscreen_suppressed.get() {
                 let size = button_size_px(self.button_size.get());
                 let bounds = self.resolve_button_bounds(size);
-                self.apply_button_x11_bounds(bounds);
+                if bounds_changed {
+                    self.apply_button_x11_bounds(bounds);
+                }
+                if let Some(win) = self.button_window.borrow().as_ref() {
+                    self.apply_layer_top_left_bounds(win, bounds);
+                }
             }
             if self.panel_open.get() {
                 self.reposition_panel();
@@ -1469,21 +1611,38 @@ impl PastePanelController {
         )
     }
 
-    fn usable_screen_for_bounds(&self, bounds: WindowBounds) -> WindowBounds {
-        let monitors = self.list_monitors();
+    fn monitor_for_bounds(&self, bounds: WindowBounds) -> (WindowBounds, Option<gdk::Monitor>) {
+        let monitors = self.list_gdk_monitors();
+        if monitors.is_empty() {
+            return (
+                WindowBounds {
+                    x: 0,
+                    y: 0,
+                    width: 1440,
+                    height: 900,
+                },
+                None,
+            );
+        }
         let cx = bounds.x + bounds.width / 2;
         let cy = bounds.y + bounds.height / 2;
-        let mon = monitors
+        let (geom, mon) = monitors
             .iter()
-            .copied()
-            .find(|m| cx >= m.x && cx < m.x + m.width && cy >= m.y && cy < m.y + m.height)
-            .unwrap_or(monitors[0]);
-        WindowBounds {
-            x: mon.x,
-            y: mon.y,
-            width: mon.width,
-            height: mon.height,
-        }
+            .find(|(m, _)| cx >= m.x && cx < m.x + m.width && cy >= m.y && cy < m.y + m.height)
+            .unwrap_or(&monitors[0]);
+        (
+            WindowBounds {
+                x: geom.x,
+                y: geom.y,
+                width: geom.width,
+                height: geom.height,
+            },
+            Some(mon.clone()),
+        )
+    }
+
+    fn usable_screen_for_bounds(&self, bounds: WindowBounds) -> WindowBounds {
+        self.monitor_for_bounds(bounds).0
     }
 
     fn scale_factor_for_bounds(&self, bounds: WindowBounds) -> i32 {
