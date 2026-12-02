@@ -1573,7 +1573,7 @@ fn build_file_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     // Bottom solid 60px bar (`FileBottomSolid.kt`).
     let bottom = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     bottom.add_css_class("cp-bottom-solid");
-    bottom.set_size_request(-1, 60);
+    bottom.set_size_request(-1, FILE_BOTTOM_BAR_HEIGHT);
     bottom.set_vexpand(false);
     bottom.set_valign(gtk4::Align::End);
 
@@ -1645,6 +1645,29 @@ fn build_file_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     vbox.upcast()
 }
 
+/// Height of the solid bottom bar on URL and File cards (`FileBottomSolid.kt`).
+const FILE_BOTTOM_BAR_HEIGHT: i32 = 60;
+/// Safety margin reserved for inner card borders and taller header label metrics at small heights.
+const FILE_ICON_VERTICAL_RESERVE: i32 = 16;
+/// Vertical offsets used by the multi-file stacked icon (`MultiFileIcon`).
+const MULTI_FILE_PRIMARY_MARGIN_TOP: i32 = 6;
+const MULTI_FILE_BACK_MARGIN_BOTTOM: i32 = 10;
+
+/// Computes `(primary_px, back_px)` for file preview icons so the icon slot never pushes
+/// the 60 px `FileBottomSolid` bar past the bottom of the card even at minimum window height (250 px).
+fn file_icon_pixel_sizes(metrics: SearchWindowMetrics, is_multi_file: bool) -> (i32, i32) {
+    let available =
+        (metrics.card_content_height - FILE_BOTTOM_BAR_HEIGHT - FILE_ICON_VERTICAL_RESERVE).max(24);
+    if is_multi_file {
+        let primary_px = (available - MULTI_FILE_PRIMARY_MARGIN_TOP).clamp(24, 84);
+        let back_px = (available - MULTI_FILE_BACK_MARGIN_BOTTOM).clamp(20, 76);
+        (primary_px, back_px)
+    } else {
+        let primary_px = available.clamp(24, 84);
+        (primary_px, 76)
+    }
+}
+
 fn build_file_icon_widget(ctx: &CardRenderContext<'_>, file_count: u32) -> gtk4::Box {
     let holder = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     holder.set_hexpand(true);
@@ -1652,18 +1675,20 @@ fn build_file_icon_widget(ctx: &CardRenderContext<'_>, file_count: u32) -> gtk4:
     holder.set_halign(gtk4::Align::Center);
     holder.set_valign(gtk4::Align::Center);
 
-    let primary_icon = resolve_file_gtk_image(ctx, 84);
-    if file_count > 1 {
+    let is_multi_file = file_count > 1;
+    let (primary_px, back_px) = file_icon_pixel_sizes(ctx.metrics, is_multi_file);
+    let primary_icon = resolve_file_gtk_image(ctx, primary_px);
+    if is_multi_file {
         // Multi-file stacked look matching Kotlin `MultiFileIcon`.
         let stack_overlay = gtk4::Overlay::new();
-        let back_icon = resolve_file_gtk_image(ctx, 76);
+        let back_icon = resolve_file_gtk_image(ctx, back_px);
         back_icon.set_opacity(0.45);
         back_icon.set_margin_start(14);
-        back_icon.set_margin_bottom(10);
+        back_icon.set_margin_bottom(MULTI_FILE_BACK_MARGIN_BOTTOM);
         stack_overlay.set_child(Some(&back_icon));
 
         primary_icon.set_margin_end(8);
-        primary_icon.set_margin_top(6);
+        primary_icon.set_margin_top(MULTI_FILE_PRIMARY_MARGIN_TOP);
         stack_overlay.add_overlay(&primary_icon);
         holder.append(&stack_overlay);
     } else {
@@ -1944,5 +1969,41 @@ mod tests {
         let (long_text, _) = rich_text_doc_to_pango(&long_doc);
         assert!(long_text.ends_with('…'));
         assert_eq!(long_text.chars().count(), MAX_CARD_RICH_PREVIEW_CHARS + 1);
+    }
+
+    #[test]
+    fn file_icon_pixel_sizes_fit_within_card_budget_at_minimum_height() {
+        let min_metrics = SearchWindowMetrics::from_height(250);
+        let inner_card_budget = min_metrics.card_size - 2; // 1px top + 1px bottom inner card border
+
+        let (single_px, _) = file_icon_pixel_sizes(min_metrics, false);
+        assert!(
+            min_metrics.card_title_height + single_px + FILE_BOTTOM_BAR_HEIGHT <= inner_card_budget,
+            "single file card ({} + {} + {}) exceeds inner card budget {}",
+            min_metrics.card_title_height,
+            single_px,
+            FILE_BOTTOM_BAR_HEIGHT,
+            inner_card_budget
+        );
+
+        let (multi_primary, multi_back) = file_icon_pixel_sizes(min_metrics, true);
+        let multi_slot_h = (multi_primary + MULTI_FILE_PRIMARY_MARGIN_TOP)
+            .max(multi_back + MULTI_FILE_BACK_MARGIN_BOTTOM);
+        assert!(
+            min_metrics.card_title_height + multi_slot_h + FILE_BOTTOM_BAR_HEIGHT
+                <= inner_card_budget,
+            "multi-file card ({} + {} + {}) exceeds inner card budget {}",
+            min_metrics.card_title_height,
+            multi_slot_h,
+            FILE_BOTTOM_BAR_HEIGHT,
+            inner_card_budget
+        );
+
+        // At default (332) and max (420) heights, full 84/76 px icons are preserved.
+        for h in [332, 420] {
+            let m = SearchWindowMetrics::from_height(h);
+            assert_eq!(file_icon_pixel_sizes(m, false).0, 84);
+            assert_eq!(file_icon_pixel_sizes(m, true), (84, 76));
+        }
     }
 }

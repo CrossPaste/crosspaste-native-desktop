@@ -43,6 +43,20 @@ pub struct HorizontalCardStrip {
 /// Total vertical border thickness of `.cp-paste-card-outer` (3px top + 3px bottom).
 const CARD_OUTER_BORDER_PX: i32 = 6;
 
+/// Pins a `gtk4::ScrolledWindow`'s min and max content height to `height` without
+/// violating GTK4's `min_content_height <= max_content_height` invariant when growing
+/// or shrinking.
+fn set_fixed_content_height(scrolled: &gtk4::ScrolledWindow, height: i32) {
+    let current_max = scrolled.max_content_height();
+    if current_max >= 0 && height > current_max {
+        scrolled.set_max_content_height(height);
+        scrolled.set_min_content_height(height);
+    } else {
+        scrolled.set_min_content_height(height);
+        scrolled.set_max_content_height(height);
+    }
+}
+
 impl HorizontalCardStrip {
     pub fn new(metrics: SearchWindowMetrics, callbacks: CardStripCallbacks) -> Rc<Self> {
         let root = gtk4::Overlay::new();
@@ -82,14 +96,13 @@ impl HorizontalCardStrip {
             .hscrollbar_policy(gtk4::PolicyType::Automatic)
             .vscrollbar_policy(gtk4::PolicyType::External)
             .propagate_natural_height(false)
-            .min_content_height(strip_h)
-            .max_content_height(strip_h)
             .overlay_scrolling(true)
             .focusable(true)
             .hexpand(true)
             .vexpand(true)
             .child(&strip_inner)
             .build();
+        set_fixed_content_height(&scrolled, strip_h);
         scrolled.add_css_class("cp-card-strip");
         root.set_child(Some(&scrolled));
 
@@ -180,8 +193,7 @@ impl HorizontalCardStrip {
     pub fn update_metrics(&self, metrics: SearchWindowMetrics) {
         self.metrics.set(metrics);
         let strip_h = metrics.card_size + CARD_OUTER_BORDER_PX;
-        self.scrolled.set_min_content_height(strip_h);
-        self.scrolled.set_max_content_height(strip_h);
+        set_fixed_content_height(&self.scrolled, strip_h);
         self.trailing_spinner_slot
             .set_size_request(metrics.card_size, metrics.card_size);
     }
