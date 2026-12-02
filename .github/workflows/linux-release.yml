@@ -58,13 +58,18 @@ jobs:
 
           REV="${INPUT_REVISION:-1}"
           REV="${REV:-1}"
-          if [[ ! "$REV" =~ ^[0-9]+$ ]] || (( REV < 0 || REV > 65535 )); then
-            echo "Invalid revision '$REV': expected integer 0..65535." >&2
+          if [[ ! "$REV" =~ ^[0-9]+$ ]]; then
+            echo "Invalid revision '$REV': expected base-10 integer 0..65535." >&2
+            exit 1
+          fi
+          REV_DEC=$((10#$REV))
+          if (( REV_DEC < 0 || REV_DEC > 65535 )); then
+            echo "Invalid revision '$REV': expected base-10 integer 0..65535." >&2
             exit 1
           fi
 
-          X64_ENTRY='{"arch":"x86_64","deb_arch":"amd64","rpm_arch":"x86_64","appimage_arch":"x86_64","runner":"ubuntu-24.04"}'
-          ARM64_ENTRY='{"arch":"arm64","deb_arch":"arm64","rpm_arch":"aarch64","appimage_arch":"aarch64","runner":"ubuntu-24.04-arm"}'
+          X64_ENTRY='{"arch":"x86_64","deb_arch":"amd64","rpm_arch":"x86_64","appimage_arch":"x86_64","appimagetool_sha256":"ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0","runner":"ubuntu-24.04"}'
+          ARM64_ENTRY='{"arch":"arm64","deb_arch":"arm64","rpm_arch":"aarch64","appimage_arch":"aarch64","appimagetool_sha256":"f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158","runner":"ubuntu-24.04-arm"}'
           if [[ "$INPUT_BUILD_ARM64" == "true" ]]; then
             MATRIX="{\"include\":[${X64_ENTRY},${ARM64_ENTRY}]}"
           else
@@ -73,8 +78,8 @@ jobs:
 
           {
             echo "version=${WORKSPACE_VER}"
-            echo "revision=${REV}"
-            echo "full_version=${WORKSPACE_VER}.${REV}"
+            echo "revision=${REV_DEC}"
+            echo "full_version=${WORKSPACE_VER}.${REV_DEC}"
             echo "matrix=${MATRIX}"
           } >> "$GITHUB_OUTPUT"
 
@@ -106,15 +111,17 @@ jobs:
             gnupg \
             binutils
 
-      - name: Download appimagetool (${{ matrix.appimage_arch }})
+      - name: Download and verify pinned appimagetool 1.9.1 (${{ matrix.appimage_arch }})
         env:
           APPIMAGE_ARCH: ${{ matrix.appimage_arch }}
+          APPIMAGETOOL_SHA256: ${{ matrix.appimagetool_sha256 }}
         run: |
           set -euo pipefail
           TOOL_PATH="${RUNNER_TEMP}/appimagetool-${APPIMAGE_ARCH}.AppImage"
           curl -fsSL \
-            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${APPIMAGE_ARCH}.AppImage" \
+            "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-${APPIMAGE_ARCH}.AppImage" \
             -o "${TOOL_PATH}"
+          printf '%s  %s\n' "${APPIMAGETOOL_SHA256}" "${TOOL_PATH}" | sha256sum -c -
           chmod +x "${TOOL_PATH}"
           echo "APPIMAGETOOL_PATH=${TOOL_PATH}" >> "$GITHUB_ENV"
 
@@ -138,16 +145,16 @@ jobs:
           restore-keys: |
             el9-linux-release-${{ matrix.arch }}-
 
-      - name: Build and verify EL9 tarball, RPM, and AppImage (${{ matrix.arch }})
+      - name: Build, test, and package EL9 tarball and AppImage (${{ matrix.arch }})
         env:
           META_VERSION: ${{ needs.prepare.outputs.version }}
           META_REVISION: ${{ needs.prepare.outputs.revision }}
-          RPM_SIGNING_KEY: ${{ secrets.RPM_SIGNING_KEY }}
-          CROSSPASTE_RPM_REPO_URL: ${{ inputs.rpm_repo_url }}
           APPIMAGETOOL_PATH: ${{ env.APPIMAGETOOL_PATH }}
         run: |
           set -euo pipefail
           mkdir -p .el9-cargo target-el9 apps/linux/dist
+          # Deliberately omit RPM_SIGNING_KEY from the build/test/AppImage container so
+          # build scripts, tests, and third-party appimagetool cannot access release keys.
           docker run --rm \
             -e CARGO_HOME=/workspace/.el9-cargo \
             -e CARGO_TARGET_DIR=/workspace/target-el9 \
@@ -155,24 +162,45 @@ jobs:
             -e CROSSPASTE_APP_REVISION="${META_REVISION}" \
             -e CROSSPASTE_APPIMAGE_MAX_GLIBC=2.34 \
             -e APPIMAGETOOL=/appimagetool \
-            -e RPM_SIGNING_KEY \
-            -e CROSSPASTE_RPM_REPO_URL \
             -v "${GITHUB_WORKSPACE}:/workspace" \
             -v "${APPIMAGETOOL_PATH}:/appimagetool:ro" \
             crosspaste-el9-builder \
             bash -euo pipefail -c '
               cargo clippy -p crosspaste-linux --all-targets -- -D warnings
               cargo test -p crosspaste-linux
-              apps/linux/scripts/build.sh release --tarball --rpm --appimage
+              apps/linux/scripts/build.sh release --tarball --appimage
               apps/linux/scripts/verify-package.sh apps/linux/dist/crosspaste-*-linux-*.tar.gz
               apps/linux/scripts/verify-package.sh apps/linux/dist/crosspaste-*.AppImage
+            '
+          sudo chown -R "$(id -u):$(id -g)" apps/linux/dist target-el9 .el9-cargo
+
+      - name: Package and sign EL9 RPM (${{ matrix.arch }})
+        env:
+          META_VERSION: ${{ needs.prepare.outputs.version }}
+          META_REVISION: ${{ needs.prepare.outputs.revision }}
+          RPM_SIGNING_KEY: ${{ secrets.RPM_SIGNING_KEY }}
+          CROSSPASTE_RPM_REPO_URL: ${{ inputs.rpm_repo_url }}
+        run: |
+          set -euo pipefail
+          # Isolated RPM packaging/signing step: receives RPM_SIGNING_KEY only, without
+          # running cargo builds/tests or mounting appimagetool.
+          docker run --rm \
+            -e CARGO_TARGET_DIR=/workspace/target-el9 \
+            -e CROSSPASTE_APP_VERSION="${META_VERSION}" \
+            -e CROSSPASTE_APP_REVISION="${META_REVISION}" \
+            -e RPM_SIGNING_KEY \
+            -e CROSSPASTE_RPM_REPO_URL \
+            -v "${GITHUB_WORKSPACE}:/workspace" \
+            crosspaste-el9-builder \
+            bash -euo pipefail -c '
+              apps/linux/scripts/build.sh release --rpm --skip-build
               if [[ -n "${RPM_SIGNING_KEY:-}" ]]; then
                 apps/linux/scripts/verify-package.sh --expect-repo-config apps/linux/dist/crosspaste-*.rpm
               else
                 apps/linux/scripts/verify-package.sh apps/linux/dist/crosspaste-*.rpm
               fi
             '
-          sudo chown -R "$(id -u):$(id -g)" apps/linux/dist target-el9 .el9-cargo
+          sudo chown -R "$(id -u):$(id -g)" apps/linux/dist
 
       - name: Build and verify Debian .deb from EL9 binaries (${{ matrix.deb_arch }})
         env:

@@ -133,8 +133,13 @@ if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
     exit 1
 fi
 REVISION="${CROSSPASTE_APP_REVISION:-1}"
-if [[ ! "${REVISION}" =~ ^[0-9]+$ ]] || (( REVISION < 0 || REVISION > 65535 )); then
-    echo "error: invalid revision '${REVISION}' (expected integer 0..65535)" >&2
+if [[ ! "${REVISION}" =~ ^[0-9]+$ ]]; then
+    echo "error: invalid revision '${REVISION}' (expected base-10 integer 0..65535)" >&2
+    exit 1
+fi
+REVISION="$((10#${REVISION}))"
+if (( REVISION < 0 || REVISION > 65535 )); then
+    echo "error: invalid revision '${CROSSPASTE_APP_REVISION:-1}' (expected base-10 integer 0..65535)" >&2
     exit 1
 fi
 
@@ -789,7 +794,8 @@ EOF
     chmod 755 "${APPDIR}/AppRun"
 
     APPIMAGE_PATH="${DIST_DIR}/crosspaste-${VERSION}-linux-${ARCH_LABEL}.AppImage"
-    APPIMAGE_EXTRACT_AND_RUN=1 ARCH="${APPIMAGE_ARCH}" "${APPIMAGETOOL_BIN}" \
+    env -u RPM_SIGNING_KEY -u APT_SIGNING_KEY \
+        APPIMAGE_EXTRACT_AND_RUN=1 ARCH="${APPIMAGE_ARCH}" "${APPIMAGETOOL_BIN}" \
         "${APPDIR}" "${APPIMAGE_PATH}"
     echo "==> Built AppImage: ${APPIMAGE_PATH}"
 fi

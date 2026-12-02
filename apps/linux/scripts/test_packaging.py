@@ -276,6 +276,47 @@ class AptRepoBuilderTests(unittest.TestCase):
                     [deb1, deb2], tmp_dir / "repo", signing_key_armored=None
                 )
 
+    def test_refuses_output_dir_overlapping_input_deb(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cp-apt-overlap-") as tmp:
+            tmp_dir = Path(tmp)
+            deb_dir = tmp_dir / "debs"
+            deb_dir.mkdir()
+            deb = _build_synthetic_deb(
+                deb_dir / "crosspaste_3.0.0-1_amd64.deb", version="3.0.0-1", arch="amd64"
+            )
+            original_bytes = deb.read_bytes()
+
+            # Same directory as input .deb must be refused without deleting source .deb.
+            with self.assertRaises(ValueError):
+                build_apt_repo.build_apt_repo([deb], deb_dir, signing_key_armored=None)
+            self.assertEqual(deb.read_bytes(), original_bytes)
+
+            # Ancestor directory of input .deb must also be refused.
+            with self.assertRaises(ValueError):
+                build_apt_repo.build_apt_repo([deb], tmp_dir, signing_key_armored=None)
+            self.assertEqual(deb.read_bytes(), original_bytes)
+
+    def test_preserves_existing_output_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cp-apt-preserve-") as tmp:
+            tmp_dir = Path(tmp)
+            deb = _build_synthetic_deb(
+                tmp_dir / "crosspaste_3.0.0-1_amd64.deb",
+                version="3.0.0-1",
+                arch="amd64",
+                embedded_keyring=b"different-keyring",
+            )
+            repo_dir = tmp_dir / "existing-repo"
+            (repo_dir / "dists/stable").mkdir(parents=True)
+            sentinel = repo_dir / "dists/stable/Release"
+            sentinel.write_text("Origin: ExistingRepo\n", encoding="utf-8")
+
+            # Passing invalid GPG key material must fail before touching existing output.
+            with self.assertRaises((RuntimeError, subprocess.CalledProcessError)):
+                build_apt_repo.build_apt_repo(
+                    [deb], repo_dir, signing_key_armored="not-a-valid-gpg-key"
+                )
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "Origin: ExistingRepo\n")
+
 
 class PackagingManifestAndScriptTests(unittest.TestCase):
     def test_repo_templates_and_spec_contracts(self) -> None:
@@ -306,6 +347,10 @@ class PackagingManifestAndScriptTests(unittest.TestCase):
         root = metainfo.getroot()
         self.assertEqual(root.findtext("id"), "com.crosspaste.desktop")
 
+        dockerfile = (LINUX_DIR / "packaging/Dockerfile.el9").read_text(encoding="utf-8")
+        self.assertIn("-c clippy", dockerfile)
+        self.assertIn("cargo clippy --version", dockerfile)
+
     def test_linux_release_workflow_is_manual_only(self) -> None:
         wf_path = REPO_ROOT / ".github/workflows/linux-release.yml"
         wf = wf_path.read_text(encoding="utf-8")
@@ -316,6 +361,16 @@ class PackagingManifestAndScriptTests(unittest.TestCase):
         self.assertIn("build-rpm-repo.sh", wf)
         self.assertIn("build_apt_repo.py", wf)
         self.assertIn("generate_release_metadata.py", wf)
+        # Pinned appimagetool release with SHA-256 verification (no mutable continuous tag).
+        self.assertNotIn("/download/continuous/", wf)
+        self.assertIn("/download/1.9.1/appimagetool-", wf)
+        self.assertIn("sha256sum -c -", wf)
+        # Ensure RPM_SIGNING_KEY is never passed into the build/AppImage container step.
+        appimage_step_start = wf.index("Build, test, and package EL9 tarball and AppImage")
+        rpm_step_start = wf.index("Package and sign EL9 RPM")
+        appimage_step = wf[appimage_step_start:rpm_step_start]
+        self.assertNotIn("secrets.RPM_SIGNING_KEY", appimage_step)
+        self.assertNotIn("-e RPM_SIGNING_KEY", appimage_step)
 
     def test_shell_scripts_syntax_and_glibc_prefix_validation(self) -> None:
         for script in (
@@ -349,16 +404,33 @@ class PackagingManifestAndScriptTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("invalid CROSSPASTE_APPIMAGE_MAX_GLIBC", proc.stderr)
 
-        # Ensure invalid CROSSPASTE_APP_REVISION is rejected early.
-        proc_rev = subprocess.run(
+        # Ensure invalid CROSSPASTE_APP_REVISION is rejected early (including octal-looking out-of-range 065536).
+        for bad_rev in ("not-a-number", "065536", "70000"):
+            proc_rev = subprocess.run(
+                ["bash", str(SCRIPTS_DIR / "build.sh"), "--tarball", "--skip-build"],
+                env={"PATH": "/usr/bin:/bin", "CROSSPASTE_APP_REVISION": bad_rev},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertNotEqual(proc_rev.returncode, 0, f"expected failure for revision={bad_rev}")
+            self.assertIn("invalid revision", proc_rev.stderr)
+
+        # Leading-zero decimal 08 must NOT trigger bash octal syntax error (it should proceed past revision check).
+        proc_08 = subprocess.run(
             ["bash", str(SCRIPTS_DIR / "build.sh"), "--tarball", "--skip-build"],
-            env={"PATH": "/usr/bin:/bin", "CROSSPASTE_APP_REVISION": "not-a-number"},
+            env={
+                "PATH": "/usr/bin:/bin",
+                "CROSSPASTE_APP_REVISION": "08",
+                "CARGO_TARGET_DIR": "/nonexistent-crosspaste-target",
+            },
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
-        self.assertNotEqual(proc_rev.returncode, 0)
-        self.assertIn("invalid revision", proc_rev.stderr)
+        self.assertNotIn("invalid revision", proc_08.stderr)
+        self.assertNotIn("value too great for base", proc_08.stderr)
+        self.assertIn("expected built binaries", proc_08.stderr)
 
 
 if __name__ == "__main__":

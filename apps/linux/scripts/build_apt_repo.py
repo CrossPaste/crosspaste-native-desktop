@@ -237,14 +237,30 @@ def build_apt_repo(
         seen_keys.add(key)
         by_arch.setdefault(pkg.architecture, []).append(pkg)
 
-    if output_dir.exists():
-        shutil.rmtree(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_resolved = output_dir.resolve()
+    if output_resolved == output_resolved.parent:
+        raise ValueError(f"Refusing unsafe repository output directory: {output_dir}")
+
+    for pkg in packages:
+        src_resolved = pkg.source_path.resolve()
+        if src_resolved == output_resolved or output_resolved in src_resolved.parents:
+            raise ValueError(
+                f"Output directory ({output_resolved}) must not overlap input package ({src_resolved})"
+            )
+
+    output_resolved.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(
+        tempfile.mkdtemp(
+            prefix=f".{output_resolved.name}.staging-",
+            dir=output_resolved.parent,
+        )
+    )
 
     gnupghome_obj: tempfile.TemporaryDirectory[str] | None = None
     gpg_fpr: str | None = None
     gpg_env: dict[str, str] | None = None
     exported_keyring: bytes | None = None
+    swapped = False
 
     try:
         if signing_key_armored is not None:
@@ -277,14 +293,14 @@ def build_apt_repo(
                         f"{pkg.filename} embeds a different APT archive keyring than the signing key"
                     )
 
-            (output_dir / "crosspaste-archive-keyring.gpg").write_bytes(
+            (staging_dir / "crosspaste-archive-keyring.gpg").write_bytes(
                 exported_keyring
             )
-            (output_dir / "crosspaste-archive-keyring.asc").write_bytes(
+            (staging_dir / "crosspaste-archive-keyring.asc").write_bytes(
                 exported_armored
             )
 
-        dist_dir = output_dir / "dists" / suite
+        dist_dir = staging_dir / "dists" / suite
         dist_dir.mkdir(parents=True, exist_ok=True)
 
         # Copy .debs into standard pool layout and collect index files per architecture.
@@ -299,7 +315,7 @@ def build_apt_repo(
             for pkg in arch_pkgs:
                 prefix = pkg.package[0].lower()
                 pool_rel = f"pool/{component}/{prefix}/{pkg.package}/{pkg.filename}"
-                pool_dst = output_dir / pool_rel
+                pool_dst = staging_dir / pool_rel
                 pool_dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(pkg.source_path, pool_dst)
                 stanzas.append(_format_packages_stanza(pkg, pool_rel))
@@ -399,7 +415,26 @@ def build_apt_repo(
                 env=gpg_env,
                 check=True,
             )
+
+        staging_dir.chmod(0o755)
+        backup_dir: Path | None = None
+        if output_resolved.exists() or output_resolved.is_symlink():
+            backup_dir = output_resolved.parent / f".{output_resolved.name}.backup-{os.getpid()}"
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir)
+            output_resolved.rename(backup_dir)
+        try:
+            staging_dir.rename(output_resolved)
+            swapped = True
+        except Exception:
+            if backup_dir is not None and backup_dir.exists() and not output_resolved.exists():
+                backup_dir.rename(output_resolved)
+            raise
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir)
     finally:
+        if not swapped and staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
         if gnupghome_obj is not None:
             gnupghome_obj.cleanup()
 

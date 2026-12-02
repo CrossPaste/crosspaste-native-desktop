@@ -7,10 +7,10 @@ set -euo pipefail
 #   RPM_SIGNING_KEY="..." apps/linux/scripts/build-rpm-repo.sh <rpm_dir> <repo_dir>
 #
 # Verifies every input `crosspaste-*.rpm` against the public key exported from
-# RPM_SIGNING_KEY (refusing unsigned or mismatched-key RPMs), copies them into
-# <repo_dir>, runs `createrepo_c --no-database`, detach-signs `repomd.xml` as
-# `repodata/repomd.xml.asc`, verifies the signature, and publishes
-# `RPM-GPG-KEY-CrossPaste` at the repository root.
+# RPM_SIGNING_KEY (refusing unsigned or mismatched-key RPMs), builds and signs
+# the repository inside an isolated staging directory, and only replaces
+# <repo_dir> once verification succeeds. Refuses output paths that overlap
+# with any input RPM package.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -20,7 +20,7 @@ if [[ "$#" -ne 2 ]]; then
 fi
 
 RPM_DIR="$(realpath "$1")"
-REPO_DIR="$2"
+RAW_REPO_DIR="$2"
 
 for tool in gpg rpm createrepo_c; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
@@ -29,18 +29,16 @@ for tool in gpg rpm createrepo_c; do
     fi
 done
 
-# shellcheck source=apps/linux/scripts/gpg_signing_key.sh
-source "${SCRIPT_DIR}/gpg_signing_key.sh"
-
-WORK_DIR="$(mktemp -d)"
-GNUPGHOME=""
-cleanup() {
-    [[ -n "${GNUPGHOME}" && -d "${GNUPGHOME}" ]] && rm -rf "${GNUPGHOME}"
-    rm -rf "${WORK_DIR}"
-}
-trap cleanup EXIT
-
-import_gpg_signing_key RPM_SIGNING_KEY
+# Resolve target output path cleanly even if the leaf directory does not exist yet.
+REPO_PARENT_RAW="$(dirname "${RAW_REPO_DIR}")"
+REPO_BASENAME="$(basename "${RAW_REPO_DIR}")"
+if [[ "${RAW_REPO_DIR}" == "/" || "${REPO_BASENAME}" == "/" || "${REPO_BASENAME}" == "." || "${REPO_BASENAME}" == ".." ]]; then
+    echo "error: refusing unsafe repository output directory: ${RAW_REPO_DIR}" >&2
+    exit 1
+fi
+mkdir -p "${REPO_PARENT_RAW}"
+REPO_PARENT="$(cd "${REPO_PARENT_RAW}" && pwd -P)"
+REPO_DIR="${REPO_PARENT}/${REPO_BASENAME}"
 
 shopt -s nullglob
 RPM_FILES=("${RPM_DIR}"/crosspaste-*.rpm)
@@ -49,10 +47,41 @@ if [[ "${#RPM_FILES[@]}" -eq 0 ]]; then
     exit 1
 fi
 
-rm -rf "${REPO_DIR}"
-mkdir -p "${REPO_DIR}"
+# Refuse output paths that equal or contain any input RPM package.
+if [[ "${REPO_DIR}" == "${RPM_DIR}" ]]; then
+    echo "error: output directory (${REPO_DIR}) must not equal input directory (${RPM_DIR})" >&2
+    exit 1
+fi
+for rpm_file in "${RPM_FILES[@]}"; do
+    rpm_real="$(realpath "${rpm_file}")"
+    case "${rpm_real}" in
+        "${REPO_DIR}"|"${REPO_DIR}"/*)
+            echo "error: output directory (${REPO_DIR}) contains input package (${rpm_real})" >&2
+            exit 1
+            ;;
+    esac
+done
 
-PUBKEY_PATH="${REPO_DIR}/RPM-GPG-KEY-CrossPaste"
+# shellcheck source=apps/linux/scripts/gpg_signing_key.sh
+source "${SCRIPT_DIR}/gpg_signing_key.sh"
+
+WORK_DIR="$(mktemp -d)"
+STAGING_DIR="$(mktemp -d "${REPO_PARENT}/.${REPO_BASENAME}.staging.XXXXXX")"
+BACKUP_DIR=""
+GNUPGHOME=""
+cleanup() {
+    if [[ -n "${BACKUP_DIR}" && -d "${BACKUP_DIR}" && ! -e "${REPO_DIR}" ]]; then
+        mv "${BACKUP_DIR}" "${REPO_DIR}" 2>/dev/null || true
+    fi
+    [[ -n "${STAGING_DIR}" && -d "${STAGING_DIR}" ]] && rm -rf "${STAGING_DIR}"
+    [[ -n "${GNUPGHOME}" && -d "${GNUPGHOME}" ]] && rm -rf "${GNUPGHOME}"
+    rm -rf "${WORK_DIR}"
+}
+trap cleanup EXIT
+
+import_gpg_signing_key RPM_SIGNING_KEY
+
+PUBKEY_PATH="${STAGING_DIR}/RPM-GPG-KEY-CrossPaste"
 gpg --batch --armor --export "${GPG_FINGERPRINT}" > "${PUBKEY_PATH}"
 chmod 644 "${PUBKEY_PATH}"
 
@@ -67,15 +96,29 @@ for rpm_file in "${RPM_FILES[@]}"; do
         echo "error: refusing unsigned or mismatched-key RPM: ${rpm_file}" >&2
         exit 1
     fi
-    cp "${rpm_file}" "${REPO_DIR}/"
+    cp "${rpm_file}" "${STAGING_DIR}/"
 done
 
-createrepo_c --no-database "${REPO_DIR}"
+createrepo_c --no-database "${STAGING_DIR}"
 gpg --batch --armor --detach-sign --digest-algo SHA256 \
     --local-user "${GPG_FINGERPRINT}" \
-    --output "${REPO_DIR}/repodata/repomd.xml.asc" \
-    "${REPO_DIR}/repodata/repomd.xml"
-gpg --batch --verify "${REPO_DIR}/repodata/repomd.xml.asc" "${REPO_DIR}/repodata/repomd.xml"
+    --output "${STAGING_DIR}/repodata/repomd.xml.asc" \
+    "${STAGING_DIR}/repodata/repomd.xml"
+gpg --batch --verify "${STAGING_DIR}/repodata/repomd.xml.asc" "${STAGING_DIR}/repodata/repomd.xml"
+chmod 755 "${STAGING_DIR}"
+
+# Atomically swap staged repository into place without clobbering existing output on earlier failures.
+if [[ -e "${REPO_DIR}" ]]; then
+    BACKUP_DIR="${REPO_PARENT}/.${REPO_BASENAME}.backup.$$"
+    rm -rf "${BACKUP_DIR}"
+    mv "${REPO_DIR}" "${BACKUP_DIR}"
+fi
+mv "${STAGING_DIR}" "${REPO_DIR}"
+STAGING_DIR=""
+if [[ -n "${BACKUP_DIR}" && -e "${BACKUP_DIR}" ]]; then
+    rm -rf "${BACKUP_DIR}"
+    BACKUP_DIR=""
+fi
 
 echo "==> Built signed dnf repository in ${REPO_DIR}:"
 ls -la "${REPO_DIR}" "${REPO_DIR}/repodata"
