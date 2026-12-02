@@ -206,12 +206,17 @@ public sealed class GlyphStrokeSpec
     /// </summary>
     public List<GlyphSegment> TrimToLength(double drawnLength)
     {
-        var result = new List<GlyphSegment>(Segments.Count);
         if (drawnLength <= 0.0)
         {
-            return result;
+            return new List<GlyphSegment>();
         }
 
+        if (drawnLength >= Length)
+        {
+            return new List<GlyphSegment>(Segments);
+        }
+
+        var result = new List<GlyphSegment>(Segments.Count);
         var remaining = drawnLength;
         foreach (var segment in Segments)
         {

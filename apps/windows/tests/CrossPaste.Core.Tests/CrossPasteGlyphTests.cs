@@ -27,17 +27,22 @@ public sealed class CrossPasteGlyphTests
     [Fact]
     public void TrimToLengthReturnsEmptyZeroPartialMidAndFullAtEnd()
     {
-        var stroke = CrossPasteGlyphSpec.Strokes[0];
+        foreach (var stroke in CrossPasteGlyphSpec.Strokes)
+        {
+            Assert.Empty(stroke.TrimToLength(0.0));
 
-        Assert.Empty(stroke.TrimToLength(0.0));
+            var partial = stroke.TrimToLength(stroke.Length * 0.5);
+            Assert.NotEmpty(partial);
+            Assert.True(partial.Count <= stroke.Segments.Count);
 
-        var partial = stroke.TrimToLength(stroke.Length * 0.5);
-        Assert.NotEmpty(partial);
-        Assert.True(partial.Count <= stroke.Segments.Count);
+            var full = stroke.TrimToLength(stroke.Length);
+            Assert.Equal(stroke.Segments.Count, full.Count);
+            Assert.Equal(stroke.Segments[^1].End, full[^1].End);
 
-        var full = stroke.TrimToLength(stroke.Length);
-        Assert.Equal(stroke.Segments.Count, full.Count);
-        Assert.Equal(stroke.Segments[^1].End, full[^1].End);
+            var overFull = stroke.TrimToLength(stroke.Length + 10.0);
+            Assert.Equal(stroke.Segments.Count, overFull.Count);
+            Assert.Equal(stroke.Segments[^1].End, overFull[^1].End);
+        }
     }
 
     [Fact]
