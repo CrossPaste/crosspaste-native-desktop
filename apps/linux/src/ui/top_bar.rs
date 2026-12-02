@@ -171,12 +171,13 @@ impl SearchTopBar {
         type_filter_button.set_focusable(false);
 
         let type_rows_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        type_rows_box.set_size_request(144, -1);
         let type_popover = gtk4::Popover::new();
         type_popover.add_css_class("cp-type-popover");
         type_popover.set_has_arrow(false);
         type_popover.set_autohide(true);
         type_popover.set_position(gtk4::PositionType::Bottom);
-        type_popover.set_offset(0, 8);
+        type_popover.set_offset(0, 6);
         type_popover.set_child(Some(&type_rows_box));
         type_popover.set_parent(&type_filter_button);
 
@@ -534,8 +535,9 @@ impl SearchTopBar {
         self.suppress_search_signal.set(false);
     }
 
-    pub fn update_palette(&self, palette: ThemePalette) {
+    pub fn update_palette(self: &Rc<Self>, palette: ThemePalette) {
         self.palette.set(palette);
+        self.rebuild_type_menu();
     }
 
     pub fn set_prev_app_name(&self, app_name: Option<&str>) {
@@ -660,34 +662,54 @@ impl SearchTopBar {
 
         for (idx, &choice) in TYPE_FILTER_CHOICES.iter().enumerate() {
             let btn = gtk4::Button::new();
+            btn.add_css_class("flat");
             btn.add_css_class("cp-type-menu-row");
             btn.set_focusable(false);
             if choice == active_kind {
                 btn.add_css_class("cp-active");
             }
             if self.type_menu_highlight.get() == Some(idx) {
-                btn.add_css_class("cp-kb-ring");
+                btn.add_css_class("cp-type-highlight");
             }
 
-            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-            row.set_halign(gtk4::Align::Start);
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+            row.set_hexpand(true);
+            row.set_halign(gtk4::Align::Fill);
             let icon = icon_image(kind_to_icon(choice), 18);
-            if let Some(kind) = choice {
-                let tint = palette.type_icon_for_kind(kind).color;
-                apply_inline_css(
-                    &icon,
-                    &format!(
-                        "image {{ color: {}; }}",
-                        ArgbColor::from_u32(tint).to_css_rgba()
-                    ),
-                );
-            }
+            let tint = match choice {
+                Some(kind) => palette.type_icon_for_kind(kind).color,
+                None => palette.scheme.on_surface_variant,
+            };
+            apply_inline_css(
+                &icon,
+                &format!(
+                    "image {{ color: {}; }}",
+                    ArgbColor::from_u32(tint).to_css_rgba()
+                ),
+            );
             let label = gtk4::Label::new(Some(&(self.callbacks.translate)(paste_kind_i18n_key(
                 choice,
             ))));
+            label.set_hexpand(true);
+            label.set_xalign(0.0);
             row.append(&icon);
             row.append(&label);
             btn.set_child(Some(&row));
+
+            // Keep keyboard/pointer highlight in sync on hover, matching macOS and Windows.
+            {
+                let bar_weak = Rc::downgrade(self);
+                let motion = gtk4::EventControllerMotion::new();
+                motion.connect_enter(move |_, _, _| {
+                    if let Some(bar) = bar_weak.upgrade()
+                        && bar.type_menu_highlight.get() != Some(idx)
+                    {
+                        bar.type_menu_highlight.set(Some(idx));
+                        bar.sync_type_menu_highlight();
+                    }
+                });
+                btn.add_controller(motion);
+            }
 
             let bar = self.clone();
             btn.connect_clicked(move |_| {
@@ -706,9 +728,9 @@ impl SearchTopBar {
         let highlighted = self.type_menu_highlight.get();
         for (idx, btn) in self.type_row_buttons.borrow().iter().enumerate() {
             if highlighted == Some(idx) {
-                btn.add_css_class("cp-kb-ring");
+                btn.add_css_class("cp-type-highlight");
             } else {
-                btn.remove_css_class("cp-kb-ring");
+                btn.remove_css_class("cp-type-highlight");
             }
         }
     }
@@ -934,7 +956,9 @@ impl SearchTopBar {
         let dot_css = ArgbColor::from_argb_i64(tag.color).to_css_rgba();
         apply_inline_css(
             &dot,
-            &format!("box {{ border-radius: 999px; background-color: {dot_css}; }}"),
+            &format!(
+                "box {{ border-radius: 999px; background-image: none; background-color: {dot_css}; }}"
+            ),
         );
         chip.append(&dot);
 
@@ -1001,69 +1025,126 @@ impl SearchTopBar {
         popover.add_css_class("cp-context-popover");
         popover.set_has_arrow(false);
         popover.set_autohide(true);
+        popover.set_position(gtk4::PositionType::Bottom);
+        popover.set_offset(0, 4);
         popover.set_parent(anchor);
 
-        let menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        menu_box.set_margin_top(2);
-        menu_box.set_margin_bottom(2);
+        let is_dark = self.palette.get().is_dark;
+        let dot_subtle_border = if is_dark {
+            "rgba(255, 255, 255, 0.16)"
+        } else {
+            "rgba(0, 0, 0, 0.12)"
+        };
 
-        // Color swatches row
-        let swatches = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        swatches.set_margin_start(8);
-        swatches.set_margin_end(8);
-        swatches.set_margin_top(4);
-        swatches.set_margin_bottom(4);
-        for color_val in DEFAULT_TAG_COLORS {
-            let swatch = gtk4::Button::new();
-            swatch.set_size_request(20, 20);
-            let css_col = ArgbColor::from_argb_i64(color_val).to_css_rgba();
-            let border = if color_val == current_color {
-                "2px solid @accent_bg_color"
-            } else {
-                "1px solid rgba(128,128,128,0.3)"
-            };
-            apply_inline_css(
-                &swatch,
-                &format!(
-                    "button {{ min-width: 18px; min-height: 18px; padding: 0; border-radius: 999px; \
-                     background-color: {css_col}; border: {border}; }}"
-                ),
-            );
-            let bar = self.clone();
-            let pop = popover.clone();
-            swatch.connect_clicked(move |_| {
-                pop.popdown();
-                (bar.callbacks.on_update_tag_color)(tag_id, color_val);
-            });
-            swatches.append(&swatch);
-        }
-        menu_box.append(&swatches);
+        let menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
 
-        // Rename button
-        let rename_btn = gtk4::Button::with_label(&(self.callbacks.translate)("rename"));
-        rename_btn.add_css_class("cp-context-item");
+        let build_menu_action = |icon: CrossPasteIcon, label: String, destructive: bool| {
+            let btn = gtk4::Button::new();
+            btn.add_css_class("flat");
+            btn.add_css_class("cp-context-item");
+            if destructive {
+                btn.add_css_class("cp-destructive");
+            }
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+            row.set_hexpand(true);
+            row.set_halign(gtk4::Align::Fill);
+            let leading = icon_image(icon, 16);
+            leading.add_css_class("cp-context-item-icon");
+            row.append(&leading);
+            let text = gtk4::Label::new(Some(&label));
+            text.set_hexpand(true);
+            text.set_xalign(0.0);
+            row.append(&text);
+            btn.set_child(Some(&row));
+            btn
+        };
+
+        // 1. Rename (matching Kotlin `DesktopPasteTagMenuService.kt`, macOS, and Windows)
+        let rename_btn = build_menu_action(
+            CrossPasteIcon::Edit,
+            (self.callbacks.translate)("rename"),
+            false,
+        );
         {
-            let bar = self.clone();
-            let pop = popover.clone();
+            let bar_weak = Rc::downgrade(self);
+            let pop_weak = popover.downgrade();
             rename_btn.connect_clicked(move |_| {
-                pop.popdown();
-                bar.editing_tag_id.set(Some(tag_id));
-                bar.creating_new_tag.set(false);
-                bar.rebuild_tags();
+                if let Some(pop) = pop_weak.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(bar) = bar_weak.upgrade() {
+                    bar.editing_tag_id.set(Some(tag_id));
+                    bar.creating_new_tag.set(false);
+                    bar.rebuild_tags();
+                }
             });
         }
         menu_box.append(&rename_btn);
 
-        // Delete button
-        let delete_btn = gtk4::Button::with_label(&(self.callbacks.translate)("delete"));
-        delete_btn.add_css_class("cp-context-item");
-        delete_btn.add_css_class("cp-destructive");
+        // 2. Color swatches row (filled inner dot inside outer selection/hover ring so GTK button
+        //    theme background-image never masks the swatch color)
+        let swatches = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        swatches.add_css_class("cp-tag-swatch-row");
+        swatches.set_halign(gtk4::Align::Center);
+        for color_val in DEFAULT_TAG_COLORS {
+            let swatch_btn = gtk4::Button::new();
+            swatch_btn.add_css_class("flat");
+            swatch_btn.add_css_class("cp-tag-swatch-btn");
+            swatch_btn.set_halign(gtk4::Align::Center);
+            swatch_btn.set_valign(gtk4::Align::Center);
+            if color_val == current_color {
+                swatch_btn.add_css_class("cp-selected");
+            }
+
+            let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            dot.add_css_class("cp-tag-swatch-dot");
+            dot.set_size_request(14, 14);
+            dot.set_halign(gtk4::Align::Center);
+            dot.set_valign(gtk4::Align::Center);
+            let css_col = ArgbColor::from_argb_i64(color_val).to_css_rgba();
+            apply_inline_css(
+                &dot,
+                &format!(
+                    "box.cp-tag-swatch-dot {{ min-width: 14px; min-height: 14px; border-radius: 999px; \
+                     background-image: none; background-color: {css_col}; border: 1px solid {dot_subtle_border}; }}"
+                ),
+            );
+            swatch_btn.set_child(Some(&dot));
+
+            let bar_weak = Rc::downgrade(self);
+            let pop_weak = popover.downgrade();
+            swatch_btn.connect_clicked(move |_| {
+                if let Some(pop) = pop_weak.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(bar) = bar_weak.upgrade() {
+                    (bar.callbacks.on_update_tag_color)(tag_id, color_val);
+                }
+            });
+            swatches.append(&swatch_btn);
+        }
+        menu_box.append(&swatches);
+
+        // 3. Separator + Delete
+        let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+        sep.add_css_class("cp-context-separator");
+        menu_box.append(&sep);
+
+        let delete_btn = build_menu_action(
+            CrossPasteIcon::Delete,
+            (self.callbacks.translate)("delete"),
+            true,
+        );
         {
-            let bar = self.clone();
-            let pop = popover.clone();
+            let bar_weak = Rc::downgrade(self);
+            let pop_weak = popover.downgrade();
             delete_btn.connect_clicked(move |_| {
-                pop.popdown();
-                (bar.callbacks.on_delete_tag)(tag_id);
+                if let Some(pop) = pop_weak.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(bar) = bar_weak.upgrade() {
+                    (bar.callbacks.on_delete_tag)(tag_id);
+                }
             });
         }
         menu_box.append(&delete_btn);
@@ -1095,5 +1176,5 @@ pub fn apply_inline_css<W: IsA<gtk4::Widget>>(widget: &W, css: &str) {
     #[allow(deprecated)]
     widget
         .style_context()
-        .add_provider(&provider, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        .add_provider(&provider, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
 }

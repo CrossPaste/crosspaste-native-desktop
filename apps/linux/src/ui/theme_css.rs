@@ -24,6 +24,32 @@ pub fn build_search_window_css(
         .best_text_color()
         .to_css_rgba();
     let surface_bright = format_css_u32(palette.scheme.surface_bright);
+    let menu_bg = format_css_u32(palette.ui.menu_background);
+    let menu_border = if palette.is_dark {
+        "rgba(255, 255, 255, 0.12)".to_owned()
+    } else {
+        format_css_u32(with_alpha(palette.scheme.on_surface, 0.10))
+    };
+    let menu_shadow = if palette.is_dark {
+        "0 10px 28px rgba(0, 0, 0, 0.50), 0 2px 8px rgba(0, 0, 0, 0.30)"
+    } else {
+        "0 8px 24px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.06)"
+    };
+    let menu_hover_bg = if palette.is_dark {
+        "rgba(255, 255, 255, 0.09)".to_owned()
+    } else {
+        format_css_u32(with_alpha(palette.scheme.on_surface, 0.06))
+    };
+    let menu_active_bg = if palette.is_dark {
+        "rgba(255, 255, 255, 0.14)".to_owned()
+    } else {
+        format_css_u32(with_alpha(palette.scheme.on_surface, 0.11))
+    };
+    let menu_sep = if palette.is_dark {
+        "rgba(255, 255, 255, 0.10)".to_owned()
+    } else {
+        format_css_u32(with_alpha(palette.scheme.on_surface, 0.09))
+    };
     let surface_highest = format_css_u32(palette.scheme.surface_container_highest);
     let search_field_bg = if palette.is_dark {
         format_css_u32(palette.scheme.surface_container_high)
@@ -106,7 +132,8 @@ pub fn build_search_window_css(
             format!(
                 "window.cp-search-window, window.cp-main-window, window.cp-bubble-window, \
                  window.cp-paste-panel-window, window.cp-paste-panel-menu-window, \
-                 window.cp-color-picker-dialog {{\n    font-family: {fam};\n}}\n"
+                 window.cp-color-picker-dialog, popover.cp-type-popover, \
+                 popover.cp-context-popover {{\n    font-family: {fam};\n}}\n"
             )
         })
         .unwrap_or_default();
@@ -234,33 +261,61 @@ entry.cp-search-entry > placeholder {{
     border-radius: 6px;
 }}
 
-.cp-type-popover > contents {{
-    background-color: {surface_bright};
-    border-radius: 6px;
-    padding: 4px;
-    border: 1px solid {outline_variant};
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+popover.cp-type-popover,
+popover.cp-context-popover {{
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
 }}
 
-.cp-type-menu-row {{
-    min-height: 32px;
+popover.cp-type-popover > contents,
+popover.cp-context-popover > contents {{
+    background-image: none;
+    background-color: {menu_bg};
+    color: {on_surface};
+    border-radius: 10px;
+    padding: 5px;
+    border: 1px solid {menu_border};
+    box-shadow: {menu_shadow};
+}}
+
+popover.cp-type-popover button.cp-type-menu-row {{
+    min-height: 30px;
+    min-width: 0;
     padding: 0 10px;
     border-radius: 6px;
+    background-image: none;
     background-color: transparent;
     color: {on_surface};
-    border: none;
+    border: 1.5px solid transparent;
     box-shadow: none;
+    outline: none;
     font-size: 13px;
     font-weight: 500;
+    transition: background-color 120ms ease, border-color 120ms ease;
 }}
 
-.cp-type-menu-row:hover {{
-    background-color: alpha({on_surface}, 0.08);
+popover.cp-type-popover button.cp-type-menu-row:hover {{
+    background-image: none;
+    background-color: {menu_hover_bg};
 }}
 
-.cp-type-menu-row.cp-active {{
+popover.cp-type-popover button.cp-type-menu-row:active {{
+    background-image: none;
+    background-color: {menu_active_bg};
+}}
+
+popover.cp-type-popover button.cp-type-menu-row.cp-active,
+popover.cp-type-popover button.cp-type-menu-row.cp-active:hover,
+popover.cp-type-popover button.cp-type-menu-row.cp-active:active {{
+    background-image: none;
     background-color: {secondary_container};
     color: {on_secondary_container};
+    font-weight: 600;
+}}
+
+popover.cp-type-popover button.cp-type-menu-row.cp-type-highlight {{
+    border-color: {primary};
 }}
 
 /* Tag bar */
@@ -595,34 +650,114 @@ entry.cp-card-title-entry {{
     font-weight: 500;
 }}
 
-.cp-context-popover > contents {{
-    background-color: {surface_bright};
-    border-radius: 8px;
-    padding: 4px;
-    border: 1px solid {outline_variant};
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.24);
-}}
-
-.cp-context-item {{
-    min-height: 28px;
-    padding: 2px 10px;
+popover.cp-context-popover button.cp-context-item {{
+    min-height: 30px;
+    min-width: 0;
+    padding: 0 10px;
     border-radius: 6px;
-    background: transparent;
+    background-image: none;
+    background-color: transparent;
     border: none;
+    box-shadow: none;
+    outline: none;
     color: {on_surface};
     font-size: 13px;
+    font-weight: 400;
+    transition: background-color 110ms ease;
 }}
 
-.cp-context-item:hover {{
-    background-color: alpha({on_surface}, 0.08);
+popover.cp-context-popover button.cp-context-item:hover,
+popover.cp-context-popover button.cp-context-item.cp-submenu-open {{
+    background-image: none;
+    background-color: {menu_hover_bg};
 }}
 
-.cp-context-item.cp-destructive {{
+popover.cp-context-popover button.cp-context-item:active {{
+    background-image: none;
+    background-color: {menu_active_bg};
+}}
+
+popover.cp-context-popover button.cp-context-item:focus-visible {{
+    outline: 1.5px solid {primary};
+    outline-offset: -1.5px;
+}}
+
+popover.cp-context-popover .cp-context-item-icon {{
+    color: {on_surface_variant};
+}}
+
+popover.cp-context-popover .cp-context-submenu-arrow {{
+    color: {on_surface_variant};
+    opacity: 0.78;
+}}
+
+popover.cp-context-popover .cp-context-check-icon {{
+    color: {primary};
+}}
+
+popover.cp-context-popover button.cp-context-item.cp-destructive,
+popover.cp-context-popover button.cp-context-item.cp-destructive .cp-context-item-icon {{
     color: {error};
 }}
 
-.cp-context-item.cp-destructive:hover {{
+popover.cp-context-popover button.cp-context-item.cp-destructive:hover {{
+    background-image: none;
     background-color: alpha({error}, 0.12);
+}}
+
+popover.cp-context-popover button.cp-context-item.cp-destructive:active {{
+    background-image: none;
+    background-color: alpha({error}, 0.18);
+}}
+
+popover.cp-context-popover separator.cp-context-separator {{
+    min-height: 1px;
+    margin: 4px 8px;
+    background-image: none;
+    background-color: {menu_sep};
+}}
+
+popover.cp-context-popover label.cp-context-empty {{
+    min-height: 28px;
+    padding: 0 10px;
+    color: {on_surface_variant};
+    font-size: 12px;
+}}
+
+popover.cp-context-popover .cp-tag-swatch-row {{
+    padding: 6px 8px;
+}}
+
+popover.cp-context-popover button.cp-tag-swatch-btn {{
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0;
+    margin: 0;
+    border-radius: 999px;
+    background-image: none;
+    background-color: transparent;
+    border: 1.5px solid transparent;
+    box-shadow: none;
+    outline: none;
+    transition: border-color 110ms ease;
+}}
+
+popover.cp-context-popover button.cp-tag-swatch-btn:hover {{
+    background-image: none;
+    background-color: transparent;
+    border-color: alpha({on_surface}, 0.45);
+}}
+
+popover.cp-context-popover button.cp-tag-swatch-btn.cp-selected,
+popover.cp-context-popover button.cp-tag-swatch-btn.cp-selected:hover {{
+    background-image: none;
+    background-color: transparent;
+    border-color: {on_surface};
+}}
+
+popover.cp-context-popover button.cp-tag-swatch-btn:focus-visible {{
+    outline: 2px solid {primary};
+    outline-offset: 1px;
 }}
 
 /* ============================================================================
@@ -1313,5 +1448,25 @@ mod tests {
         assert!(css.contains("60%"));
         assert!(css.contains("80%"));
         assert!(css.contains("100%"));
+    }
+
+    #[test]
+    fn popover_menu_css_strips_theme_button_backgrounds_and_styles_submenus_and_swatches() {
+        for is_dark in [false, true] {
+            let css = build_search_window_css(
+                &theme_palette(is_dark),
+                SearchWindowMetrics::default(),
+                "Inter",
+            );
+            assert!(css.contains("popover.cp-type-popover button.cp-type-menu-row"));
+            assert!(css.contains("popover.cp-context-popover button.cp-context-item"));
+            assert!(css.contains("button.cp-context-item.cp-submenu-open"));
+            assert!(css.contains("popover.cp-context-popover button.cp-tag-swatch-btn"));
+            assert!(
+                css.contains("popover.cp-context-popover button.cp-tag-swatch-btn:focus-visible")
+            );
+            assert!(css.contains("background-image: none;"));
+            assert!(css.contains("popover.cp-type-popover, popover.cp-context-popover"));
+        }
     }
 }
