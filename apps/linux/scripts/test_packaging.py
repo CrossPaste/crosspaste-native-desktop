@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""Cross-platform unit tests for Linux packaging, APT/DNF repo generation, and release metadata."""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import io
+import json
+import lzma
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+LINUX_DIR = SCRIPTS_DIR.parent
+REPO_ROOT = LINUX_DIR.parent.parent
+
+sys.path.insert(0, str(SCRIPTS_DIR))
+import build_apt_repo  # noqa: E402
+import generate_release_metadata  # noqa: E402
+
+
+def _make_ar_member(name: str, data: bytes) -> bytes:
+    header = (
+        f"{name:<16}"
+        f"{'0':<12}"
+        f"{'0':<6}"
+        f"{'0':<6}"
+        f"{'100644':<8}"
+        f"{len(data):<10}"
+        "`\n"
+    ).encode("ascii")
+    assert len(header) == 60
+    pad = b"\n" if len(data) % 2 == 1 else b""
+    return header + data + pad
+
+
+def _build_synthetic_deb(
+    dest: Path,
+    *,
+    package: str = "crosspaste",
+    version: str = "3.0.0-1",
+    arch: str = "amd64",
+    embedded_keyring: bytes | None = None,
+) -> Path:
+    control_content = (
+        f"Package: {package}\n"
+        f"Version: {version}\n"
+        f"Section: utils\n"
+        f"Priority: optional\n"
+        f"Architecture: {arch}\n"
+        f"Depends: libgtk-4-1, curl\n"
+        f"Maintainer: CrossPaste <support@crosspaste.com>\n"
+        f"Description: CrossPaste test package\n"
+        f" Synthetic test package.\n"
+    ).encode("utf-8")
+
+    control_buf = io.BytesIO()
+    with tarfile.open(fileobj=control_buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo(name="./control")
+        info.size = len(control_content)
+        tf.addfile(info, io.BytesIO(control_content))
+
+    data_buf = io.BytesIO()
+    with tarfile.open(fileobj=data_buf, mode="w:gz") as tf:
+        if embedded_keyring is not None:
+            info = tarfile.TarInfo(
+                name="./usr/share/keyrings/crosspaste-archive-keyring.gpg"
+            )
+            info.size = len(embedded_keyring)
+            tf.addfile(info, io.BytesIO(embedded_keyring))
+
+    deb_bytes = (
+        b"!<arch>\n"
+        + _make_ar_member("debian-binary", b"2.0\n")
+        + _make_ar_member("control.tar.gz", control_buf.getvalue())
+        + _make_ar_member("data.tar.gz", data_buf.getvalue())
+    )
+    dest.write_bytes(deb_bytes)
+    return dest
+
+
+class ReleaseMetadataTests(unittest.TestCase):
+    def test_generate_and_verify_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cp-linux-meta-") as tmp:
+            tmp_dir = Path(tmp)
+            dist_dir = tmp_dir / "dist"
+            dist_dir.mkdir()
+            (dist_dir / "crosspaste-3.0.0-linux-x86_64.tar.gz").write_bytes(
+                b"tarball-payload"
+            )
+            (dist_dir / "crosspaste_3.0.0-4_amd64.deb").write_bytes(b"deb-payload")
+
+            meta_path = dist_dir / "metadata.properties"
+            json_path = dist_dir / "desktop.json"
+            checksum_path = dist_dir / "checksum.txt"
+
+            ws_ver = generate_release_metadata.read_workspace_version(
+                REPO_ROOT / "Cargo.toml"
+            )
+            rc = generate_release_metadata.main(
+                [
+                    "generate",
+                    "--version",
+                    ws_ver,
+                    "--revision",
+                    "4",
+                    "--cargo-toml",
+                    str(REPO_ROOT / "Cargo.toml"),
+                    "--artifacts-dir",
+                    str(dist_dir),
+                    "--metadata-out",
+                    str(meta_path),
+                    "--desktop-json-out",
+                    str(json_path),
+                    "--checksum-out",
+                    str(checksum_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            self.assertEqual(
+                meta_path.read_text(encoding="utf-8"),
+                f"app.version = {ws_ver}\napp.revision = 4\n",
+            )
+            self.assertEqual(
+                json.loads(json_path.read_text(encoding="utf-8")),
+                {"version": ws_ver, "revision": "4"},
+            )
+
+            # Checksum covers all files in dist_dir (including metadata files written before checksum)
+            # and excludes checksum.txt itself.
+            checksum_text = checksum_path.read_text(encoding="utf-8")
+            self.assertNotIn("checksum.txt", checksum_text)
+            self.assertIn("crosspaste-3.0.0-linux-x86_64.tar.gz", checksum_text)
+            self.assertIn("crosspaste_3.0.0-4_amd64.deb", checksum_text)
+
+            rc = generate_release_metadata.main(
+                [
+                    "verify",
+                    "--metadata",
+                    str(meta_path),
+                    "--desktop-json",
+                    str(json_path),
+                    "--checksum",
+                    str(checksum_path),
+                    "--artifacts-dir",
+                    str(dist_dir),
+                    "--expected-version",
+                    ws_ver,
+                    "--expected-revision",
+                    "4",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            # Tampering an artifact must fail verification.
+            (dist_dir / "crosspaste_3.0.0-4_amd64.deb").write_bytes(b"tampered")
+            rc = generate_release_metadata.main(
+                [
+                    "verify",
+                    "--checksum",
+                    str(checksum_path),
+                    "--artifacts-dir",
+                    str(dist_dir),
+                ]
+            )
+            self.assertNotEqual(rc, 0)
+
+    def test_rejects_mismatched_version_and_invalid_revision(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cp-linux-meta-bad-") as tmp:
+            tmp_dir = Path(tmp)
+            rc = generate_release_metadata.main(
+                [
+                    "generate",
+                    "--version",
+                    "9.9.9",
+                    "--revision",
+                    "1",
+                    "--cargo-toml",
+                    str(REPO_ROOT / "Cargo.toml"),
+                    "--metadata-out",
+                    str(tmp_dir / "metadata.properties"),
+                ]
+            )
+            self.assertNotEqual(rc, 0)
+
+            rc = generate_release_metadata.main(
+                [
+                    "generate",
+                    "--version",
+                    "3.0.0",
+                    "--revision",
+                    "70000",
+                    "--metadata-out",
+                    str(tmp_dir / "metadata.properties"),
+                ]
+            )
+            self.assertNotEqual(rc, 0)
+
+
+class AptRepoBuilderTests(unittest.TestCase):
+    def test_builds_multi_arch_apt_repository_metadata(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cp-apt-repo-test-") as tmp:
+            tmp_dir = Path(tmp)
+            deb_dir = tmp_dir / "debs"
+            deb_dir.mkdir()
+            amd64_deb = _build_synthetic_deb(
+                deb_dir / "crosspaste_3.0.0-2_amd64.deb",
+                version="3.0.0-2",
+                arch="amd64",
+            )
+            arm64_deb = _build_synthetic_deb(
+                deb_dir / "crosspaste_3.0.0-2_arm64.deb",
+                version="3.0.0-2",
+                arch="arm64",
+            )
+
+            repo_dir = tmp_dir / "site-debian"
+            rc = build_apt_repo.main(
+                [
+                    "--deb-dir",
+                    str(deb_dir),
+                    "--output-dir",
+                    str(repo_dir),
+                    "--no-sign",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            self.assertTrue(
+                (
+                    repo_dir / "pool/main/c/crosspaste/crosspaste_3.0.0-2_amd64.deb"
+                ).is_file()
+            )
+            self.assertTrue(
+                (
+                    repo_dir / "pool/main/c/crosspaste/crosspaste_3.0.0-2_arm64.deb"
+                ).is_file()
+            )
+
+            for arch, src_deb in (("amd64", amd64_deb), ("arm64", arm64_deb)):
+                bin_dir = repo_dir / f"dists/stable/main/binary-{arch}"
+                pkg_raw = (bin_dir / "Packages").read_bytes()
+                self.assertEqual(gzip.decompress((bin_dir / "Packages.gz").read_bytes()), pkg_raw)
+                self.assertEqual(lzma.decompress((bin_dir / "Packages.xz").read_bytes()), pkg_raw)
+                pkg_text = pkg_raw.decode("utf-8")
+                self.assertIn(
+                    f"Filename: pool/main/c/crosspaste/{src_deb.name}", pkg_text
+                )
+                self.assertIn(
+                    f"SHA256: {hashlib.sha256(src_deb.read_bytes()).hexdigest()}",
+                    pkg_text,
+                )
+
+            release_text = (repo_dir / "dists/stable/Release").read_text(encoding="utf-8")
+            self.assertIn("Origin: CrossPaste", release_text)
+            self.assertIn("Suite: stable", release_text)
+            self.assertIn("Architectures: amd64 arm64", release_text)
+            self.assertIn("Components: main", release_text)
+            self.assertIn("main/binary-amd64/Packages.xz", release_text)
+            self.assertIn("main/binary-arm64/Packages.xz", release_text)
+
+    def test_rejects_duplicate_package_arch_version(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cp-apt-dup-") as tmp:
+            tmp_dir = Path(tmp)
+            deb1 = _build_synthetic_deb(tmp_dir / "a.deb", version="3.0.0-1", arch="amd64")
+            deb2 = _build_synthetic_deb(tmp_dir / "b.deb", version="3.0.0-1", arch="amd64")
+            with self.assertRaises(ValueError):
+                build_apt_repo.build_apt_repo(
+                    [deb1, deb2], tmp_dir / "repo", signing_key_armored=None
+                )
+
+
+class PackagingManifestAndScriptTests(unittest.TestCase):
+    def test_repo_templates_and_spec_contracts(self) -> None:
+        rpm_repo = (LINUX_DIR / "packaging/crosspaste.repo").read_text(encoding="utf-8")
+        self.assertIn("baseurl=https://oss.crosspaste.com/site/rpm/", rpm_repo)
+        self.assertIn("gpgcheck=1", rpm_repo)
+        self.assertIn("repo_gpgcheck=1", rpm_repo)
+        self.assertIn("gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste", rpm_repo)
+
+        apt_sources = (LINUX_DIR / "packaging/crosspaste.sources").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("Types: deb", apt_sources)
+        self.assertIn("URIs: https://oss.crosspaste.com/site/debian", apt_sources)
+        self.assertIn("Suites: stable", apt_sources)
+        self.assertIn("Components: main", apt_sources)
+        self.assertIn(
+            "Signed-By: /usr/share/keyrings/crosspaste-archive-keyring.gpg", apt_sources
+        )
+
+        spec = (LINUX_DIR / "packaging/crosspaste.spec").read_text(encoding="utf-8")
+        self.assertIn("%if 0%{?with_repo_config}", spec)
+        self.assertIn("%config(noreplace) /etc/yum.repos.d/crosspaste.repo", spec)
+        self.assertIn("/etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste", spec)
+        self.assertIn("__provides_exclude_from", spec)
+
+        metainfo = ET.parse(LINUX_DIR / "data/com.crosspaste.desktop.metainfo.xml")
+        root = metainfo.getroot()
+        self.assertEqual(root.findtext("id"), "com.crosspaste.desktop")
+
+    def test_linux_release_workflow_is_manual_only(self) -> None:
+        wf_path = REPO_ROOT / ".github/workflows/linux-release.yml"
+        wf = wf_path.read_text(encoding="utf-8")
+        self.assertIn("workflow_dispatch:", wf)
+        self.assertNotIn("\n  push:", wf)
+        self.assertNotIn("\n  pull_request:", wf)
+        self.assertIn("CROSSPASTE_APPIMAGE_MAX_GLIBC=2.34", wf)
+        self.assertIn("build-rpm-repo.sh", wf)
+        self.assertIn("build_apt_repo.py", wf)
+        self.assertIn("generate_release_metadata.py", wf)
+
+    def test_shell_scripts_syntax_and_glibc_prefix_validation(self) -> None:
+        for script in (
+            "build.sh",
+            "verify-package.sh",
+            "build-rpm-repo.sh",
+            "gpg_signing_key.sh",
+        ):
+            proc = subprocess.run(
+                ["bash", "-n", str(SCRIPTS_DIR / script)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertEqual(
+                proc.returncode, 0, f"bash -n failed for {script}: {proc.stderr}"
+            )
+
+        # Ensure incomplete "GLIBC_" value is explicitly rejected as invalid (not ignored).
+        build_sh_text = (SCRIPTS_DIR / "build.sh").read_text(encoding="utf-8")
+        start_idx = build_sh_text.index("check_appimage_glibc_baseline() {")
+        end_idx = build_sh_text.index("\n}\n", start_idx) + 3
+        fn_src = build_sh_text[start_idx:end_idx]
+        proc = subprocess.run(
+            ["bash", "-s"],
+            input=f"{fn_src}\nCROSSPASTE_APPIMAGE_MAX_GLIBC=GLIBC_ check_appimage_glibc_baseline /tmp\n",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("invalid CROSSPASTE_APPIMAGE_MAX_GLIBC", proc.stderr)
+
+        # Ensure invalid CROSSPASTE_APP_REVISION is rejected early.
+        proc_rev = subprocess.run(
+            ["bash", str(SCRIPTS_DIR / "build.sh"), "--tarball", "--skip-build"],
+            env={"PATH": "/usr/bin:/bin", "CROSSPASTE_APP_REVISION": "not-a-number"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.assertNotEqual(proc_rev.returncode, 0)
+        self.assertIn("invalid revision", proc_rev.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

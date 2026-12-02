@@ -12,6 +12,7 @@ BUILD_RPM=0
 BUILD_APPIMAGE=0
 SKIP_BUILD=0
 EXPLICIT_FORMAT=0
+STRIP_MODE="auto"
 
 for arg in "$@"; do
     case "${arg}" in
@@ -37,9 +38,15 @@ for arg in "$@"; do
         --skip-build)
             SKIP_BUILD=1
             ;;
+        --strip)
+            STRIP_MODE="yes"
+            ;;
+        --no-strip)
+            STRIP_MODE="no"
+            ;;
         -h|--help)
             cat <<'EOF'
-Usage: apps/linux/scripts/build.sh [debug|release] [--tarball] [--deb] [--rpm] [--appimage] [--skip-build]
+Usage: apps/linux/scripts/build.sh [debug|release] [--tarball] [--deb] [--rpm] [--appimage] [--skip-build] [--strip|--no-strip]
 
 Builds the native Linux GTK4 GUI (`crosspaste-linux`) and CLI (`crosspaste`)
 binaries and stages distributable packages under `apps/linux/dist/`:
@@ -48,10 +55,21 @@ binaries and stages distributable packages under `apps/linux/dist/`:
   - `--rpm`:        builds an RPM package for Fedora/RHEL/openSUSE (requires `rpmbuild`)
   - `--appimage`:   builds a distro-independent `.AppImage` (requires `appimagetool` or `$APPIMAGETOOL`)
   - `--skip-build`: reuse already-compiled binaries in `target/<profile>/`
+  - `--strip`:      strip debug/unneeded symbols from staged binaries (default for `release`)
+  - `--no-strip`:   keep unstripped binaries in staged packages
 
 Environment variables:
+  - `CROSSPASTE_APP_VERSION`:        optional SemVer override (default: Cargo.toml workspace version)
+  - `CROSSPASTE_APP_REVISION`:       optional numeric revision 0..65535 (default: 1)
+  - `CROSSPASTE_DIST_DIR`:           optional output directory (default: `apps/linux/dist`)
   - `CROSSPASTE_APPIMAGE_MAX_GLIBC`: optional upper bound (e.g. `2.34`) enforced against all
     ELF files bundled into the AppImage; fail if the build host's system libraries exceed it.
+  - `RPM_SIGNING_KEY`:               optional ASCII-armored GPG secret key; when set, embeds
+    `crosspaste.repo` + `RPM-GPG-KEY-CrossPaste` into the RPM and signs it with `rpmsign`.
+  - `APT_SIGNING_KEY`:               optional ASCII-armored GPG secret key; when set, embeds
+    `crosspaste.sources` + `crosspaste-archive-keyring.gpg` into the `.deb`.
+  - `CROSSPASTE_RPM_REPO_URL`:       optional baseurl override for embedded `crosspaste.repo`.
+  - `CROSSPASTE_APT_REPO_URL`:       optional URI override for embedded `crosspaste.sources`.
 
 When no format flag is passed, builds `--tarball` plus every format whose
 packaging tool (`dpkg-deb`, `rpmbuild`, `appimagetool`) is available.
@@ -110,11 +128,43 @@ VERSION="${CROSSPASTE_APP_VERSION:-}"
 if [[ -z "${VERSION}" ]]; then
     VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "${REPO_ROOT}/Cargo.toml")"
 fi
-if [[ -z "${VERSION}" ]]; then
-    echo "error: failed to determine workspace version from Cargo.toml" >&2
+if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+    echo "error: invalid app version '${VERSION}' (expected SemVer e.g. 3.0.0)" >&2
     exit 1
 fi
 REVISION="${CROSSPASTE_APP_REVISION:-1}"
+if [[ ! "${REVISION}" =~ ^[0-9]+$ ]] || (( REVISION < 0 || REVISION > 65535 )); then
+    echo "error: invalid revision '${REVISION}' (expected integer 0..65535)" >&2
+    exit 1
+fi
+
+validate_repo_url() {
+    local label="$1"
+    local url="$2"
+    if [[ ! "${url}" =~ ^https?://[^[:space:]]+$ ]]; then
+        echo "error: invalid ${label} URL '${url}' (expected http:// or https:// without whitespace)" >&2
+        exit 1
+    fi
+}
+
+DO_STRIP=0
+case "${STRIP_MODE}" in
+    yes)
+        DO_STRIP=1
+        ;;
+    no)
+        DO_STRIP=0
+        ;;
+    auto)
+        if [[ "${PROFILE}" == "release" ]] && command -v strip >/dev/null 2>&1; then
+            DO_STRIP=1
+        fi
+        ;;
+esac
+if [[ "${DO_STRIP}" -eq 1 ]] && ! command -v strip >/dev/null 2>&1; then
+    echo "error: --strip requested but strip is not installed" >&2
+    exit 1
+fi
 
 UNAME_ARCH="$(uname -m)"
 case "${UNAME_ARCH}" in
@@ -152,19 +202,42 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
 fi
 
 TARGET_ROOT="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
-GUI_BIN="${TARGET_ROOT}/${PROFILE}/crosspaste-linux"
-CLI_BIN="${TARGET_ROOT}/${PROFILE}/crosspaste"
+RAW_GUI_BIN="${TARGET_ROOT}/${PROFILE}/crosspaste-linux"
+RAW_CLI_BIN="${TARGET_ROOT}/${PROFILE}/crosspaste"
 
-if [[ ! -f "${GUI_BIN}" || ! -f "${CLI_BIN}" ]]; then
-    echo "error: expected built binaries at ${GUI_BIN} and ${CLI_BIN}" >&2
+if [[ ! -f "${RAW_GUI_BIN}" || ! -f "${RAW_CLI_BIN}" ]]; then
+    echo "error: expected built binaries at ${RAW_GUI_BIN} and ${RAW_CLI_BIN}" >&2
     exit 1
 fi
 
-DIST_DIR="${LINUX_DIR}/dist"
+DIST_DIR="${CROSSPASTE_DIST_DIR:-${LINUX_DIR}/dist}"
 mkdir -p "${DIST_DIR}"
 
 WORK_DIR="$(mktemp -d)"
-trap 'rm -rf "${WORK_DIR}"' EXIT
+GPG_CLEANUP_DIRS=()
+cleanup_build() {
+    local d
+    for d in "${GPG_CLEANUP_DIRS[@]:-}"; do
+        [[ -n "${d}" && -d "${d}" ]] && rm -rf "${d}"
+    done
+    rm -rf "${WORK_DIR}"
+}
+trap cleanup_build EXIT
+
+# Prepare staged binary copies (stripping copies rather than mutating target/).
+STAGED_BIN_DIR="${WORK_DIR}/staged-bins"
+mkdir -p "${STAGED_BIN_DIR}"
+GUI_BIN="${STAGED_BIN_DIR}/crosspaste-linux"
+CLI_BIN="${STAGED_BIN_DIR}/crosspaste"
+install -m 755 "${RAW_GUI_BIN}" "${GUI_BIN}"
+install -m 755 "${RAW_CLI_BIN}" "${CLI_BIN}"
+if [[ "${DO_STRIP}" -eq 1 ]]; then
+    echo "==> Stripping debug/unneeded symbols from staged binaries..."
+    strip --strip-unneeded "${GUI_BIN}" "${CLI_BIN}"
+fi
+
+# shellcheck source=apps/linux/scripts/gpg_signing_key.sh
+source "${SCRIPT_DIR}/gpg_signing_key.sh"
 
 BUNDLE_NAME="crosspaste-${VERSION}-linux-${ARCH_LABEL}"
 TARBALL_PATH="${DIST_DIR}/${BUNDLE_NAME}.tar.gz"
@@ -313,11 +386,43 @@ if [[ "${BUILD_DEB}" -eq 1 ]]; then
     install -m 644 "${REPO_ROOT}/assets/icons/material/LICENSE" \
         "${DEB_ROOT}/usr/share/doc/crosspaste/LICENSE-material-symbols.txt"
 
+    if [[ -n "${APT_SIGNING_KEY:-}" ]]; then
+        echo "==> Embedding signed APT repository subscription into .deb..."
+        import_gpg_signing_key APT_SIGNING_KEY
+        GPG_CLEANUP_DIRS+=("${GNUPGHOME}")
+
+        mkdir -p \
+            "${DEB_ROOT}/etc/apt/sources.list.d" \
+            "${DEB_ROOT}/usr/share/keyrings"
+
+        gpg --batch --export "${GPG_FINGERPRINT}" \
+            > "${DEB_ROOT}/usr/share/keyrings/crosspaste-archive-keyring.gpg"
+        chmod 644 "${DEB_ROOT}/usr/share/keyrings/crosspaste-archive-keyring.gpg"
+
+        APT_SOURCES_SRC="${LINUX_DIR}/packaging/crosspaste.sources"
+        APT_SOURCES_DST="${DEB_ROOT}/etc/apt/sources.list.d/crosspaste.sources"
+        if [[ -n "${CROSSPASTE_APT_REPO_URL:-}" ]]; then
+            validate_repo_url "CROSSPASTE_APT_REPO_URL" "${CROSSPASTE_APT_REPO_URL}"
+            awk -v uri="${CROSSPASTE_APT_REPO_URL}" \
+                '/^URIs:/ { print "URIs: " uri; next } { print }' \
+                "${APT_SOURCES_SRC}" > "${APT_SOURCES_DST}"
+        else
+            cp "${APT_SOURCES_SRC}" "${APT_SOURCES_DST}"
+        fi
+        chmod 644 "${APT_SOURCES_DST}"
+        printf '/etc/apt/sources.list.d/crosspaste.sources\n' > "${DEB_ROOT}/DEBIAN/conffiles"
+    fi
+
     INSTALLED_KB="$(du -sk "${DEB_ROOT}/usr" | awk '{ print $1 }')"
+    if [[ -d "${DEB_ROOT}/etc" ]]; then
+        ETC_KB="$(du -sk "${DEB_ROOT}/etc" | awk '{ print $1 }')"
+        INSTALLED_KB="$((INSTALLED_KB + ETC_KB))"
+    fi
+    DEB_VERSION="${VERSION//-/\~}-${REVISION}"
 
     cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
 Package: crosspaste
-Version: ${VERSION}
+Version: ${DEB_VERSION}
 Section: utils
 Priority: optional
 Architecture: ${DEB_ARCH}
@@ -362,7 +467,7 @@ EOF
     chmod 755 "${DEB_ROOT}/DEBIAN/postrm"
     find "${DEB_ROOT}" -type d -exec chmod 0755 {} +
 
-    DEB_PATH="${DIST_DIR}/crosspaste_${VERSION}_${DEB_ARCH}.deb"
+    DEB_PATH="${DIST_DIR}/crosspaste_${DEB_VERSION}_${DEB_ARCH}.deb"
     dpkg-deb --build --root-owner-group "${DEB_ROOT}" "${DEB_PATH}"
     echo "==> Built Debian package: ${DEB_PATH}"
 fi
@@ -373,6 +478,33 @@ if [[ "${BUILD_RPM}" -eq 1 ]]; then
     ARCHIVE_NAME="$(basename "${TARBALL_PATH}")"
     cp "${TARBALL_PATH}" "${RPM_TOP}/SOURCES/${ARCHIVE_NAME}"
     RPM_VERSION="${VERSION//-/\~}"
+    RPM_EXTRA_DEFINES=()
+    RPM_SIGNED=0
+
+    if [[ -n "${RPM_SIGNING_KEY:-}" ]]; then
+        if ! command -v rpmsign >/dev/null 2>&1; then
+            echo "error: RPM_SIGNING_KEY is set but rpmsign (rpm-sign package) is not installed" >&2
+            exit 1
+        fi
+        echo "==> Importing RPM_SIGNING_KEY and embedding dnf repository subscription..."
+        import_gpg_signing_key RPM_SIGNING_KEY
+        GPG_CLEANUP_DIRS+=("${GNUPGHOME}")
+
+        gpg --batch --armor --export "${GPG_FINGERPRINT}" \
+            > "${RPM_TOP}/SOURCES/RPM-GPG-KEY-CrossPaste"
+        RPM_REPO_SRC="${LINUX_DIR}/packaging/crosspaste.repo"
+        RPM_REPO_DST="${RPM_TOP}/SOURCES/crosspaste.repo"
+        if [[ -n "${CROSSPASTE_RPM_REPO_URL:-}" ]]; then
+            validate_repo_url "CROSSPASTE_RPM_REPO_URL" "${CROSSPASTE_RPM_REPO_URL}"
+            awk -v url="${CROSSPASTE_RPM_REPO_URL}" \
+                '/^baseurl=/ { print "baseurl=" url; next } { print }' \
+                "${RPM_REPO_SRC}" > "${RPM_REPO_DST}"
+        else
+            cp "${RPM_REPO_SRC}" "${RPM_REPO_DST}"
+        fi
+        RPM_EXTRA_DEFINES+=(--define "with_repo_config 1")
+        RPM_SIGNED=1
+    fi
 
     rpmbuild -bb "${LINUX_DIR}/packaging/crosspaste.spec" \
         --target "${RPM_ARCH}" \
@@ -380,13 +512,30 @@ if [[ "${BUILD_RPM}" -eq 1 ]]; then
         --define "_tmppath ${WORK_DIR}" \
         --define "app_version ${RPM_VERSION}" \
         --define "app_revision ${REVISION}" \
-        --define "archive_name ${ARCHIVE_NAME}"
+        --define "archive_name ${ARCHIVE_NAME}" \
+        "${RPM_EXTRA_DEFINES[@]}"
 
     RPM_SRC="${RPM_TOP}/RPMS/${RPM_ARCH}/crosspaste-${RPM_VERSION}-${REVISION}.${RPM_ARCH}.rpm"
     if [[ ! -f "${RPM_SRC}" ]]; then
         echo "error: expected built RPM at ${RPM_SRC}" >&2
         exit 1
     fi
+
+    if [[ "${RPM_SIGNED}" -eq 1 ]]; then
+        echo "==> Signing RPM with GPG key ${GPG_FINGERPRINT}..."
+        rpmsign \
+            --define "_gpg_name ${GPG_FINGERPRINT}" \
+            --define "_gpg_path ${GNUPGHOME}" \
+            --addsign "${RPM_SRC}"
+
+        # Verify signature against an isolated temporary rpmdb (works without root).
+        VERIFY_RPMDB="${WORK_DIR}/verify-rpmdb"
+        mkdir -p "${VERIFY_RPMDB}"
+        rpm --dbpath "${VERIFY_RPMDB}" --initdb
+        rpm --dbpath "${VERIFY_RPMDB}" --import "${RPM_TOP}/SOURCES/RPM-GPG-KEY-CrossPaste"
+        rpm --dbpath "${VERIFY_RPMDB}" -K "${RPM_SRC}" | grep -F 'digests signatures OK'
+    fi
+
     RPM_PATH="${DIST_DIR}/$(basename "${RPM_SRC}")"
     cp "${RPM_SRC}" "${RPM_PATH}"
     echo "==> Built RPM package: ${RPM_PATH}"
@@ -492,12 +641,13 @@ bundle_appimage_runtime() {
 
 check_appimage_glibc_baseline() {
     local appdir="$1"
-    local limit="${CROSSPASTE_APPIMAGE_MAX_GLIBC:-}"
-    limit="${limit#GLIBC_}"
+    local raw_limit="${CROSSPASTE_APPIMAGE_MAX_GLIBC:-}"
+    local limit=""
 
-    if [[ -n "${limit}" ]]; then
+    if [[ -n "${raw_limit}" ]]; then
+        limit="${raw_limit#GLIBC_}"
         if [[ ! "${limit}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-            echo "error: invalid CROSSPASTE_APPIMAGE_MAX_GLIBC value: ${CROSSPASTE_APPIMAGE_MAX_GLIBC} (expected e.g. 2.34)" >&2
+            echo "error: invalid CROSSPASTE_APPIMAGE_MAX_GLIBC value: ${raw_limit} (expected e.g. 2.34)" >&2
             exit 1
         fi
         if ! command -v readelf >/dev/null 2>&1; then

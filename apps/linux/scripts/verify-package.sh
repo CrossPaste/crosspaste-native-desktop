@@ -4,7 +4,7 @@ set -euo pipefail
 # End-to-end verification for packaged CrossPaste Linux artifacts (`.tar.gz`, `.deb`, `.rpm`, `.AppImage`).
 #
 # Usage:
-#   apps/linux/scripts/verify-package.sh [--install] [--skip-xvfb] <package-path>
+#   apps/linux/scripts/verify-package.sh [--install] [--skip-xvfb] [--expect-repo-config] [--repo-dir <dir>] <package-path>
 #
 # By default, validates archive metadata/layout, AppStream XML, Desktop Entry, CLI help/version,
 # `--probe-session` across X11 / GNOME Wayland / KDE Plasma Wayland environments, and (when Xvfb
@@ -13,22 +13,40 @@ set -euo pipefail
 # `SIGTERM` to the GUI process, asserts exit status 0, and confirms `crosspaste.pid` removal.
 #
 # Pass `--install` inside a disposable Debian/Ubuntu or Fedora/RHEL container to perform a real
-# system install and uninstall check as well.
+# system install and uninstall check as well. Pass `--repo-dir <dir>` together with `--install`
+# to install through a locally generated signed APT or DNF repository (enforcing full GPG checks).
 
 DO_INSTALL=0
 SKIP_XVFB=0
+EXPECT_REPO_CONFIG=0
+REPO_DIR=""
 PKG_PATH=""
 
-for arg in "$@"; do
+while [[ "$#" -gt 0 ]]; do
+    arg="$1"
     case "${arg}" in
         --install)
             DO_INSTALL=1
+            shift
             ;;
         --skip-xvfb)
             SKIP_XVFB=1
+            shift
+            ;;
+        --expect-repo-config)
+            EXPECT_REPO_CONFIG=1
+            shift
+            ;;
+        --repo-dir)
+            if [[ "$#" -lt 2 ]]; then
+                echo "error: --repo-dir requires a directory path" >&2
+                exit 1
+            fi
+            REPO_DIR="$2"
+            shift 2
             ;;
         -h|--help)
-            sed -n '3,18p' "${BASH_SOURCE[0]}"
+            sed -n '3,19p' "${BASH_SOURCE[0]}"
             exit 0
             ;;
         *)
@@ -37,6 +55,7 @@ for arg in "$@"; do
                 exit 1
             fi
             PKG_PATH="${arg}"
+            shift
             ;;
     esac
 done
@@ -45,11 +64,20 @@ if [[ -z "${PKG_PATH}" || ! -f "${PKG_PATH}" ]]; then
     echo "error: package file not found: ${PKG_PATH:-<missing>}" >&2
     exit 1
 fi
+if [[ -n "${REPO_DIR}" ]]; then
+    if [[ ! -d "${REPO_DIR}" ]]; then
+        echo "error: --repo-dir directory not found: ${REPO_DIR}" >&2
+        exit 1
+    fi
+    REPO_DIR="$(realpath "${REPO_DIR}")"
+fi
 
 PKG_PATH="$(realpath "${PKG_PATH}")"
 WORK_DIR="$(mktemp -d)"
 XVFB_PID=""
 APP_PID=""
+LOCAL_DNF_REPO=""
+LOCAL_APT_SOURCE=""
 
 cleanup() {
     if [[ -n "${APP_PID}" ]]; then
@@ -59,6 +87,12 @@ cleanup() {
     if [[ -n "${XVFB_PID}" ]]; then
         kill "${XVFB_PID}" 2>/dev/null || true
         wait "${XVFB_PID}" 2>/dev/null || true
+    fi
+    if [[ -n "${LOCAL_DNF_REPO}" && -f "${LOCAL_DNF_REPO}" ]]; then
+        rm -f "${LOCAL_DNF_REPO}"
+    fi
+    if [[ -n "${LOCAL_APT_SOURCE}" && -f "${LOCAL_APT_SOURCE}" ]]; then
+        rm -f "${LOCAL_APT_SOURCE}"
     fi
     rm -rf "${WORK_DIR}"
 }
@@ -330,23 +364,94 @@ case "${PKG_PATH}" in
             }
         done
 
+        HAS_APT_REPO=0
+        if printf '%s\n' "${CONTENTS}" | grep -Fq "./etc/apt/sources.list.d/crosspaste.sources"; then
+            HAS_APT_REPO=1
+        fi
+        if [[ "${EXPECT_REPO_CONFIG}" -eq 1 && "${HAS_APT_REPO}" -ne 1 ]]; then
+            echo "error: --expect-repo-config set, but .deb is missing /etc/apt/sources.list.d/crosspaste.sources" >&2
+            exit 1
+        fi
+        if [[ "${HAS_APT_REPO}" -eq 1 ]]; then
+            printf '%s\n' "${CONTENTS}" | grep -Fq "./usr/share/keyrings/crosspaste-archive-keyring.gpg" || {
+                echo "error: .deb embeds crosspaste.sources without /usr/share/keyrings/crosspaste-archive-keyring.gpg" >&2
+                exit 1
+            }
+            CONFFILES="$(dpkg-deb --info "${PKG_PATH}" conffiles 2>/dev/null || true)"
+            printf '%s\n' "${CONFFILES}" | grep -Fxq "/etc/apt/sources.list.d/crosspaste.sources" || {
+                echo "error: .deb conffiles missing /etc/apt/sources.list.d/crosspaste.sources" >&2
+                exit 1
+            }
+        fi
+
         if [[ "${DO_INSTALL}" -eq 1 ]]; then
-            dpkg -i "${PKG_PATH}"
+            if [[ -n "${REPO_DIR}" ]]; then
+                echo "==> Installing crosspaste from local signed APT repository: ${REPO_DIR}"
+                test -f "${REPO_DIR}/crosspaste-archive-keyring.gpg"
+                test -f "${REPO_DIR}/dists/stable/InRelease"
+                DEB_VERSION="$(dpkg-deb -f "${PKG_PATH}" Version)"
+                # Isolate the update to the local signed repository (enforcing full GPG verification)
+                # while keeping APT::Get::List-Cleanup="0" so pre-cached distro dependencies remain resolvable.
+                LOCAL_APT_DIR="${WORK_DIR}/apt-sources.list.d"
+                mkdir -p "${LOCAL_APT_DIR}"
+                LOCAL_APT_SOURCE="/etc/apt/sources.list.d/crosspaste-local.sources"
+                cat > "${LOCAL_APT_SOURCE}" <<EOF
+Types: deb
+URIs: file://${REPO_DIR}
+Suites: stable
+Components: main
+Signed-By: ${REPO_DIR}/crosspaste-archive-keyring.gpg
+EOF
+                cp "${LOCAL_APT_SOURCE}" "${LOCAL_APT_DIR}/crosspaste-local.sources"
+                apt-get update \
+                    -o Dir::Etc::sourcelist="/dev/null" \
+                    -o Dir::Etc::sourceparts="${LOCAL_APT_DIR}" \
+                    -o APT::Get::List-Cleanup="0"
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                    "crosspaste=${DEB_VERSION}"
+                rm -f "${LOCAL_APT_SOURCE}"
+                LOCAL_APT_SOURCE=""
+            else
+                dpkg -i "${PKG_PATH}"
+            fi
+
             validate_desktop /usr/share/applications/com.crosspaste.desktop.desktop
             validate_xml /usr/share/metainfo/com.crosspaste.desktop.metainfo.xml
+            if [[ "${HAS_APT_REPO}" -eq 1 ]]; then
+                grep -Fxq 'Types: deb' /etc/apt/sources.list.d/crosspaste.sources
+                grep -Fxq 'Suites: stable' /etc/apt/sources.list.d/crosspaste.sources
+                grep -Fxq 'Components: main' /etc/apt/sources.list.d/crosspaste.sources
+                grep -Fxq 'Signed-By: /usr/share/keyrings/crosspaste-archive-keyring.gpg' \
+                    /etc/apt/sources.list.d/crosspaste.sources
+                test -s /usr/share/keyrings/crosspaste-archive-keyring.gpg
+            fi
             run_cli_smoke /usr/bin/crosspaste
             run_session_probes /usr/bin/crosspaste-linux
             run_xvfb_gui_cli_e2e /usr/bin/crosspaste-linux /usr/bin/crosspaste
-            dpkg -r crosspaste
+            if [[ -n "${REPO_DIR}" ]]; then
+                DEBIAN_FRONTEND=noninteractive apt-get purge -y crosspaste
+            else
+                dpkg -P crosspaste
+            fi
             test ! -e /usr/bin/crosspaste-linux
             test ! -e /usr/bin/crosspaste
             test ! -e /usr/lib/crosspaste/bin/crosspaste-linux
+            if [[ "${HAS_APT_REPO}" -eq 1 ]]; then
+                test ! -e /etc/apt/sources.list.d/crosspaste.sources
+                test ! -e /usr/share/keyrings/crosspaste-archive-keyring.gpg
+            fi
         else
             UNPACK="${WORK_DIR}/deb-unpack"
             mkdir -p "${UNPACK}"
             dpkg-deb -x "${PKG_PATH}" "${UNPACK}"
             validate_desktop "${UNPACK}/usr/share/applications/com.crosspaste.desktop.desktop"
             validate_xml "${UNPACK}/usr/share/metainfo/com.crosspaste.desktop.metainfo.xml"
+            if [[ "${HAS_APT_REPO}" -eq 1 ]]; then
+                grep -Fxq 'Types: deb' "${UNPACK}/etc/apt/sources.list.d/crosspaste.sources"
+                grep -Fxq 'Signed-By: /usr/share/keyrings/crosspaste-archive-keyring.gpg' \
+                    "${UNPACK}/etc/apt/sources.list.d/crosspaste.sources"
+                test -s "${UNPACK}/usr/share/keyrings/crosspaste-archive-keyring.gpg"
+            fi
             run_cli_smoke "${UNPACK}/usr/lib/crosspaste/bin/crosspaste"
             run_session_probes "${UNPACK}/usr/lib/crosspaste/bin/crosspaste-linux"
             run_xvfb_gui_cli_e2e "${UNPACK}/usr/lib/crosspaste/bin/crosspaste-linux" "${UNPACK}/usr/lib/crosspaste/bin/crosspaste"
@@ -357,10 +462,17 @@ case "${PKG_PATH}" in
     *.rpm)
         echo "==> Verifying RPM package: ${PKG_PATH}"
         rpm -qp --info "${PKG_PATH}"
+        RPM_VERSION="$(rpm -qp --qf '%{VERSION}' "${PKG_PATH}")"
+        RPM_RELEASE="$(rpm -qp --qf '%{RELEASE}' "${PKG_PATH}")"
+        RPM_ARCH="$(rpm -qp --qf '%{ARCH}' "${PKG_PATH}")"
         RPM_REQUIRES="$(rpm -qp --requires "${PKG_PATH}")"
         printf '%s\n' "${RPM_REQUIRES}"
         if ! printf '%s\n' "${RPM_REQUIRES}" | grep -Fxq "curl"; then
             echo "error: .rpm Requires is missing curl" >&2
+            exit 1
+        fi
+        if rpm -qp --provides "${PKG_PATH}" | grep -q '^lib'; then
+            echo "error: .rpm unexpectedly provides private shared libraries" >&2
             exit 1
         fi
         RPM_FILES="$(rpm -qp --list "${PKG_PATH}")"
@@ -379,26 +491,98 @@ case "${PKG_PATH}" in
             }
         done
 
+        HAS_RPM_REPO=0
+        if printf '%s\n' "${RPM_FILES}" | grep -Fxq "/etc/yum.repos.d/crosspaste.repo"; then
+            HAS_RPM_REPO=1
+        fi
+        if [[ "${EXPECT_REPO_CONFIG}" -eq 1 && "${HAS_RPM_REPO}" -ne 1 ]]; then
+            echo "error: --expect-repo-config set, but .rpm is missing /etc/yum.repos.d/crosspaste.repo" >&2
+            exit 1
+        fi
+        if [[ "${HAS_RPM_REPO}" -eq 1 ]]; then
+            printf '%s\n' "${RPM_FILES}" | grep -Fxq "/etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste" || {
+                echo "error: .rpm embeds crosspaste.repo without /etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste" >&2
+                exit 1
+            }
+            if [[ "${DO_INSTALL}" -eq 0 ]]; then
+                # Extract embedded key and verify RPM signature offline using an isolated rpmdb.
+                RPM_KEY_DIR="${WORK_DIR}/rpm-extract"
+                mkdir -p "${RPM_KEY_DIR}"
+                if command -v cpio >/dev/null 2>&1; then
+                    (cd "${RPM_KEY_DIR}" && rpm2cpio "${PKG_PATH}" | cpio -idm --quiet \
+                        "./etc/yum.repos.d/crosspaste.repo" \
+                        "./etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste")
+                elif command -v bsdtar >/dev/null 2>&1; then
+                    (cd "${RPM_KEY_DIR}" && rpm2cpio "${PKG_PATH}" | bsdtar -xf - \
+                        ./etc/yum.repos.d/crosspaste.repo \
+                        ./etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste)
+                else
+                    echo "error: cpio or bsdtar is required for offline RPM repo/signature extraction" >&2
+                    exit 1
+                fi
+                grep -Fxq 'gpgcheck=1' "${RPM_KEY_DIR}/etc/yum.repos.d/crosspaste.repo"
+                grep -Fxq 'repo_gpgcheck=1' "${RPM_KEY_DIR}/etc/yum.repos.d/crosspaste.repo"
+                grep -Fxq 'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste' \
+                    "${RPM_KEY_DIR}/etc/yum.repos.d/crosspaste.repo"
+                VERIFY_RPMDB="${WORK_DIR}/verify-rpmdb"
+                mkdir -p "${VERIFY_RPMDB}"
+                rpm --dbpath "${VERIFY_RPMDB}" --initdb
+                rpm --dbpath "${VERIFY_RPMDB}" --import "${RPM_KEY_DIR}/etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste"
+                rpm --dbpath "${VERIFY_RPMDB}" -K "${PKG_PATH}" | grep -F 'digests signatures OK'
+            fi
+        fi
+
         if [[ "${DO_INSTALL}" -eq 1 ]]; then
-            if command -v dnf >/dev/null 2>&1; then
+            LOCAL_DNF_REPO=""
+            if [[ -n "${REPO_DIR}" ]]; then
+                echo "==> Installing crosspaste from local signed DNF repository: ${REPO_DIR}"
+                test -f "${REPO_DIR}/RPM-GPG-KEY-CrossPaste"
+                test -f "${REPO_DIR}/repodata/repomd.xml.asc"
+                LOCAL_DNF_REPO="/etc/yum.repos.d/crosspaste-local.repo"
+                cat > "${LOCAL_DNF_REPO}" <<EOF
+[crosspaste-local]
+name=CrossPaste (local repository under test)
+baseurl=file://${REPO_DIR}
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file://${REPO_DIR}/RPM-GPG-KEY-CrossPaste
+EOF
+                dnf -y install "crosspaste-${RPM_VERSION}-${RPM_RELEASE}.${RPM_ARCH}"
+                rm -f "${LOCAL_DNF_REPO}"
+            elif command -v dnf >/dev/null 2>&1; then
                 dnf -y install "${PKG_PATH}"
             else
                 rpm -ivh "${PKG_PATH}"
             fi
+
             rpm -V crosspaste
+            if [[ "${HAS_RPM_REPO}" -eq 1 ]]; then
+                rpm -qc crosspaste | grep -Fxq '/etc/yum.repos.d/crosspaste.repo'
+                grep -Fxq 'gpgcheck=1' /etc/yum.repos.d/crosspaste.repo
+                grep -Fxq 'repo_gpgcheck=1' /etc/yum.repos.d/crosspaste.repo
+                grep -Fxq 'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste' \
+                    /etc/yum.repos.d/crosspaste.repo
+                rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste
+                rpm -K "${PKG_PATH}" | grep -F 'digests signatures OK'
+            fi
             validate_desktop /usr/share/applications/com.crosspaste.desktop.desktop
             validate_xml /usr/share/metainfo/com.crosspaste.desktop.metainfo.xml
             run_cli_smoke /usr/bin/crosspaste
             run_session_probes /usr/bin/crosspaste-linux
             run_xvfb_gui_cli_e2e /usr/bin/crosspaste-linux /usr/bin/crosspaste
             if command -v dnf >/dev/null 2>&1; then
-                dnf -y remove crosspaste
+                dnf --disablerepo=crosspaste -y remove crosspaste 2>/dev/null || dnf -y remove crosspaste
             else
                 rpm -e crosspaste
             fi
             test ! -e /usr/bin/crosspaste-linux
             test ! -e /usr/bin/crosspaste
             test ! -e /usr/lib/crosspaste
+            if [[ "${HAS_RPM_REPO}" -eq 1 ]]; then
+                test ! -e /etc/yum.repos.d/crosspaste.repo
+                test ! -e /etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste
+            fi
         fi
         echo "PASS: RPM package verified (${PKG_PATH})"
         ;;
