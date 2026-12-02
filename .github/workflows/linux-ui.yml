@@ -15,8 +15,10 @@ jobs:
       - name: Install GTK4 development packages and packaging tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev pkg-config desktop-file-utils xvfb dbus curl patchelf
       - uses: Swatinem/rust-cache@v2
-      - name: Check apps/linux dependency boundary
-        run: python3 apps/linux/scripts/check-deps.py
+      - name: Check apps/linux dependency boundary and packaging tests
+        run: |
+          python3 apps/linux/scripts/check-deps.py
+          python3 -m unittest discover -s apps/linux/scripts -p 'test_*.py' -v
       - run: cargo fmt -p crosspaste-linux -- --check
       - run: cargo clippy -p crosspaste-linux --all-targets -- -D warnings
       - run: cargo test -p crosspaste-linux

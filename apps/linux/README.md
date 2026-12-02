@@ -35,14 +35,32 @@ cargo run -p crosspaste-linux
 # Launch minimized (starts service host without opening the window)
 cargo run -p crosspaste-linux -- --minimize
 
-# Build portable .tar.gz, Debian .deb, RPM .rpm, and AppImage packages under apps/linux/dist/
-apps/linux/scripts/build.sh release [--tarball] [--deb] [--rpm] [--appimage] [--skip-build]
+# Run Linux packaging, APT/DNF repo, and release metadata unit tests
+python3 -m unittest discover -s apps/linux/scripts -p 'test_*.py' -v
+
+# Build stripped portable .tar.gz, Debian .deb, RPM .rpm, and AppImage packages under apps/linux/dist/
+# (set RPM_SIGNING_KEY / APT_SIGNING_KEY to embed signed DNF/APT repo subscriptions and sign RPMs)
+apps/linux/scripts/build.sh release [--tarball] [--deb] [--rpm] [--appimage] [--skip-build] [--no-strip]
+
+# Build signed DNF (RPM) and multi-arch APT (Debian/Ubuntu) repositories
+RPM_SIGNING_KEY="..." apps/linux/scripts/build-rpm-repo.sh apps/linux/dist apps/linux/dist/site/rpm
+APT_SIGNING_KEY="..." python3 apps/linux/scripts/build_apt_repo.py --deb-dir apps/linux/dist --output-dir apps/linux/dist/site/debian
+
+# Generate and verify metadata.properties, desktop.json, and SHA-256 checksum.txt
+python3 apps/linux/scripts/generate_release_metadata.py generate \
+  --version 3.0.0 --revision 1 --cargo-toml Cargo.toml \
+  --artifacts-dir apps/linux/dist \
+  --metadata-out apps/linux/dist/metadata.properties \
+  --desktop-json-out apps/linux/dist/desktop.json \
+  --checksum-out apps/linux/dist/checksum.txt
 
 # Verify any built package end-to-end (metadata, AppStream XML, desktop entry, CLI, --probe-session, Xvfb + D-Bus E2E)
-apps/linux/scripts/verify-package.sh apps/linux/dist/crosspaste_3.0.0_arm64.deb
+apps/linux/scripts/verify-package.sh apps/linux/dist/crosspaste_3.0.0-1_arm64.deb
+# Or verify installation through a local signed APT / DNF repository in a disposable container
+apps/linux/scripts/verify-package.sh --install --expect-repo-config --repo-dir apps/linux/dist/site/rpm apps/linux/dist/crosspaste-3.0.0-1.aarch64.rpm
 ```
 
-> **AppImage glibc baseline note**: `--appimage` bundles the build host's GTK4 and supporting shared libraries into the AppDir, so the resulting AppImage requires a target host glibc at least as new as those bundled libraries (for example, a Debian 12 build requires glibc >= 2.36; to ship an EL9/Rocky 9 glibc 2.34-compatible AppImage, run `build.sh --appimage` inside an EL9/glibc <= 2.34 build environment). `build.sh` logs the highest required `GLIBC_*` symbol across bundled ELFs and supports enforcing an upper bound via `CROSSPASTE_APPIMAGE_MAX_GLIBC=2.34`.
+> **EL9 glibc 2.34 baseline & Release workflow**: `apps/linux/packaging/Dockerfile.el9` provides a multi-stage Rocky Linux 9 image (`rpm-tools` for signing/repo generation, `builder` for compiling `GLIBC <= 2.34` Rust binaries, signed RPMs, and AppImages). `.github/workflows/linux-release.yml` (`workflow_dispatch`) orchestrates multi-arch (`x86_64` + `arm64`) EL9 builds, signed DNF/APT repositories, clean-container install verification on Rocky 9 / Fedora 44 / Debian 12, and `metadata.properties` / `desktop.json` / `checksum.txt` generation. `build.sh` logs the highest required `GLIBC_*` symbol across bundled ELFs and enforces an upper bound via `CROSSPASTE_APPIMAGE_MAX_GLIBC=2.34`.
 
 ## Controls
 

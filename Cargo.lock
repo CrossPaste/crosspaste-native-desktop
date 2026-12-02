@@ -834,6 +834,7 @@ dependencies = [
  "crosspaste-ui-core",
  "encoding_rs",
  "futures-util",
+ "gdk4",
  "gtk4",
  "image",
  "ksni",

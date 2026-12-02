@@ -2,6 +2,7 @@
 %global debug_package %{nil}
 %global _build_id_links none
 %global _binary_payload w6.gzdio
+%global __provides_exclude_from ^/usr/lib/crosspaste/.*$
 
 Name:           crosspaste
 Version:        %{app_version}
@@ -10,6 +11,10 @@ Summary:        Universal clipboard history and cross-device sync
 License:        AGPL-3.0-or-later
 URL:            https://crosspaste.com
 Source0:        %{archive_name}
+%if 0%{?with_repo_config}
+Source1:        crosspaste.repo
+Source2:        RPM-GPG-KEY-CrossPaste
+%endif
 
 Requires:       hicolor-icon-theme
 Requires:       curl
@@ -54,6 +59,12 @@ install -m 0644 share/icons/hicolor/512x512/apps/com.crosspaste.desktop.png \
 install -m 0644 share/icons/hicolor/scalable/actions/*.svg \
     %{buildroot}/usr/share/icons/hicolor/scalable/actions/
 
+%if 0%{?with_repo_config}
+# Subscribe installed systems to the signed dnf repository so `dnf upgrade` picks up new releases.
+install -D -m 0644 %{SOURCE1} %{buildroot}/etc/yum.repos.d/crosspaste.repo
+install -D -m 0644 %{SOURCE2} %{buildroot}/etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste
+%endif
+
 %check
 test -x %{buildroot}/usr/lib/crosspaste/bin/crosspaste-linux
 test -x %{buildroot}/usr/lib/crosspaste/bin/crosspaste
@@ -63,6 +74,10 @@ test -L %{buildroot}/usr/bin/crosspaste
 test -f %{buildroot}/usr/share/applications/com.crosspaste.desktop.desktop
 test -f %{buildroot}/usr/share/metainfo/com.crosspaste.desktop.metainfo.xml
 test -f %{buildroot}/usr/share/icons/hicolor/512x512/apps/com.crosspaste.desktop.png
+%if 0%{?with_repo_config}
+test -f %{buildroot}/etc/yum.repos.d/crosspaste.repo
+test -f %{buildroot}/etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste
+%endif
 
 # Verify ELF machine architecture matches the RPM target without executing foreign binaries.
 case '%{_target_cpu}' in
@@ -98,6 +113,10 @@ fi
 
 %files
 %license LICENSE LICENSE-material-symbols.txt
+%if 0%{?with_repo_config}
+%config(noreplace) /etc/yum.repos.d/crosspaste.repo
+/etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste
+%endif
 /usr/bin/crosspaste-linux
 /usr/bin/crosspaste
 /usr/lib/crosspaste/
