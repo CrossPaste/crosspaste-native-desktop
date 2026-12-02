@@ -33,3 +33,9 @@ GPLv2-only sources, so new code must not translate such sources into Rust.
   **Apache License 2.0** (compatible with AGPL-3.0). A full copy of the upstream license is kept at
   `assets/icons/material/LICENSE` and must be shipped with application distributions that bundle
   these icons.
+- Vendored `gtk4-layer-shell` v1.3.0 sources in `apps/linux/vendor/gtk4-layer-shell/` (and its
+  pre-generated Wayland client protocol stubs under `apps/linux/vendor/gtk4-layer-shell/generated/`)
+  are from [wmww/gtk4-layer-shell](https://github.com/wmww/gtk4-layer-shell) under the **MIT
+  License** (compatible with AGPL-3.0). A full copy of the upstream license is kept at
+  `apps/linux/vendor/gtk4-layer-shell/LICENSE` and shipped alongside Linux packages as
+  `LICENSE-gtk4-layer-shell.txt`.

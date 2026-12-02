@@ -77,6 +77,7 @@ use crate::update_check::{
     PERIODIC_UPDATE_CHECK_INTERVAL, STARTUP_UPDATE_CHECK_DELAY, UpdateCheckMode,
     build_manual_proxy_url, check_latest_release,
 };
+use crate::wayland_layer_shell;
 use crate::wayland_portal::{RemoteDesktopPortalKeyboard, RestoreTokenStore};
 use crate::wayland_shortcuts::{WaylandGlobalShortcutsListener, WaylandShortcutsSnapshot};
 use crate::x11_hotkeys::{
@@ -464,6 +465,17 @@ impl ShellController {
             .resizable(false)
             .build();
         window.add_css_class("cp-search-window");
+        let layer_shell_active = wayland_layer_shell::configure_bottom_docked_search_window(
+            &window,
+            capabilities.display_server,
+        );
+        if capabilities.display_server == DisplayServer::Wayland {
+            info!(
+                layer_shell_active,
+                protocol_version = wayland_layer_shell::protocol_version(),
+                "Configured Wayland Search Window surface"
+            );
+        }
 
         // Outer Overlay hosts [Column(TopBar, CardStrip)] + NotificationHost toast stack.
         let window_overlay = gtk4::Overlay::new();
@@ -1040,6 +1052,12 @@ impl ShellController {
         self.store.borrow_mut().reset_for_window_open();
         self.card_strip.scroll_to_start();
 
+        if wayland_layer_shell::is_layer_window(&self.window) {
+            wayland_layer_shell::set_keyboard_mode(
+                &self.window,
+                wayland_layer_shell::interactive_keyboard_mode(),
+            );
+        }
         self.window.present();
         self.schedule_x11_bottom_dock();
         self.set_focus_zone(FocusZone::SearchInput, false);
@@ -1067,9 +1085,16 @@ impl ShellController {
             .metrics
             .get()
             .bottom_docked_bounds(mon.x, mon.y, mon.width, mon.height);
-        self.window.set_default_size(bounds.width, bounds.height);
-        self.window
-            .set_size_request(bounds.width.min(840), bounds.height);
+        if wayland_layer_shell::is_layer_window(&self.window) {
+            // Left+Right anchors let the compositor stretch width across the active output;
+            // setting default_height + min height controls the vertical dock height cleanly.
+            self.window.set_default_size(0, bounds.height);
+            self.window.set_size_request(-1, bounds.height);
+        } else {
+            self.window.set_default_size(bounds.width, bounds.height);
+            self.window
+                .set_size_request(bounds.width.min(840), bounds.height);
+        }
         self.schedule_x11_bottom_dock();
     }
 
@@ -1304,6 +1329,12 @@ impl ShellController {
         self.close_detail_dialog();
         self.detach_history();
         let keep_alive = self.should_keep_alive_when_search_hides();
+        if wayland_layer_shell::is_layer_window(&self.window) {
+            wayland_layer_shell::set_keyboard_mode(
+                &self.window,
+                wayland_layer_shell::KeyboardMode::None,
+            );
+        }
         if keep_alive {
             self.window.set_visible(false);
         } else {
@@ -1358,7 +1389,16 @@ impl ShellController {
             if self.lifecycle.active_host().is_some() && !self.store.borrow().is_attached() {
                 self.attach_history();
             }
-            self.window.present();
+            if wayland_layer_shell::is_layer_window(&self.window) {
+                // Keep slider focus in Settings while previewing Search Window height.
+                wayland_layer_shell::set_keyboard_mode(
+                    &self.window,
+                    wayland_layer_shell::KeyboardMode::None,
+                );
+                self.window.set_visible(true);
+            } else {
+                self.window.present();
+            }
             self.schedule_x11_bottom_dock();
         }
     }

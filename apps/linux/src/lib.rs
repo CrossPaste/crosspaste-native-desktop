@@ -22,6 +22,7 @@ pub mod session;
 pub mod sound;
 pub mod ui;
 pub mod update_check;
+pub mod wayland_layer_shell;
 pub mod wayland_portal;
 pub mod wayland_shortcuts;
 pub mod x11_hotkeys;

@@ -119,6 +119,8 @@ pub fn build_search_window_css(
 window.cp-search-window {{
     background-color: {general_bg};
     color: {on_surface};
+    box-shadow: none;
+    border-radius: 0;
 }}
 
 .cp-search-root {{

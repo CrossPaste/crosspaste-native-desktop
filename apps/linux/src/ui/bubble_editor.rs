@@ -25,7 +25,7 @@ use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 
 use crate::bubble_editor_model::{
-    ATTENTION_FLASH_MS, BUBBLE_BODY_WIDTH, BUBBLE_CORNER_RADIUS, BUBBLE_TAIL_HEIGHT,
+    ATTENTION_FLASH_MS, BUBBLE_BODY_WIDTH, BUBBLE_CORNER_RADIUS, BUBBLE_GAP, BUBBLE_TAIL_HEIGHT,
     BUBBLE_TAIL_WIDTH, BUBBLE_WINDOW_HEIGHT, BUBBLE_WINDOW_TITLE, EditHistory,
     HTML_UNDO_DEBOUNCE_MS, RichTextFormatToggle, bubble_tail_clamped_center_x,
     bubble_window_bounds, resolve_html_editor_colors, text_edit_has_changes,
@@ -38,6 +38,7 @@ use crate::session::DisplayServer;
 use crate::ui::icons::icon_image;
 use crate::ui::paste_card::sanitize_for_gtk_label;
 use crate::ui::top_bar::apply_inline_css;
+use crate::wayland_layer_shell;
 use crate::x11_window;
 
 const TAG_BOLD: &str = "cp_rt_bold";
@@ -116,6 +117,17 @@ impl BubbleEditorWindow {
             .build();
         window.add_css_class("cp-bubble-window");
         window.set_size_request(BUBBLE_BODY_WIDTH, BUBBLE_WINDOW_HEIGHT);
+        let layer_left = (initial_bounds.x - anchor.search_bounds.x).max(0);
+        let layer_bottom = (anchor.search_bounds.height - TOP_BAR_HEIGHT + BUBBLE_GAP).max(0);
+        wayland_layer_shell::configure_bottom_left_floating_window(
+            &window,
+            display_server,
+            wayland_layer_shell::Layer::Overlay,
+            "crosspaste-bubble-editor",
+            wayland_layer_shell::interactive_keyboard_mode(),
+            layer_left,
+            layer_bottom,
+        );
 
         let tail_fraction = Rc::new(Cell::new(initial_tail));
         let flash_alpha = Rc::new(Cell::new(0.0));
@@ -309,6 +321,13 @@ impl BubbleEditorWindow {
             self.tail_fraction.set(frac);
             self.canvas.queue_draw();
         }
+        let layer_left = (bounds.x - search_bounds.x).max(0);
+        let layer_bottom = (search_bounds.height - TOP_BAR_HEIGHT + BUBBLE_GAP).max(0);
+        wayland_layer_shell::position_bottom_left_layer_window(
+            &self.window,
+            layer_left,
+            layer_bottom,
+        );
         self.apply_x11_bounds(bounds);
     }
 
