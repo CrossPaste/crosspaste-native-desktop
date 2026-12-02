@@ -91,26 +91,29 @@ read_msix_manifest() {
   local archive="$1"
   if command -v unzip >/dev/null 2>&1; then
     unzip -p "$archive" AppxManifest.xml
-    return 0
+    return $?
   fi
   if command -v python3 >/dev/null 2>&1; then
     python3 -c 'import sys, zipfile; print(zipfile.ZipFile(sys.argv[1]).read("AppxManifest.xml").decode("utf-8"))' "$archive"
-    return 0
+    return $?
   fi
   if command -v powershell.exe >/dev/null 2>&1; then
     local win_archive="$archive"
     if command -v cygpath >/dev/null 2>&1; then
       win_archive="$(cygpath -w "$archive")"
     fi
-    powershell.exe -NoProfile -NonInteractive -Command '
+    CROSSPASTE_MSIX_PATH="$win_archive" powershell.exe -NoProfile -NonInteractive -Command '
+      $ErrorActionPreference = "Stop"
       Add-Type -AssemblyName System.IO.Compression.FileSystem
-      $z = [System.IO.Compression.ZipFile]::OpenRead($args[0])
+      $z = [System.IO.Compression.ZipFile]::OpenRead($env:CROSSPASTE_MSIX_PATH)
       try {
-        $r = New-Object System.IO.StreamReader($z.GetEntry("AppxManifest.xml").Open(), [System.Text.Encoding]::UTF8)
+        $entry = $z.GetEntry("AppxManifest.xml")
+        if ($null -eq $entry) { throw "AppxManifest.xml not found in MSIX" }
+        $r = New-Object System.IO.StreamReader($entry.Open(), [System.Text.Encoding]::UTF8)
         try { $r.ReadToEnd() } finally { $r.Dispose() }
       } finally { $z.Dispose() }
-    ' "$win_archive"
-    return 0
+    '
+    return $?
   fi
   echo "Cannot verify AppxManifest.xml inside $archive: none of unzip, python3, or powershell.exe is available on PATH." >&2
   return 1

@@ -405,6 +405,44 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             self.assertNotEqual(no_reader_proc.returncode, 0)
             self.assertIn("Cannot verify AppxManifest.xml", no_reader_proc.stderr)
 
+            # PowerShell fallback must pass the MSIX path via CROSSPASTE_MSIX_PATH env var (never as trailing -Command arg).
+            fake_ps = restricted_bin / "powershell.exe"
+            fake_ps.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys, zipfile\n"
+                "assert len(sys.argv) == 5 and sys.argv[3] == '-Command', f'unexpected argv: {sys.argv}'\n"
+                "assert '$env:CROSSPASTE_MSIX_PATH' in sys.argv[4]\n"
+                "msix = os.environ['CROSSPASTE_MSIX_PATH']\n"
+                "print(zipfile.ZipFile(msix).read('AppxManifest.xml').decode('utf-8'))\n",
+                encoding="utf-8",
+            )
+            fake_ps.chmod(0o755)
+            ps_good_proc = subprocess.run(
+                [
+                    str(restricted_bin / "bash"),
+                    str(script),
+                    f"{base_ver}.1",
+                    "--msix",
+                    str(good_msix),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                env={"PATH": str(restricted_bin)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                ps_good_proc.returncode,
+                0,
+                f"stderr={ps_good_proc.stderr}\nstdout={ps_good_proc.stdout}",
+            )
+            self.assertIn(
+                f"Manifest verified: Version={base_ver}.0, ProcessorArchitecture=x64",
+                ps_good_proc.stdout,
+            )
+
             # Non-zero 4th version component must be rejected for Store submissions.
             bad_msix = Path(tmp) / f"crosspaste-{base_ver}-bad.x64.msix"
             with zipfile.ZipFile(bad_msix, "w") as zf:
