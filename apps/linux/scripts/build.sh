@@ -492,7 +492,19 @@ bundle_appimage_runtime() {
 
 check_appimage_glibc_baseline() {
     local appdir="$1"
-    if ! command -v readelf >/dev/null 2>&1; then
+    local limit="${CROSSPASTE_APPIMAGE_MAX_GLIBC:-}"
+    limit="${limit#GLIBC_}"
+
+    if [[ -n "${limit}" ]]; then
+        if [[ ! "${limit}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "error: invalid CROSSPASTE_APPIMAGE_MAX_GLIBC value: ${CROSSPASTE_APPIMAGE_MAX_GLIBC} (expected e.g. 2.34)" >&2
+            exit 1
+        fi
+        if ! command -v readelf >/dev/null 2>&1; then
+            echo "error: CROSSPASTE_APPIMAGE_MAX_GLIBC=${limit} requested, but readelf is not installed" >&2
+            exit 1
+        fi
+    elif ! command -v readelf >/dev/null 2>&1; then
         return 0
     fi
 
@@ -505,9 +517,17 @@ check_appimage_glibc_baseline() {
         "${appdir}/usr/lib/"*.so* \
         "${appdir}/usr/lib/gdk-pixbuf-2.0/loaders/"*.so; do
         [[ -f "${elf}" ]] || continue
+        local readelf_out
+        if ! readelf_out="$(LC_ALL=C readelf -V "${elf}" 2>/dev/null)"; then
+            if [[ -n "${limit}" ]]; then
+                echo "error: readelf failed while scanning ${elf} for CROSSPASTE_APPIMAGE_MAX_GLIBC=${limit}" >&2
+                exit 1
+            fi
+            continue
+        fi
         local file_max
         file_max="$(
-            LC_ALL=C readelf -V "${elf}" 2>/dev/null \
+            printf '%s\n' "${readelf_out}" \
                 | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' \
                 | sed 's/^GLIBC_//' \
                 | sort -Vu \
@@ -527,16 +547,21 @@ check_appimage_glibc_baseline() {
         fi
     done
 
-    if [[ -n "${max_glibc}" ]]; then
-        echo "==> AppImage bundled ELF max glibc requirement: GLIBC_${max_glibc} (${max_file})"
-        if [[ -n "${CROSSPASTE_APPIMAGE_MAX_GLIBC:-}" ]]; then
-            local limit="${CROSSPASTE_APPIMAGE_MAX_GLIBC#GLIBC_}"
-            local highest
-            highest="$(printf '%s\n%s\n' "${limit}" "${max_glibc}" | sort -V | tail -n 1)"
-            if [[ "${highest}" != "${limit}" ]]; then
-                echo "error: AppImage requires GLIBC_${max_glibc} (from ${max_file}), exceeding CROSSPASTE_APPIMAGE_MAX_GLIBC=${limit}. Build on a distro whose glibc is <= ${limit}." >&2
-                exit 1
-            fi
+    if [[ -z "${max_glibc}" ]]; then
+        if [[ -n "${limit}" ]]; then
+            echo "error: unable to determine GLIBC version requirements while enforcing CROSSPASTE_APPIMAGE_MAX_GLIBC=${limit}" >&2
+            exit 1
+        fi
+        return 0
+    fi
+
+    echo "==> AppImage bundled ELF max glibc requirement: GLIBC_${max_glibc} (${max_file})"
+    if [[ -n "${limit}" ]]; then
+        local highest
+        highest="$(printf '%s\n%s\n' "${limit}" "${max_glibc}" | sort -V | tail -n 1)"
+        if [[ "${highest}" != "${limit}" ]]; then
+            echo "error: AppImage requires GLIBC_${max_glibc} (from ${max_file}), exceeding CROSSPASTE_APPIMAGE_MAX_GLIBC=${limit}. Build on a distro whose glibc is <= ${limit}." >&2
+            exit 1
         fi
     fi
 }
