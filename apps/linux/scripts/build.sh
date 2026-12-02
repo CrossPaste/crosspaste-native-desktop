@@ -272,7 +272,7 @@ stage_portable_bundle() {
     install -m 644 "${REPO_ROOT}/LICENSE" "${stage}/LICENSE"
     install -m 644 "${REPO_ROOT}/assets/icons/material/LICENSE" \
         "${stage}/LICENSE-material-symbols.txt"
-    install -m 644 "${LINUX_DIR}/vendor/gtk4-layer-shell/LICENSE" \
+    install -m 644 "${LINUX_DIR}/vendor/gtk4-layer-shell/THIRD_PARTY_NOTICES.txt" \
         "${stage}/LICENSE-gtk4-layer-shell.txt"
 
     cat > "${stage}/install-user.sh" <<'EOF'
@@ -394,7 +394,7 @@ if [[ "${BUILD_DEB}" -eq 1 ]]; then
     install -m 644 "${REPO_ROOT}/LICENSE" "${DEB_ROOT}/usr/share/doc/crosspaste/copyright"
     install -m 644 "${REPO_ROOT}/assets/icons/material/LICENSE" \
         "${DEB_ROOT}/usr/share/doc/crosspaste/LICENSE-material-symbols.txt"
-    install -m 644 "${LINUX_DIR}/vendor/gtk4-layer-shell/LICENSE" \
+    install -m 644 "${LINUX_DIR}/vendor/gtk4-layer-shell/THIRD_PARTY_NOTICES.txt" \
         "${DEB_ROOT}/usr/share/doc/crosspaste/LICENSE-gtk4-layer-shell.txt"
 
     if [[ -n "${APT_SIGNING_KEY:-}" ]]; then
@@ -751,7 +751,7 @@ if [[ "${BUILD_APPIMAGE}" -eq 1 ]]; then
     install -m 644 "${REPO_ROOT}/LICENSE" "${APPDIR}/usr/share/licenses/crosspaste/LICENSE"
     install -m 644 "${REPO_ROOT}/assets/icons/material/LICENSE" \
         "${APPDIR}/usr/share/licenses/crosspaste/LICENSE-material-symbols.txt"
-    install -m 644 "${LINUX_DIR}/vendor/gtk4-layer-shell/LICENSE" \
+    install -m 644 "${LINUX_DIR}/vendor/gtk4-layer-shell/THIRD_PARTY_NOTICES.txt" \
         "${APPDIR}/usr/share/licenses/crosspaste/LICENSE-gtk4-layer-shell.txt"
 
     echo "==> Bundling GTK4 runtime libraries, GDK-Pixbuf loaders, and GLib schemas into AppDir..."

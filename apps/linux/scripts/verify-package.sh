@@ -320,6 +320,7 @@ case "${PKG_PATH}" in
         test -x "${BUNDLE_ROOT}/install-user.sh"
         test -f "${BUNDLE_ROOT}/LICENSE"
         test -f "${BUNDLE_ROOT}/LICENSE-material-symbols.txt"
+        test -f "${BUNDLE_ROOT}/LICENSE-gtk4-layer-shell.txt"
         validate_desktop "${BUNDLE_ROOT}/share/applications/com.crosspaste.desktop.desktop"
         validate_xml "${BUNDLE_ROOT}/share/metainfo/com.crosspaste.desktop.metainfo.xml"
 
@@ -357,7 +358,8 @@ case "${PKG_PATH}" in
             "./usr/share/applications/com.crosspaste.desktop.desktop" \
             "./usr/share/metainfo/com.crosspaste.desktop.metainfo.xml" \
             "./usr/share/icons/hicolor/512x512/apps/com.crosspaste.desktop.png" \
-            "./usr/share/doc/crosspaste/copyright"; do
+            "./usr/share/doc/crosspaste/copyright" \
+            "./usr/share/doc/crosspaste/LICENSE-gtk4-layer-shell.txt"; do
             printf '%s\n' "${CONTENTS}" | grep -Fq "${required}" || {
                 echo "error: .deb missing required entry: ${required}" >&2
                 exit 1

@@ -116,6 +116,24 @@ pub fn bubble_window_bounds(
     )
 }
 
+/// Converts screen-space bubble `bounds` (already clamped against `usable_top` by
+/// [`bubble_window_bounds`]) into bottom-left layer-shell margins `(left_margin, bottom_margin)`
+/// relative to a bottom-docked Search Window `search_bounds`.
+///
+/// Computing `bottom_margin` from the monitor bottom (`search_bounds.y + search_bounds.height`)
+/// minus `bounds.y + bounds.height` preserves top-edge clamping on short displays while matching
+/// `search_bounds.height - top_bar_height + BUBBLE_GAP` when unclamped.
+pub fn bubble_layer_bottom_left_margins(
+    search_bounds: WindowBounds,
+    bubble_bounds: WindowBounds,
+) -> (i32, i32) {
+    let left_margin = (bubble_bounds.x - search_bounds.x).max(0);
+    let output_bottom = search_bounds.y + search_bounds.height;
+    let bubble_bottom = bubble_bounds.y + bubble_bounds.height;
+    let bottom_margin = (output_bottom - bubble_bottom).max(0);
+    (left_margin, bottom_margin)
+}
+
 /// Resolves the effective HTML editor canvas background and readable default text color,
 /// matching Kotlin `PasteHtmlEditContentView.kt`.
 pub fn resolve_html_editor_colors(
@@ -288,6 +306,40 @@ mod tests {
         assert_eq!(bounds.width, 480);
         assert_eq!(bounds.height, 372);
         assert!((frac - 0.5).abs() < 1e-6);
+        // Unclamped tall screen: bottom margin equals search_height - top_bar + gap = 332 - 64 + 4 = 272
+        assert_eq!(bubble_layer_bottom_left_margins(search, bounds), (720, 272));
+    }
+
+    #[test]
+    fn bubble_layer_margins_preserve_top_clamp_on_short_displays() {
+        // 600 px tall display with a 420 px tall Search Window:
+        // raw_y = 180 - 372 - 4 + 64 = -132 -> clamped to usable_top = 0.
+        let search = WindowBounds {
+            x: 0,
+            y: 180,
+            width: 1024,
+            height: 420,
+        };
+        let (bounds, _) = bubble_window_bounds(search, 64, Some(512), Some(0));
+        assert_eq!(bounds.y, 0);
+        let (left, bottom) = bubble_layer_bottom_left_margins(search, bounds);
+        assert_eq!(left, 272);
+        // output_bottom (600) - (0 + 372) = 228 -> top = 600 - 228 - 372 = 0 (not -132).
+        assert_eq!(bottom, 228);
+
+        // Secondary display offset vertically at y = 200 (height = 600, bottom = 800):
+        let offset_search = WindowBounds {
+            x: 1920,
+            y: 380,
+            width: 1024,
+            height: 420,
+        };
+        let (offset_bounds, _) = bubble_window_bounds(offset_search, 64, Some(512), Some(200));
+        assert_eq!(offset_bounds.y, 200);
+        assert_eq!(
+            bubble_layer_bottom_left_margins(offset_search, offset_bounds),
+            (272, 228)
+        );
     }
 
     #[test]

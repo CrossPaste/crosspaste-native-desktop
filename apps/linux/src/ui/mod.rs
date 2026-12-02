@@ -1203,7 +1203,21 @@ impl ShellController {
     }
 
     fn current_search_window_geometry(&self) -> (WindowBounds, Option<i32>, i32) {
-        let mon = active_monitor_geometry(self.capabilities.display_server);
+        let mon = self
+            .window
+            .surface()
+            .and_then(|s| gdk::Display::default()?.monitor_at_surface(&s))
+            .and_then(|m| {
+                let g = m.geometry();
+                (g.width() > 0 && g.height() > 0).then_some(MonitorGeometry {
+                    x: g.x(),
+                    y: g.y(),
+                    width: g.width(),
+                    height: g.height(),
+                    scale_factor: m.scale_factor().max(1),
+                })
+            })
+            .unwrap_or_else(|| active_monitor_geometry(self.capabilities.display_server));
         let scale = mon.scale_factor.max(1);
         let fallback = self
             .metrics

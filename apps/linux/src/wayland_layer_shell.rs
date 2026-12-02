@@ -68,6 +68,9 @@ mod ffi {
             window: *mut gtk4::ffi::GtkWindow,
             monitor: *mut gtk4::gdk::ffi::GdkMonitor,
         );
+        pub fn gtk_layer_get_monitor(
+            window: *mut gtk4::ffi::GtkWindow,
+        ) -> *mut gtk4::gdk::ffi::GdkMonitor;
         pub fn gtk_layer_set_anchor(
             window: *mut gtk4::ffi::GtkWindow,
             edge: Edge,
@@ -194,6 +197,11 @@ pub fn set_monitor(window: &impl IsA<gtk4::Window>, monitor: Option<&gdk::Monito
         let mon_ptr: *mut gdk::ffi::GdkMonitor = monitor
             .map(|m| m.to_glib_none().0)
             .unwrap_or(std::ptr::null_mut());
+        // SAFETY: `gtk_layer_get_monitor` returns the currently bound `GdkMonitor*` (or NULL).
+        // Avoid redundant signal churn when the monitor has not changed.
+        if unsafe { ffi::gtk_layer_get_monitor(win_ptr) } == mon_ptr {
+            return;
+        }
         // SAFETY: `gtk_layer_set_monitor` accepts NULL to let the compositor choose the output.
         unsafe { ffi::gtk_layer_set_monitor(win_ptr, mon_ptr) };
     }
@@ -307,12 +315,17 @@ pub fn configure_bottom_docked_search_window(
 
 /// Configures a floating window (edge button, quick paste panel, or context menu) anchored from
 /// the top-left corner via `Edge::Top` + `Edge::Left` margins when layer-shell is supported.
+///
+/// When `monitor` is `Some`, binds the layer surface to that output before mapping so the
+/// compositor places the surface on the exact monitor used to calculate `left_margin`/`top_margin`.
+#[allow(clippy::too_many_arguments)]
 pub fn configure_top_left_floating_window(
     window: &impl IsA<gtk4::Window>,
     display_server: DisplayServer,
     layer: Layer,
     namespace: &str,
     keyboard_mode: KeyboardMode,
+    monitor: Option<&gdk::Monitor>,
     left_margin: i32,
     top_margin: i32,
 ) -> bool {
@@ -320,6 +333,7 @@ pub fn configure_top_left_floating_window(
         init_for_window(window);
         set_namespace(window, namespace);
         set_layer(window, layer);
+        set_monitor(window, monitor);
         set_anchor(window, Edge::Top, true);
         set_anchor(window, Edge::Left, true);
         set_anchor(window, Edge::Right, false);
@@ -336,26 +350,33 @@ pub fn configure_top_left_floating_window(
     }
 }
 
-/// Updates top-left margins of an already-configured floating layer-shell window.
+/// Updates top-left margins (and target output binding) of an already-configured floating
+/// layer-shell window.
 pub fn position_top_left_layer_window(
     window: &impl IsA<gtk4::Window>,
+    monitor: Option<&gdk::Monitor>,
     left_margin: i32,
     top_margin: i32,
 ) {
     if is_layer_window(window) {
+        // Update margins before changing monitor so any remap triggered by `set_monitor` creates
+        // the new layer surface with the destination monitor's margins on its first frame.
         set_margin(window, Edge::Left, left_margin.max(0));
         set_margin(window, Edge::Top, top_margin.max(0));
+        set_monitor(window, monitor);
     }
 }
 
 /// Configures a bottom-left anchored overlay window (used by Bubble Editor positioned directly
 /// above the bottom-docked Search Window).
+#[allow(clippy::too_many_arguments)]
 pub fn configure_bottom_left_floating_window(
     window: &impl IsA<gtk4::Window>,
     display_server: DisplayServer,
     layer: Layer,
     namespace: &str,
     keyboard_mode: KeyboardMode,
+    monitor: Option<&gdk::Monitor>,
     left_margin: i32,
     bottom_margin: i32,
 ) -> bool {
@@ -363,6 +384,7 @@ pub fn configure_bottom_left_floating_window(
         init_for_window(window);
         set_namespace(window, namespace);
         set_layer(window, layer);
+        set_monitor(window, monitor);
         set_anchor(window, Edge::Bottom, true);
         set_anchor(window, Edge::Left, true);
         set_anchor(window, Edge::Right, false);
@@ -379,15 +401,18 @@ pub fn configure_bottom_left_floating_window(
     }
 }
 
-/// Updates bottom-left margins of an already-configured layer-shell window.
+/// Updates bottom-left margins (and target output binding) of an already-configured layer-shell
+/// window.
 pub fn position_bottom_left_layer_window(
     window: &impl IsA<gtk4::Window>,
+    monitor: Option<&gdk::Monitor>,
     left_margin: i32,
     bottom_margin: i32,
 ) {
     if is_layer_window(window) {
         set_margin(window, Edge::Left, left_margin.max(0));
         set_margin(window, Edge::Bottom, bottom_margin.max(0));
+        set_monitor(window, monitor);
     }
 }
 

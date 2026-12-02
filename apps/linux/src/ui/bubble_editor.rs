@@ -25,10 +25,11 @@ use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 
 use crate::bubble_editor_model::{
-    ATTENTION_FLASH_MS, BUBBLE_BODY_WIDTH, BUBBLE_CORNER_RADIUS, BUBBLE_GAP, BUBBLE_TAIL_HEIGHT,
+    ATTENTION_FLASH_MS, BUBBLE_BODY_WIDTH, BUBBLE_CORNER_RADIUS, BUBBLE_TAIL_HEIGHT,
     BUBBLE_TAIL_WIDTH, BUBBLE_WINDOW_HEIGHT, BUBBLE_WINDOW_TITLE, EditHistory,
-    HTML_UNDO_DEBOUNCE_MS, RichTextFormatToggle, bubble_tail_clamped_center_x,
-    bubble_window_bounds, resolve_html_editor_colors, text_edit_has_changes,
+    HTML_UNDO_DEBOUNCE_MS, RichTextFormatToggle, bubble_layer_bottom_left_margins,
+    bubble_tail_clamped_center_x, bubble_window_bounds, resolve_html_editor_colors,
+    text_edit_has_changes,
 };
 use crate::card_helpers::{merge_rich_text_styles, rich_text_from_styled_segments};
 use crate::color::ArgbColor;
@@ -117,14 +118,18 @@ impl BubbleEditorWindow {
             .build();
         window.add_css_class("cp-bubble-window");
         window.set_size_request(BUBBLE_BODY_WIDTH, BUBBLE_WINDOW_HEIGHT);
-        let layer_left = (initial_bounds.x - anchor.search_bounds.x).max(0);
-        let layer_bottom = (anchor.search_bounds.height - TOP_BAR_HEIGHT + BUBBLE_GAP).max(0);
+        let parent_monitor = parent
+            .surface()
+            .and_then(|s| gdk::Display::default()?.monitor_at_surface(&s));
+        let (layer_left, layer_bottom) =
+            bubble_layer_bottom_left_margins(anchor.search_bounds, initial_bounds);
         wayland_layer_shell::configure_bottom_left_floating_window(
             &window,
             display_server,
             wayland_layer_shell::Layer::Overlay,
             "crosspaste-bubble-editor",
             wayland_layer_shell::interactive_keyboard_mode(),
+            parent_monitor.as_ref(),
             layer_left,
             layer_bottom,
         );
@@ -321,10 +326,15 @@ impl BubbleEditorWindow {
             self.tail_fraction.set(frac);
             self.canvas.queue_draw();
         }
-        let layer_left = (bounds.x - search_bounds.x).max(0);
-        let layer_bottom = (search_bounds.height - TOP_BAR_HEIGHT + BUBBLE_GAP).max(0);
+        let (layer_left, layer_bottom) = bubble_layer_bottom_left_margins(search_bounds, bounds);
+        let parent_monitor = self
+            .window
+            .transient_for()
+            .and_then(|p| p.surface())
+            .and_then(|s| gdk::Display::default()?.monitor_at_surface(&s));
         wayland_layer_shell::position_bottom_left_layer_window(
             &self.window,
+            parent_monitor.as_ref(),
             layer_left,
             layer_bottom,
         );
