@@ -144,6 +144,9 @@ impl SearchTopBar {
         let search_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         search_box.add_css_class("cp-search-box");
         search_box.set_size_request(600, 40);
+        // Prevent `search_entry.set_hexpand(true)` from propagating up and stretching
+        // the center search box across the full screen width.
+        search_box.set_hexpand(false);
         search_box.set_valign(gtk4::Align::Center);
         search_box.set_margin_top(12);
         search_box.set_margin_bottom(12);
