@@ -237,22 +237,30 @@ def build_apt_repo(
         seen_keys.add(key)
         by_arch.setdefault(pkg.architecture, []).append(pkg)
 
-    output_resolved = output_dir.resolve()
-    if output_resolved == output_resolved.parent:
+    raw_name = output_dir.name
+    if raw_name in ("", ".", ".."):
         raise ValueError(f"Refusing unsafe repository output directory: {output_dir}")
+    parent_resolved = output_dir.parent.resolve()
+    output_target = parent_resolved / raw_name
+    if output_target == output_target.parent:
+        raise ValueError(f"Refusing unsafe repository output directory: {output_dir}")
+    if output_target.is_symlink():
+        raise ValueError(
+            f"Refusing symlink repository output directory: {output_dir}"
+        )
 
     for pkg in packages:
         src_resolved = pkg.source_path.resolve()
-        if src_resolved == output_resolved or output_resolved in src_resolved.parents:
+        if src_resolved == output_target or output_target in src_resolved.parents:
             raise ValueError(
-                f"Output directory ({output_resolved}) must not overlap input package ({src_resolved})"
+                f"Output directory ({output_target}) must not overlap input package ({src_resolved})"
             )
 
-    output_resolved.parent.mkdir(parents=True, exist_ok=True)
+    parent_resolved.mkdir(parents=True, exist_ok=True)
     staging_dir = Path(
         tempfile.mkdtemp(
-            prefix=f".{output_resolved.name}.staging-",
-            dir=output_resolved.parent,
+            prefix=f".{output_target.name}.staging-",
+            dir=parent_resolved,
         )
     )
 
@@ -418,17 +426,17 @@ def build_apt_repo(
 
         staging_dir.chmod(0o755)
         backup_dir: Path | None = None
-        if output_resolved.exists() or output_resolved.is_symlink():
-            backup_dir = output_resolved.parent / f".{output_resolved.name}.backup-{os.getpid()}"
+        if output_target.exists():
+            backup_dir = parent_resolved / f".{output_target.name}.backup-{os.getpid()}"
             if backup_dir.exists():
                 shutil.rmtree(backup_dir)
-            output_resolved.rename(backup_dir)
+            output_target.rename(backup_dir)
         try:
-            staging_dir.rename(output_resolved)
+            staging_dir.rename(output_target)
             swapped = True
         except Exception:
-            if backup_dir is not None and backup_dir.exists() and not output_resolved.exists():
-                backup_dir.rename(output_resolved)
+            if backup_dir is not None and backup_dir.exists() and not output_target.exists():
+                backup_dir.rename(output_target)
             raise
         if backup_dir is not None and backup_dir.exists():
             shutil.rmtree(backup_dir)

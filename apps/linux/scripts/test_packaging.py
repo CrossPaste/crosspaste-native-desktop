@@ -317,6 +317,27 @@ class AptRepoBuilderTests(unittest.TestCase):
                 )
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "Origin: ExistingRepo\n")
 
+    def test_refuses_symlink_output_dir_and_preserves_target_files(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cp-apt-symlink-") as tmp:
+            tmp_dir = Path(tmp)
+            deb = _build_synthetic_deb(
+                tmp_dir / "crosspaste_3.0.0-1_amd64.deb", version="3.0.0-1", arch="amd64"
+            )
+            real_target = tmp_dir / "real-target"
+            real_target.mkdir()
+            keep_file = real_target / "keep.txt"
+            keep_file.write_text("do-not-delete\n", encoding="utf-8")
+
+            link_out = tmp_dir / "repo-link"
+            link_out.symlink_to(real_target)
+
+            with self.assertRaises(ValueError):
+                build_apt_repo.build_apt_repo([deb], link_out, signing_key_armored=None)
+
+            self.assertTrue(link_out.is_symlink())
+            self.assertEqual(link_out.resolve(), real_target.resolve())
+            self.assertEqual(keep_file.read_text(encoding="utf-8"), "do-not-delete\n")
+
 
 class PackagingManifestAndScriptTests(unittest.TestCase):
     def test_repo_templates_and_spec_contracts(self) -> None:
@@ -404,8 +425,15 @@ class PackagingManifestAndScriptTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("invalid CROSSPASTE_APPIMAGE_MAX_GLIBC", proc.stderr)
 
-        # Ensure invalid CROSSPASTE_APP_REVISION is rejected early (including octal-looking out-of-range 065536).
-        for bad_rev in ("not-a-number", "065536", "70000"):
+        # Ensure invalid CROSSPASTE_APP_REVISION is rejected early (including octal-looking 065536
+        # and 64-bit integer overflow wrap-around values such as 18446744073709551617).
+        for bad_rev in (
+            "not-a-number",
+            "065536",
+            "70000",
+            "18446744073709551617",
+            "999999999999999999999",
+        ):
             proc_rev = subprocess.run(
                 ["bash", str(SCRIPTS_DIR / "build.sh"), "--tarball", "--skip-build"],
                 env={"PATH": "/usr/bin:/bin", "CROSSPASTE_APP_REVISION": bad_rev},

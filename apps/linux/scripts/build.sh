@@ -137,11 +137,13 @@ if [[ ! "${REVISION}" =~ ^[0-9]+$ ]]; then
     echo "error: invalid revision '${REVISION}' (expected base-10 integer 0..65535)" >&2
     exit 1
 fi
-REVISION="$((10#${REVISION}))"
-if (( REVISION < 0 || REVISION > 65535 )); then
+REV_TRIMMED="${REVISION#"${REVISION%%[!0]*}"}"
+REV_TRIMMED="${REV_TRIMMED:-0}"
+if (( ${#REV_TRIMMED} > 5 )) || (( 10#${REV_TRIMMED} > 65535 )); then
     echo "error: invalid revision '${CROSSPASTE_APP_REVISION:-1}' (expected base-10 integer 0..65535)" >&2
     exit 1
 fi
+REVISION="${REV_TRIMMED}"
 
 validate_repo_url() {
     local label="$1"

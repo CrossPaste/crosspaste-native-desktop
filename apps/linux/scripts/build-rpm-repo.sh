@@ -39,6 +39,10 @@ fi
 mkdir -p "${REPO_PARENT_RAW}"
 REPO_PARENT="$(cd "${REPO_PARENT_RAW}" && pwd -P)"
 REPO_DIR="${REPO_PARENT}/${REPO_BASENAME}"
+if [[ -L "${REPO_DIR}" ]]; then
+    echo "error: refusing symlink repository output directory: ${RAW_REPO_DIR}" >&2
+    exit 1
+fi
 
 shopt -s nullglob
 RPM_FILES=("${RPM_DIR}"/crosspaste-*.rpm)

@@ -62,11 +62,13 @@ jobs:
             echo "Invalid revision '$REV': expected base-10 integer 0..65535." >&2
             exit 1
           fi
-          REV_DEC=$((10#$REV))
-          if (( REV_DEC < 0 || REV_DEC > 65535 )); then
+          REV_TRIMMED="${REV#"${REV%%[!0]*}"}"
+          REV_TRIMMED="${REV_TRIMMED:-0}"
+          if (( ${#REV_TRIMMED} > 5 )) || (( 10#$REV_TRIMMED > 65535 )); then
             echo "Invalid revision '$REV': expected base-10 integer 0..65535." >&2
             exit 1
           fi
+          REV_DEC="$REV_TRIMMED"
 
           X64_ENTRY='{"arch":"x86_64","deb_arch":"amd64","rpm_arch":"x86_64","appimage_arch":"x86_64","appimagetool_sha256":"ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0","runner":"ubuntu-24.04"}'
           ARM64_ENTRY='{"arch":"arm64","deb_arch":"arm64","rpm_arch":"aarch64","appimage_arch":"aarch64","appimagetool_sha256":"f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158","runner":"ubuntu-24.04-arm"}'
