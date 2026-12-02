@@ -40,12 +40,15 @@ pub struct HorizontalCardStrip {
     scroll_restore_scheduled: Cell<bool>,
 }
 
+/// Total vertical border thickness of `.cp-paste-card-outer` (3px top + 3px bottom).
+const CARD_OUTER_BORDER_PX: i32 = 6;
+
 impl HorizontalCardStrip {
     pub fn new(metrics: SearchWindowMetrics, callbacks: CardStripCallbacks) -> Rc<Self> {
         let root = gtk4::Overlay::new();
         root.set_hexpand(true);
         root.set_vexpand(true);
-        root.set_margin_bottom(metrics.padding);
+        root.set_margin_bottom((metrics.padding - CARD_OUTER_BORDER_PX).max(0));
 
         let cards_row = gtk4::Box::new(gtk4::Orientation::Horizontal, metrics.padding);
         cards_row.set_margin_start(metrics.padding);
@@ -71,9 +74,16 @@ impl HorizontalCardStrip {
         strip_inner.append(&cards_row);
         strip_inner.append(&trailing_spinner_slot);
 
+        // `PolicyType::External` hides the vertical scrollbar while preventing child minimum
+        // height from propagating up to the Search Window; `min/max_content_height` pins the
+        // viewport strictly to the single-row card height.
+        let strip_h = metrics.card_size + CARD_OUTER_BORDER_PX;
         let scrolled = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Automatic)
-            .vscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::External)
+            .propagate_natural_height(false)
+            .min_content_height(strip_h)
+            .max_content_height(strip_h)
             .overlay_scrolling(true)
             .focusable(true)
             .hexpand(true)
@@ -169,6 +179,9 @@ impl HorizontalCardStrip {
 
     pub fn update_metrics(&self, metrics: SearchWindowMetrics) {
         self.metrics.set(metrics);
+        let strip_h = metrics.card_size + CARD_OUTER_BORDER_PX;
+        self.scrolled.set_min_content_height(strip_h);
+        self.scrolled.set_max_content_height(strip_h);
         self.trailing_spinner_slot
             .set_size_request(metrics.card_size, metrics.card_size);
     }
