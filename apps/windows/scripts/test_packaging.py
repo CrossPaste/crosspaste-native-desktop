@@ -258,6 +258,11 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         verify_ps1 = (SCRIPTS_DIR / "verify-package.ps1").read_text(encoding="utf-8")
         self.assertIn("Refusing to run -TestInstallerLifecycle", verify_ps1)
         self.assertIn("{7E4B6A18-2D9C-4A8F-B1E7-5F9D2C8A3E14}_is1", verify_ps1)
+        self.assertIn("$ResolvedPortableZipPath = (Resolve-Path -LiteralPath $PortableZipPath).Path", verify_ps1)
+        self.assertIn("$ResolvedMsixPath = (Resolve-Path -LiteralPath $MsixPath).Path", verify_ps1)
+
+        package_msix_ps1 = (SCRIPTS_DIR / "package-msix.ps1").read_text(encoding="utf-8")
+        self.assertIn("GetUnresolvedProviderPathFromPSPath($OutputPath)", package_msix_ps1)
 
     def test_csproj_assembly_name_and_workflows_are_manual_only(self) -> None:
         csproj = (

@@ -51,6 +51,9 @@ if (-not $HasCertFile -and -not $HasCertSha1) {
 if ($HasCertFile -and -not (Test-Path -LiteralPath $CertPath -PathType Leaf)) {
     throw "Signing certificate file not found: $CertPath"
 }
+if ($HasCertFile) {
+    $CertPath = (Resolve-Path -LiteralPath $CertPath).Path
+}
 
 $SignToolExe = Resolve-SignTool
 
@@ -58,6 +61,7 @@ foreach ($file in $Files) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
         throw "File to sign does not exist: $file"
     }
+    $resolvedFile = (Resolve-Path -LiteralPath $file).Path
 
     $signArgs = @("sign", "/fd", "SHA256", "/td", "SHA256", "/tr", $TimestampUrl, "/d", $Description, "/du", $DescriptionUrl)
     if ($HasCertFile) {
@@ -68,17 +72,17 @@ foreach ($file in $Files) {
     } else {
         $signArgs += @("/sha1", $CertSha1)
     }
-    $signArgs += $file
+    $signArgs += $resolvedFile
 
-    Write-Host "==> Signing $(Split-Path -Leaf $file)..."
+    Write-Host "==> Signing $(Split-Path -Leaf $resolvedFile)..."
     & $SignToolExe @signArgs
     if ($LASTEXITCODE -ne 0) {
-        throw "signtool sign failed for $file (exit code $LASTEXITCODE)."
+        throw "signtool sign failed for $resolvedFile (exit code $LASTEXITCODE)."
     }
 
-    & $SignToolExe verify /pa $file | Out-Null
+    & $SignToolExe verify /pa $resolvedFile | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        throw "signtool verify failed for $file (exit code $LASTEXITCODE)."
+        throw "signtool verify failed for $resolvedFile (exit code $LASTEXITCODE)."
     }
 }
 

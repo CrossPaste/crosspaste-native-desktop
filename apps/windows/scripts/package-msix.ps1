@@ -52,6 +52,7 @@ if ([string]::IsNullOrWhiteSpace($OutputPath)) {
     $Suffix = if ($StoreRevision -eq 0) { "store" } else { "$StoreRevision" }
     $OutputPath = Join-Path $DistDir "crosspaste-$Version-$Suffix.$MsixArch.msix"
 } else {
+    $OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
     $ParentDir = Split-Path -Parent $OutputPath
     if (-not [string]::IsNullOrWhiteSpace($ParentDir)) {
         New-Item -ItemType Directory -Force -Path $ParentDir | Out-Null

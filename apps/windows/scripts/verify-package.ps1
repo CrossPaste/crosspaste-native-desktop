@@ -163,7 +163,8 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 if (-not [string]::IsNullOrWhiteSpace($PortableZipPath)) {
     Assert-Condition (Test-Path -LiteralPath $PortableZipPath -PathType Leaf) "portable ZIP not found: $PortableZipPath"
-    $zip = [System.IO.Compression.ZipFile]::OpenRead($PortableZipPath)
+    $ResolvedPortableZipPath = (Resolve-Path -LiteralPath $PortableZipPath).Path
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ResolvedPortableZipPath)
     try {
         $entries = @($zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
         foreach ($req in @("CrossPaste.exe", "crosspaste_ffi.dll", "bin/crosspaste-cli.exe", "LICENSE")) {
@@ -174,13 +175,14 @@ if (-not [string]::IsNullOrWhiteSpace($PortableZipPath)) {
     } finally {
         $zip.Dispose()
     }
-    $zipMb = [math]::Round((Get-Item -LiteralPath $PortableZipPath).Length / 1MB, 2)
+    $zipMb = [math]::Round((Get-Item -LiteralPath $ResolvedPortableZipPath).Length / 1MB, 2)
     Write-Host "==> Portable ZIP static verification PASSED ($zipMb MB)"
 }
 
 if (-not [string]::IsNullOrWhiteSpace($MsixPath)) {
     Assert-Condition (Test-Path -LiteralPath $MsixPath -PathType Leaf) "MSIX package not found: $MsixPath"
-    $msix = [System.IO.Compression.ZipFile]::OpenRead($MsixPath)
+    $ResolvedMsixPath = (Resolve-Path -LiteralPath $MsixPath).Path
+    $msix = [System.IO.Compression.ZipFile]::OpenRead($ResolvedMsixPath)
     try {
         $entries = @($msix.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
         foreach ($req in @("AppxManifest.xml", "CrossPaste.exe", "crosspaste_ffi.dll", "bin/crosspaste-cli.exe", "Assets/Msix/StoreLogo.png", "Assets/Msix/Square44x44Logo.png", "Assets/Msix/Square150x150Logo.png")) {
@@ -215,20 +217,25 @@ if (-not [string]::IsNullOrWhiteSpace($MsixPath)) {
     } finally {
         $msix.Dispose()
     }
-    $msixMb = [math]::Round((Get-Item -LiteralPath $MsixPath).Length / 1MB, 2)
+    $msixMb = [math]::Round((Get-Item -LiteralPath $ResolvedMsixPath).Length / 1MB, 2)
     Write-Host "==> Store MSIX static verification PASSED ($msixMb MB)"
 }
 
 if (-not [string]::IsNullOrWhiteSpace($AppcastPath)) {
     Assert-Condition (Test-Path -LiteralPath $AppcastPath -PathType Leaf) "appcast file not found: $AppcastPath"
     Assert-Condition (-not [string]::IsNullOrWhiteSpace($SparklePublicKey)) "AppcastPath verification requires -SparklePublicKey or CROSSPASTE_SPARKLE_PUBLIC_ED_KEY"
+    $ResolvedAppcastPath = (Resolve-Path -LiteralPath $AppcastPath).Path
+    $EffectiveSparkleKey = $SparklePublicKey
+    if (Test-Path -LiteralPath $EffectiveSparkleKey -PathType Leaf) {
+        $EffectiveSparkleKey = (Resolve-Path -LiteralPath $EffectiveSparkleKey).Path
+    }
     $pythonCmd = Get-Command "python3" -ErrorAction SilentlyContinue
     if (-not $pythonCmd) {
         $pythonCmd = Get-Command "python" -ErrorAction Stop
     }
     $appcastScript = Join-Path $ScriptDir "generate_appcast.py"
-    $artifactsDir = Split-Path -Parent (Resolve-Path -LiteralPath $AppcastPath).Path
-    & $pythonCmd.Source $appcastScript verify --appcast $AppcastPath --public-key $SparklePublicKey --artifacts-dir $artifactsDir
+    $artifactsDir = Split-Path -Parent $ResolvedAppcastPath
+    & $pythonCmd.Source $appcastScript verify --appcast $ResolvedAppcastPath --public-key $EffectiveSparkleKey --artifacts-dir $artifactsDir
     Assert-Condition ($LASTEXITCODE -eq 0) "appcast Ed25519 signature verification failed"
     Write-Host "==> AppCast Ed25519 signature verification PASSED"
 }
@@ -239,6 +246,7 @@ if ($RunSmoke) {
 
 if ($TestInstallerLifecycle) {
     Assert-Condition (-not [string]::IsNullOrWhiteSpace($InstallerPath) -and (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) "-TestInstallerLifecycle requires a valid -InstallerPath"
+    $ResolvedInstallerPath = (Resolve-Path -LiteralPath $InstallerPath).Path
 
     # Guard against clobbering an existing per-user installation's uninstall entry, URL protocol, or autostart key.
     $appUninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E4B6A18-2D9C-4A8F-B1E7-5F9D2C8A3E14}_is1"
@@ -261,7 +269,7 @@ if ($TestInstallerLifecycle) {
     $tempInstallDir = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-install-e2e-" + [Guid]::NewGuid().ToString("N"))
     try {
         Write-Host "==> Running silent Inno Setup install test -> $tempInstallDir"
-        $installProc = Start-Process -FilePath $InstallerPath -ArgumentList @(
+        $installProc = Start-Process -FilePath $ResolvedInstallerPath -ArgumentList @(
             "/VERYSILENT",
             "/SUPPRESSMSGBOXES",
             "/NORESTART",
