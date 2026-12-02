@@ -306,8 +306,8 @@ pub(crate) fn resolve_gui_launch_target_from_exe(resolved_exe: &Path) -> Option<
         }
         None
     } else if cfg!(windows) {
-        // Packaged WinUI 3 layout: <root>\CrossPaste.Windows.exe alongside <root>\bin\crosspaste-cli.exe
-        // (also check legacy CrossPaste.exe fallback).
+        // Packaged WinUI 3 layout: <root>\CrossPaste.exe alongside <root>\bin\crosspaste-cli.exe
+        // (keep CrossPaste.Windows.exe as fallback for older prototype directories).
         for ancestor in [
             bin_dir.parent(),
             bin_dir.parent().and_then(Path::parent),
@@ -316,7 +316,7 @@ pub(crate) fn resolve_gui_launch_target_from_exe(resolved_exe: &Path) -> Option<
         .into_iter()
         .flatten()
         {
-            for exe_name in ["CrossPaste.Windows.exe", "CrossPaste.exe"] {
+            for exe_name in ["CrossPaste.exe", "CrossPaste.Windows.exe"] {
                 let candidate = ancestor.join(exe_name);
                 if candidate.is_file() {
                     return Some(candidate);
@@ -507,7 +507,13 @@ mod tests {
         #[cfg(windows)]
         {
             assert_eq!(resolved, None);
-            let gui_bin = dir.path().join("CrossPaste.Windows.exe");
+            let legacy_bin = dir.path().join("CrossPaste.Windows.exe");
+            fs::write(&legacy_bin, b"legacy").unwrap();
+            assert_eq!(
+                resolve_gui_launch_target_from_exe(&cli_bin),
+                Some(legacy_bin)
+            );
+            let gui_bin = dir.path().join("CrossPaste.exe");
             fs::write(&gui_bin, b"gui").unwrap();
             assert_eq!(resolve_gui_launch_target_from_exe(&cli_bin), Some(gui_bin));
         }

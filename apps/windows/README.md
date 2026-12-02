@@ -1,6 +1,6 @@
-# CrossPaste Windows Shell Prototype (`apps/windows`)
+# CrossPaste Windows Shell (`apps/windows`)
 
-Minimal native C# + WinUI 3 prototype for CrossPaste Desktop on Windows, wired to `crosspaste-ffi` via pinned UniFFI C# bindings (`uniffi-bindgen-cs`).
+Native C# + WinUI 3 shell for CrossPaste Desktop on Windows, wired to `crosspaste-ffi` via pinned UniFFI C# bindings (`uniffi-bindgen-cs`), with full desktop installer (Inno Setup 6), Portable ZIP, Microsoft Store (MSIX), Authenticode signing, and NetSparkleUpdater 3 Ed25519 appcast packaging.
 
 ## Pinned Toolchain
 
@@ -16,7 +16,7 @@ Minimal native C# + WinUI 3 prototype for CrossPaste Desktop on Windows, wired t
 
 ## Prerequisites (Windows 10 1809+ / Windows 11)
 
-- Rust toolchain (`cargo`, MSVC target `x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`)
+- Rust toolchain (`cargo`, MSVC target `x86_64-pc-windows-msvc` and/or `aarch64-pc-windows-msvc`)
 - .NET 8 SDK (`dotnet`)
 - Visual Studio 2022 Build Tools with **Desktop development with C++** (required for Rust MSVC linking and `.NET NativeAOT` builds)
 - Pinned `uniffi-bindgen-cs`:
@@ -25,42 +25,111 @@ Minimal native C# + WinUI 3 prototype for CrossPaste Desktop on Windows, wired t
 cargo install uniffi-bindgen-cs --git https://github.com/NordSecurity/uniffi-bindgen-cs --tag v0.12.0+v0.32.0 --locked
 ```
 
-## Build, Test & Publish
+- Optional packaging tools:
+  - **Inno Setup 6** (`ISCC.exe`) for building the desktop installer (`CrossPaste-<version>-windows-<arch>-setup.exe`)
+  - **Windows 10/11 SDK** (`makeappx.exe`, `signtool.exe`) for building Microsoft Store MSIX packages and Authenticode signing
+  - **Python 3 + OpenSSL** for generating/verifying Ed25519-signed `appcast-windows.xml` and `checksum.txt`
+
+## Build, Test & Package
 
 ```powershell
-# 1. Generate C# bindings and stage crosspaste_ffi.dll (debug or release)
+# 1. Generate C# bindings and stage crosspaste_ffi.dll + bin\crosspaste-cli.exe
 .\apps\windows\scripts\gen-bindings.ps1 -Profile release -InstallBindgen
 
 # 2. Run unit tests + live crosspaste_ffi.dll FFI smoke test
 dotnet test .\apps\windows\tests\CrossPaste.Core.Tests\CrossPaste.Core.Tests.csproj -c Release
 
-# 3. Publish self-contained Release WinUI 3 build (regular .NET + Windows App Runtime)
+# 3. Publish self-contained Release WinUI 3 directory (default)
 .\apps\windows\scripts\build.ps1 -Configuration Release -Platform x64 -PublishMode SelfContained
 
-# 4. Publish NativeAOT Release WinUI 3 build for AOT compatibility and footprint comparison
+# 4. Publish NativeAOT Release WinUI 3 directory for AOT compatibility and footprint comparison
 .\apps\windows\scripts\build.ps1 -Configuration Release -Platform x64 -PublishMode NativeAot
+
+# 5. Build all distributable formats (Portable ZIP + Inno Setup Installer + Store MSIX)
+#    with embedded NetSparkle Ed25519 public key and version metadata:
+.\apps\windows\scripts\build.ps1 `
+  -Configuration Release `
+  -Platform x64 `
+  -PublishMode SelfContained `
+  -Formats All `
+  -AppVersion 3.0.0 `
+  -Revision 1 `
+  -SparklePublicEdKey $env:CROSSPASTE_SPARKLE_PUBLIC_ED_KEY
 ```
 
-Outputs are written to `apps/windows/dist/selfcontained-win-x64/` and `apps/windows/dist/nativeaot-win-x64/`.
+### Distribution Channels & Update Policy
 
-## Controls
+Outputs are written under `apps/windows/dist/`:
 
-- **Global hotkey**: `Alt+Shift+V` — toggle the always-on-top floating history panel
-- **System tray icon**: left-click to toggle panel, right-click for Open / Sync status / Quit
-- **Keyboard inside panel**:
-  - `Up` / `Down`: move selection
-  - `Enter`: paste selected item (`Shift+Enter` for primary representation only)
-  - `Esc`: hide panel and restore focus to the previously foreground window
-- **CLI flags**:
-  - `--minimize`: start host and tray icon silently without opening the panel
+| Artifact | Filename | Update Channel |
+|---|---|---|
+| Published folder | `dist/<mode>-win-<arch>/` | Contains `CrossPaste.exe`, `crosspaste_ffi.dll`, `bin\crosspaste-cli.exe`, `LICENSE` |
+| Desktop Installer (Inno Setup 6) | `dist/CrossPaste-<ver>-windows-<arch>-setup.exe` | Embeds `NetSparkle_Ed25519.pub` → **NetSparkleUpdater 3** signed in-app update |
+| Portable ZIP | `dist/crosspaste-<ver>-windows-<arch>.zip` | Strips `NetSparkle_Ed25519.pub` → **ManualFallback** (opens Releases page) |
+| Microsoft Store MSIX | `dist/crosspaste-<ver>-store.<arch>.msix` | Strips `NetSparkle_Ed25519.pub`, manifest Version `x.y.z.0`, includes CLI execution aliases (`crosspaste.exe`, `crosspaste-cli.exe`) & inbound TCP/UDP firewall rules → **Microsoft Store** |
+
+## NetSparkle Ed25519 Key & AppCast Generation
+
+```bash
+# Generate an Ed25519 keypair (once; keep the private seed in CI secrets)
+python3 apps/windows/scripts/generate_appcast.py keygen \
+  --private-out sparkle-private.key \
+  --public-out NetSparkle_Ed25519.pub
+
+# Sign x64 / ARM64 installers and emit appcast-windows.xml + checksum.txt
+python3 apps/windows/scripts/generate_appcast.py generate \
+  --version 3.0.0 \
+  --full-version 3.0.0.1 \
+  --base-url https://oss.crosspaste.com/3.0.0.1 \
+  --installer apps/windows/dist/CrossPaste-3.0.0-windows-x64-setup.exe \
+  --checksum-extra apps/windows/dist/crosspaste-3.0.0-windows-x64.zip \
+  --checksum-extra apps/windows/dist/crosspaste-3.0.0-store.x64.msix \
+  --private-key sparkle-private.key \
+  --output apps/windows/dist/appcast-windows.xml \
+  --checksum-out apps/windows/dist/checksum.txt
+
+# Verify XML structure, file sizes, and Ed25519 signatures
+python3 apps/windows/scripts/generate_appcast.py verify \
+  --appcast apps/windows/dist/appcast-windows.xml \
+  --public-key NetSparkle_Ed25519.pub \
+  --artifacts-dir apps/windows/dist
+```
+
+## Authenticode Signing & Verification
+
+Set `CROSSPASTE_SIGN_CERT_PATH` (+ `CROSSPASTE_SIGN_CERT_PASSWORD`) or `CROSSPASTE_SIGN_CERT_SHA1` (optional `CROSSPASTE_TIMESTAMP_URL`), and pass `-Sign` to `build.ps1` (or invoke `apps/windows/scripts/sign-binaries.ps1` directly).
+
+Run automated static + runtime smoke + silent installer lifecycle verification on a Windows target machine:
+
+```powershell
+.\apps\windows\scripts\verify-package.ps1 `
+  -PublishDir .\apps\windows\dist\selfcontained-win-x64 `
+  -Platform x64 `
+  -Version 3.0.0 `
+  -PortableZipPath .\apps\windows\dist\crosspaste-3.0.0-windows-x64.zip `
+  -InstallerPath .\apps\windows\dist\CrossPaste-3.0.0-windows-x64-setup.exe `
+  -MsixPath .\apps\windows\dist\crosspaste-3.0.0-store.x64.msix `
+  -AppcastPath .\apps\windows\dist\appcast-windows.xml `
+  -ExpectSparklePublicKey `
+  -RunSmoke `
+  -TestInstallerLifecycle
+```
+
+## GitHub Actions Workflows (Manual Dispatch Only)
+
+Per `CLAUDE.md`, Windows runners are never triggered automatically on `push` or `pull_request`:
+
+- `.github/workflows/windows-prototype.yml`: quick FFI + `SelfContained` / `NativeAot` prototype build check
+- `.github/workflows/windows-release.yml`: full x64 (+ optional ARM64) release packaging (`PortableZip`, Inno Setup `.exe`, Store `.msix`), optional Authenticode signing, silent installer E2E check, and signed `appcast-windows.xml` + `checksum.txt` bundle
+- `.github/workflows/windows-msstore-publish.yml`: Microsoft Store submission via `apps/windows/scripts/publish-msstore.sh`
 
 ## Clean Target Machine Verification Checklist
 
 Per `docs/rewrite/ui-architecture.md`, verify both `selfcontained-win-x64` and `nativeaot-win-x64` builds on a clean Windows machine:
 
-1. **Rust DLL loading**: launch `CrossPaste.Windows.exe` directly from the published folder (no Visual Studio or .NET runtime pre-installed) and confirm `crosspaste_ffi.dll` loads without missing-DLL errors.
+1. **Rust DLL loading**: launch `CrossPaste.exe` directly from the published folder (no Visual Studio or .NET runtime pre-installed) and confirm `crosspaste_ffi.dll` loads without missing-DLL errors.
 2. **Lifecycle & single-instance lock**: launch a second instance and confirm the `AlreadyRunning` diagnostic appears; quit from the tray menu and confirm relaunch succeeds (`app.lock` released).
 3. **Async commands & callback delivery/cancellation**: type in the search box to exercise monotonic generation tracking, close/reopen the panel with `Alt+Shift+V` and `Esc` to verify `HistoryListener` subscription cancellation and re-attachment without stale callbacks or crashes.
 4. **Panel focus restoration**: focus Notepad or another app, press `Alt+Shift+V`, press `Esc`, and confirm focus returns to the previous window.
-5. **Paste fallback**: press `Enter` on an item and confirm clean error/fallback messaging until the Phase 6 Windows `Pasteboard` adapter is implemented in `crosspaste-platform`.
+5. **Installer & NetSparkle update loop**: install via `CrossPaste-<ver>-windows-x64-setup.exe`, confirm Start Menu shortcut, `crosspaste://` protocol, autostart `--minimize` entry, CLI `PATH` registration, and clean uninstall without deleting user clipboard data.
 6. **Footprint comparison**: record published folder size, cold startup time, and idle/panel-open working set for both `SelfContained` and `NativeAot` builds before committing to NativeAOT.

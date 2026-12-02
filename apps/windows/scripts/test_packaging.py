@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""Cross-platform unit tests for Windows packaging, MSIX manifest, Inno Setup, and NetSparkle appcast tooling."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+WINDOWS_DIR = SCRIPTS_DIR.parent
+REPO_ROOT = WINDOWS_DIR.parent.parent
+
+sys.path.insert(0, str(SCRIPTS_DIR))
+import generate_appcast  # noqa: E402
+
+
+class GenerateAppcastTests(unittest.TestCase):
+    def test_keygen_sign_verify_roundtrip_and_tamper_detection(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cp-appcast-test-") as tmp:
+            tmp_dir = Path(tmp)
+            priv_path = tmp_dir / "priv.key"
+            pub_path = tmp_dir / "NetSparkle_Ed25519.pub"
+
+            rc = generate_appcast.main(
+                ["keygen", "--private-out", str(priv_path), "--public-out", str(pub_path)]
+            )
+            self.assertEqual(rc, 0)
+
+            priv_b64 = priv_path.read_text(encoding="utf-8").strip()
+            pub_b64 = pub_path.read_text(encoding="utf-8").strip()
+            self.assertEqual(len(base64.b64decode(priv_b64)), 32)
+            self.assertEqual(len(base64.b64decode(pub_b64)), 32)
+
+            x64_exe = tmp_dir / "CrossPaste-3.1.0-windows-x64-setup.exe"
+            arm64_exe = tmp_dir / "CrossPaste-3.1.0-windows-arm64-setup.exe"
+            store_msix = tmp_dir / "crosspaste-3.1.0-store.x64.msix"
+            x64_exe.write_bytes(b"fake-x64-installer-payload" * 128)
+            arm64_exe.write_bytes(b"fake-arm64-installer-payload" * 64)
+            store_msix.write_bytes(b"fake-store-msix-payload")
+
+            appcast_path = tmp_dir / "appcast-windows.xml"
+            checksum_path = tmp_dir / "checksum.txt"
+            derived_pub = tmp_dir / "derived.pub"
+
+            rc = generate_appcast.main(
+                [
+                    "generate",
+                    "--version",
+                    "3.1.0",
+                    "--full-version",
+                    "3.1.0.7",
+                    "--base-url",
+                    "https://oss.crosspaste.com/3.1.0.7",
+                    "--installer",
+                    str(x64_exe),
+                    "--installer",
+                    str(arm64_exe),
+                    "--private-key",
+                    str(priv_path),
+                    "--expected-public-key",
+                    str(pub_path),
+                    "--output",
+                    str(appcast_path),
+                    "--public-key-out",
+                    str(derived_pub),
+                    "--checksum-out",
+                    str(checksum_path),
+                    "--checksum-extra",
+                    str(store_msix),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(derived_pub.read_text(encoding="utf-8").strip(), pub_b64)
+
+            # Verify valid appcast passes end-to-end.
+            rc = generate_appcast.main(
+                [
+                    "verify",
+                    "--appcast",
+                    str(appcast_path),
+                    "--public-key",
+                    str(pub_path),
+                    "--artifacts-dir",
+                    str(tmp_dir),
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            # Inspect XML contract expected by NetSparkleEngine.cs / CrossPasteWindowsAppCastFilter.
+            tree = ET.parse(appcast_path)
+            root = tree.getroot()
+            items = root.findall("./channel/item")
+            self.assertEqual(len(items), 2)
+            enclosures = {
+                item.find("enclosure").attrib[f"{{{generate_appcast.SPARKLE_NS}}}os"]: item.find("enclosure")
+                for item in items
+            }
+            self.assertEqual(set(enclosures.keys()), {"windows-x64", "windows-arm64"})
+            self.assertEqual(
+                enclosures["windows-x64"].attrib["url"],
+                "https://oss.crosspaste.com/3.1.0.7/CrossPaste-3.1.0-windows-x64-setup.exe",
+            )
+            self.assertEqual(
+                enclosures["windows-arm64"].attrib[f"{{{generate_appcast.SPARKLE_NS}}}shortVersionString"],
+                "3.1.0",
+            )
+            self.assertEqual(
+                enclosures["windows-arm64"].attrib[f"{{{generate_appcast.SPARKLE_NS}}}version"],
+                "3.1.0.7",
+            )
+
+            # Check SHA256 checksum.txt includes installers and extra files.
+            checksum_lines = dict(
+                line.split("  ", 1)[::-1]
+                for line in checksum_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            )
+            self.assertEqual(
+                checksum_lines[x64_exe.name], hashlib.sha256(x64_exe.read_bytes()).hexdigest()
+            )
+            self.assertEqual(
+                checksum_lines[store_msix.name], hashlib.sha256(store_msix.read_bytes()).hexdigest()
+            )
+
+            # Tampering a single byte must cause verification to fail.
+            data = bytearray(x64_exe.read_bytes())
+            data[0] ^= 0xFF
+            x64_exe.write_bytes(bytes(data))
+            with self.assertRaises(ValueError):
+                generate_appcast.verify_appcast_xml(
+                    appcast_path,
+                    generate_appcast.parse_public_key_raw(pub_b64),
+                    artifacts_dir=tmp_dir,
+                )
+
+    def test_private_key_accepts_64_byte_expanded_and_pem_formats(self) -> None:
+        priv_b64, pub_b64 = generate_appcast.generate_keypair()
+        seed = base64.b64decode(priv_b64)
+        pub = base64.b64decode(pub_b64)
+
+        expanded_b64 = base64.b64encode(seed + pub).decode("ascii")
+        self.assertEqual(generate_appcast.parse_private_key_seed(expanded_b64), seed)
+
+        pem_bytes = generate_appcast._der_to_pem(
+            generate_appcast.ED25519_PKCS8_PREFIX + seed, "PRIVATE KEY"
+        )
+        self.assertEqual(
+            generate_appcast.parse_private_key_seed(pem_bytes.decode("ascii")),
+            seed,
+        )
+
+    def test_rejects_unsupported_extensions(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cp-ext-test-") as tmp:
+            zip_file = Path(tmp) / "crosspaste-3.0.0-windows-x64.zip"
+            zip_file.write_bytes(b"zip")
+            with self.assertRaises(ValueError):
+                generate_appcast.parse_installer_spec(str(zip_file))
+        with self.assertRaises(ValueError):
+            generate_appcast.validate_installer_url("https://oss.crosspaste.com/crosspaste.zip")
+        with self.assertRaises(ValueError):
+            generate_appcast.validate_installer_url("file:///C:/CrossPaste.exe")
+
+
+class WindowsPackagingConfigTests(unittest.TestCase):
+    def test_msix_manifest_template_invariants(self) -> None:
+        template_path = WINDOWS_DIR / "packaging" / "msix" / "AppxManifest.xml.template"
+        rendered = (
+            template_path.read_text(encoding="utf-8")
+            .replace("__IDENTITY_NAME__", "ShenzhenCompileFutureTech.CrossPaste")
+            .replace("__VERSION__", "3.0.0.0")
+            .replace("__PUBLISHER__", "CN=85A51CE1-8911-4CD3-94A0-F98F4E742FED")
+            .replace("__PUBLISHER_DISPLAY_NAME__", "Shenzhen Compile Future Technology Co., Ltd")
+            .replace("__ARCH__", "x64")
+        )
+        root = ET.fromstring(rendered)
+        ns = {
+            "m": "http://schemas.microsoft.com/appx/manifest/foundation/windows10",
+            "uap": "http://schemas.microsoft.com/appx/manifest/uap/windows10",
+            "uap3": "http://schemas.microsoft.com/appx/manifest/uap/windows10/3",
+            "uap7": "http://schemas.microsoft.com/appx/manifest/uap/windows10/7",
+            "uap8": "http://schemas.microsoft.com/appx/manifest/uap/windows10/8",
+            "desktop2": "http://schemas.microsoft.com/appx/manifest/desktop/windows10/2",
+            "rescap": "http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities",
+        }
+
+        identity = root.find("m:Identity", ns)
+        self.assertIsNotNone(identity)
+        self.assertEqual(identity.attrib["Name"], "ShenzhenCompileFutureTech.CrossPaste")
+        self.assertEqual(identity.attrib["Version"], "3.0.0.0")
+        self.assertEqual(identity.attrib["ProcessorArchitecture"], "x64")
+
+        apps = root.findall("m:Applications/m:Application", ns)
+        self.assertEqual(len(apps), 1)
+        self.assertEqual(apps[0].attrib["Executable"], "CrossPaste.exe")
+
+        visual = apps[0].find("uap:VisualElements", ns)
+        self.assertEqual(visual.attrib["AppListEntry"], "default")
+
+        code_page = apps[0].find("uap7:Properties/uap8:ActiveCodePage", ns)
+        self.assertEqual(code_page.text, "UTF-8")
+
+        protocol = apps[0].find("m:Extensions/uap:Extension[@Category='windows.protocol']/uap:Protocol", ns)
+        self.assertIsNotNone(protocol)
+        self.assertEqual(protocol.attrib["Name"], "crosspaste")
+
+        alias_ext = apps[0].find("m:Extensions/uap3:Extension[@Category='windows.appExecutionAlias']", ns)
+        self.assertIsNotNone(alias_ext)
+        self.assertEqual(alias_ext.attrib["Executable"], r"bin\crosspaste-cli.exe")
+        aliases = {
+            node.attrib["Alias"] for node in alias_ext.findall(".//uap8:ExecutionAlias", ns)
+        }
+        self.assertEqual(aliases, {"crosspaste.exe", "crosspaste-cli.exe"})
+
+        fw = root.find("m:Extensions/desktop2:Extension[@Category='windows.firewallRules']/desktop2:FirewallRules", ns)
+        self.assertIsNotNone(fw)
+        self.assertEqual(fw.attrib["Executable"], "CrossPaste.exe")
+        protos = {rule.attrib["IPProtocol"] for rule in fw.findall("desktop2:Rule", ns)}
+        self.assertEqual(protos, {"TCP", "UDP"})
+
+        cap = root.find("m:Capabilities/rescap:Capability", ns)
+        self.assertIsNotNone(cap)
+        self.assertEqual(cap.attrib["Name"], "runFullTrust")
+
+    def test_inno_setup_script_invariants(self) -> None:
+        iss_text = (WINDOWS_DIR / "packaging" / "CrossPaste.iss").read_text(encoding="utf-8")
+        self.assertIn("AppId={{7E4B6A18-2D9C-4A8F-B1E7-5F9D2C8A3E14}", iss_text)
+        self.assertIn('#define MyAppExeName "CrossPaste.exe"', iss_text)
+        self.assertIn("PrivilegesRequired=lowest", iss_text)
+        self.assertIn("CloseApplications=force", iss_text)
+        self.assertIn("CloseApplicationsFilter=*.exe,*.dll", iss_text)
+        self.assertNotIn("ValueType: none", iss_text)
+        self.assertIn("RegDeleteValue(HKEY_CURRENT_USER, 'Software\\Microsoft\\Windows\\CurrentVersion\\Run', 'CrossPaste')", iss_text)
+        self.assertIn('Excludes: "*.pdb"', iss_text)
+        self.assertIn('Software\\Classes\\crosspaste', iss_text)
+        self.assertIn("--minimize", iss_text)
+        self.assertIn("ArchitecturesAllowed=arm64", iss_text)
+        self.assertIn("ArchitecturesAllowed=x64compatible", iss_text)
+
+    def test_csproj_assembly_name_and_workflows_are_manual_only(self) -> None:
+        csproj = (
+            WINDOWS_DIR / "src" / "CrossPaste.Windows" / "CrossPaste.Windows.csproj"
+        ).read_text(encoding="utf-8")
+        self.assertIn("<AssemblyName>CrossPaste</AssemblyName>", csproj)
+        self.assertIn("<RootNamespace>CrossPaste.Windows</RootNamespace>", csproj)
+
+        workflows_dir = REPO_ROOT / ".github" / "workflows"
+        for wf in sorted(workflows_dir.glob("windows-*.yml")):
+            text = wf.read_text(encoding="utf-8")
+            self.assertIn("workflow_dispatch:", text, f"{wf.name} must be workflow_dispatch-only")
+            self.assertNotIn("\n  push:", text, f"{wf.name} must not trigger on push")
+            self.assertNotIn("\n  pull_request:", text, f"{wf.name} must not trigger on pull_request")
+
+    def test_publish_msstore_dry_run_validates_manifest_and_whats_new(self) -> None:
+        if not shutil.which("bash") or not shutil.which("jq") or not shutil.which("unzip"):
+            self.skipTest("bash, jq, and unzip are required to test publish-msstore.sh")
+
+        script = SCRIPTS_DIR / "publish-msstore.sh"
+        template = (WINDOWS_DIR / "packaging" / "msix" / "AppxManifest.xml.template").read_text(
+            encoding="utf-8"
+        )
+
+        # Pick an existing version heading from crates/crosspaste-ui-core/whats-new/en.md.
+        en_md = (REPO_ROOT / "crates" / "crosspaste-ui-core" / "whats-new" / "en.md").read_text(
+            encoding="utf-8"
+        )
+        version_header = next(
+            line for line in en_md.splitlines() if line.startswith("# [")
+        )
+        base_ver = version_header.split("[", 1)[1].split("]", 1)[0]
+
+        with tempfile.TemporaryDirectory(prefix="cp-msstore-test-") as tmp:
+            good_msix = Path(tmp) / f"crosspaste-{base_ver}-store.x64.msix"
+            with zipfile.ZipFile(good_msix, "w") as zf:
+                zf.writestr(
+                    "AppxManifest.xml",
+                    template.replace("__VERSION__", f"{base_ver}.0")
+                    .replace("__IDENTITY_NAME__", "ShenzhenCompileFutureTech.CrossPaste")
+                    .replace("__PUBLISHER__", "CN=85A51CE1-8911-4CD3-94A0-F98F4E742FED")
+                    .replace("__PUBLISHER_DISPLAY_NAME__", "Shenzhen Compile Future Technology Co., Ltd")
+                    .replace("__ARCH__", "x64"),
+                )
+
+            proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--msix",
+                    str(good_msix),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            self.assertIn(f"Manifest Version verified: {base_ver}.0", proc.stdout)
+
+            # Non-zero 4th version component must be rejected for Store submissions.
+            bad_msix = Path(tmp) / f"crosspaste-{base_ver}-bad.x64.msix"
+            with zipfile.ZipFile(bad_msix, "w") as zf:
+                zf.writestr(
+                    "AppxManifest.xml",
+                    template.replace("__VERSION__", f"{base_ver}.9")
+                    .replace("__IDENTITY_NAME__", "ShenzhenCompileFutureTech.CrossPaste")
+                    .replace("__PUBLISHER__", "CN=85A51CE1-8911-4CD3-94A0-F98F4E742FED")
+                    .replace("__PUBLISHER_DISPLAY_NAME__", "Shenzhen Compile Future Technology Co., Ltd")
+                    .replace("__ARCH__", "x64"),
+                )
+            bad_proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--msix",
+                    str(bad_msix),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_proc.returncode, 0)
+            self.assertIn("Store packages must use revision 0", bad_proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

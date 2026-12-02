@@ -9,98 +9,297 @@ param(
     [ValidateSet("None", "SelfContained", "NativeAot")]
     [string]$PublishMode = "SelfContained",
 
+    [ValidateSet("PublishOnly", "PortableZip", "Installer", "Msix", "All")]
+    [string[]]$Formats = @("PublishOnly"),
+
+    [string]$AppVersion = $env:CROSSPASTE_APP_VERSION,
+
+    [string]$Revision = $env:CROSSPASTE_APP_REVISION,
+
+    [string]$SparklePublicEdKey = $env:CROSSPASTE_SPARKLE_PUBLIC_ED_KEY,
+
+    [switch]$Sign,
     [switch]$InstallBindgen,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$SkipBuild
 )
 
 $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $WindowsDir = Split-Path -Parent $ScriptDir
+$RepoRoot = Split-Path -Parent (Split-Path -Parent $WindowsDir)
+
+function Resolve-WorkspaceVersion {
+    param([string]$CargoTomlPath)
+    $content = Get-Content -LiteralPath $CargoTomlPath -Encoding UTF8
+    foreach ($line in $content) {
+        if ($line -match '^\s*version\s*=\s*"([^"]+)"') {
+            return $Matches[1]
+        }
+    }
+    throw "Failed to determine workspace version from $CargoTomlPath"
+}
+
+function Test-ValidEd25519PublicKey {
+    param([string]$Base64Key)
+    if ([string]::IsNullOrWhiteSpace($Base64Key)) {
+        return $false
+    }
+    try {
+        $bytes = [Convert]::FromBase64String($Base64Key.Trim())
+        return $bytes.Length -eq 32
+    } catch {
+        return $false
+    }
+}
+
+function Resolve-InnoSetupCompiler {
+    $cmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+    if ($cmd) {
+        return $cmd.Source
+    }
+    foreach ($candidate in @(
+        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+        "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+    )) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
+if ([string]::IsNullOrWhiteSpace($AppVersion)) {
+    $AppVersion = Resolve-WorkspaceVersion -CargoTomlPath (Join-Path $RepoRoot "Cargo.toml")
+}
+if ($AppVersion -notmatch '^\d+\.\d+\.\d+$') {
+    throw "AppVersion must be three-part SemVer (x.y.z), got '$AppVersion'."
+}
+
+$RevisionInt = 0
+if (-not [string]::IsNullOrWhiteSpace($Revision)) {
+    if (-not [int]::TryParse($Revision.Trim(), [ref]$RevisionInt) -or $RevisionInt -lt 0 -or $RevisionInt -gt 65535) {
+        throw "Revision must be an integer between 0 and 65535, got '$Revision'."
+    }
+}
+$QuadVersion = "$AppVersion.$RevisionInt"
+
+$NormalizedSparkleKey = $null
+if (-not [string]::IsNullOrWhiteSpace($SparklePublicEdKey)) {
+    $trimmedKey = $SparklePublicEdKey.Trim()
+    if (Test-Path -LiteralPath $trimmedKey -PathType Leaf) {
+        $trimmedKey = (Get-Content -LiteralPath $trimmedKey -Raw -Encoding UTF8).Trim()
+    }
+    if (-not (Test-ValidEd25519PublicKey -Base64Key $trimmedKey)) {
+        throw "SparklePublicEdKey must be a valid Base64-encoded 32-byte Ed25519 public key (or path to one)."
+    }
+    $NormalizedSparkleKey = $trimmedKey
+}
 
 $RustProfile = if ($Configuration -eq "Release") { "release" } else { "debug" }
 $Rid = if ($Platform -eq "ARM64") { "win-arm64" } else { "win-x64" }
+$ArchTag = if ($Platform -eq "ARM64") { "arm64" } else { "x64" }
 
-$GenScript = Join-Path $ScriptDir "gen-bindings.ps1"
-$GenParams = @{
-    Profile = $RustProfile
-    Platform = $Platform
-}
-if ($InstallBindgen) {
-    $GenParams.InstallBindgen = $true
-}
-& $GenScript @GenParams
+$WantZip = ($Formats -contains "All") -or ($Formats -contains "PortableZip")
+$WantInstaller = ($Formats -contains "All") -or ($Formats -contains "Installer")
+$WantMsix = ($Formats -contains "All") -or ($Formats -contains "Msix")
 
-$TestProj = Join-Path $WindowsDir "tests\CrossPaste.Core.Tests\CrossPaste.Core.Tests.csproj"
-if (-not $SkipTests) {
-    $HostArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
-    $TargetTestArch = if ($Platform -eq "ARM64") { "arm64" } else { "x64" }
-    $HostMatchesTarget = ($Platform -eq "ARM64" -and $HostArch -eq "Arm64") -or ($Platform -eq "x64" -and $HostArch -eq "X64")
-
-    if ($HostMatchesTarget) {
-        Write-Host "==> Running CrossPaste.Core.Tests ($Configuration | $TargetTestArch, including live FFI smoke test)..."
-        & dotnet test $TestProj -c $Configuration -a $TargetTestArch
-    } else {
-        Write-Host "==> Cross-building $Platform on $HostArch host; running managed unit tests only (skipping FfiSmoke)..."
-        & dotnet test $TestProj -c $Configuration --filter "Category!=FfiSmoke"
-    }
-    if ($LASTEXITCODE -ne 0) {
-        throw "dotnet test failed."
-    }
+if ($PublishMode -eq "None" -and ($WantZip -or $WantInstaller -or $WantMsix)) {
+    throw "Cannot package formats ($($Formats -join ', ')) when -PublishMode is None."
 }
 
 $WinProj = Join-Path $WindowsDir "src\CrossPaste.Windows\CrossPaste.Windows.csproj"
-if ($PublishMode -eq "None") {
-    Write-Host "==> Building CrossPaste.Windows ($Configuration | $Platform)..."
-    & dotnet build $WinProj -c $Configuration "-p:Platform=$Platform" "-p:RuntimeIdentifier=$Rid"
-    if ($LASTEXITCODE -ne 0) {
-        throw "dotnet build failed."
+$DistDir = Join-Path $WindowsDir "dist"
+$OutDir = Join-Path $DistDir "$($PublishMode.ToLowerInvariant())-$Rid"
+
+if (-not $SkipBuild) {
+    $GenScript = Join-Path $ScriptDir "gen-bindings.ps1"
+    $GenParams = @{
+        Profile = $RustProfile
+        Platform = $Platform
     }
-    exit 0
-}
+    if ($InstallBindgen) {
+        $GenParams.InstallBindgen = $true
+    }
+    & $GenScript @GenParams
 
-$OutDir = Join-Path $WindowsDir "dist\$($PublishMode.ToLowerInvariant())-$Rid"
-if (Test-Path $OutDir) {
-    Remove-Item -Recurse -Force $OutDir
-}
+    $TestProj = Join-Path $WindowsDir "tests\CrossPaste.Core.Tests\CrossPaste.Core.Tests.csproj"
+    if (-not $SkipTests) {
+        $HostArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+        $TargetTestArch = if ($Platform -eq "ARM64") { "arm64" } else { "x64" }
+        $HostMatchesTarget = ($Platform -eq "ARM64" -and $HostArch -eq "Arm64") -or ($Platform -eq "x64" -and $HostArch -eq "X64")
 
-$PublishArgs = @(
-    "publish", $WinProj,
-    "-c", $Configuration,
-    "-r", $Rid,
-    "-p:Platform=$Platform",
-    "-p:SelfContained=true",
-    "-p:WindowsAppSDKSelfContained=true",
-    "-o", $OutDir
-)
+        if ($HostMatchesTarget) {
+            Write-Host "==> Running CrossPaste.Core.Tests ($Configuration | $TargetTestArch, including live FFI smoke test)..."
+            & dotnet test $TestProj -c $Configuration -a $TargetTestArch
+        } else {
+            Write-Host "==> Cross-building $Platform on $HostArch host; running managed unit tests only (skipping FfiSmoke)..."
+            & dotnet test $TestProj -c $Configuration --filter "Category!=FfiSmoke"
+        }
+        if ($LASTEXITCODE -ne 0) {
+            throw "dotnet test failed."
+        }
+    }
 
-if ($PublishMode -eq "NativeAot") {
-    $PublishArgs += "-p:PublishAot=true"
-    $PublishArgs += "-p:PublishTrimmed=true"
+    if ($PublishMode -eq "None") {
+        Write-Host "==> Building CrossPaste ($Configuration | $Platform | v$QuadVersion)..."
+        & dotnet build $WinProj -c $Configuration `
+            "-p:Platform=$Platform" `
+            "-p:RuntimeIdentifier=$Rid" `
+            "-p:Version=$AppVersion" `
+            "-p:AssemblyVersion=$QuadVersion" `
+            "-p:FileVersion=$QuadVersion"
+        if ($LASTEXITCODE -ne 0) {
+            throw "dotnet build failed."
+        }
+        exit 0
+    }
+
+    if (Test-Path -LiteralPath $OutDir) {
+        Remove-Item -Recurse -Force -LiteralPath $OutDir
+    }
+
+    $PublishArgs = @(
+        "publish", $WinProj,
+        "-c", $Configuration,
+        "-r", $Rid,
+        "-p:Platform=$Platform",
+        "-p:SelfContained=true",
+        "-p:WindowsAppSDKSelfContained=true",
+        "-p:Version=$AppVersion",
+        "-p:AssemblyVersion=$QuadVersion",
+        "-p:FileVersion=$QuadVersion",
+        "-o", $OutDir
+    )
+
+    if ($PublishMode -eq "NativeAot") {
+        $PublishArgs += "-p:PublishAot=true"
+        $PublishArgs += "-p:PublishTrimmed=true"
+    } else {
+        $PublishArgs += "-p:PublishAot=false"
+    }
+
+    Write-Host "==> Publishing CrossPaste ($PublishMode | $Configuration | $Rid | v$QuadVersion) -> $OutDir"
+    & dotnet @PublishArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "dotnet publish ($PublishMode) failed."
+    }
 } else {
-    $PublishArgs += "-p:PublishAot=false"
+    if (-not (Test-Path -LiteralPath $OutDir -PathType Container)) {
+        throw "-SkipBuild was specified, but published output directory does not exist: $OutDir"
+    }
+    Write-Host "==> Reusing published output directory: $OutDir"
 }
 
-Write-Host "==> Publishing CrossPaste.Windows ($PublishMode | $Configuration | $Rid) -> $OutDir"
-& dotnet @PublishArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "dotnet publish ($PublishMode) failed."
-}
-
-$TotalBytes = (Get-ChildItem -Path $OutDir -Recurse -File | Measure-Object -Property Length -Sum).Sum
-$TotalMb = [math]::Round($TotalBytes / 1MB, 2)
-$ExePath = Join-Path $OutDir "CrossPaste.Windows.exe"
+$ExePath = Join-Path $OutDir "CrossPaste.exe"
 $DllPath = Join-Path $OutDir "crosspaste_ffi.dll"
 $CliPath = Join-Path $OutDir "bin\crosspaste-cli.exe"
-if (-not (Test-Path $CliPath)) {
-    throw "Expected bundled CLI executable at $CliPath"
+
+foreach ($required in @($ExePath, $DllPath, $CliPath)) {
+    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+        throw "Expected published binary missing: $required"
+    }
 }
-$ExeMb = if (Test-Path $ExePath) { [math]::Round((Get-Item $ExePath).Length / 1MB, 2) } else { 0 }
-$DllMb = if (Test-Path $DllPath) { [math]::Round((Get-Item $DllPath).Length / 1MB, 2) } else { 0 }
-$CliMb = [math]::Round((Get-Item $CliPath).Length / 1MB, 2)
+
+# Inject NetSparkle_Ed25519.pub into the unpackaged output directory when configured.
+# Note: package-msix.ps1 explicitly strips this file when building Microsoft Store MSIX packages.
+$SparklePubPath = Join-Path $OutDir "NetSparkle_Ed25519.pub"
+if ($null -ne $NormalizedSparkleKey) {
+    [System.IO.File]::WriteAllText($SparklePubPath, $NormalizedSparkleKey + "`n", (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "==> Embedded NetSparkle Ed25519 public key -> $SparklePubPath"
+} elseif (Test-Path -LiteralPath $SparklePubPath -PathType Leaf) {
+    Remove-Item -LiteralPath $SparklePubPath -Force
+}
+
+$ShouldSign = $Sign.IsPresent -or (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_SIGN_CERT_PATH)) -or (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_SIGN_CERT_SHA1))
+$SignScript = Join-Path $ScriptDir "sign-binaries.ps1"
+if ($ShouldSign) {
+    & $SignScript -Files @($ExePath, $DllPath, $CliPath)
+}
+
+$TotalBytes = (Get-ChildItem -LiteralPath $OutDir -Recurse -File | Measure-Object -Property Length -Sum).Sum
+$TotalMb = [math]::Round($TotalBytes / 1MB, 2)
+$ExeMb = [math]::Round((Get-Item -LiteralPath $ExePath).Length / 1MB, 2)
+$DllMb = [math]::Round((Get-Item -LiteralPath $DllPath).Length / 1MB, 2)
+$CliMb = [math]::Round((Get-Item -LiteralPath $CliPath).Length / 1MB, 2)
 
 Write-Host "==> Published to: $OutDir"
+Write-Host "    Version:             $QuadVersion"
 Write-Host "    Total size:          $TotalMb MB"
-Write-Host "    CrossPaste.Windows:  $ExeMb MB"
+Write-Host "    CrossPaste.exe:      $ExeMb MB"
 Write-Host "    crosspaste_ffi.dll:  $DllMb MB"
 Write-Host "    bin\crosspaste-cli:  $CliMb MB"
+Write-Host "    NetSparkle key:      $(if ($null -ne $NormalizedSparkleKey) { 'embedded' } else { 'not set (ManualFallback)' })"
+
+if ($WantZip) {
+    $ZipPath = Join-Path $DistDir "crosspaste-$AppVersion-windows-$ArchTag.zip"
+    if (Test-Path -LiteralPath $ZipPath -PathType Leaf) {
+        Remove-Item -LiteralPath $ZipPath -Force
+    }
+    $ZipStage = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-zip-stage-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $ZipStage | Out-Null
+    try {
+        Copy-Item -Path (Join-Path $OutDir "*") -Destination $ZipStage -Recurse -Force
+        Get-ChildItem -LiteralPath $ZipStage -Recurse -Filter "*.pdb" -File -ErrorAction SilentlyContinue | Remove-Item -Force
+        # Keep portable ZIP on ManualFallback so users are never redirected into an installer overwrite.
+        $ZipSparklePub = Join-Path $ZipStage "NetSparkle_Ed25519.pub"
+        if (Test-Path -LiteralPath $ZipSparklePub -PathType Leaf) {
+            Remove-Item -LiteralPath $ZipSparklePub -Force
+        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::CreateFromDirectory($ZipStage, $ZipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+    } finally {
+        Remove-Item -LiteralPath $ZipStage -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $ZipMb = [math]::Round((Get-Item -LiteralPath $ZipPath).Length / 1MB, 2)
+    Write-Host "==> Packaged Portable ZIP: $ZipPath ($ZipMb MB)"
+}
+
+if ($WantInstaller) {
+    $IsccExe = Resolve-InnoSetupCompiler
+    if ([string]::IsNullOrWhiteSpace($IsccExe)) {
+        throw "Installer format requested, but Inno Setup 6 (ISCC.exe) was not found. Install Inno Setup 6 or add ISCC.exe to PATH."
+    }
+    $IssPath = Join-Path $WindowsDir "packaging\CrossPaste.iss"
+    $BaseName = "CrossPaste-$AppVersion-windows-$ArchTag-setup"
+    $InstallerPath = Join-Path $DistDir "$BaseName.exe"
+    if (Test-Path -LiteralPath $InstallerPath -PathType Leaf) {
+        Remove-Item -LiteralPath $InstallerPath -Force
+    }
+    Write-Host "==> Building Inno Setup installer ($ArchTag | v$QuadVersion)..."
+    & $IsccExe `
+        "/DMyAppVersion=$AppVersion" `
+        "/DMyAppFullVersion=$QuadVersion" `
+        "/DMyArch=$ArchTag" `
+        "/DMySourceDir=$OutDir" `
+        "/DMyOutputDir=$DistDir" `
+        "/DMyOutputBaseFilename=$BaseName" `
+        "/DMyRepoRoot=$RepoRoot" `
+        $IssPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "ISCC.exe failed with exit code $LASTEXITCODE."
+    }
+    if (-not (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) {
+        throw "Expected installer executable missing: $InstallerPath"
+    }
+    if ($ShouldSign) {
+        & $SignScript -Files @($InstallerPath)
+    }
+    $InstMb = [math]::Round((Get-Item -LiteralPath $InstallerPath).Length / 1MB, 2)
+    Write-Host "==> Packaged Desktop Installer: $InstallerPath ($InstMb MB)"
+}
+
+if ($WantMsix) {
+    $MsixScript = Join-Path $ScriptDir "package-msix.ps1"
+    $MsixPath = Join-Path $DistDir "crosspaste-$AppVersion-store.$ArchTag.msix"
+    & $MsixScript `
+        -PublishDir $OutDir `
+        -Version $AppVersion `
+        -Platform $Platform `
+        -OutputPath $MsixPath `
+        -StoreRevision 0
+    if ($ShouldSign) {
+        & $SignScript -Files @($MsixPath)
+    }
+}
