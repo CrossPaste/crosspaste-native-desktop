@@ -240,6 +240,24 @@ if ($RunSmoke) {
 if ($TestInstallerLifecycle) {
     Assert-Condition (-not [string]::IsNullOrWhiteSpace($InstallerPath) -and (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) "-TestInstallerLifecycle requires a valid -InstallerPath"
 
+    # Guard against clobbering an existing per-user installation's uninstall entry, URL protocol, or autostart key.
+    $appUninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E4B6A18-2D9C-4A8F-B1E7-5F9D2C8A3E14}_is1"
+    $protocolKey = "HKCU:\Software\Classes\crosspaste"
+    $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+    $conflicts = @()
+    if (Test-Path -LiteralPath $appUninstallKey) {
+        $conflicts += $appUninstallKey
+    }
+    if (Test-Path -LiteralPath $protocolKey) {
+        $conflicts += $protocolKey
+    }
+    if ((Test-Path -LiteralPath $runKey) -and ($null -ne (Get-ItemProperty -LiteralPath $runKey -Name "CrossPaste" -ErrorAction SilentlyContinue))) {
+        $conflicts += "$runKey\CrossPaste"
+    }
+    if ($conflicts.Count -gt 0) {
+        throw "Refusing to run -TestInstallerLifecycle because existing per-user CrossPaste registration(s) were detected: $($conflicts -join ', '). Run installer lifecycle tests only on a clean/isolated Windows test environment."
+    }
+
     $tempInstallDir = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-install-e2e-" + [Guid]::NewGuid().ToString("N"))
     try {
         Write-Host "==> Running silent Inno Setup install test -> $tempInstallDir"

@@ -66,7 +66,9 @@ Outputs are written under `apps/windows/dist/`:
 | Published folder | `dist/<mode>-win-<arch>/` | Contains `CrossPaste.exe`, `crosspaste_ffi.dll`, `bin\crosspaste-cli.exe`, `LICENSE` |
 | Desktop Installer (Inno Setup 6) | `dist/CrossPaste-<ver>-windows-<arch>-setup.exe` | Embeds `NetSparkle_Ed25519.pub` → **NetSparkleUpdater 3** signed in-app update |
 | Portable ZIP | `dist/crosspaste-<ver>-windows-<arch>.zip` | Strips `NetSparkle_Ed25519.pub` → **ManualFallback** (opens Releases page) |
-| Microsoft Store MSIX | `dist/crosspaste-<ver>-store.<arch>.msix` | Strips `NetSparkle_Ed25519.pub`, manifest Version `x.y.z.0`, includes CLI execution aliases (`crosspaste.exe`, `crosspaste-cli.exe`) & inbound TCP/UDP firewall rules → **Microsoft Store** |
+| Microsoft Store MSIX (x64) | `dist/crosspaste-<ver>-store.x64.msix` | Strips `NetSparkle_Ed25519.pub`, manifest Version `x.y.z.0`, includes CLI execution aliases (`crosspaste.exe`, `crosspaste-cli.exe`) & inbound TCP/UDP firewall rules → **Microsoft Store** (multi-arch `x64 + ARM64` `.msixbundle` tracked in #151) |
+
+> **Version alignment**: `build.ps1` reads the workspace version from the root `Cargo.toml` and refuses mismatched `-AppVersion` values, because the Rust host (`CARGO_PKG_VERSION`) and `NetSparkleUpdater` report the compiled workspace version. Bump `Cargo.toml` before cutting a new release.
 
 ## NetSparkle Ed25519 Key & AppCast Generation
 
@@ -97,9 +99,9 @@ python3 apps/windows/scripts/generate_appcast.py verify \
 
 ## Authenticode Signing & Verification
 
-Set `CROSSPASTE_SIGN_CERT_PATH` (+ `CROSSPASTE_SIGN_CERT_PASSWORD`) or `CROSSPASTE_SIGN_CERT_SHA1` (optional `CROSSPASTE_TIMESTAMP_URL`), and pass `-Sign` to `build.ps1` (or invoke `apps/windows/scripts/sign-binaries.ps1` directly).
+Set `CROSSPASTE_SIGN_CERT_PATH` (+ `CROSSPASTE_SIGN_CERT_PASSWORD`) or `CROSSPASTE_SIGN_CERT_SHA1` (optional `CROSSPASTE_TIMESTAMP_URL`), and pass `-Sign` to `build.ps1` (or invoke `apps/windows/scripts/sign-binaries.ps1` directly). Store MSIX packages are intentionally left unsigned so Microsoft Store signs them on submission; for local sideloading, pass a dedicated MSIX certificate matching the manifest `Publisher` via `-MsixSignCertPath` / `CROSSPASTE_MSIX_SIGN_CERT_PATH`.
 
-Run automated static + runtime smoke + silent installer lifecycle verification on a Windows target machine:
+Run automated static + runtime smoke + silent installer lifecycle verification on a **clean/isolated Windows test environment** (note: `-TestInstallerLifecycle` refuses to run if an existing per-user CrossPaste installation or `crosspaste://` / `Run` registration is present, so it never clobbers a developer's installed copy):
 
 ```powershell
 .\apps\windows\scripts\verify-package.ps1 `

@@ -1,20 +1,14 @@
 name: Publish Windows Microsoft Store
 
 # Manual-only workflow (mirrors Kotlin msstore-publish.yml and adheres to CLAUDE.md).
+# Currently scoped to single-architecture x64 Store submissions; multi-architecture
+# x64 + ARM64 MSIX Bundle support is tracked in issue #151.
 on:
   workflow_dispatch:
     inputs:
       version:
         description: "Full release version (e.g. 3.0.0.1) published under OSS prefix"
         required: true
-      arch:
-        description: "MSIX architecture"
-        required: true
-        type: choice
-        default: x64
-        options:
-          - x64
-          - arm64
       dry_run:
         description: "Validate manifest and release notes without mutating the Store submission"
         required: false
@@ -27,7 +21,7 @@ concurrency:
 
 jobs:
   msstore:
-    name: Publish to Microsoft Store
+    name: Publish to Microsoft Store (x64)
     environment: msstore-publish
     runs-on: windows-latest
     timeout-minutes: 45
@@ -35,9 +29,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install msstore-cli
+      - name: Install msstore-cli (pinned v0.4.4)
         if: ${{ !inputs.dry_run }}
         uses: microsoft/microsoft-store-apppublisher@v1.1
+        with:
+          version: v0.4.4
 
       - name: Configure msstore-cli
         if: ${{ !inputs.dry_run }}
@@ -54,10 +50,9 @@ jobs:
         env:
           WINDOWS_STORE_ID: ${{ secrets.WINDOWS_STORE_ID }}
           VERSION: ${{ inputs.version }}
-          ARCH: ${{ inputs.arch }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          ARGS=("$VERSION" "--arch" "$ARCH")
+          ARGS=("$VERSION")
           if [[ "$DRY_RUN" == "true" ]]; then
             ARGS+=("--dry-run")
           fi

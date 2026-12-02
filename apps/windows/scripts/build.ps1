@@ -18,6 +18,12 @@ param(
 
     [string]$SparklePublicEdKey = $env:CROSSPASTE_SPARKLE_PUBLIC_ED_KEY,
 
+    [string]$MsixSignCertPath = $env:CROSSPASTE_MSIX_SIGN_CERT_PATH,
+
+    [string]$MsixSignCertPassword = $env:CROSSPASTE_MSIX_SIGN_CERT_PASSWORD,
+
+    [string]$MsixSignCertSha1 = $env:CROSSPASTE_MSIX_SIGN_CERT_SHA1,
+
     [switch]$Sign,
     [switch]$InstallBindgen,
     [switch]$SkipTests,
@@ -70,11 +76,20 @@ function Resolve-InnoSetupCompiler {
     return $null
 }
 
-if ([string]::IsNullOrWhiteSpace($AppVersion)) {
-    $AppVersion = Resolve-WorkspaceVersion -CargoTomlPath (Join-Path $RepoRoot "Cargo.toml")
+$WorkspaceVersion = Resolve-WorkspaceVersion -CargoTomlPath (Join-Path $RepoRoot "Cargo.toml")
+if ($WorkspaceVersion -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Workspace version in Cargo.toml must be three-part SemVer (x.y.z), got '$WorkspaceVersion'."
 }
-if ($AppVersion -notmatch '^\d+\.\d+\.\d+$') {
-    throw "AppVersion must be three-part SemVer (x.y.z), got '$AppVersion'."
+if ([string]::IsNullOrWhiteSpace($AppVersion)) {
+    $AppVersion = $WorkspaceVersion
+} else {
+    $AppVersion = $AppVersion.Trim()
+    if ($AppVersion -notmatch '^\d+\.\d+\.\d+$') {
+        throw "AppVersion must be three-part SemVer (x.y.z), got '$AppVersion'."
+    }
+    if ($AppVersion -ne $WorkspaceVersion) {
+        throw "AppVersion '$AppVersion' does not match Cargo.toml workspace version '$WorkspaceVersion'. Update the workspace version in Cargo.toml first so the Rust in-app updater (CARGO_PKG_VERSION) and Windows packages stay aligned."
+    }
 }
 
 $RevisionInt = 0
@@ -299,7 +314,23 @@ if ($WantMsix) {
         -Platform $Platform `
         -OutputPath $MsixPath `
         -StoreRevision 0
-    if ($ShouldSign) {
-        & $SignScript -Files @($MsixPath)
+    # Store MSIX packages are signed by Microsoft Store; never reuse the desktop Authenticode cert
+    # because MSIX requires the certificate Subject to match AppxManifest Publisher exactly.
+    # Only sign when a dedicated sideload/MSIX certificate is explicitly provided.
+    $HasMsixCertPath = -not [string]::IsNullOrWhiteSpace($MsixSignCertPath)
+    $HasMsixCertSha1 = -not [string]::IsNullOrWhiteSpace($MsixSignCertSha1)
+    if ($HasMsixCertPath -or $HasMsixCertSha1) {
+        $msixSignArgs = @{ Files = @($MsixPath) }
+        if ($HasMsixCertPath) {
+            $msixSignArgs.CertPath = $MsixSignCertPath
+            if (-not [string]::IsNullOrWhiteSpace($MsixSignCertPassword)) {
+                $msixSignArgs.CertPassword = $MsixSignCertPassword
+            }
+        } else {
+            $msixSignArgs.CertSha1 = $MsixSignCertSha1
+        }
+        & $SignScript @msixSignArgs
+    } else {
+        Write-Host "==> Leaving Store MSIX unsigned for Microsoft Store signing (set CROSSPASTE_MSIX_SIGN_CERT_PATH or -MsixSignCertPath only for sideload testing)."
     }
 }

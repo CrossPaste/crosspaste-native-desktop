@@ -237,12 +237,24 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn("CloseApplications=force", iss_text)
         self.assertIn("CloseApplicationsFilter=*.exe,*.dll", iss_text)
         self.assertNotIn("ValueType: none", iss_text)
+        self.assertIn("Check: not IsAdminInstallMode", iss_text)
+        self.assertIn("(not IsAdminInstallMode)", iss_text)
         self.assertIn("RegDeleteValue(HKEY_CURRENT_USER, 'Software\\Microsoft\\Windows\\CurrentVersion\\Run', 'CrossPaste')", iss_text)
         self.assertIn('Excludes: "*.pdb"', iss_text)
         self.assertIn('Software\\Classes\\crosspaste', iss_text)
         self.assertIn("--minimize", iss_text)
         self.assertIn("ArchitecturesAllowed=arm64", iss_text)
         self.assertIn("ArchitecturesAllowed=x64compatible", iss_text)
+
+    def test_build_and_verify_script_invariants(self) -> None:
+        build_ps1 = (SCRIPTS_DIR / "build.ps1").read_text(encoding="utf-8")
+        self.assertIn("AppVersion '$AppVersion' does not match Cargo.toml workspace version", build_ps1)
+        self.assertIn("MsixSignCertPath", build_ps1)
+        self.assertNotIn("& $SignScript -Files @($MsixPath)", build_ps1)
+
+        verify_ps1 = (SCRIPTS_DIR / "verify-package.ps1").read_text(encoding="utf-8")
+        self.assertIn("Refusing to run -TestInstallerLifecycle", verify_ps1)
+        self.assertIn("{7E4B6A18-2D9C-4A8F-B1E7-5F9D2C8A3E14}_is1", verify_ps1)
 
     def test_csproj_assembly_name_and_workflows_are_manual_only(self) -> None:
         csproj = (
@@ -257,6 +269,14 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             self.assertIn("workflow_dispatch:", text, f"{wf.name} must be workflow_dispatch-only")
             self.assertNotIn("\n  push:", text, f"{wf.name} must not trigger on push")
             self.assertNotIn("\n  pull_request:", text, f"{wf.name} must not trigger on pull_request")
+
+        msstore_wf = (workflows_dir / "windows-msstore-publish.yml").read_text(encoding="utf-8")
+        self.assertIn("version: v0.4.4", msstore_wf)
+        self.assertNotIn("arm64", msstore_wf.lower().split("inputs:", 1)[1].split("jobs:", 1)[0])
+
+        publish_sh = (SCRIPTS_DIR / "publish-msstore.sh").read_text(encoding="utf-8")
+        self.assertIn('msstore publish "$MSIX" --appId "$PRODUCT_ID" --noCommit', publish_sh)
+        self.assertNotIn("--inputFile", publish_sh)
 
     def test_publish_msstore_dry_run_validates_manifest_and_whats_new(self) -> None:
         if not shutil.which("bash") or not shutil.which("jq") or not shutil.which("unzip"):
@@ -304,7 +324,57 @@ class WindowsPackagingConfigTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
-            self.assertIn(f"Manifest Version verified: {base_ver}.0", proc.stdout)
+            self.assertIn(f"Manifest verified: Version={base_ver}.0, ProcessorArchitecture=x64", proc.stdout)
+
+            # ARM64 Store uploads must be rejected until multi-arch MSIX bundle (#151) is implemented.
+            arm64_proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--arch",
+                    "arm64",
+                    "--msix",
+                    str(good_msix),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(arm64_proc.returncode, 0)
+            self.assertIn("x64-only", arm64_proc.stderr)
+
+            # Non-x64 manifest architecture must also be rejected even without --arch.
+            arm64_msix = Path(tmp) / f"crosspaste-{base_ver}-store.arm64.msix"
+            with zipfile.ZipFile(arm64_msix, "w") as zf:
+                zf.writestr(
+                    "AppxManifest.xml",
+                    template.replace("__VERSION__", f"{base_ver}.0")
+                    .replace("__IDENTITY_NAME__", "ShenzhenCompileFutureTech.CrossPaste")
+                    .replace("__PUBLISHER__", "CN=85A51CE1-8911-4CD3-94A0-F98F4E742FED")
+                    .replace("__PUBLISHER_DISPLAY_NAME__", "Shenzhen Compile Future Technology Co., Ltd")
+                    .replace("__ARCH__", "arm64"),
+                )
+            bad_arch_proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--msix",
+                    str(arm64_msix),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_arch_proc.returncode, 0)
+            self.assertIn("expected 'x64'", bad_arch_proc.stderr)
 
             # Non-zero 4th version component must be rejected for Store submissions.
             bad_msix = Path(tmp) / f"crosspaste-{base_ver}-bad.x64.msix"

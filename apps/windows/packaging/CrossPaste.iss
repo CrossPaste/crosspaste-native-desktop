@@ -122,8 +122,10 @@ chinesesimplified.AddCliToPathTask=将 CrossPaste CLI (crosspaste-cli) 添加到
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "autostart"; Description: "{cm:AutoStartTask}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "addtopath"; Description: "{cm:AddCliToPathTask}"; GroupDescription: "{cm:AdditionalIcons}"
+; Per-user registry tasks are restricted to non-admin installs so elevated all-users installs
+; never write HKCU autostart/PATH entries into the administrator account's profile.
+Name: "autostart"; Description: "{cm:AutoStartTask}"; GroupDescription: "{cm:AdditionalIcons}"; Check: not IsAdminInstallMode
+Name: "addtopath"; Description: "{cm:AddCliToPathTask}"; GroupDescription: "{cm:AdditionalIcons}"; Check: not IsAdminInstallMode
 
 [Files]
 Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.pdb"
@@ -140,8 +142,8 @@ Root: HKA; Subkey: "Software\Classes\crosspaste\DefaultIcon"; ValueType: string;
 Root: HKA; Subkey: "Software\Classes\crosspaste\shell\open\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 
 ; Auto-start entry matching Rust WindowsAppStartUpService format (`"<exe>" --minimize`).
-; Unconditional uninstall cleanup is also performed in CurUninstallStepChanged in case the user enabled auto-start from app settings later.
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "CrossPaste"; ValueData: """{app}\{#MyAppExeName}"" --minimize"; Tasks: autostart; Flags: uninsdeletevalue
+; Restricted to per-user installs; unconditional per-user uninstall cleanup also runs in CurUninstallStepChanged.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "CrossPaste"; ValueData: """{app}\{#MyAppExeName}"" --minimize"; Tasks: autostart; Check: not IsAdminInstallMode; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
@@ -274,7 +276,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
+  if (CurStep = ssPostInstall) and (not IsAdminInstallMode) and WizardIsTaskSelected('addtopath') then
   begin
     AddCliDirToUserPath(ExpandConstant('{app}\bin'));
   end;
@@ -282,7 +284,7 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if CurUninstallStep = usPostUninstall then
+  if (CurUninstallStep = usPostUninstall) and (not IsAdminInstallMode) then
   begin
     RemoveCliDirFromUserPath(ExpandConstant('{app}\bin'));
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'CrossPaste');

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "SemVer version (x.y.z). Defaults to workspace Cargo.toml version."
+        description: "Optional SemVer check (x.y.z). Must match Cargo.toml workspace version when provided."
         required: false
         default: ""
       revision:
@@ -22,7 +22,7 @@ on:
           - SelfContained
           - NativeAot
       build_arm64:
-        description: "Also cross-build Windows ARM64 artifacts"
+        description: "Also cross-build Windows ARM64 desktop artifacts (Portable ZIP + Installer; Store MSIX stays x64-only per #151)"
         required: false
         type: boolean
         default: false
@@ -37,21 +37,63 @@ on:
         default: true
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      revision: ${{ steps.meta.outputs.revision }}
+      full_version: ${{ steps.meta.outputs.full_version }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version and build matrix
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_REVISION: ${{ inputs.revision }}
+          INPUT_BUILD_ARM64: ${{ inputs.build_arm64 }}
+        run: |
+          set -euo pipefail
+          WORKSPACE_VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [[ ! "$WORKSPACE_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid workspace version in Cargo.toml: $WORKSPACE_VER" >&2
+            exit 1
+          fi
+          REQ_VER="${INPUT_VERSION:-}"
+          if [[ -n "$REQ_VER" && "$REQ_VER" != "$WORKSPACE_VER" ]]; then
+            echo "Requested version '$REQ_VER' does not match Cargo.toml workspace version '$WORKSPACE_VER'. Bump Cargo.toml first so the in-app updater and packages report the same version." >&2
+            exit 1
+          fi
+
+          REV="${INPUT_REVISION:-1}"
+          REV="${REV:-1}"
+          if [[ ! "$REV" =~ ^[0-9]+$ ]] || (( REV < 0 || REV > 65535 )); then
+            echo "Invalid revision '$REV': expected integer 0..65535." >&2
+            exit 1
+          fi
+
+          X64_ENTRY='{"platform":"x64","arch":"x64","rust_target":"x86_64-pc-windows-msvc","formats":"PortableZip,Installer,Msix","build_msix":true,"run_native_e2e":true}'
+          ARM64_ENTRY='{"platform":"ARM64","arch":"arm64","rust_target":"aarch64-pc-windows-msvc","formats":"PortableZip,Installer","build_msix":false,"run_native_e2e":false}'
+          if [[ "$INPUT_BUILD_ARM64" == "true" ]]; then
+            MATRIX="{\"include\":[${X64_ENTRY},${ARM64_ENTRY}]}"
+          else
+            MATRIX="{\"include\":[${X64_ENTRY}]}"
+          fi
+
+          {
+            echo "version=${WORKSPACE_VER}"
+            echo "revision=${REV}"
+            echo "full_version=${WORKSPACE_VER}.${REV}"
+            echo "matrix=${MATRIX}"
+          } >> "$GITHUB_OUTPUT"
+
   build-windows:
+    needs: prepare
     runs-on: windows-latest
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - platform: x64
-            arch: x64
-            rust_target: x86_64-pc-windows-msvc
-            run_native_e2e: true
-          - platform: ARM64
-            arch: arm64
-            rust_target: aarch64-pc-windows-msvc
-            run_native_e2e: false
-    if: ${{ matrix.platform == 'x64' || inputs.build_arm64 }}
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     defaults:
       run:
         shell: pwsh
@@ -81,25 +123,6 @@ jobs:
           path: ~/.cargo/bin/uniffi-bindgen-cs.exe
           key: uniffi-bindgen-cs-v0.12.0+v0.32.0-${{ runner.os }}
 
-      - name: Resolve version metadata
-        id: meta
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-          INPUT_REVISION: ${{ inputs.revision }}
-        run: |
-          $ver = $env:INPUT_VERSION.Trim()
-          if ([string]::IsNullOrWhiteSpace($ver)) {
-            $line = Get-Content Cargo.toml | Where-Object { $_ -match '^\s*version\s*=\s*"([^"]+)"' } | Select-Object -First 1
-            if ($line -match '^\s*version\s*=\s*"([^"]+)"') { $ver = $Matches[1] }
-          }
-          if ($ver -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version: $ver" }
-          $rev = $env:INPUT_REVISION.Trim()
-          if ([string]::IsNullOrWhiteSpace($rev)) { $rev = "1" }
-          if ($rev -notmatch '^\d+$' -or [int]$rev -gt 65535) { throw "Invalid revision: $rev" }
-          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "revision=$rev" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "full_version=$ver.$rev" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-
       - name: Stage optional Authenticode certificate
         id: cert
         env:
@@ -117,22 +140,29 @@ jobs:
           CROSSPASTE_SIGN_CERT_PATH: ${{ steps.cert.outputs.cert_path }}
           CROSSPASTE_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
           CROSSPASTE_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+          META_VERSION: ${{ needs.prepare.outputs.version }}
+          META_REVISION: ${{ needs.prepare.outputs.revision }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          MATRIX_FORMATS: ${{ matrix.formats }}
+          INPUT_PUBLISH_MODE: ${{ inputs.publish_mode }}
         run: |
+          $formats = $env:MATRIX_FORMATS.Split(',', [StringSplitOptions]::RemoveEmptyEntries)
           .\apps\windows\scripts\build.ps1 `
             -Configuration Release `
-            -Platform ${{ matrix.platform }} `
-            -PublishMode ${{ inputs.publish_mode }} `
-            -Formats All `
-            -AppVersion "${{ steps.meta.outputs.version }}" `
-            -Revision "${{ steps.meta.outputs.revision }}" `
+            -Platform $env:MATRIX_PLATFORM `
+            -PublishMode $env:INPUT_PUBLISH_MODE `
+            -Formats $formats `
+            -AppVersion $env:META_VERSION `
+            -Revision $env:META_REVISION `
             -InstallBindgen
 
       - name: Verify packaged artifacts (${{ matrix.platform }})
         env:
           CROSSPASTE_SPARKLE_PUBLIC_ED_KEY: ${{ secrets.WINDOWS_SPARKLE_PUBLIC_ED_KEY }}
-          META_VERSION: ${{ steps.meta.outputs.version }}
+          META_VERSION: ${{ needs.prepare.outputs.version }}
           MATRIX_ARCH: ${{ matrix.arch }}
           MATRIX_PLATFORM: ${{ matrix.platform }}
+          MATRIX_BUILD_MSIX: ${{ matrix.build_msix }}
           MATRIX_RUN_NATIVE_E2E: ${{ matrix.run_native_e2e }}
           INPUT_PUBLISH_MODE: ${{ inputs.publish_mode }}
           INPUT_RUN_INSTALLER_E2E: ${{ inputs.run_installer_e2e }}
@@ -146,7 +176,9 @@ jobs:
             Version         = $ver
             PortableZipPath = "apps\windows\dist\crosspaste-$ver-windows-$arch.zip"
             InstallerPath   = "apps\windows\dist\CrossPaste-$ver-windows-$arch-setup.exe"
-            MsixPath        = "apps\windows\dist\crosspaste-$ver-store.$arch.msix"
+          }
+          if ($env:MATRIX_BUILD_MSIX -eq "true") {
+            $verifyArgs.MsixPath = "apps\windows\dist\crosspaste-$ver-store.$arch.msix"
           }
           if (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_SPARKLE_PUBLIC_ED_KEY)) {
             $verifyArgs.ExpectSparklePublicKey = $true
@@ -173,7 +205,7 @@ jobs:
           if-no-files-found: error
 
   appcast-and-checksums:
-    needs: build-windows
+    needs: [prepare, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -193,19 +225,14 @@ jobs:
         env:
           CROSSPASTE_SPARKLE_PRIVATE_ED_KEY: ${{ secrets.WINDOWS_SPARKLE_PRIVATE_ED_KEY }}
           CROSSPASTE_SPARKLE_PUBLIC_ED_KEY: ${{ secrets.WINDOWS_SPARKLE_PUBLIC_ED_KEY }}
-          INPUT_VERSION: ${{ inputs.version }}
-          INPUT_REVISION: ${{ inputs.revision }}
+          META_VERSION: ${{ needs.prepare.outputs.version }}
+          META_FULL_VERSION: ${{ needs.prepare.outputs.full_version }}
           INPUT_DOWNLOAD_BASE_URL: ${{ inputs.download_base_url }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          VER="${INPUT_VERSION:-}"
-          if [[ -z "$VER" ]]; then
-            VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
-          fi
-          REV="${INPUT_REVISION:-1}"
-          REV="${REV:-1}"
-          FULL_VER="${VER}.${REV}"
+          VER="${META_VERSION}"
+          FULL_VER="${META_FULL_VERSION}"
           BASE_URL="${INPUT_DOWNLOAD_BASE_URL:-https://oss.crosspaste.com/${FULL_VER}}"
           BASE_URL="${BASE_URL:-https://oss.crosspaste.com/${FULL_VER}}"
 
@@ -243,7 +270,7 @@ jobs:
               --artifacts-dir dist-windows
           else
             echo "WINDOWS_SPARKLE_PRIVATE_ED_KEY not configured; generating checksum.txt only."
-            (cd dist-windows && sha256sum * > checksum.txt)
+            (cd dist-windows && sha256sum -- * > checksum.txt)
           fi
 
       - name: Upload combined Windows release bundle

@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 #
-# Publish a CrossPaste native Windows MSIX release to the Microsoft Store via msstore-cli.
+# Publish a CrossPaste native Windows x64 MSIX release to the Microsoft Store via msstore-cli (v0.4.4+).
+#
+# Currently scoped to x64 single-architecture Store packages; multi-architecture
+# x64 + ARM64 MSIX Bundle submission is tracked in issue #151.
 #
 # Ported from Kotlin crosspaste-desktop/scripts/publish-msstore.sh with native repository paths
-# (`crates/crosspaste-ui-core/whats-new`) and optional `--arch` (`x64` or `arm64`).
+# (`crates/crosspaste-ui-core/whats-new`) and msstore-cli v0.4.4 positional `publish` syntax.
 #
 # Usage:
-#   apps/windows/scripts/publish-msstore.sh <full-version> [--msix <path>] [--arch <x64|arm64>] [--product-id <id>] [--dry-run]
+#   apps/windows/scripts/publish-msstore.sh <full-version> [--msix <path>] [--product-id <id>] [--dry-run]
 #     <full-version>   e.g. 3.0.0.1 (the release tag / OSS prefix; base version is x.y.z)
-#     --msix <path>    use a local Store MSIX (manifest Version x.y.z.0) instead of downloading from OSS
-#     --arch <arch>    package architecture: x64 (default) or arm64
+#     --msix <path>    use a local Store x64 MSIX (manifest Version x.y.z.0) instead of downloading from OSS
 #     --product-id     Store product ID; defaults to $WINDOWS_STORE_ID
 #     --dry-run        stop before any msstore call that mutates the submission
 
@@ -23,7 +25,7 @@ RELEASE_NOTES_MAX=1490
 
 VERSION="${1:-}"
 [[ -n "$VERSION" && "$VERSION" != --* ]] || {
-  echo "Usage: $0 <full-version> [--msix <path>] [--arch <x64|arm64>] [--product-id <id>] [--dry-run]" >&2
+  echo "Usage: $0 <full-version> [--msix <path>] [--product-id <id>] [--dry-run]" >&2
   exit 2
 }
 shift
@@ -40,15 +42,19 @@ DRY_RUN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --msix) [[ $# -ge 2 ]] || { echo "Missing value for --msix." >&2; exit 2; }; MSIX="$2"; shift 2 ;;
-    --arch) [[ $# -ge 2 ]] || { echo "Missing value for --arch." >&2; exit 2; }; ARCH="$2"; shift 2 ;;
+    --arch)
+      [[ $# -ge 2 ]] || { echo "Missing value for --arch." >&2; exit 2; }
+      ARCH="$2"
+      shift 2
+      ;;
     --product-id) [[ $# -ge 2 ]] || { echo "Missing value for --product-id." >&2; exit 2; }; PRODUCT_ID="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
 
-[[ "$ARCH" == "x64" || "$ARCH" == "arm64" ]] || {
-  echo "Invalid --arch '$ARCH': expected x64 or arm64." >&2
+[[ "$ARCH" == "x64" ]] || {
+  echo "Unsupported Store architecture '$ARCH': Microsoft Store submissions are currently x64-only (multi-arch MSIX bundle tracked in issue #151)." >&2
   exit 2
 }
 [[ -n "$PRODUCT_ID" ]] || { echo "Missing Store product ID: set WINDOWS_STORE_ID or pass --product-id." >&2; exit 2; }
@@ -62,7 +68,7 @@ else
 fi
 
 BASE_VERSION="${VERSION%.*}"
-MSIX_NAME="crosspaste-${BASE_VERSION}-store.${ARCH}.msix"
+MSIX_NAME="crosspaste-${BASE_VERSION}-store.x64.msix"
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -82,12 +88,18 @@ else
 fi
 
 if command -v unzip >/dev/null; then
-  MANIFEST_VERSION="$(unzip -p "$MSIX" AppxManifest.xml | tr '\n' ' ' | grep -o '<Identity [^>]*>' | grep -o ' Version="[^"]*"' | cut -d'"' -f2)"
+  IDENTITY_TAG="$(unzip -p "$MSIX" AppxManifest.xml | tr '\n' ' ' | grep -o '<Identity [^>]*>')"
+  MANIFEST_VERSION="$(printf '%s' "$IDENTITY_TAG" | grep -o ' Version="[^"]*"' | cut -d'"' -f2)"
+  MANIFEST_ARCH="$(printf '%s' "$IDENTITY_TAG" | grep -o ' ProcessorArchitecture="[^"]*"' | cut -d'"' -f2)"
   [[ "$MANIFEST_VERSION" == "$BASE_VERSION.0" ]] || {
     echo "Manifest Version of $MSIX is '$MANIFEST_VERSION', expected '$BASE_VERSION.0' (Store packages must use revision 0)." >&2
     exit 1
   }
-  echo "Manifest Version verified: $MANIFEST_VERSION"
+  [[ "$MANIFEST_ARCH" == "x64" ]] || {
+    echo "Manifest ProcessorArchitecture of $MSIX is '$MANIFEST_ARCH', expected 'x64' (multi-arch MSIX bundle tracked in issue #151)." >&2
+    exit 1
+  }
+  echo "Manifest verified: Version=$MANIFEST_VERSION, ProcessorArchitecture=$MANIFEST_ARCH"
 fi
 
 release_notes() {
@@ -118,12 +130,12 @@ echo "$NOTES_ZH"
 echo "-----------------------------------------------"
 
 if [[ "$DRY_RUN" == 1 ]]; then
-  echo "Dry run: would upload $MSIX to product $PRODUCT_ID, then patch the pending submission's release notes, publish, poll."
+  echo "Dry run: would upload $MSIX to product $PRODUCT_ID via 'msstore publish \"$MSIX\" --appId \"$PRODUCT_ID\" --noCommit', then patch release notes, publish, poll."
   exit 0
 fi
 
 echo "Uploading package into a fresh pending submission ..."
-msstore publish --inputFile "$MSIX" --appId "$PRODUCT_ID" --noCommit
+msstore publish "$MSIX" --appId "$PRODUCT_ID" --noCommit
 
 echo "Fetching the pending submission ..."
 SUBMISSION_JSON="$(msstore submission get "$PRODUCT_ID" | tr -d '\r' | sed -e $'s/\x1b\\[[0-9;]*m//g' | awk '/^\{/{found=1} found')"
