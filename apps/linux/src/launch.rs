@@ -55,6 +55,36 @@ pub fn find_packaged_start_script(executable: &Path) -> Option<PathBuf> {
     .find(|candidate| candidate.is_file())
 }
 
+/// Resolves the persistent executable path for post-exit relaunch, preferring the validated outer
+/// `$APPIMAGE` file when running inside an AppImage (`$APPDIR` contains `current_exe`) so the
+/// relaunch does not reference an ephemeral mount/extraction directory.
+pub fn resolve_relaunch_executable(
+    current_exe: &Path,
+    appimage: Option<&std::ffi::OsStr>,
+    appdir: Option<&std::ffi::OsStr>,
+) -> (PathBuf, bool) {
+    if let (Some(appimage_os), Some(appdir_os)) = (appimage, appdir)
+        && !appimage_os.is_empty()
+        && !appdir_os.is_empty()
+    {
+        let appimage_path = PathBuf::from(appimage_os);
+        let appdir_path = PathBuf::from(appdir_os);
+        if appimage_path.is_absolute()
+            && appimage_path.is_file()
+            && appdir_path.is_absolute()
+            && appdir_path.is_dir()
+        {
+            let exe_cmp =
+                std::fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
+            let dir_cmp = std::fs::canonicalize(&appdir_path).unwrap_or(appdir_path);
+            if exe_cmp.starts_with(&dir_cmp) {
+                return (appimage_path, true);
+            }
+        }
+    }
+    (current_exe.to_path_buf(), false)
+}
+
 /// Spawns a detached helper process that waits for `current_pid` to exit (releasing `app.lock`)
 /// and then relaunches `executable` (matching Kotlin `linux_start.sh <pid>`).
 ///
@@ -62,7 +92,20 @@ pub fn find_packaged_start_script(executable: &Path) -> Option<PathBuf> {
 /// interpolated into a shell command string — and bounds the wait to 15 seconds so a stuck exit
 /// never leaks a perpetual background shell.
 pub fn spawn_relaunch_after_exit(current_pid: u32, executable: &Path) -> io::Result<()> {
-    let mut cmd = if let Some(start_script) = find_packaged_start_script(executable) {
+    spawn_relaunch_after_exit_with_mode(current_pid, executable, false)
+}
+
+fn spawn_relaunch_after_exit_with_mode(
+    current_pid: u32,
+    executable: &Path,
+    skip_packaged_start_script: bool,
+) -> io::Result<()> {
+    let start_script = if skip_packaged_start_script {
+        None
+    } else {
+        find_packaged_start_script(executable)
+    };
+    let mut cmd = if let Some(start_script) = start_script {
         let mut c = Command::new("/bin/sh");
         c.arg(start_script).arg(current_pid.to_string());
         c
@@ -87,11 +130,17 @@ pub fn spawn_relaunch_after_exit(current_pid: u32, executable: &Path) -> io::Res
     cmd.spawn().map(|_| ())
 }
 
-/// Convenience wrapper that schedules a relaunch of `std::env::current_exe()` after this process
-/// exits (used after storage migration completes and shuts down `AppHost`).
+/// Convenience wrapper that schedules a relaunch of `std::env::current_exe()` (or validated outer
+/// `$APPIMAGE`) after this process exits (used after storage migration completes and shuts down
+/// `AppHost`).
 pub fn relaunch_current_executable_after_exit() -> io::Result<()> {
     let exe = std::env::current_exe()?;
-    spawn_relaunch_after_exit(std::process::id(), &exe)
+    let (target, is_appimage) = resolve_relaunch_executable(
+        &exe,
+        std::env::var_os("APPIMAGE").as_deref(),
+        std::env::var_os("APPDIR").as_deref(),
+    );
+    spawn_relaunch_after_exit_with_mode(std::process::id(), &target, is_appimage)
 }
 
 #[cfg(test)]
@@ -133,5 +182,30 @@ mod tests {
     fn parses_help_short_and_long() {
         assert!(LaunchOptions::parse(["crosspaste-linux", "-h"]).show_help);
         assert!(LaunchOptions::parse(["crosspaste-linux", "--help"]).show_help);
+    }
+
+    #[test]
+    fn resolve_relaunch_executable_prefers_validated_appimage() {
+        let dir = std::env::temp_dir().join(format!(
+            "crosspaste-launch-appimage-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let appdir = dir.join("CrossPaste.AppDir");
+        let inner = appdir.join("usr/bin/crosspaste-linux");
+        std::fs::create_dir_all(inner.parent().unwrap()).unwrap();
+        std::fs::write(&inner, b"").unwrap();
+        let outer = dir.join("CrossPaste.AppImage");
+        std::fs::write(&outer, b"").unwrap();
+
+        assert_eq!(
+            resolve_relaunch_executable(&inner, Some(outer.as_os_str()), Some(appdir.as_os_str())),
+            (outer.clone(), true)
+        );
+        assert_eq!(
+            resolve_relaunch_executable(&inner, None, Some(appdir.as_os_str())),
+            (inner.clone(), false)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,6 +12,7 @@ URL:            https://crosspaste.com
 Source0:        %{archive_name}
 
 Requires:       hicolor-icon-theme
+Requires:       curl
 Recommends:     tesseract
 Suggests:       tesseract-langpack-eng
 Suggests:       tesseract-langpack-chi_sim

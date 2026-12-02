@@ -310,9 +310,45 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
         glib::ExitCode::SUCCESS.into()
     });
 
+    // Handle SIGTERM / SIGINT cleanly on the GLib main loop so desktop session logout, systemd,
+    // and package verification trigger graceful host shutdown (releasing `app.lock` and removing
+    // `crosspaste.pid`) instead of abrupt default signal termination.
+    let mut signal_sources: Vec<Rc<RefCell<Option<glib::SourceId>>>> = Vec::new();
+    for signum in [libc::SIGTERM, libc::SIGINT] {
+        let app_for_sig = app.clone();
+        let slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+        let slot_for_cb = slot.clone();
+        let src = glib::unix_signal_add_local(signum, move || {
+            slot_for_cb.borrow_mut().take();
+            info!(
+                signal = signum,
+                "Received termination signal; shutting down CrossPaste cleanly"
+            );
+            let handled = ACTIVE_SHELL.with(|slot| {
+                if let Some(shell) = slot.borrow().as_ref().cloned() {
+                    shell.quit_application();
+                    true
+                } else {
+                    false
+                }
+            });
+            if !handled {
+                app_for_sig.quit();
+            }
+            glib::ControlFlow::Break
+        });
+        *slot.borrow_mut() = Some(src);
+        signal_sources.push(slot);
+    }
+
     let lifecycle_for_shutdown = lifecycle.clone();
     let hold_for_shutdown = hold_guard.clone();
     app.connect_shutdown(move |_| {
+        for slot in &signal_sources {
+            if let Some(src) = slot.borrow_mut().take() {
+                src.remove();
+            }
+        }
         ACTIVE_SHELL.with(|slot| {
             if let Some(shell) = slot.borrow_mut().take() {
                 shell.shutdown_system_services();

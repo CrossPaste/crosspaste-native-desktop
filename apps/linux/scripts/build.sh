@@ -318,7 +318,7 @@ Section: utils
 Priority: optional
 Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
-Depends: libgtk-4-1, libc6, libglib2.0-0, libdbus-1-3, hicolor-icon-theme
+Depends: libgtk-4-1, libc6, libglib2.0-0, libdbus-1-3, hicolor-icon-theme, curl
 Recommends: tesseract-ocr
 Suggests: tesseract-ocr-eng, tesseract-ocr-chi-sim
 Maintainer: CrossPaste <support@crosspaste.com>
@@ -388,6 +388,104 @@ if [[ "${BUILD_RPM}" -eq 1 ]]; then
     echo "==> Built RPM package: ${RPM_PATH}"
 fi
 
+is_appimage_excluded_lib() {
+    case "$1" in
+        ld-linux*.so*|\
+        libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|\
+        libresolv.so.*|libutil.so.*|libanl.so.*|libcrypt.so.*|libnsl.so.*|libnss_*.so.*|\
+        libgcc_s.so.*|libstdc++.so.*|\
+        libGL.so.*|libGLX.so.*|libGLdispatch.so.*|libEGL.so.*|\
+        libGLESv1_CM.so.*|libGLESv2.so.*|libOpenGL.so.*|\
+        libdrm.so.*|libgbm.so.*|libvulkan.so.*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+bundle_appimage_runtime() {
+    local appdir="$1"
+    local lib_dir="${appdir}/usr/lib"
+    local loaders_dir="${lib_dir}/gdk-pixbuf-2.0/loaders"
+    local schemas_dir="${appdir}/usr/share/glib-2.0/schemas"
+    mkdir -p "${lib_dir}" "${loaders_dir}" "${schemas_dir}"
+
+    # Bundle GDK-Pixbuf loaders (including SVG/PNG/GIF/TIFF) and generate a relocatable cache template.
+    local host_loaders_cache=""
+    host_loaders_cache="$(find /usr/lib /usr/lib64 -maxdepth 5 -path '*/gdk-pixbuf-2.0/*/loaders.cache' 2>/dev/null | head -n 1 || true)"
+    if [[ -n "${host_loaders_cache}" && -f "${host_loaders_cache}" ]]; then
+        local host_loaders_dir
+        host_loaders_dir="$(dirname "${host_loaders_cache}")/loaders"
+        if [[ -d "${host_loaders_dir}" ]]; then
+            find "${host_loaders_dir}" -maxdepth 1 -type f -name '*.so' -exec cp -L {} "${loaders_dir}/" \;
+            sed "s|${host_loaders_dir}|@APPDIR_LOADERS@|g" "${host_loaders_cache}" \
+                > "${lib_dir}/gdk-pixbuf-2.0/loaders.cache.in"
+        fi
+    fi
+
+    # Bundle GLib compiled schemas (required by GTK4 dialogs/settings on hosts without GTK4).
+    if [[ -f /usr/share/glib-2.0/schemas/gschemas.compiled ]]; then
+        cp -L /usr/share/glib-2.0/schemas/gschemas.compiled "${schemas_dir}/gschemas.compiled"
+    fi
+
+    # Fixed-point ldd closure for GUI binary and bundled GDK-Pixbuf loader modules.
+    local scan_targets=("${appdir}/usr/bin/crosspaste-linux")
+    local loader
+    for loader in "${loaders_dir}"/*.so; do
+        [[ -f "${loader}" ]] && scan_targets+=("${loader}")
+    done
+
+    local changed=1
+    while [[ "${changed}" -eq 1 ]]; do
+        changed=0
+        local target
+        for target in "${scan_targets[@]}"; do
+            [[ -f "${target}" ]] || continue
+            while IFS= read -r line; do
+                # Parse lines of the form: "libfoo.so.1 => /path/to/libfoo.so.1 (0x...)"
+                case "${line}" in
+                    *" => /"*)
+                        local soname resolved
+                        soname="$(printf '%s\n' "${line}" | awk '{ print $1 }')"
+                        resolved="$(printf '%s\n' "${line}" | awk '{ print $3 }')"
+                        [[ -n "${soname}" && -f "${resolved}" ]] || continue
+                        if is_appimage_excluded_lib "${soname}"; then
+                            continue
+                        fi
+                        if [[ ! -f "${lib_dir}/${soname}" ]]; then
+                            cp -L "${resolved}" "${lib_dir}/${soname}"
+                            chmod 0644 "${lib_dir}/${soname}"
+                            scan_targets+=("${lib_dir}/${soname}")
+                            changed=1
+                        fi
+                        ;;
+                esac
+            done < <(ldd "${target}" 2>/dev/null || true)
+        done
+    done
+
+    if [[ ! -f "${lib_dir}/libgtk-4.so.1" ]]; then
+        echo "error: failed to bundle libgtk-4.so.1 into AppDir (${lib_dir})" >&2
+        exit 1
+    fi
+
+    # Prefer ELF RUNPATH when patchelf is installed so bundled GTK4 libs never pollute
+    # LD_LIBRARY_PATH for child host processes (curl, xdg-open, tesseract, plugins).
+    if command -v patchelf >/dev/null 2>&1; then
+        patchelf --set-rpath '$ORIGIN/../lib' "${appdir}/usr/bin/crosspaste-linux"
+        local lib_file
+        for lib_file in "${lib_dir}"/*.so*; do
+            [[ -f "${lib_file}" ]] && patchelf --set-rpath '$ORIGIN' "${lib_file}" || true
+        done
+        for loader in "${loaders_dir}"/*.so; do
+            [[ -f "${loader}" ]] && patchelf --set-rpath '$ORIGIN/../..' "${loader}" || true
+        done
+        touch "${lib_dir}/.rpath-patched"
+    fi
+}
+
 if [[ "${BUILD_APPIMAGE}" -eq 1 ]]; then
     APPDIR="${WORK_DIR}/CrossPaste.AppDir"
     mkdir -p \
@@ -413,6 +511,9 @@ if [[ "${BUILD_APPIMAGE}" -eq 1 ]]; then
     install -m 644 "${REPO_ROOT}/assets/icons/material/LICENSE" \
         "${APPDIR}/usr/share/licenses/crosspaste/LICENSE-material-symbols.txt"
 
+    echo "==> Bundling GTK4 runtime libraries, GDK-Pixbuf loaders, and GLib schemas into AppDir..."
+    bundle_appimage_runtime "${APPDIR}"
+
     # Top-level AppImage entrypoints & metadata.
     install -m 644 "${LINUX_DIR}/data/com.crosspaste.desktop.desktop" \
         "${APPDIR}/com.crosspaste.desktop.desktop"
@@ -434,12 +535,30 @@ if [ "${1:-}" = "--cli" ]; then
     shift
     exec "${HERE}/usr/bin/crosspaste" "$@"
 fi
+if [ ! -f "${HERE}/usr/lib/.rpath-patched" ]; then
+    export LD_LIBRARY_PATH="${HERE}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
+if [ -d "${HERE}/usr/share/glib-2.0/schemas" ]; then
+    export GSETTINGS_SCHEMA_DIR="${HERE}/usr/share/glib-2.0/schemas${GSETTINGS_SCHEMA_DIR:+:${GSETTINGS_SCHEMA_DIR}}"
+fi
+if [ -f "${HERE}/usr/lib/gdk-pixbuf-2.0/loaders.cache.in" ]; then
+    CACHE_BASE="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/crosspaste"
+    if mkdir -p "${CACHE_BASE}" 2>/dev/null; then
+        CACHE_FILE="${CACHE_BASE}/appimage-pixbuf-loaders.cache"
+        CACHE_TMP="${CACHE_FILE}.tmp.$$"
+        if sed "s|@APPDIR_LOADERS@|${HERE}/usr/lib/gdk-pixbuf-2.0/loaders|g" \
+            "${HERE}/usr/lib/gdk-pixbuf-2.0/loaders.cache.in" > "${CACHE_TMP}" 2>/dev/null; then
+            mv -f "${CACHE_TMP}" "${CACHE_FILE}" 2>/dev/null && export GDK_PIXBUF_MODULE_FILE="${CACHE_FILE}"
+        fi
+        rm -f "${CACHE_TMP}" 2>/dev/null || true
+    fi
+fi
 exec "${HERE}/usr/bin/crosspaste-linux" "$@"
 EOF
     chmod 755 "${APPDIR}/AppRun"
 
     APPIMAGE_PATH="${DIST_DIR}/crosspaste-${VERSION}-linux-${ARCH_LABEL}.AppImage"
-    ARCH="${APPIMAGE_ARCH}" "${APPIMAGETOOL_BIN}" --appimage-extract-and-run \
+    APPIMAGE_EXTRACT_AND_RUN=1 ARCH="${APPIMAGE_ARCH}" "${APPIMAGETOOL_BIN}" \
         "${APPDIR}" "${APPIMAGE_PATH}"
     echo "==> Built AppImage: ${APPIMAGE_PATH}"
 fi

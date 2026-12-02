@@ -504,7 +504,12 @@ impl LinuxAppStartUpService {
     }
 
     pub fn for_current_app() -> io::Result<Self> {
-        let executable_path = std::env::current_exe()?;
+        let current_exe = std::env::current_exe()?;
+        let executable_path = resolve_linux_persistent_executable(
+            &current_exe,
+            std::env::var_os("APPIMAGE").as_deref(),
+            std::env::var_os("APPDIR").as_deref(),
+        );
         if let Some(xdg_config) = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
@@ -571,6 +576,39 @@ impl LinuxAppStartUpService {
             }
         }
     }
+}
+
+/// Resolves the persistent executable path for Linux autostart entries.
+///
+/// When running inside an AppImage (`APPIMAGE` and `APPDIR` are set by the AppImage runtime and
+/// `current_exe` resides inside `APPDIR`), returns the validated outer `APPIMAGE` file path so the
+/// autostart entry does not point at an ephemeral `/tmp/.mount_*` or `/tmp/appimage_extracted_*`
+/// path. Otherwise returns `current_exe` unchanged.
+pub fn resolve_linux_persistent_executable(
+    current_exe: &Path,
+    appimage: Option<&std::ffi::OsStr>,
+    appdir: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    if let (Some(appimage_os), Some(appdir_os)) = (appimage, appdir)
+        && !appimage_os.is_empty()
+        && !appdir_os.is_empty()
+    {
+        let appimage_path = PathBuf::from(appimage_os);
+        let appdir_path = PathBuf::from(appdir_os);
+        if appimage_path.is_absolute()
+            && appimage_path.is_file()
+            && appdir_path.is_absolute()
+            && appdir_path.is_dir()
+        {
+            let exe_cmp =
+                fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
+            let dir_cmp = fs::canonicalize(&appdir_path).unwrap_or(appdir_path);
+            if exe_cmp.starts_with(&dir_cmp) {
+                return appimage_path;
+            }
+        }
+    }
+    current_exe.to_path_buf()
 }
 
 fn render_linux_autostart_desktop(executable_path: &Path) -> String {
@@ -1344,6 +1382,55 @@ X-KDE-autostart-after=panel";
                 .path()
                 .join(".config/autostart/crosspaste.desktop")
                 .exists()
+        );
+    }
+
+    #[test]
+    fn linux_persistent_executable_prefers_validated_appimage_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let appdir = dir.path().join("appimage_extracted");
+        let inner_bin = appdir.join("usr/bin/crosspaste-linux");
+        fs::create_dir_all(inner_bin.parent().unwrap()).unwrap();
+        fs::write(&inner_bin, b"inner").unwrap();
+
+        let outer_appimage = dir.path().join("CrossPaste-3.0.0.AppImage");
+        fs::write(&outer_appimage, b"appimage").unwrap();
+
+        // Valid APPIMAGE + APPDIR containing current_exe -> returns outer APPIMAGE
+        assert_eq!(
+            resolve_linux_persistent_executable(
+                &inner_bin,
+                Some(outer_appimage.as_os_str()),
+                Some(appdir.as_os_str()),
+            ),
+            outer_appimage
+        );
+
+        // Unrelated executable outside APPDIR -> ignores APPIMAGE
+        let other_bin = dir.path().join("other/crosspaste-linux");
+        fs::create_dir_all(other_bin.parent().unwrap()).unwrap();
+        fs::write(&other_bin, b"other").unwrap();
+        assert_eq!(
+            resolve_linux_persistent_executable(
+                &other_bin,
+                Some(outer_appimage.as_os_str()),
+                Some(appdir.as_os_str()),
+            ),
+            other_bin
+        );
+
+        // Missing or relative APPIMAGE -> falls back to current_exe
+        assert_eq!(
+            resolve_linux_persistent_executable(
+                &inner_bin,
+                Some(std::ffi::OsStr::new("relative.AppImage")),
+                Some(appdir.as_os_str()),
+            ),
+            inner_bin
+        );
+        assert_eq!(
+            resolve_linux_persistent_executable(&inner_bin, None, Some(appdir.as_os_str())),
+            inner_bin
         );
     }
 }

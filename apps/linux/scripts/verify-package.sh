@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# End-to-end verification for packaged CrossPaste Linux artifacts (`.tar.gz`, `.deb`, `.rpm`).
+# End-to-end verification for packaged CrossPaste Linux artifacts (`.tar.gz`, `.deb`, `.rpm`, `.AppImage`).
 #
 # Usage:
 #   apps/linux/scripts/verify-package.sh [--install] [--skip-xvfb] <package-path>
 #
 # By default, validates archive metadata/layout, AppStream XML, Desktop Entry, CLI help/version,
 # `--probe-session` across X11 / GNOME Wayland / KDE Plasma Wayland environments, and (when Xvfb
-# and dbus-run-session are available) boots `crosspaste-linux --minimize`, queries live status
-# through `crosspaste --json status`, and verifies clean shutdown.
+# and dbus-run-session are available) boots `crosspaste-linux --minimize` with an isolated
+# `CROSSPASTE_USER_DATA_DIR`, verifies live `crosspaste --json status` IPC readiness, sends
+# `SIGTERM` to the GUI process, asserts exit status 0, and confirms `crosspaste.pid` removal.
 #
 # Pass `--install` inside a disposable Debian/Ubuntu or Fedora/RHEL container to perform a real
 # system install and uninstall check as well.
@@ -27,7 +28,7 @@ for arg in "$@"; do
             SKIP_XVFB=1
             ;;
         -h|--help)
-            sed -n '3,16p' "${BASH_SOURCE[0]}"
+            sed -n '3,18p' "${BASH_SOURCE[0]}"
             exit 0
             ;;
         *)
@@ -91,27 +92,44 @@ validate_desktop() {
     fi
 }
 
+assert_session_probe() {
+    local expected="$1"
+    shift
+    local output
+    output="$("$@")"
+    if [[ "${output}" != *"${expected}"* ]]; then
+        echo "error: session probe output did not contain expected text: ${expected}" >&2
+        printf '%s\n' "${output}" >&2
+        exit 1
+    fi
+}
+
 run_session_probes() {
     local gui_bin="$1"
+    local extra_env=("${@:2}")
     echo "==> Checking --probe-session across X11, GNOME Wayland, and KDE Plasma Wayland..."
-    env -i PATH="$PATH" DISPLAY=:0 XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=XFCE \
-        "${gui_bin}" --probe-session | grep -q 'Display server:      X11'
-    env -i PATH="$PATH" WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=ubuntu:GNOME \
-        "${gui_bin}" --probe-session | grep -q 'Desktop environment: GNOME'
-    env -i PATH="$PATH" WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE \
-        "${gui_bin}" --probe-session | grep -q 'Desktop environment: KDE Plasma'
+    assert_session_probe 'Display server:      X11' \
+        env -i PATH="${PATH}" "${extra_env[@]}" DISPLAY=:0 XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=XFCE \
+        "${gui_bin}" --probe-session
+    assert_session_probe 'Desktop environment: GNOME' \
+        env -i PATH="${PATH}" "${extra_env[@]}" WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=ubuntu:GNOME \
+        "${gui_bin}" --probe-session
+    assert_session_probe 'Desktop environment: KDE Plasma' \
+        env -i PATH="${PATH}" "${extra_env[@]}" WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE \
+        "${gui_bin}" --probe-session
 }
 
 run_cli_smoke() {
     local cli_bin="$1"
     echo "==> Checking CLI binary smoke (${cli_bin})..."
-    "${cli_bin}" --help >/dev/null
-    "${cli_bin}" version >/dev/null
+    APPIMAGE_EXTRACT_AND_RUN=1 "${cli_bin}" --help >/dev/null
+    APPIMAGE_EXTRACT_AND_RUN=1 "${cli_bin}" version >/dev/null
 }
 
 run_xvfb_gui_cli_e2e() {
     local gui_bin="$1"
     local cli_bin="$2"
+    local expected_autostart_target="${3:-}"
     if [[ "${SKIP_XVFB}" -eq 1 ]]; then
         echo "==> Skipping Xvfb E2E check (--skip-xvfb)"
         return 0
@@ -121,10 +139,11 @@ run_xvfb_gui_cli_e2e() {
         return 0
     fi
 
-    echo "==> Running Xvfb + D-Bus GUI↔CLI live E2E startup and shutdown check..."
+    echo "==> Running Xvfb + D-Bus GUI↔CLI live E2E startup and graceful shutdown check..."
     local e2e_home="${WORK_DIR}/e2e-home"
+    local e2e_data="${WORK_DIR}/e2e-data"
     local runtime_dir="${WORK_DIR}/e2e-runtime"
-    mkdir -p "${e2e_home}" "${runtime_dir}"
+    mkdir -p "${e2e_home}" "${e2e_data}" "${runtime_dir}"
     chmod 0700 "${runtime_dir}"
 
     local display_num=$((90 + ($$ % 100)))
@@ -137,11 +156,13 @@ run_xvfb_gui_cli_e2e() {
     local start_ms
     start_ms="$(date +%s%3N 2>/dev/null || printf '0')"
 
-    HOME="${e2e_home}" \
+    APPIMAGE_EXTRACT_AND_RUN=1 \
+        HOME="${e2e_home}" \
         XDG_CONFIG_HOME="${e2e_home}/.config" \
         XDG_DATA_HOME="${e2e_home}/.local/share" \
         XDG_CACHE_HOME="${e2e_home}/.cache" \
         XDG_RUNTIME_DIR="${runtime_dir}" \
+        CROSSPASTE_USER_DATA_DIR="${e2e_data}" \
         XDG_SESSION_TYPE=x11 \
         DISPLAY="${display}" \
         G_SLICE=always-malloc \
@@ -150,11 +171,13 @@ run_xvfb_gui_cli_e2e() {
 
     local ready=0
     local ready_ms="0"
-    for _ in $(seq 1 40); do
-        if HOME="${e2e_home}" \
+    for _ in $(seq 1 60); do
+        if APPIMAGE_EXTRACT_AND_RUN=1 \
+            HOME="${e2e_home}" \
             XDG_CONFIG_HOME="${e2e_home}/.config" \
             XDG_DATA_HOME="${e2e_home}/.local/share" \
             XDG_RUNTIME_DIR="${runtime_dir}" \
+            CROSSPASTE_USER_DATA_DIR="${e2e_data}" \
             "${cli_bin}" --json status > "${WORK_DIR}/status.json" 2>/dev/null; then
             ready=1
             ready_ms="$(date +%s%3N 2>/dev/null || printf '0')"
@@ -178,26 +201,67 @@ run_xvfb_gui_cli_e2e() {
     cat "${WORK_DIR}/status.json"
     echo ""
 
-    # Locate the actual crosspaste-linux child PID (dbus-run-session wraps it) to report idle RSS.
-    local child_pid=""
-    child_pid="$(pgrep -P "${APP_PID}" -f crosspaste-linux 2>/dev/null | head -n 1 || true)"
-    if [[ -n "${child_pid}" && -r "/proc/${child_pid}/status" ]]; then
-        awk '/^VmRSS:/ { print "    Idle " $0 }' "/proc/${child_pid}/status" || true
+    # Confirm the real PID file exists inside CROSSPASTE_USER_DATA_DIR and points to the live GUI.
+    local pid_file="${e2e_data}/crosspaste.pid"
+    if [[ ! -s "${pid_file}" ]]; then
+        echo "error: expected non-empty PID file at ${pid_file}" >&2
+        cat "${WORK_DIR}/gui.log" >&2 || true
+        exit 1
+    fi
+    local gui_pid
+    gui_pid="$(tr -d '[:space:]' < "${pid_file}")"
+    if [[ ! "${gui_pid}" =~ ^[0-9]+$ ]] || ! kill -0 "${gui_pid}" 2>/dev/null; then
+        echo "error: PID file ${pid_file} does not reference a running GUI process (${gui_pid})" >&2
+        exit 1
     fi
 
-    # Terminate cleanly and confirm shutdown.
-    if [[ -n "${child_pid}" ]]; then
-        kill -TERM "${child_pid}" 2>/dev/null || true
+    if [[ -r "/proc/${gui_pid}/status" ]]; then
+        awk '/^VmRSS:/ { print "    Idle " $0 }' "/proc/${gui_pid}/status" || true
     fi
-    kill -TERM "${APP_PID}" 2>/dev/null || true
-    wait "${APP_PID}" 2>/dev/null || true
+
+    # If verifying an AppImage or specific launcher, confirm any generated autostart desktop entry
+    # references the persistent outer path rather than an ephemeral /tmp mount/extraction directory.
+    local autostart_file="${e2e_home}/.config/autostart/crosspaste.desktop"
+    if [[ -n "${expected_autostart_target}" && -f "${autostart_file}" ]]; then
+        if ! grep -Fq "${expected_autostart_target}" "${autostart_file}"; then
+            echo "error: autostart entry ${autostart_file} does not reference ${expected_autostart_target}" >&2
+            cat "${autostart_file}" >&2
+            exit 1
+        fi
+    fi
+
+    # Send SIGTERM directly to the GUI process (handled gracefully by GLib unix signal handler)
+    # and require dbus-run-session to exit cleanly with status 0.
+    kill -TERM "${gui_pid}"
+    local exited=0
+    for _ in $(seq 1 40); do
+        if ! kill -0 "${APP_PID}" 2>/dev/null; then
+            exited=1
+            break
+        fi
+        sleep 0.25
+    done
+    if [[ "${exited}" -ne 1 ]]; then
+        echo "error: crosspaste-linux did not exit within 10s after SIGTERM" >&2
+        cat "${WORK_DIR}/gui.log" >&2 || true
+        exit 1
+    fi
+
+    local exit_code=0
+    wait "${APP_PID}" || exit_code=$?
     APP_PID=""
+    if [[ "${exit_code}" -ne 0 ]]; then
+        echo "error: crosspaste-linux exited with non-zero status ${exit_code} after SIGTERM" >&2
+        cat "${WORK_DIR}/gui.log" >&2 || true
+        exit 1
+    fi
+
     kill "${XVFB_PID}" 2>/dev/null || true
     wait "${XVFB_PID}" 2>/dev/null || true
     XVFB_PID=""
 
-    if [[ -f "${e2e_home}/.local/share/crosspaste/crosspaste.pid" ]]; then
-        echo "error: crosspaste.pid was left behind after clean shutdown" >&2
+    if [[ -e "${pid_file}" ]]; then
+        echo "error: ${pid_file} was left behind after graceful shutdown" >&2
         exit 1
     fi
 }
@@ -219,12 +283,13 @@ case "${PKG_PATH}" in
         validate_desktop "${BUNDLE_ROOT}/share/applications/com.crosspaste.desktop.desktop"
         validate_xml "${BUNDLE_ROOT}/share/metainfo/com.crosspaste.desktop.metainfo.xml"
 
-        # Exercise install-user.sh in an isolated HOME.
+        # Exercise install-user.sh in a completely isolated HOME + XDG_DATA_HOME.
         INSTALL_HOME="${WORK_DIR}/install-home"
-        mkdir -p "${INSTALL_HOME}"
-        HOME="${INSTALL_HOME}" "${BUNDLE_ROOT}/install-user.sh"
-        validate_desktop "${INSTALL_HOME}/.local/share/applications/com.crosspaste.desktop.desktop"
-        validate_xml "${INSTALL_HOME}/.local/share/metainfo/com.crosspaste.desktop.metainfo.xml"
+        INSTALL_DATA_HOME="${INSTALL_HOME}/.local/share"
+        mkdir -p "${INSTALL_HOME}" "${INSTALL_DATA_HOME}"
+        HOME="${INSTALL_HOME}" XDG_DATA_HOME="${INSTALL_DATA_HOME}" "${BUNDLE_ROOT}/install-user.sh"
+        validate_desktop "${INSTALL_DATA_HOME}/applications/com.crosspaste.desktop.desktop"
+        validate_xml "${INSTALL_DATA_HOME}/metainfo/com.crosspaste.desktop.metainfo.xml"
         test -L "${INSTALL_HOME}/.local/bin/crosspaste-linux"
         test -L "${INSTALL_HOME}/.local/bin/crosspaste"
 
@@ -236,7 +301,12 @@ case "${PKG_PATH}" in
 
     *.deb)
         echo "==> Verifying Debian package: ${PKG_PATH}"
-        dpkg-deb --info "${PKG_PATH}"
+        DEB_INFO="$(dpkg-deb --info "${PKG_PATH}")"
+        printf '%s\n' "${DEB_INFO}"
+        if ! printf '%s\n' "${DEB_INFO}" | grep -Eq '^ Depends:.*\bcurl\b'; then
+            echo "error: .deb Depends is missing curl" >&2
+            exit 1
+        fi
         CONTENTS="$(dpkg-deb --contents "${PKG_PATH}")"
         for required in \
             "./usr/lib/crosspaste/bin/crosspaste-linux" \
@@ -281,7 +351,12 @@ case "${PKG_PATH}" in
     *.rpm)
         echo "==> Verifying RPM package: ${PKG_PATH}"
         rpm -qp --info "${PKG_PATH}"
-        rpm -qp --requires "${PKG_PATH}"
+        RPM_REQUIRES="$(rpm -qp --requires "${PKG_PATH}")"
+        printf '%s\n' "${RPM_REQUIRES}"
+        if ! printf '%s\n' "${RPM_REQUIRES}" | grep -Fxq "curl"; then
+            echo "error: .rpm Requires is missing curl" >&2
+            exit 1
+        fi
         RPM_FILES="$(rpm -qp --list "${PKG_PATH}")"
         for required in \
             "/usr/lib/crosspaste/bin/crosspaste-linux" \
@@ -322,8 +397,25 @@ case "${PKG_PATH}" in
         echo "PASS: RPM package verified (${PKG_PATH})"
         ;;
 
+    *.AppImage)
+        echo "==> Verifying AppImage: ${PKG_PATH}"
+        test -x "${PKG_PATH}"
+        CLI_LINK_DIR="${WORK_DIR}/appimage-cli"
+        mkdir -p "${CLI_LINK_DIR}"
+        ln -s "${PKG_PATH}" "${CLI_LINK_DIR}/crosspaste"
+
+        # Verify both ARGV0 symlink dispatch and explicit `--cli` dispatch.
+        run_cli_smoke "${CLI_LINK_DIR}/crosspaste"
+        APPIMAGE_EXTRACT_AND_RUN=1 "${PKG_PATH}" --cli version >/dev/null
+
+        # Verify GUI runtime startup (works on hosts without system GTK4).
+        run_session_probes "${PKG_PATH}" APPIMAGE_EXTRACT_AND_RUN=1
+        run_xvfb_gui_cli_e2e "${PKG_PATH}" "${CLI_LINK_DIR}/crosspaste" "${PKG_PATH}"
+        echo "PASS: AppImage verified (${PKG_PATH})"
+        ;;
+
     *)
-        echo "error: unsupported package format: ${PKG_PATH} (expected .tar.gz, .deb, or .rpm)" >&2
+        echo "error: unsupported package format: ${PKG_PATH} (expected .tar.gz, .deb, .rpm, or .AppImage)" >&2
         exit 1
         ;;
 esac
