@@ -213,8 +213,10 @@ pub struct MediaCache {
     source_icons: HashMap<(String, u32), Option<CachedSourceIconSurface>>,
     source_icon_order: VecDeque<(String, u32)>,
     source_icons_in_flight: HashSet<(String, u32)>,
+    active_source_icon_keys: HashSet<(String, u32)>,
     source_icon_colors: HashMap<String, Option<ArgbColor>>,
     source_icon_color_order: VecDeque<String>,
+    active_source_icon_paths: HashSet<String>,
 
     file_meta: HashMap<i64, FileCardMeta>,
     file_meta_in_flight: HashSet<i64>,
@@ -258,6 +260,17 @@ impl MediaCache {
             self.image_order.push_back(path);
         }
         self.evict_inactive_images();
+    }
+
+    pub fn set_active_source_icons(
+        &mut self,
+        active_keys: HashSet<(String, u32)>,
+        active_paths: HashSet<String>,
+    ) {
+        self.active_source_icon_keys = active_keys;
+        self.active_source_icon_paths = active_paths;
+        self.evict_inactive_source_icons();
+        self.evict_inactive_source_icon_colors();
     }
 
     pub fn get_source_icon(&self, path: &str, request_size_px: u32) -> Option<CachedSourceIcon> {
@@ -337,14 +350,8 @@ impl MediaCache {
                 .insert(path.clone(), decoded.dominant_color);
             if is_new_color {
                 self.source_icon_color_order.push_back(path);
-                while self.source_icon_colors.len() > MAX_SOURCE_ICON_CACHE {
-                    if let Some(evicted) = self.source_icon_color_order.pop_front() {
-                        self.source_icon_colors.remove(&evicted);
-                    } else {
-                        break;
-                    }
-                }
             }
+            self.evict_inactive_source_icon_colors();
         }
 
         let cached_surface = decoded.frame.and_then(frame_to_cairo_surface);
@@ -352,14 +359,8 @@ impl MediaCache {
         self.source_icons.insert(key.clone(), cached_surface);
         if is_new {
             self.source_icon_order.push_back(key);
-            while self.source_icons.len() > MAX_SOURCE_ICON_CACHE {
-                if let Some(evicted) = self.source_icon_order.pop_front() {
-                    self.source_icons.remove(&evicted);
-                } else {
-                    break;
-                }
-            }
         }
+        self.evict_inactive_source_icons();
     }
 
     pub fn get_file_meta(&self, paste_id: i64) -> Option<&FileCardMeta> {
@@ -398,6 +399,52 @@ impl MediaCache {
             }
         }
         self.image_order = retained;
+    }
+
+    fn evict_inactive_source_icons(&mut self) {
+        let mut inactive = self
+            .source_icons
+            .keys()
+            .filter(|k| !self.active_source_icon_keys.contains(*k))
+            .count();
+        if inactive <= MAX_SOURCE_ICON_CACHE {
+            return;
+        }
+        let mut retained = VecDeque::with_capacity(self.source_icon_order.len());
+        while let Some(key) = self.source_icon_order.pop_front() {
+            if inactive > MAX_SOURCE_ICON_CACHE && !self.active_source_icon_keys.contains(&key) {
+                if self.source_icons.remove(&key).is_some() {
+                    inactive -= 1;
+                }
+            } else if self.source_icons.contains_key(&key) {
+                retained.push_back(key);
+            }
+        }
+        self.source_icon_order = retained;
+    }
+
+    fn evict_inactive_source_icon_colors(&mut self) {
+        let mut inactive = self
+            .source_icon_colors
+            .keys()
+            .filter(|k| !self.active_source_icon_paths.contains(k.as_str()))
+            .count();
+        if inactive <= MAX_SOURCE_ICON_CACHE {
+            return;
+        }
+        let mut retained = VecDeque::with_capacity(self.source_icon_color_order.len());
+        while let Some(key) = self.source_icon_color_order.pop_front() {
+            if inactive > MAX_SOURCE_ICON_CACHE
+                && !self.active_source_icon_paths.contains(key.as_str())
+            {
+                if self.source_icon_colors.remove(&key).is_some() {
+                    inactive -= 1;
+                }
+            } else if self.source_icon_colors.contains_key(&key) {
+                retained.push_back(key);
+            }
+        }
+        self.source_icon_color_order = retained;
     }
 }
 
@@ -976,5 +1023,43 @@ mod tests {
         // Thumbnail eviction never removes source icons.
         cache.set_active_image_paths(HashSet::new());
         assert!(cache.get_source_icon("/icons/app.png", 93).is_some());
+    }
+
+    #[test]
+    fn source_icon_cache_protects_active_entries_above_capacity_and_evicts_inactive() {
+        let mut cache = MediaCache::default();
+        let png = encode_padded_blue_png(64, 4);
+        let total = MAX_SOURCE_ICON_CACHE + 4; // 260 active icons (> 256)
+        let paths: Vec<String> = (0..total).map(|i| format!("/icons/app-{i}.png")).collect();
+        let active_keys: HashSet<(String, u32)> = paths.iter().map(|p| (p.clone(), 93)).collect();
+        let active_paths: HashSet<String> = paths.iter().cloned().collect();
+
+        cache.set_active_source_icons(active_keys, active_paths);
+
+        for path in &paths {
+            assert!(cache.mark_source_icon_in_flight(path, 93));
+            let decoded = decode_source_icon_from_bytes(&png, 93);
+            cache.insert_decoded_source_icon(path.clone(), 93, decoded);
+        }
+
+        // All 260 active icons and their colors must survive without triggering re-decode loops.
+        for path in &paths {
+            assert!(
+                !cache.mark_source_icon_in_flight(path, 93),
+                "active source icon {path} should not be evicted or re-queued"
+            );
+            let entry = cache
+                .get_source_icon(path, 93)
+                .expect("active icon must stay cached");
+            assert!(entry.surface.is_some());
+            assert!(entry.dominant_color.is_some());
+        }
+
+        // Once cards leave the active strip, inactive entries beyond MAX_SOURCE_ICON_CACHE evict FIFO.
+        cache.set_active_source_icons(HashSet::new(), HashSet::new());
+        assert_eq!(cache.source_icons.len(), MAX_SOURCE_ICON_CACHE);
+        assert_eq!(cache.source_icon_colors.len(), MAX_SOURCE_ICON_CACHE);
+        assert!(cache.get_source_icon(&paths[0], 93).is_none());
+        assert!(cache.get_source_icon(&paths[total - 1], 93).is_some());
     }
 }

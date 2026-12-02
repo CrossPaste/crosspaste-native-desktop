@@ -1021,6 +1021,18 @@ impl ShellController {
             });
         }
 
+        // Re-request HiDPI source icons whenever the window's monitor scale factor changes
+        // while visible (e.g. moving between 1x/2x monitors, live display scale changes, or
+        // initial Wayland surface enter on a HiDPI output).
+        {
+            let shell = self.clone();
+            self.window.connect_scale_factor_notify(move |_| {
+                if shell.window_visible.get() && !shell.store.borrow().items().is_empty() {
+                    shell.schedule_media_rerender();
+                }
+            });
+        }
+
         // Window close request: detach live subscriptions, hide if tray/background-held or Main Window/Paste Panel is open, else quit.
         {
             let shell = self.clone();
@@ -2275,8 +2287,10 @@ impl ShellController {
             (metrics.card_title_height.max(1) as u32).saturating_mul(scale_factor),
         );
 
-        // Update active image paths for bounded eviction and queue missing media decodes.
+        // Update active image/source-icon sets for bounded eviction and queue missing media decodes.
         let mut active_paths = HashSet::new();
+        let mut active_source_icon_keys = HashSet::new();
+        let mut active_source_icon_paths = HashSet::new();
         {
             let mut cache = self.media_cache.borrow_mut();
             for item in &items {
@@ -2297,13 +2311,15 @@ impl ShellController {
                         });
                     }
                 }
-                if let Some(icon_path) = item.source_icon_path.as_deref()
-                    && cache.mark_source_icon_in_flight(icon_path, source_icon_request_px)
-                {
-                    self.media_worker.request(MediaRequest::SourceIcon {
-                        path: icon_path.to_owned(),
-                        request_size_px: source_icon_request_px,
-                    });
+                if let Some(icon_path) = item.source_icon_path.as_deref() {
+                    active_source_icon_keys.insert((icon_path.to_owned(), source_icon_request_px));
+                    active_source_icon_paths.insert(icon_path.to_owned());
+                    if cache.mark_source_icon_in_flight(icon_path, source_icon_request_px) {
+                        self.media_worker.request(MediaRequest::SourceIcon {
+                            path: icon_path.to_owned(),
+                            request_size_px: source_icon_request_px,
+                        });
+                    }
                 }
                 if item.kind == PasteKind::File
                     && let Some(file_path) = item.primary_file_path.as_deref()
@@ -2322,6 +2338,7 @@ impl ShellController {
                 }
             }
             cache.set_active_image_paths(active_paths);
+            cache.set_active_source_icons(active_source_icon_keys, active_source_icon_paths);
         }
 
         let card_callbacks = self.build_card_callbacks();
