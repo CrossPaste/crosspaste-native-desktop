@@ -1,0 +1,207 @@
+name: Publish Staged Update Site
+
+# Publishes a previously staged update site (`<staging_prefix>/<full_version>/`) to the live
+# update prefix (`<live_prefix>/`) via two-pass server-side OSS copy:
+#   1. Copy immutable `packages/` first (Cache-Control: max-age=2592000)
+#   2. Copy mutable `meta/` last (Cache-Control: max-age=300)
+# so clients never fetch update metadata referencing missing packages.
+#
+# Rolling back is simply re-dispatching this workflow with an earlier staged `full_version`.
+#
+# Safety isolation while crosspaste-native-desktop runs alongside Kotlin crosspaste-desktop:
+#   - Trigger is `workflow_dispatch` ONLY (never auto-flips on tag or GitHub Release).
+#   - Default channel is `native-preview` (`site-staging-native/<ver>` -> `site-native/`),
+#     which never touches Kotlin production `site/`.
+#   - Flipping `channel=production` (`site-staging/<ver>` -> `site/`) requires typing
+#     `PUBLISH-PRODUCTION-SITE` into `confirm_production`.
+on:
+  workflow_dispatch:
+    inputs:
+      full_version:
+        description: "Full staged version to publish or roll back to (e.g. 3.0.0.1)"
+        required: true
+      channel:
+        description: "Target live update channel (keep native-preview until Kotlin cutover)"
+        required: true
+        type: choice
+        default: native-preview
+        options:
+          - native-preview
+          - production
+      confirm_production:
+        description: "Required when channel=production: type PUBLISH-PRODUCTION-SITE"
+        required: false
+        default: ""
+      oss_bucket:
+        description: "OSS bucket name"
+        required: false
+        default: "crosspaste-desktop"
+      refresh_cdn:
+        description: "Refresh Alibaba Cloud DCDN directory cache after publishing (best-effort)"
+        required: false
+        type: boolean
+        default: true
+
+# Only reads this repository to run tools/release/assemble_release.py; never writes to GitHub.
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-update-site-${{ inputs.channel }}
+  cancel-in-progress: false
+
+jobs:
+  publish-site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate cutover guard and resolve OSS paths
+        id: meta
+        env:
+          INPUT_FULL_VER: ${{ inputs.full_version }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_CONFIRM: ${{ inputs.confirm_production }}
+          INPUT_BUCKET: ${{ inputs.oss_bucket }}
+        run: |
+          set -euo pipefail
+          if [[ "${INPUT_CHANNEL}" == "production" && "${INPUT_CONFIRM}" != "PUBLISH-PRODUCTION-SITE" ]]; then
+            echo "error: refusing to flip production site/ without confirm_production='PUBLISH-PRODUCTION-SITE'" >&2
+            exit 1
+          fi
+
+          {
+            python3 tools/release/assemble_release.py resolve-oss-paths \
+              --channel "${INPUT_CHANNEL}" \
+              --full-version "${INPUT_FULL_VER}" \
+              --bucket "${INPUT_BUCKET}" \
+              --format github-output
+            # Split full_version into version and revision after validation succeeded.
+            echo "version=${INPUT_FULL_VER%.*}"
+            echo "revision=${INPUT_FULL_VER##*.}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Setup ossutil
+        uses: manyuanrong/setup-ossutil@v3.0
+        with:
+          endpoint: "oss-cn-shenzhen.aliyuncs.com"
+          access-key-id: ${{ secrets.ALIYUN_ACCESSKEY_ID }}
+          access-key-secret: ${{ secrets.ALIYUN_ACCESSKEY_SECRET }}
+
+      - name: Verify staged site completeness, version, and channel
+        id: verify_staged
+        env:
+          BUCKET: ${{ steps.meta.outputs.bucket }}
+          STAGING_PREFIX: ${{ steps.meta.outputs.staging_prefix }}
+          FULL_VER: ${{ steps.meta.outputs.full_version }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          REVISION: ${{ steps.meta.outputs.revision }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+        run: |
+          set -euo pipefail
+          ossutil cp -f "oss://${BUCKET}/${STAGING_PREFIX}/staging-complete" staged-complete.txt
+          MARKER="$(tr -d '[:space:]' < staged-complete.txt)"
+          if [[ "${MARKER}" != "${FULL_VER}" ]]; then
+            echo "error: staging-complete contains '${MARKER}', expected '${FULL_VER}'" >&2
+            exit 1
+          fi
+
+          ossutil cp -f "oss://${BUCKET}/${STAGING_PREFIX}/meta/metadata.properties" staged-metadata.properties
+          ossutil cp -f "oss://${BUCKET}/${STAGING_PREFIX}/meta/manifest.json" staged-manifest.json
+
+          HAS_PACKAGES="$(python3 - "${VERSION}" "${REVISION}" "${FULL_VER}" "${CHANNEL}" "${BUCKET}" <<'PY'
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, "tools/release")
+          import assemble_release as ar
+
+          exp_ver, exp_rev, exp_full, exp_chan, exp_bucket = sys.argv[1:6]
+          got_ver, got_rev = ar.parse_metadata_properties(Path("staged-metadata.properties").read_text(encoding="utf-8"))
+          if got_ver != exp_ver or got_rev != exp_rev:
+              raise SystemExit(f"error: staged metadata.properties reports {got_ver}.{got_rev}, expected {exp_full}")
+
+          manifest = json.loads(Path("staged-manifest.json").read_text(encoding="utf-8"))
+          if manifest.get("full_version") != exp_full:
+              raise SystemExit(f"error: staged manifest.json full_version={manifest.get('full_version')!r} != {exp_full!r}")
+          if manifest.get("channel") != exp_chan:
+              raise SystemExit(f"error: staged manifest.json channel={manifest.get('channel')!r} != {exp_chan!r}")
+          if manifest.get("oss", {}).get("bucket") != exp_bucket:
+              raise SystemExit(f"error: staged manifest.json bucket={manifest.get('oss', {}).get('bucket')!r} != {exp_bucket!r}")
+          if exp_chan == "production" and set(manifest.get("platforms", [])) != {"macos", "windows", "linux"}:
+              raise SystemExit(f"error: production publish requires all 3 platforms (staged={manifest.get('platforms')})")
+          print("true" if manifest.get("packages") else "false")
+          PY
+          )"
+          echo "has_packages=${HAS_PACKAGES}" >> "${GITHUB_OUTPUT}"
+          echo "Verified staged site: ${FULL_VER} (channel=${CHANNEL}, has_packages=${HAS_PACKAGES})"
+
+      - name: Pass 1 - Publish immutable packages
+        if: steps.verify_staged.outputs.has_packages == 'true'
+        env:
+          BUCKET: ${{ steps.meta.outputs.bucket }}
+          STAGING_PREFIX: ${{ steps.meta.outputs.staging_prefix }}
+          LIVE_PREFIX: ${{ steps.meta.outputs.live_prefix }}
+        run: |
+          set -euo pipefail
+          echo "==> Copying immutable packages/ to oss://${BUCKET}/${LIVE_PREFIX}/..."
+          ossutil cp -r -f \
+            --meta "Cache-Control:public, max-age=2592000" \
+            "oss://${BUCKET}/${STAGING_PREFIX}/packages/" \
+            "oss://${BUCKET}/${LIVE_PREFIX}/"
+
+      - name: Pass 2 - Publish mutable update metadata
+        env:
+          BUCKET: ${{ steps.meta.outputs.bucket }}
+          STAGING_PREFIX: ${{ steps.meta.outputs.staging_prefix }}
+          LIVE_PREFIX: ${{ steps.meta.outputs.live_prefix }}
+        run: |
+          set -euo pipefail
+          echo "==> Copying mutable meta/ to oss://${BUCKET}/${LIVE_PREFIX}/..."
+          ossutil cp -r -f \
+            --meta "Cache-Control:public, max-age=300" \
+            "oss://${BUCKET}/${STAGING_PREFIX}/meta/" \
+            "oss://${BUCKET}/${LIVE_PREFIX}/"
+
+      - name: Verify live published metadata
+        env:
+          BUCKET: ${{ steps.meta.outputs.bucket }}
+          LIVE_PREFIX: ${{ steps.meta.outputs.live_prefix }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          REVISION: ${{ steps.meta.outputs.revision }}
+          FULL_VER: ${{ steps.meta.outputs.full_version }}
+        run: |
+          set -euo pipefail
+          ossutil cp -f "oss://${BUCKET}/${LIVE_PREFIX}/metadata.properties" published-metadata.properties
+          python3 - "${VERSION}" "${REVISION}" "${FULL_VER}" "${LIVE_PREFIX}" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "tools/release")
+          import assemble_release as ar
+
+          exp_ver, exp_rev, exp_full, live_prefix = sys.argv[1:5]
+          got_ver, got_rev = ar.parse_metadata_properties(Path("published-metadata.properties").read_text(encoding="utf-8"))
+          if got_ver != exp_ver or got_rev != exp_rev:
+              raise SystemExit(f"error: live {live_prefix}/metadata.properties reports {got_ver}.{got_rev}, expected {exp_full}")
+          print(f"{live_prefix}/ now serves {exp_full} (CDN edges converge within max-age=300).")
+          PY
+
+      - name: Refresh Alibaba Cloud DCDN directory cache
+        if: inputs.refresh_cdn == true
+        continue-on-error: true
+        env:
+          ALIYUN_ACCESS_KEY_ID: ${{ secrets.ALIYUN_ACCESSKEY_ID }}
+          ALIYUN_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_ACCESSKEY_SECRET }}
+          CDN_REFRESH_URL: ${{ steps.meta.outputs.cdn_refresh_url }}
+        run: |
+          set -euo pipefail
+          curl -fsSL https://aliyuncli.alicdn.com/aliyun-cli-linux-latest-amd64.tgz | tar xz
+          ./aliyun dcdn RefreshDcdnObjectCaches \
+            --region cn-hangzhou --mode AK \
+            --access-key-id "${ALIYUN_ACCESS_KEY_ID}" \
+            --access-key-secret "${ALIYUN_ACCESS_KEY_SECRET}" \
+            --ObjectType Directory \
+            --ObjectPath "${CDN_REFRESH_URL}"

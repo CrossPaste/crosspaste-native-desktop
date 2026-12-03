@@ -1,0 +1,761 @@
+#!/usr/bin/env python3
+"""Assemble, verify, and resolve OSS staging/publish layouts for CrossPaste Desktop releases.
+
+Combines platform release bundles (macOS, Windows, Linux) into a unified, verified
+staging tree matching the `oss.crosspaste.com` two-pass publish contract:
+
+  - `<output>/release/`               -> `oss://<bucket>/<release_prefix>/`
+      Immutable downloadable installers/archives across all platforms + unified `checksum.txt`.
+  - `<output>/site-staging/packages/` -> `oss://<bucket>/<staging_prefix>/packages/`
+      Immutable version-named repository payloads (`debian/**/*.deb`, `rpm/**/*.rpm`),
+      copied FIRST during publish with `Cache-Control: public, max-age=2592000`.
+  - `<output>/site-staging/meta/`     -> `oss://<bucket>/<staging_prefix>/meta/`
+      Mutable update metadata (`metadata.properties`, `desktop.json`, `appcast-macos.xml`,
+      optional legacy `appcast-{aarch64,amd64}.rss`, `appcast-windows.xml`, APT/DNF index
+      & keyring files, and `manifest.json`), copied LAST with `Cache-Control: public, max-age=300`.
+  - `<output>/site-staging/staging-complete` -> written LAST after all uploads finish.
+
+Channel isolation:
+  - `native-preview` (default): isolates all objects under `native-releases/<ver>`,
+    `site-staging-native/<ver>`, and `site-native/` so native 3.0.0 testing can never
+    affect the live Kotlin `CrossPaste/crosspaste-desktop` production `site/` prefix.
+  - `production`: targets `<ver>`, `site-staging/<ver>`, and `site/` for final cutover.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import shutil
+import sys
+import urllib.parse
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+
+SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$")
+REVISION_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+FULL_VERSION_RE = re.compile(r"^(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)\.(0|[1-9][0-9]*)$")
+
+CHANNELS = ("native-preview", "production")
+
+DOWNLOADABLE_SUFFIXES = (
+    ".dmg",
+    ".zip",
+    ".exe",
+    ".msi",
+    ".msix",
+    ".msixbundle",
+    ".tar.gz",
+    ".deb",
+    ".rpm",
+    ".appimage",
+)
+
+MACOS_META_FILES = ("appcast-macos.xml", "appcast-aarch64.rss", "appcast-amd64.rss")
+WINDOWS_META_FILES = ("appcast-windows.xml",)
+IGNORED_PLATFORM_FILES = (
+    "checksum.txt",
+    "metadata.properties",
+    "desktop.json",
+    "NetSparkle_Ed25519.pub",
+)
+
+
+@dataclass(frozen=True)
+class OssPaths:
+    channel: str
+    bucket: str
+    full_version: str
+    release_prefix: str
+    staging_prefix: str
+    live_prefix: str
+    download_base_url: str
+    cdn_refresh_url: str
+
+
+def validate_version(version: str) -> str:
+    value = version.strip()
+    if not SEMVER_RE.match(value):
+        raise ValueError(f"Invalid SemVer version '{version}' (expected e.g. 3.0.0).")
+    return value
+
+
+def validate_revision(revision: str | int) -> int:
+    raw = str(revision).strip()
+    if not REVISION_RE.match(raw):
+        raise ValueError(
+            f"Invalid revision '{revision}' (expected canonical decimal integer 0..65535 without leading zeros)."
+        )
+    rev = int(raw, 10)
+    if rev < 0 or rev > 65535:
+        raise ValueError(f"Revision out of range 0..65535: {rev}")
+    return rev
+
+
+def parse_full_version(full_version: str) -> tuple[str, int]:
+    match = FULL_VERSION_RE.match(full_version.strip())
+    if not match:
+        raise ValueError(
+            f"Invalid full version '{full_version}' (expected <semver>.<revision> without leading zeros, e.g. 3.0.0.1)."
+        )
+    version = validate_version(match.group(1))
+    revision = validate_revision(match.group(2))
+    return version, revision
+
+
+def read_workspace_version(cargo_toml: Path) -> str:
+    text = cargo_toml.read_text(encoding="utf-8")
+    in_ws_pkg = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_ws_pkg = stripped == "[workspace.package]"
+            continue
+        if in_ws_pkg and stripped.startswith("version"):
+            match = re.search(r'"([^"]+)"', stripped)
+            if match:
+                return match.group(1)
+    raise ValueError(f"Could not find [workspace.package] version in {cargo_toml}")
+
+
+def resolve_oss_paths(
+    *,
+    channel: str,
+    full_version: str,
+    bucket: str = "crosspaste-desktop",
+    public_origin: str = "https://oss.crosspaste.com",
+) -> OssPaths:
+    if channel not in CHANNELS:
+        raise ValueError(f"Unsupported channel '{channel}' (expected one of {', '.join(CHANNELS)}).")
+    parse_full_version(full_version)
+    clean_bucket = bucket.strip().strip("/")
+    if not clean_bucket or "/" in clean_bucket:
+        raise ValueError(f"Invalid OSS bucket name '{bucket}'.")
+    origin = public_origin.strip().rstrip("/")
+    parsed = urllib.parse.urlparse(origin)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError(f"Invalid public origin '{public_origin}' (must be https://...).")
+
+    if channel == "native-preview":
+        release_prefix = f"native-releases/{full_version}"
+        staging_prefix = f"site-staging-native/{full_version}"
+        live_prefix = "site-native"
+    else:
+        release_prefix = full_version
+        staging_prefix = f"site-staging/{full_version}"
+        live_prefix = "site"
+
+    return OssPaths(
+        channel=channel,
+        bucket=clean_bucket,
+        full_version=full_version,
+        release_prefix=release_prefix,
+        staging_prefix=staging_prefix,
+        live_prefix=live_prefix,
+        download_base_url=f"{origin}/{release_prefix}",
+        cdn_refresh_url=f"{origin}/{live_prefix}/",
+    )
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def parse_metadata_properties(text: str) -> tuple[str, str]:
+    version: str | None = None
+    revision: str | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("!"):
+            continue
+        sep_idx = -1
+        for sep in ("=", ":"):
+            idx = stripped.find(sep)
+            if idx != -1 and (sep_idx == -1 or idx < sep_idx):
+                sep_idx = idx
+        if sep_idx == -1:
+            continue
+        key = stripped[:sep_idx].strip()
+        val = stripped[sep_idx + 1 :].strip()
+        if key == "app.version":
+            version = val
+        elif key == "app.revision":
+            revision = val
+    if not version or not revision:
+        raise ValueError("metadata.properties missing app.version or app.revision.")
+    return version, revision
+
+
+def verify_checksum_file(checksum_path: Path, artifacts_dir: Path) -> dict[str, str]:
+    if not checksum_path.is_file():
+        raise FileNotFoundError(f"Checksum file not found: {checksum_path}")
+    verified: dict[str, str] = {}
+    for line_no, line in enumerate(checksum_path.read_text(encoding="utf-8").splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        match = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", stripped)
+        if not match:
+            raise ValueError(f"Malformed checksum line {line_no} in {checksum_path}: {line}")
+        expected_hash = match.group(1).lower()
+        filename = match.group(2).strip()
+        if "/" in filename or "\\" in filename or filename in (".", ".."):
+            raise ValueError(f"Invalid filename '{filename}' in {checksum_path}.")
+        target = artifacts_dir / filename
+        if not target.is_file():
+            raise FileNotFoundError(f"Checksum target '{filename}' not found in {artifacts_dir}.")
+        actual_hash = sha256_file(target)
+        if actual_hash != expected_hash:
+            raise ValueError(
+                f"SHA-256 mismatch for '{filename}' in {checksum_path}: expected {expected_hash}, got {actual_hash}."
+            )
+        verified[filename] = actual_hash
+    if not verified:
+        raise ValueError(f"Checksum file is empty: {checksum_path}")
+    return verified
+
+
+def _is_downloadable_artifact(path: Path) -> bool:
+    lower = path.name.lower()
+    return any(lower.endswith(suffix) for suffix in DOWNLOADABLE_SUFFIXES)
+
+
+def _copy_file_checked(src: Path, dst: Path) -> None:
+    if src.is_symlink():
+        raise ValueError(f"Refusing to stage symlink: {src}")
+    if dst.exists():
+        raise ValueError(f"Refusing to overwrite duplicate staged file: {dst}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+
+
+def _validate_platform_metadata(platform: str, platform_dir: Path, version: str, revision: int) -> None:
+    meta_file = platform_dir / "metadata.properties"
+    if meta_file.is_file():
+        got_ver, got_rev = parse_metadata_properties(meta_file.read_text(encoding="utf-8"))
+        if got_ver != version or got_rev != str(revision):
+            raise ValueError(
+                f"{platform} metadata.properties reports {got_ver}.{got_rev}, expected {version}.{revision}."
+            )
+
+    dj_file = platform_dir / "desktop.json"
+    if dj_file.is_file():
+        dj = json.loads(dj_file.read_text(encoding="utf-8"))
+        got_ver = str(dj.get("version", ""))
+        got_rev = str(dj.get("revision", ""))
+        if got_ver != version or got_rev != str(revision):
+            raise ValueError(
+                f"{platform} desktop.json reports {got_ver}.{got_rev}, expected {version}.{revision}."
+            )
+
+    checksum_file = platform_dir / "checksum.txt"
+    if checksum_file.is_file():
+        verify_checksum_file(checksum_file, platform_dir)
+
+
+def _split_linux_repo_tree(repo_root: Path, repo_name: str, immutable_ext: str, packages_dir: Path, meta_dir: Path) -> None:
+    resolved_root = repo_root.resolve()
+    for entry in sorted(repo_root.rglob("*")):
+        if entry.is_symlink():
+            raise ValueError(f"Refusing symlink inside Linux {repo_name} repository: {entry}")
+        if not entry.is_file():
+            continue
+        rel = entry.resolve().relative_to(resolved_root)
+        if entry.name.lower().endswith(immutable_ext):
+            _copy_file_checked(entry, packages_dir / repo_name / rel)
+        else:
+            _copy_file_checked(entry, meta_dir / repo_name / rel)
+
+
+def verify_appcast_against_release(
+    *,
+    appcast_path: Path,
+    release_dir: Path,
+    expected_version: str,
+    expected_full_version: str,
+    expected_download_base_url: str | None = None,
+) -> list[str]:
+    """Validate that an appcast XML/RSS matches version, enclosure URL prefix, and release files."""
+    tree = ET.parse(appcast_path)
+    root = tree.getroot()
+    if root.tag != "rss":
+        raise ValueError(f"{appcast_path.name}: expected <rss> root, got <{root.tag}>.")
+    channel = root.find("channel")
+    if channel is None:
+        raise ValueError(f"{appcast_path.name}: missing <channel>.")
+    items = channel.findall("item")
+    if not items:
+        raise ValueError(f"{appcast_path.name}: contains no <item> entries.")
+
+    expected_prefix = expected_download_base_url.rstrip("/") + "/" if expected_download_base_url else None
+    referenced: list[str] = []
+
+    for idx, item in enumerate(items, start=1):
+        enc = item.find("enclosure")
+        if enc is None:
+            raise ValueError(f"{appcast_path.name} item #{idx}: missing <enclosure>.")
+
+        # macOS Sparkle 2 places version elements on <item>; Windows NetSparkle places them on <enclosure>.
+        ver_el = item.find(f"{{{SPARKLE_NS}}}version")
+        short_el = item.find(f"{{{SPARKLE_NS}}}shortVersionString")
+        item_full_ver = (
+            (ver_el.text.strip() if ver_el is not None and ver_el.text else "")
+            or enc.attrib.get(f"{{{SPARKLE_NS}}}version", "").strip()
+        )
+        item_short_ver = (
+            (short_el.text.strip() if short_el is not None and short_el.text else "")
+            or enc.attrib.get(f"{{{SPARKLE_NS}}}shortVersionString", "").strip()
+        )
+
+        if item_full_ver != expected_full_version:
+            raise ValueError(
+                f"{appcast_path.name} item #{idx}: sparkle:version '{item_full_ver}' != expected '{expected_full_version}'."
+            )
+        if item_short_ver != expected_version:
+            raise ValueError(
+                f"{appcast_path.name} item #{idx}: sparkle:shortVersionString '{item_short_ver}' != expected '{expected_version}'."
+            )
+
+        url = enc.attrib.get("url", "").strip()
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise ValueError(f"{appcast_path.name} item #{idx}: enclosure URL must be HTTPS (got '{url}').")
+        if expected_prefix and not url.startswith(expected_prefix):
+            raise ValueError(
+                f"{appcast_path.name} item #{idx}: enclosure URL '{url}' does not start with expected '{expected_prefix}' "
+                "(check that platform workflow download_base_url matches the target channel)."
+            )
+
+        length_raw = enc.attrib.get("length", "").strip()
+        if not length_raw.isdigit():
+            raise ValueError(f"{appcast_path.name} item #{idx}: invalid enclosure length '{length_raw}'.")
+        declared_length = int(length_raw)
+
+        filename = Path(urllib.parse.unquote(parsed.path)).name
+        artifact = release_dir / filename
+        if not artifact.is_file():
+            raise FileNotFoundError(
+                f"{appcast_path.name} item #{idx}: enclosure '{filename}' not found in staged release dir {release_dir}."
+            )
+        actual_length = artifact.stat().st_size
+        if actual_length != declared_length:
+            raise ValueError(
+                f"{appcast_path.name} item #{idx}: length mismatch for '{filename}' "
+                f"(appcast={declared_length}, disk={actual_length})."
+            )
+        referenced.append(filename)
+
+    return referenced
+
+
+def _collect_tree_hashes(root_dir: Path) -> dict[str, dict[str, int | str]]:
+    records: dict[str, dict[str, int | str]] = {}
+    if not root_dir.is_dir():
+        return records
+    for entry in sorted(root_dir.rglob("*")):
+        if entry.is_symlink():
+            raise ValueError(f"Unexpected symlink in staged tree: {entry}")
+        if not entry.is_file():
+            continue
+        rel = entry.relative_to(root_dir).as_posix()
+        records[rel] = {
+            "size": entry.stat().st_size,
+            "sha256": sha256_file(entry),
+        }
+    return records
+
+
+def cmd_resolve_oss_paths(args: argparse.Namespace) -> int:
+    paths = resolve_oss_paths(
+        channel=args.channel,
+        full_version=args.full_version,
+        bucket=args.bucket,
+        public_origin=args.public_origin,
+    )
+    payload = {
+        "channel": paths.channel,
+        "bucket": paths.bucket,
+        "full_version": paths.full_version,
+        "release_prefix": paths.release_prefix,
+        "staging_prefix": paths.staging_prefix,
+        "live_prefix": paths.live_prefix,
+        "download_base_url": paths.download_base_url,
+        "cdn_refresh_url": paths.cdn_refresh_url,
+    }
+    if args.format == "github-output":
+        for key, value in payload.items():
+            print(f"{key}={value}")
+    else:
+        print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_stage(args: argparse.Namespace) -> int:
+    version = validate_version(args.version)
+    revision = validate_revision(args.revision)
+    full_version = f"{version}.{revision}"
+
+    if args.cargo_toml:
+        ws_ver = read_workspace_version(Path(args.cargo_toml))
+        if ws_ver != version:
+            raise ValueError(
+                f"--version '{version}' does not match {args.cargo_toml} workspace version '{ws_ver}'."
+            )
+
+    paths = resolve_oss_paths(
+        channel=args.channel,
+        full_version=full_version,
+        bucket=args.bucket,
+        public_origin=args.public_origin,
+    )
+
+    platform_dirs: dict[str, Path] = {}
+    for name, raw_dir in (
+        ("macos", args.macos_dir),
+        ("windows", args.windows_dir),
+        ("linux", args.linux_dir),
+    ):
+        if raw_dir:
+            p = Path(raw_dir)
+            if not p.is_dir():
+                raise NotADirectoryError(f"--{name}-dir does not exist: {p}")
+            platform_dirs[name] = p
+
+    if not platform_dirs:
+        raise ValueError("Provide at least one of --macos-dir, --windows-dir, or --linux-dir.")
+    if args.require_all_platforms and set(platform_dirs.keys()) != {"macos", "windows", "linux"}:
+        missing = sorted({"macos", "windows", "linux"} - set(platform_dirs.keys()))
+        raise ValueError(
+            f"--require-all-platforms is set, but missing platform bundle(s): {', '.join(missing)}."
+        )
+
+    out_dir = Path(args.output_dir)
+    if out_dir.exists():
+        if not args.clean:
+            raise FileExistsError(
+                f"Output directory already exists: {out_dir} (pass --clean to replace it)."
+            )
+        shutil.rmtree(out_dir)
+
+    release_dir = out_dir / "release"
+    staging_dir = out_dir / "site-staging"
+    packages_dir = staging_dir / "packages"
+    meta_dir = staging_dir / "meta"
+    release_dir.mkdir(parents=True)
+    packages_dir.mkdir(parents=True)
+    meta_dir.mkdir(parents=True)
+
+    staged_release_files: list[Path] = []
+    staged_appcasts: list[Path] = []
+
+    for platform, pdir in platform_dirs.items():
+        _validate_platform_metadata(platform, pdir, version, revision)
+
+        # Copy flat downloadable packages into `release/`.
+        platform_downloads = 0
+        for entry in sorted(pdir.iterdir()):
+            if entry.is_dir():
+                continue
+            if entry.name in IGNORED_PLATFORM_FILES:
+                continue
+            if _is_downloadable_artifact(entry):
+                dst = release_dir / entry.name
+                _copy_file_checked(entry, dst)
+                staged_release_files.append(dst)
+                platform_downloads += 1
+
+        if platform_downloads == 0:
+            raise ValueError(f"No downloadable release artifacts found in {platform} dir: {pdir}")
+
+        if platform == "macos":
+            for fname in MACOS_META_FILES:
+                src = pdir / fname
+                if src.is_file():
+                    dst = meta_dir / fname
+                    _copy_file_checked(src, dst)
+                    staged_appcasts.append(dst)
+        elif platform == "windows":
+            for fname in WINDOWS_META_FILES:
+                src = pdir / fname
+                if src.is_file():
+                    dst = meta_dir / fname
+                    _copy_file_checked(src, dst)
+                    staged_appcasts.append(dst)
+        elif platform == "linux":
+            apt_dir = pdir / "site" / "debian"
+            if apt_dir.is_dir():
+                _split_linux_repo_tree(apt_dir, "debian", ".deb", packages_dir, meta_dir)
+            rpm_dir = pdir / "site" / "rpm"
+            if rpm_dir.is_dir():
+                _split_linux_repo_tree(rpm_dir, "rpm", ".rpm", packages_dir, meta_dir)
+
+    # Production releases must include signed update feeds and Linux repos to avoid broken cutovers.
+    if paths.channel == "production" and args.require_all_platforms:
+        required_meta = (
+            meta_dir / "appcast-macos.xml",
+            meta_dir / "appcast-windows.xml",
+        )
+        for req in required_meta:
+            if not req.is_file():
+                raise ValueError(
+                    f"Production staging requires {req.name} to be present (ensure platform Sparkle signing secrets are configured)."
+                )
+        if not (meta_dir / "debian").is_dir() or not (meta_dir / "rpm").is_dir():
+            raise ValueError(
+                "Production staging requires signed Linux APT (site/debian) and DNF (site/rpm) repositories."
+            )
+
+    # Verify every staged appcast references valid files in `release/` and matches the target channel prefix.
+    expected_base = None if args.skip_url_prefix_check else paths.download_base_url
+    for appcast in staged_appcasts:
+        verify_appcast_against_release(
+            appcast_path=appcast,
+            release_dir=release_dir,
+            expected_version=version,
+            expected_full_version=full_version,
+            expected_download_base_url=expected_base,
+        )
+
+    # Emit unified `checksum.txt` inside `release/`.
+    checksum_lines = [
+        f"{sha256_file(p)}  {p.name}\n"
+        for p in sorted(staged_release_files, key=lambda item: item.name)
+    ]
+    (release_dir / "checksum.txt").write_text("".join(checksum_lines), encoding="utf-8")
+
+    # Emit canonical update metadata inside `site-staging/meta/`.
+    (meta_dir / "metadata.properties").write_text(
+        f"app.version = {version}\napp.revision = {revision}\n",
+        encoding="utf-8",
+    )
+    (meta_dir / "desktop.json").write_text(
+        json.dumps({"version": version, "revision": str(revision)}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    manifest = {
+        "schema_version": 1,
+        "channel": paths.channel,
+        "version": version,
+        "revision": str(revision),
+        "full_version": full_version,
+        "platforms": sorted(platform_dirs.keys()),
+        "oss": {
+            "bucket": paths.bucket,
+            "release_prefix": paths.release_prefix,
+            "staging_prefix": paths.staging_prefix,
+            "live_prefix": paths.live_prefix,
+            "download_base_url": paths.download_base_url,
+            "cdn_refresh_url": paths.cdn_refresh_url,
+        },
+        "packages": _collect_tree_hashes(packages_dir),
+        "meta": _collect_tree_hashes(meta_dir),
+        "release": _collect_tree_hashes(release_dir),
+    }
+    (meta_dir / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    # Written last: publish-release.yml refuses any staging prefix without this marker.
+    (staging_dir / "staging-complete").write_text(f"{full_version}\n", encoding="utf-8")
+
+    print(
+        f"Assembled unified staging bundle for {full_version} "
+        f"(channel={paths.channel}, platforms={','.join(sorted(platform_dirs.keys()))}): {out_dir}"
+    )
+    print(
+        f"  release files: {len(staged_release_files)}, "
+        f"packages/ files: {len(manifest['packages'])}, "
+        f"meta/ files: {len(manifest['meta']) + 1}"
+    )
+    return 0
+
+
+def cmd_verify_staging(args: argparse.Namespace) -> int:
+    staging_dir = Path(args.staging_dir)
+    if not staging_dir.is_dir():
+        raise NotADirectoryError(f"Staging directory not found: {staging_dir}")
+
+    marker_path = staging_dir / "staging-complete"
+    if not marker_path.is_file():
+        raise FileNotFoundError(f"Missing staging-complete marker in {staging_dir}.")
+    marker_val = marker_path.read_text(encoding="utf-8").strip()
+    version, revision = parse_full_version(marker_val)
+
+    if args.version and version != args.version:
+        raise ValueError(f"staging-complete version '{version}' != expected '{args.version}'.")
+    if args.revision is not None and revision != validate_revision(args.revision):
+        raise ValueError(f"staging-complete revision '{revision}' != expected '{args.revision}'.")
+
+    packages_dir = staging_dir / "packages"
+    meta_dir = staging_dir / "meta"
+    if not packages_dir.is_dir() or not meta_dir.is_dir():
+        raise ValueError(f"Staging directory {staging_dir} must contain both packages/ and meta/.")
+
+    # Verify strict immutable vs mutable separation.
+    for pkg_file in packages_dir.rglob("*"):
+        if pkg_file.is_file():
+            lower = pkg_file.name.lower()
+            if not (lower.endswith(".deb") or lower.endswith(".rpm")):
+                raise ValueError(
+                    f"Non-package file found under packages/: {pkg_file.relative_to(packages_dir)}"
+                )
+    for meta_file in meta_dir.rglob("*"):
+        if meta_file.is_file():
+            lower = meta_file.name.lower()
+            if lower.endswith(".deb") or lower.endswith(".rpm"):
+                raise ValueError(
+                    f"Immutable package binary leaked into meta/: {meta_file.relative_to(meta_dir)}"
+                )
+
+    got_ver, got_rev = parse_metadata_properties(
+        (meta_dir / "metadata.properties").read_text(encoding="utf-8")
+    )
+    if got_ver != version or got_rev != str(revision):
+        raise ValueError(
+            f"meta/metadata.properties reports {got_ver}.{got_rev}, expected {marker_val}."
+        )
+
+    dj = json.loads((meta_dir / "desktop.json").read_text(encoding="utf-8"))
+    if str(dj.get("version")) != version or str(dj.get("revision")) != str(revision):
+        raise ValueError(f"meta/desktop.json does not match {marker_val}.")
+
+    manifest_path = meta_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing meta/manifest.json in {staging_dir}.")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    if manifest.get("full_version") != marker_val:
+        raise ValueError(
+            f"manifest.json full_version '{manifest.get('full_version')}' != '{marker_val}'."
+        )
+    if args.channel and manifest.get("channel") != args.channel:
+        raise ValueError(
+            f"manifest.json channel '{manifest.get('channel')}' != expected '{args.channel}'."
+        )
+    if args.require_all_platforms and set(manifest.get("platforms", [])) != {
+        "macos",
+        "windows",
+        "linux",
+    }:
+        raise ValueError(
+            f"manifest.json platforms {manifest.get('platforms')} do not cover all 3 platforms."
+        )
+
+    # Verify every file hash in packages/ and meta/ (excluding manifest.json itself).
+    actual_packages = _collect_tree_hashes(packages_dir)
+    if actual_packages != manifest.get("packages"):
+        raise ValueError("packages/ tree does not match manifest.json inventory/hashes.")
+
+    actual_meta = _collect_tree_hashes(meta_dir)
+    actual_meta.pop("manifest.json", None)
+    if actual_meta != manifest.get("meta"):
+        raise ValueError("meta/ tree does not match manifest.json inventory/hashes.")
+
+    if args.release_dir:
+        release_dir = Path(args.release_dir)
+        verify_checksum_file(release_dir / "checksum.txt", release_dir)
+        actual_release = _collect_tree_hashes(release_dir)
+        if actual_release != manifest.get("release"):
+            raise ValueError("release/ tree does not match manifest.json inventory/hashes.")
+
+        expected_base = (
+            None
+            if args.skip_url_prefix_check
+            else manifest.get("oss", {}).get("download_base_url")
+        )
+        for fname in (*MACOS_META_FILES, *WINDOWS_META_FILES):
+            appcast = meta_dir / fname
+            if appcast.is_file():
+                verify_appcast_against_release(
+                    appcast_path=appcast,
+                    release_dir=release_dir,
+                    expected_version=version,
+                    expected_full_version=marker_val,
+                    expected_download_base_url=expected_base,
+                )
+
+    print(
+        f"Verified staging directory {staging_dir}: OK "
+        f"({marker_val}, channel={manifest.get('channel')}, "
+        f"platforms={','.join(manifest.get('platforms', []))})"
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Assemble, verify, and resolve OSS staging/publish layouts for CrossPaste Desktop."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_paths = sub.add_parser(
+        "resolve-oss-paths", help="Resolve OSS release, staging, and live prefixes for a channel."
+    )
+    p_paths.add_argument("--channel", required=True, choices=CHANNELS)
+    p_paths.add_argument("--full-version", required=True, help="Full version x.y.z.<revision>.")
+    p_paths.add_argument("--bucket", default="crosspaste-desktop")
+    p_paths.add_argument("--public-origin", default="https://oss.crosspaste.com")
+    p_paths.add_argument("--format", choices=("json", "github-output"), default="json")
+    p_paths.set_defaults(func=cmd_resolve_oss_paths)
+
+    p_stage = sub.add_parser(
+        "stage", help="Combine platform release bundles into release/ and site-staging/{packages,meta}."
+    )
+    p_stage.add_argument("--version", required=True, help="SemVer version (e.g. 3.0.0).")
+    p_stage.add_argument("--revision", required=True, help="Canonical decimal revision 0..65535.")
+    p_stage.add_argument("--cargo-toml", help="Optional Cargo.toml to enforce workspace version match.")
+    p_stage.add_argument("--channel", default="native-preview", choices=CHANNELS)
+    p_stage.add_argument("--bucket", default="crosspaste-desktop")
+    p_stage.add_argument("--public-origin", default="https://oss.crosspaste.com")
+    p_stage.add_argument("--macos-dir", help="Downloaded macOS release bundle directory.")
+    p_stage.add_argument("--windows-dir", help="Downloaded Windows release bundle directory.")
+    p_stage.add_argument("--linux-dir", help="Downloaded Linux release bundle directory.")
+    p_stage.add_argument("--output-dir", required=True, help="Output directory for release/ and site-staging/.")
+    p_stage.add_argument("--clean", action="store_true", help="Remove existing --output-dir before staging.")
+    p_stage.add_argument(
+        "--require-all-platforms",
+        action="store_true",
+        help="Fail unless macOS, Windows, and Linux bundles are all provided.",
+    )
+    p_stage.add_argument(
+        "--skip-url-prefix-check",
+        action="store_true",
+        help="Skip verifying that appcast enclosure URLs start with the channel download_base_url.",
+    )
+    p_stage.set_defaults(func=cmd_stage)
+
+    p_ver = sub.add_parser("verify-staging", help="Verify an assembled site-staging/ (and optional release/) tree.")
+    p_ver.add_argument("--staging-dir", required=True, help="Path to site-staging directory.")
+    p_ver.add_argument("--release-dir", help="Optional path to sibling release directory.")
+    p_ver.add_argument("--version", help="Expected SemVer version.")
+    p_ver.add_argument("--revision", help="Expected canonical decimal revision.")
+    p_ver.add_argument("--channel", choices=CHANNELS, help="Expected release channel.")
+    p_ver.add_argument("--require-all-platforms", action="store_true")
+    p_ver.add_argument("--skip-url-prefix-check", action="store_true")
+    p_ver.set_defaults(func=cmd_verify_staging)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
