@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices.WindowsRuntime;
 using CrossPaste.Core;
 using CrossPaste.FFI;
 using CrossPaste.Windows.Icons;
@@ -11,6 +12,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Foundation;
+using Windows.Graphics.Imaging;
 using Windows.Storage;
 using Windows.Storage.Streams;
 using Windows.System;
@@ -61,6 +63,7 @@ internal sealed partial class PasteCardControl : UserControl
     private readonly TextBlock _top9Text;
 
     private readonly TitleEditCommitter _titleCommitter = new();
+    private readonly ScaleTransform _dragScaleTransform = new() { ScaleX = 1.0, ScaleY = 1.0 };
 
     private PasteCardViewModel _card;
     private int _index;
@@ -77,7 +80,10 @@ internal sealed partial class PasteCardControl : UserControl
     private bool _showTop9;
     private bool _isPanelVisible = true;
     private bool _lastPressWasShift;
+    private Point? _lastPressPosition;
     private bool _isDragActive;
+    private int _dragSessionGeneration;
+    private SoftwareBitmap? _activeDragPreviewBitmap;
 
     private PasteSyncProgressItem? _syncProgress;
     private PreSidePreviewView? _loadingView;
@@ -280,7 +286,11 @@ internal sealed partial class PasteCardControl : UserControl
             Child = _top9Text,
         };
 
-        _rootGrid = new Grid();
+        _rootGrid = new Grid
+        {
+            RenderTransformOrigin = new Point(0.5, 0.5),
+            RenderTransform = _dragScaleTransform,
+        };
         _rootGrid.Children.Add(_cardContainer);
         _rootGrid.Children.Add(_selectionOverlay);
         _rootGrid.Children.Add(_top9Badge);
@@ -489,6 +499,10 @@ internal sealed partial class PasteCardControl : UserControl
     public void SetPanelVisibility(bool isVisible)
     {
         _isPanelVisible = isVisible;
+        if (!isVisible)
+        {
+            EndDragState();
+        }
         ApplyAnimationPlaybackState(ShouldPlayAnimations);
     }
 
@@ -653,11 +667,13 @@ internal sealed partial class PasteCardControl : UserControl
 
     private void Card_PointerPressed(object sender, PointerRoutedEventArgs e)
     {
-        var props = e.GetCurrentPoint(_rootGrid).Properties;
+        var point = e.GetCurrentPoint(_cardContainer);
+        var props = point.Properties;
         var isShiftPressed = (e.KeyModifiers & VirtualKeyModifiers.Shift) != 0;
         _lastPressWasShift = isShiftPressed;
         if (props.IsLeftButtonPressed)
         {
+            _lastPressPosition = point.Position;
             _callbacks.OnSelect(_card.Id, isShiftPressed);
         }
         else if (props.IsRightButtonPressed && !_isSelected)
@@ -676,6 +692,8 @@ internal sealed partial class PasteCardControl : UserControl
         _callbacks.OnDoubleTap(_card.Id, false);
     }
 
+    private sealed record CapturedDragPreview(SoftwareBitmap Bitmap, Point AnchorPoint);
+
     private async void Card_DragStarting(UIElement sender, DragStartingEventArgs args)
     {
         if (_card.IsLoading || _isEditingTitle)
@@ -685,32 +703,50 @@ internal sealed partial class PasteCardControl : UserControl
         }
 
         var snapshotCard = _card;
+        var dragSessionGen = ++_dragSessionGeneration;
+        // Prefer the element-relative DIP press position from PointerPressed rather than
+        // DragStartingEventArgs.GetPosition, which returns mis-scaled physical coordinates on
+        // high-DPI displays (microsoft-ui-xaml#5520) and pushes the drag preview off-center.
+        var grabPoint = _lastPressPosition
+            ?? new Point(_cardContainer.ActualWidth / 2.0, _cardContainer.ActualHeight / 2.0);
         _isDragActive = true;
         _callbacks.OnDragStateChanged(true);
         args.AllowedOperations = DataPackageOperation.Copy;
         args.Data.RequestedOperation = DataPackageOperation.Copy;
 
         var deferral = args.GetDeferral();
+        CapturedDragPreview? dragPreview = null;
         try
         {
+            // Fetch full paste detail off the UI thread concurrently while rendering the scaled,
+            // translucent drag preview on the UI thread (before dimming the source card).
+            Task<PasteDetailViewModel?> detailTask = CardDragPayloadBuilder.RequiresDetailFetch(snapshotCard)
+                ? _callbacks.OnLoadPasteDetailAsync(snapshotCard.Id).WaitAsync(TimeSpan.FromSeconds(5))
+                : Task.FromResult<PasteDetailViewModel?>(null);
+
+            dragPreview = await TryCaptureDragPreviewAsync(grabPoint);
+
             PasteDetailViewModel? detail = null;
-            if (CardDragPayloadBuilder.RequiresDetailFetch(snapshotCard))
+            try
             {
-                try
-                {
-                    detail = await _callbacks
-                        .OnLoadPasteDetailAsync(snapshotCard.Id)
-                        .WaitAsync(TimeSpan.FromSeconds(5));
-                }
-                catch
-                {
-                    detail = null;
-                }
+                detail = await detailTask;
+            }
+            catch
+            {
+                detail = null;
+            }
+
+            if (_dragSessionGeneration != dragSessionGen)
+            {
+                dragPreview?.Bitmap.Dispose();
+                args.Cancel = true;
+                return;
             }
 
             var payload = CardDragPayloadBuilder.Build(snapshotCard, detail);
             if (!payload.HasPayload)
             {
+                dragPreview?.Bitmap.Dispose();
                 args.Cancel = true;
                 EndDragState();
                 return;
@@ -773,6 +809,13 @@ internal sealed partial class PasteCardControl : UserControl
                     }
                 }
 
+                if (_dragSessionGeneration != dragSessionGen)
+                {
+                    dragPreview?.Bitmap.Dispose();
+                    args.Cancel = true;
+                    return;
+                }
+
                 if (storageItems.Count > 0)
                 {
                     args.Data.SetStorageItems(storageItems, readOnly: true);
@@ -788,12 +831,25 @@ internal sealed partial class PasteCardControl : UserControl
 
             if (!populatedAny)
             {
+                dragPreview?.Bitmap.Dispose();
                 args.Cancel = true;
                 EndDragState();
+                return;
             }
+
+            if (dragPreview is not null)
+            {
+                _activeDragPreviewBitmap?.Dispose();
+                _activeDragPreviewBitmap = dragPreview.Bitmap;
+                args.DragUI.SetContentFromSoftwareBitmap(dragPreview.Bitmap, dragPreview.AnchorPoint);
+                dragPreview = null;
+            }
+
+            ApplyDragSourceVisual(isDragging: true);
         }
         catch
         {
+            dragPreview?.Bitmap.Dispose();
             args.Cancel = true;
             EndDragState();
         }
@@ -803,6 +859,70 @@ internal sealed partial class PasteCardControl : UserControl
         }
     }
 
+    private async Task<CapturedDragPreview?> TryCaptureDragPreviewAsync(Point grabPoint)
+    {
+        try
+        {
+            var cardWidth = _cardContainer.ActualWidth;
+            var cardHeight = _cardContainer.ActualHeight;
+            if (cardWidth <= 0 || cardHeight <= 0)
+            {
+                return null;
+            }
+
+            var previewSize = CardDragVisualHelper.ComputePreviewSize(cardWidth, cardHeight);
+            if (previewSize.Width <= 0 || previewSize.Height <= 0)
+            {
+                return null;
+            }
+
+            var renderTarget = new RenderTargetBitmap();
+            await renderTarget.RenderAsync(_cardContainer, previewSize.Width, previewSize.Height);
+            if (renderTarget.PixelWidth <= 0 || renderTarget.PixelHeight <= 0)
+            {
+                return null;
+            }
+
+            var pixelBuffer = await renderTarget.GetPixelsAsync();
+            var pixels = pixelBuffer.ToArray();
+            if (pixels.Length < renderTarget.PixelWidth * renderTarget.PixelHeight * 4)
+            {
+                return null;
+            }
+
+            CardDragVisualHelper.ApplyPremultipliedOpacity(pixels, CardDragVisualHelper.PreviewOpacity);
+
+            var bitmap = SoftwareBitmap.CreateCopyFromBuffer(
+                pixels.AsBuffer(),
+                BitmapPixelFormat.Bgra8,
+                renderTarget.PixelWidth,
+                renderTarget.PixelHeight,
+                BitmapAlphaMode.Premultiplied);
+
+            var anchor = CardDragVisualHelper.ComputeAnchorPoint(
+                grabPoint.X,
+                grabPoint.Y,
+                cardWidth,
+                cardHeight,
+                renderTarget.PixelWidth,
+                renderTarget.PixelHeight);
+
+            return new CapturedDragPreview(bitmap, new Point(anchor.X, anchor.Y));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void ApplyDragSourceVisual(bool isDragging)
+    {
+        _rootGrid.Opacity = isDragging ? CardDragVisualHelper.SourceDimOpacity : 1.0;
+        var scale = isDragging ? CardDragVisualHelper.SourceDragScale : 1.0;
+        _dragScaleTransform.ScaleX = scale;
+        _dragScaleTransform.ScaleY = scale;
+    }
+
     private void Card_DropCompleted(UIElement sender, DropCompletedEventArgs args)
     {
         EndDragState();
@@ -810,6 +930,14 @@ internal sealed partial class PasteCardControl : UserControl
 
     private void EndDragState()
     {
+        _dragSessionGeneration++;
+        _lastPressPosition = null;
+        ApplyDragSourceVisual(isDragging: false);
+        if (_activeDragPreviewBitmap is not null)
+        {
+            _activeDragPreviewBitmap.Dispose();
+            _activeDragPreviewBitmap = null;
+        }
         if (_isDragActive)
         {
             _isDragActive = false;

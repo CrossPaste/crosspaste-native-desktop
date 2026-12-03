@@ -199,6 +199,89 @@ public sealed class InteractionAndOnboardingParityTests
         Assert.True(filePayload.StorageEntries[1].IsDirectory);
     }
 
+    [Fact]
+    public void CardDragVisualHelper_ComputePreviewSizeShrinksByFifteenPercentInDipSpace()
+    {
+        // Standard 260x260 DIP card shrinks 15% -> 221x221 (WinUI DragUI applies display DPI scaling).
+        var standard = CardDragVisualHelper.ComputePreviewSize(260.0, 260.0);
+        Assert.Equal(221, standard.Width);
+        Assert.Equal(221, standard.Height);
+
+        // Tall 360x360 DIP card shrinks 15% -> 306x306.
+        var tall = CardDragVisualHelper.ComputePreviewSize(360.0, 360.0);
+        Assert.Equal(306, tall.Width);
+        Assert.Equal(306, tall.Height);
+
+        // Compact 180x180 DIP card shrinks 15% -> 153x153.
+        var compact = CardDragVisualHelper.ComputePreviewSize(180.0, 180.0);
+        Assert.Equal(153, compact.Width);
+        Assert.Equal(153, compact.Height);
+
+        // Invalid dimensions return empty preview size.
+        var invalid = CardDragVisualHelper.ComputePreviewSize(0.0, 260.0);
+        Assert.Equal(0, invalid.Width);
+        Assert.Equal(0, invalid.Height);
+    }
+
+    [Fact]
+    public void CardDragVisualHelper_ComputeAnchorPointMapsProportionallyAndClamps()
+    {
+        var center = CardDragVisualHelper.ComputeAnchorPoint(130.0, 130.0, 260.0, 260.0, 374, 374);
+        Assert.Equal(187.0, center.X);
+        Assert.Equal(187.0, center.Y);
+
+        var quarter = CardDragVisualHelper.ComputeAnchorPoint(65.0, 195.0, 260.0, 260.0, 200, 200);
+        Assert.Equal(50.0, quarter.X);
+        Assert.Equal(150.0, quarter.Y);
+
+        var clamped = CardDragVisualHelper.ComputeAnchorPoint(-20.0, 500.0, 260.0, 260.0, 200, 200);
+        Assert.Equal(0.0, clamped.X);
+        Assert.Equal(200.0, clamped.Y);
+
+        var fallbackCenter = CardDragVisualHelper.ComputeAnchorPoint(double.NaN, double.NaN, 260.0, 260.0, 200, 200);
+        Assert.Equal(100.0, fallbackCenter.X);
+        Assert.Equal(100.0, fallbackCenter.Y);
+    }
+
+    [Fact]
+    public void CardDragVisualHelper_ApplyPremultipliedOpacityScalesChannelsAndPreservesInvariant()
+    {
+        // Pixel 0: opaque white (255, 255, 255, 255)
+        // Pixel 1: translucent premultiplied color (50, 100, 128, 128)
+        // Pixel 2: transparent corner (0, 0, 0, 0)
+        byte[] pixels =
+        [
+            255, 255, 255, 255,
+            50, 100, 128, 128,
+            0, 0, 0, 0,
+        ];
+
+        CardDragVisualHelper.ApplyPremultipliedOpacity(pixels, CardDragVisualHelper.PreviewOpacity);
+
+        // 255 * 0.70 = 178.5 -> 179
+        Assert.Equal(179, pixels[3]);
+        Assert.Equal(179, pixels[0]);
+        Assert.Equal(179, pixels[1]);
+        Assert.Equal(179, pixels[2]);
+
+        // Translucent pixel scales proportionally and preserves B,G,R <= A
+        Assert.Equal(90, pixels[7]);
+        Assert.True(pixels[4] <= pixels[7] && pixels[5] <= pixels[7] && pixels[6] <= pixels[7]);
+        Assert.Equal(35, pixels[4]);
+        Assert.Equal(70, pixels[5]);
+        Assert.Equal(90, pixels[6]);
+
+        // Transparent corner stays strictly zero
+        Assert.Equal(0, pixels[8]);
+        Assert.Equal(0, pixels[9]);
+        Assert.Equal(0, pixels[10]);
+        Assert.Equal(0, pixels[11]);
+
+        // Zero opacity clears all channels
+        CardDragVisualHelper.ApplyPremultipliedOpacity(pixels, 0.0);
+        Assert.All(pixels, b => Assert.Equal(0, b));
+    }
+
     // =========================================================================
     // 2. Shift + Click Multi-Selection & Sequential Multi-Paste
     // =========================================================================
