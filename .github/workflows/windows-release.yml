@@ -226,12 +226,14 @@ jobs:
           CROSSPASTE_SPARKLE_PRIVATE_ED_KEY: ${{ secrets.WINDOWS_SPARKLE_PRIVATE_ED_KEY }}
           CROSSPASTE_SPARKLE_PUBLIC_ED_KEY: ${{ secrets.WINDOWS_SPARKLE_PUBLIC_ED_KEY }}
           META_VERSION: ${{ needs.prepare.outputs.version }}
+          META_REVISION: ${{ needs.prepare.outputs.revision }}
           META_FULL_VERSION: ${{ needs.prepare.outputs.full_version }}
           INPUT_DOWNLOAD_BASE_URL: ${{ inputs.download_base_url }}
         run: |
           set -euo pipefail
           shopt -s nullglob
           VER="${META_VERSION}"
+          REV="${META_REVISION}"
           FULL_VER="${META_FULL_VERSION}"
           BASE_URL="${INPUT_DOWNLOAD_BASE_URL:-https://oss.crosspaste.com/${FULL_VER}}"
           BASE_URL="${BASE_URL:-https://oss.crosspaste.com/${FULL_VER}}"
@@ -272,6 +274,11 @@ jobs:
             echo "WINDOWS_SPARKLE_PRIVATE_ED_KEY not configured; generating checksum.txt only."
             (cd dist-windows && sha256sum -- * > checksum.txt)
           fi
+
+          # Always emit authoritative version/revision metadata (even when Sparkle signing is skipped)
+          # so unified staging can verify the bundle's exact revision before publishing.
+          printf 'app.version = %s\napp.revision = %s\n' "${VER}" "${REV}" > dist-windows/metadata.properties
+          printf '{\n  "version": "%s",\n  "revision": "%s"\n}\n' "${VER}" "${REV}" > dist-windows/desktop.json
 
       - name: Upload combined Windows release bundle
         uses: actions/upload-artifact@v4

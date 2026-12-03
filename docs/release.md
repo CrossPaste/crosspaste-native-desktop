@@ -1,0 +1,128 @@
+# CrossPaste Desktop Release & OSS Publishing Runbook
+
+This document describes the unified cross-platform release, OSS staging, atomic two-pass site publish, rollback, and future `CrossPaste/crosspaste-desktop` production cutover workflow.
+
+## Isolation Guarantee (Safe Alongside Legacy Kotlin Production)
+
+While `crosspaste-native-desktop` is developed alongside the active Kotlin `CrossPaste/crosspaste-desktop` production releases, all release workflows are **manual (`workflow_dispatch`-only)** and default to the isolated `native-preview` channel:
+
+| Channel | Versioned Downloads (`max-age=2592000`) | Staged Site | Live Update Site (`meta/` `max-age=300`) | Affects Kotlin Production? |
+|---|---|---|---|---|
+| `native-preview` *(default)* | `oss://crosspaste-desktop/native-releases/<ver>/` | `oss://crosspaste-desktop/site-staging-native/<ver>/` | `oss://crosspaste-desktop/site-native/` | **No (zero prefix overlap)** |
+| `production` *(cutover only)* | `oss://crosspaste-desktop/<ver>/` | `oss://crosspaste-desktop/site-staging/<ver>/` | `oss://crosspaste-desktop/site/` | Only on explicit typed confirmation |
+
+Guardrails built into the workflows and [tools/release/assemble_release.py](../tools/release/assemble_release.py):
+- `stage-release.yml` and `publish-release.yml` never trigger automatically on `push`, `pull_request`, `tags`, or `release`.
+- Staging to `production` requires all 3 platform run IDs (`macos_run_id`, `windows_run_id`, `linux_run_id`), signed `appcast-macos.xml` + `appcast-windows.xml`, signed Linux APT/DNF repositories, matching enclosure URL prefixes (`https://oss.crosspaste.com/<full_version>/`), and typing `STAGE-PRODUCTION` into `confirm_production`.
+- Publishing `production` requires typing `PUBLISH-PRODUCTION-SITE` into `confirm_production` and verifying `staging-complete`, `meta/metadata.properties`, and `meta/manifest.json` (`channel == "production"`, all 3 platforms present).
+
+## End-to-End Release Flow
+
+### 1. Build Platform Release Bundles
+
+Run the three manual platform packaging workflows for the same `version` (matching root `Cargo.toml`) and canonical decimal `revision` (no leading zeros):
+
+1. **macOS** (`.github/workflows/macos-release.yml`):
+   - `arch_mode: universal` (or `split`)
+   - `download_base_url`:
+     - Preview: `https://oss.crosspaste.com/native-releases/<ver>.<rev>`
+     - Production: leave empty (defaults to `https://oss.crosspaste.com/<ver>.<rev>`)
+   - `emit_legacy_rss: true` (emits `appcast-aarch64.rss` and `appcast-amd64.rss` for upgrading existing Conveyor macOS installs)
+2. **Windows** (`.github/workflows/windows-release.yml`):
+   - `download_base_url`: match the target channel prefix above
+   - Optional Microsoft Store submission via `.github/workflows/windows-msstore-publish.yml`
+3. **Linux** (`.github/workflows/linux-release.yml`):
+   - Preview: set `rpm_repo_url: https://oss.crosspaste.com/site-native/rpm/` and `apt_repo_url: https://oss.crosspaste.com/site-native/debian`
+   - Production: leave defaults (`https://oss.crosspaste.com/site/rpm/` and `https://oss.crosspaste.com/site/debian`)
+
+Record the three GitHub Actions Run IDs.
+
+### 2. Stage Unified Release (Dry-Run or Upload to OSS)
+
+Dispatch `.github/workflows/stage-release.yml`:
+- Pass `version`, `revision`, `channel` (`native-preview` or `production`), and the platform run IDs.
+- Leave `upload_to_oss: false` first to audit the assembled `release-staging-<channel>-<full_version>` GitHub artifact (`release/checksum.txt`, `site-staging/packages/`, `site-staging/meta/manifest.json`).
+- Re-run with `upload_to_oss: true` to upload:
+  1. Verifies neither `<staging_prefix>/staging-complete` nor `<release_prefix>/checksum.txt` already exists (refuses to overwrite already-staged immutable artifacts; increment `revision` for rebuilt or re-signed packages).
+  2. `release/` → `oss://crosspaste-desktop/<release_prefix>/` (`Cache-Control: public, max-age=2592000`)
+  3. `site-staging/packages/` → `oss://crosspaste-desktop/<staging_prefix>/packages/` (`Cache-Control: public, max-age=2592000`)
+  4. `site-staging/meta/` → `oss://crosspaste-desktop/<staging_prefix>/meta/` (`Cache-Control: public, max-age=300`)
+  5. `staging-complete` written last.
+
+### 3. Publish Staged Update Site (or Roll Back)
+
+Dispatch `.github/workflows/publish-release.yml`:
+- Pass `full_version` (e.g. `3.0.0.1`) and `channel`.
+- The workflow verifies `staging-complete`, `meta/metadata.properties`, and `meta/manifest.json`, then performs an ordered server-side OSS copy:
+  - **Pass 1**: `packages/` → `<live_prefix>/` (`max-age=2592000`)
+  - **Pass 2a**: non-pointer `meta/` files (`Packages*`, `repodata` payloads, appcasts, keyrings) → `<live_prefix>/` (`max-age=300`)
+  - **Pass 2b**: root index/signature pointers (`InRelease`, `Release`, `Release.gpg`, `repomd.xml`, `repomd.xml.asc`, `metadata.properties`) copied last (`max-age=300`)
+  - **Prune stale feeds**: removes any managed top-level appcast feed (`appcast-macos.xml`, `appcast-aarch64.rss`, `appcast-amd64.rss`, `appcast-windows.xml`) absent from the target snapshot so partial preview rollbacks never leave newer feeds behind.
+- Verifies live `<live_prefix>/metadata.properties` and expected/pruned feeds, then runs a best-effort Alibaba Cloud DCDN directory refresh.
+- **Instant rollback**:
+  - Rolling back to an earlier native staged version: re-dispatch `publish-release.yml` with the earlier `full_version`.
+  - Rolling back `production` to a **pre-cutover Kotlin staged snapshot** (under `site-staging/<kotlin_ver>/`, which predates `meta/manifest.json`): set `channel: production`, `confirm_production: PUBLISH-PRODUCTION-SITE`, and `allow_legacy_rollback: true`.
+
+### 4. Testing `native-preview` Updates on Desktop Clients
+
+Because `download_base_url` only configures the enclosure URLs inside the generated appcast, desktop clients still default to checking the production `site/` feed unless overridden for preview testing:
+
+- **macOS (Sparkle 2)**:
+  ```bash
+  CROSSPASTE_SPARKLE_APPCAST_URL="https://oss.crosspaste.com/site-native/appcast-macos.xml" \
+    /Applications/CrossPaste.app/Contents/MacOS/CrossPaste
+  ```
+- **Windows (NetSparkle 3, PowerShell — default per-user Inno Setup install path; adjust if installed to a custom directory)**:
+  ```powershell
+  $env:CROSSPASTE_SPARKLE_APPCAST_URL = "https://oss.crosspaste.com/site-native/appcast-windows.xml"
+  & "$env:LOCALAPPDATA\Programs\CrossPaste\CrossPaste.exe"
+  ```
+- **Linux (metadata check + APT/DNF preview repos)**:
+  ```bash
+  CROSSPASTE_UPDATE_BASE_URL="https://oss.crosspaste.com/site-native" crosspaste-linux
+  ```
+  (Linux packages built with `rpm_repo_url=https://oss.crosspaste.com/site-native/rpm/` and `apt_repo_url=https://oss.crosspaste.com/site-native/debian` already subscribe their system package manager to `site-native/`.)
+
+## Kotlin 2.x → Native 3.0.0 Direct Upgrade Pre-Cutover Checklist
+
+Before flipping `channel: production` to migrate existing `CrossPaste/crosspaste-desktop` Kotlin users directly onto native 3.0.0:
+
+- [ ] **macOS (Conveyor → Native Sparkle 2)**: Export the existing 96-byte Conveyor `sparkle.key` via `conveyor keys export` and configure `LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY` so `appcast-aarch64.rss` and `appcast-amd64.rss` upgrade existing 2.3.x installs seamlessly; verify one real 2.3.x → 3.0.0 in-place upgrade on Apple Silicon and Intel.
+- [ ] **Windows Portable ZIP (`WindowsZipUpdater.kt`) — cutover blocker**: Existing Kotlin Windows portable ZIP clients look up `crosspaste-<version>-<revision>-windows-amd64.zip` in `<full_version>/checksum.txt` and mirror the extracted archive over their existing Conveyor directory layout, whereas native builds currently emit `crosspaste-<version>-windows-x64.zip` with a flat WinUI 3 layout. Before flipping `production`, design and verify on a real Windows machine either a compatible transition ZIP archive (plus `checksum.txt` entry) or an explicit in-app/release-note migration path for legacy portable ZIP users.
+- [ ] **Windows Installed / Microsoft Store**: Verify Inno Setup upgrade path / Microsoft Store MSIX submission (`windows-msstore-publish.yml`) against an installed Kotlin 2.3.x copy.
+- [ ] **Linux APT & DNF**: Verify `apt upgrade` (Debian/Ubuntu) and `dnf upgrade` (EL9/Fedora) from Kotlin 2.3.x to native 3.0.0 using the existing `APT_SIGNING_KEY` / `RPM_SIGNING_KEY`.
+- [ ] **Legacy Rollback Dry-Run**: Confirm the last Kotlin `site-staging/2.3.x.<rev>/staging-complete` and `meta/metadata.properties` remain intact on OSS before cutover so `publish-release.yml` with `allow_legacy_rollback: true` can restore `site/` immediately if needed.
+
+## Local Dry-Run & Verification
+
+```bash
+# Run unified staging/publish unit tests (also runs in CI)
+python3 -m unittest discover -s tools/release -p "test_*.py" -v
+
+# Assemble and verify locally from downloaded platform bundles
+python3 tools/release/assemble_release.py stage \
+  --version 3.0.0 --revision 1 \
+  --cargo-toml Cargo.toml \
+  --channel native-preview \
+  --macos-dir /path/to/macos-bundle \
+  --windows-dir /path/to/windows-bundle \
+  --linux-dir /path/to/linux-bundle \
+  --require-all-platforms \
+  --output-dir /tmp/crosspaste-staged --clean
+
+python3 tools/release/assemble_release.py verify-staging \
+  --staging-dir /tmp/crosspaste-staged/site-staging \
+  --release-dir /tmp/crosspaste-staged/release \
+  --version 3.0.0 --revision 1 \
+  --channel native-preview \
+  --require-all-platforms
+```
+
+## Secret Compatibility Checklist for `CrossPaste/crosspaste-desktop` Cutover
+
+When migrating this repository into `CrossPaste/crosspaste-desktop` to replace the legacy Kotlin build:
+- **Reused as-is**: `ALIYUN_ACCESSKEY_ID`, `ALIYUN_ACCESSKEY_SECRET`, `DEVELOPER_ID_APPLICATION`, `APPLE_ASP`, `AUTH_KEY`, `KEY_ID`, `ISSUER_ID`, `RPM_SIGNING_KEY`, `WINDOWS_CLIENT_ID`, `WINDOWS_CLIENT_SECRET`, `WINDOWS_TENANT_ID`, `WINDOWS_STORE_ID`, `WINDOWS_IDENTITY_NAME`, `WINDOWS_PUBLISHER`, `WINDOWS_PUBLISHER_DISPLAY_NAME`.
+- **Additional native release secrets to configure**:
+  - `MACOS_SPARKLE_PRIVATE_ED_KEY` (and/or `LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY` exported from Conveyor's root mnemonic via `conveyor keys export` so existing macOS 2.x installs upgrade cleanly)
+  - `WINDOWS_SPARKLE_PRIVATE_ED_KEY` (+ optional `WINDOWS_SPARKLE_PUBLIC_ED_KEY`, `WINDOWS_SIGN_PFX_BASE64`, `WINDOWS_SIGN_CERT_PASSWORD`)
+  - `APT_SIGNING_KEY` (GPG signing key for Debian/Ubuntu APT repository)
