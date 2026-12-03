@@ -25,6 +25,7 @@ Channel isolation:
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import re
@@ -58,7 +59,7 @@ DOWNLOADABLE_SUFFIXES = (
 )
 
 MACOS_META_FILES = ("appcast-macos.xml", "appcast-aarch64.rss", "appcast-amd64.rss")
-WINDOWS_META_FILES = ("appcast-windows.xml",)
+WINDOWS_META_FILES = ("appcast-windows.xml", "appcast-windows-portable.xml")
 IGNORED_PLATFORM_FILES = (
     "checksum.txt",
     "metadata.properties",
@@ -377,18 +378,20 @@ WINDOWS_PORTABLE_ZIP_FORBIDDEN_LOWER = frozenset(
         "crosspaste.exe",
         "bin/bin/crosspaste-cli.exe",
         "netsparkle_ed25519.pub",
-        "bin/netsparkle_ed25519.pub",
     }
 )
 
 
-def verify_windows_portable_zip(zip_path: Path) -> None:
-    """Validate Windows portable ZIP layout against the Kotlin WindowsZipUpdater.kt contract."""
+def verify_windows_portable_zip(
+    zip_path: Path, *, require_sparkle_key: bool = False
+) -> None:
+    """Validate Windows portable ZIP layout against Kotlin WindowsZipUpdater and native self-update contracts."""
     if not zip_path.is_file():
         raise FileNotFoundError(f"Windows portable ZIP not found: {zip_path}")
 
     files: set[str] = set()
     files_lower: set[str] = set()
+    sparkle_key_bytes: bytes | None = None
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
             for info in zf.infolist():
@@ -416,6 +419,8 @@ def verify_windows_portable_zip(zip_path: Path) -> None:
                     raise ValueError(
                         f"{zip_path.name}: debug symbols (.pdb) must not be shipped ('{raw_name}')."
                     )
+                if lower == "bin/netsparkle_ed25519.pub":
+                    sparkle_key_bytes = zf.read(info)
     except zipfile.BadZipFile as exc:
         raise ValueError(f"{zip_path.name}: invalid ZIP archive ({exc}).") from exc
 
@@ -423,7 +428,7 @@ def verify_windows_portable_zip(zip_path: Path) -> None:
         if forbidden in files_lower:
             raise ValueError(
                 f"{zip_path.name}: forbidden entry '{forbidden}' found "
-                "(portable ZIP must place CrossPaste.exe under bin/ and omit NetSparkle_Ed25519.pub)."
+                "(portable ZIP must place CrossPaste.exe under bin/, CLI under app/bin/, and NetSparkle_Ed25519.pub under bin/)."
             )
 
     missing = [req for req in WINDOWS_PORTABLE_ZIP_REQUIRED_FILES if req not in files]
@@ -433,9 +438,29 @@ def verify_windows_portable_zip(zip_path: Path) -> None:
             f"compatibility: {', '.join(missing)}."
         )
 
+    if sparkle_key_bytes is not None:
+        try:
+            decoded = base64.b64decode(sparkle_key_bytes.decode("utf-8").strip(), validate=True)
+        except Exception as exc:
+            raise ValueError(
+                f"{zip_path.name}: invalid Base64 in bin/NetSparkle_Ed25519.pub ({exc})."
+            ) from exc
+        if len(decoded) != 32:
+            raise ValueError(
+                f"{zip_path.name}: bin/NetSparkle_Ed25519.pub must decode to 32 bytes, got {len(decoded)}."
+            )
+    elif require_sparkle_key:
+        raise ValueError(
+            f"{zip_path.name}: missing bin/NetSparkle_Ed25519.pub required for signed Windows portable ZIP self-update."
+        )
+
 
 def verify_windows_portable_zips_in_release(
-    release_dir: Path, *, version: str, revision: int
+    release_dir: Path,
+    *,
+    version: str,
+    revision: int,
+    require_sparkle_key: bool = False,
 ) -> None:
     """Ensure release_dir contains the Kotlin-compatible x64 portable ZIP and valid Windows ZIPs."""
     expected_amd64 = f"crosspaste-{version}-{revision}-windows-amd64.zip"
@@ -466,7 +491,7 @@ def verify_windows_portable_zips_in_release(
         )
 
     for zpath in windows_zips:
-        verify_windows_portable_zip(zpath)
+        verify_windows_portable_zip(zpath, require_sparkle_key=require_sparkle_key)
 
 
 def _collect_tree_hashes(root_dir: Path) -> dict[str, dict[str, int | str]]:
@@ -615,6 +640,7 @@ def cmd_stage(args: argparse.Namespace) -> int:
         required_meta = (
             meta_dir / "appcast-macos.xml",
             meta_dir / "appcast-windows.xml",
+            meta_dir / "appcast-windows-portable.xml",
         )
         for req in required_meta:
             if not req.is_file():
@@ -626,11 +652,18 @@ def cmd_stage(args: argparse.Namespace) -> int:
                 "Production staging requires signed Linux APT (site/debian) and DNF (site/rpm) repositories."
             )
 
-    # Verify Windows portable ZIP naming and internal `bin/CrossPaste.exe` layout
-    # required for seamless upgrades from existing Kotlin 2.x WindowsZipUpdater installs.
+    # Verify Windows portable ZIP naming, internal `bin/CrossPaste.exe` + `app/bin/crosspaste-cli.exe`
+    # layout, and embedded Ed25519 key when signed portable self-update is enabled.
     if "windows" in platform_dirs:
+        require_portable_key = (
+            paths.channel == "production"
+            or (meta_dir / "appcast-windows-portable.xml").is_file()
+        )
         verify_windows_portable_zips_in_release(
-            release_dir, version=version, revision=revision
+            release_dir,
+            version=version,
+            revision=revision,
+            require_sparkle_key=require_portable_key,
         )
 
     # Verify every staged appcast references valid files in `release/` and matches the target channel prefix.
@@ -789,8 +822,15 @@ def cmd_verify_staging(args: argparse.Namespace) -> int:
             raise ValueError("release/ tree does not match manifest.json inventory/hashes.")
 
         if "windows" in manifest.get("platforms", []):
+            require_portable_key = (
+                manifest.get("channel") == "production"
+                or (meta_dir / "appcast-windows-portable.xml").is_file()
+            )
             verify_windows_portable_zips_in_release(
-                release_dir, version=version, revision=revision
+                release_dir,
+                version=version,
+                revision=revision,
+                require_sparkle_key=require_portable_key,
             )
 
         expected_base = (

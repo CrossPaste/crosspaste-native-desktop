@@ -18,6 +18,8 @@ param(
 
     [string]$AppcastPath = "",
 
+    [string]$PortableAppcastPath = "",
+
     [string]$SparklePublicKey = $env:CROSSPASTE_SPARKLE_PUBLIC_ED_KEY,
 
     [switch]$ExpectSparklePublicKey,
@@ -226,8 +228,22 @@ if (-not [string]::IsNullOrWhiteSpace($PortableZipPath)) {
         }
         Assert-Condition (-not ($entries -contains "CrossPaste.exe")) "portable ZIP must place CrossPaste.exe under bin/ (not archive root) to match Kotlin WindowsZipUpdater layout"
         Assert-Condition (-not ($entries -contains "bin/bin/crosspaste-cli.exe")) "portable ZIP must stage crosspaste-cli.exe under app/bin/ (not duplicated under bin/bin/) to preserve Kotlin PATH entries"
-        Assert-Condition (-not ($entries -contains "NetSparkle_Ed25519.pub")) "portable ZIP must not contain NetSparkle_Ed25519.pub"
-        Assert-Condition (-not ($entries -contains "bin/NetSparkle_Ed25519.pub")) "portable ZIP must not contain bin/NetSparkle_Ed25519.pub"
+        Assert-Condition (-not ($entries -contains "NetSparkle_Ed25519.pub")) "portable ZIP must not place NetSparkle_Ed25519.pub at archive root"
+        if ($ExpectSparklePublicKey) {
+            Assert-Condition ($entries -contains "bin/NetSparkle_Ed25519.pub") "portable ZIP missing bin/NetSparkle_Ed25519.pub required for signed in-place self-update"
+            $pubEntry = $zip.GetEntry("bin/NetSparkle_Ed25519.pub")
+            if ($null -eq $pubEntry) {
+                $pubEntry = $zip.GetEntry("bin\NetSparkle_Ed25519.pub")
+            }
+            Assert-Condition ($null -ne $pubEntry) "portable ZIP failed to open bin/NetSparkle_Ed25519.pub"
+            $pubReader = New-Object System.IO.StreamReader($pubEntry.Open(), [System.Text.Encoding]::UTF8)
+            try {
+                $pubBytes = [Convert]::FromBase64String($pubReader.ReadToEnd().Trim())
+                Assert-Condition ($pubBytes.Length -eq 32) "portable ZIP bin/NetSparkle_Ed25519.pub must decode to 32 bytes, got $($pubBytes.Length)"
+            } finally {
+                $pubReader.Dispose()
+            }
+        }
         Assert-Condition (-not ($entries | Where-Object { $_.EndsWith(".pdb", [StringComparison]::OrdinalIgnoreCase) })) "portable ZIP must not contain .pdb symbols"
     } finally {
         $zip.Dispose()
@@ -295,6 +311,25 @@ if (-not [string]::IsNullOrWhiteSpace($AppcastPath)) {
     & $pythonCmd.Source $appcastScript verify --appcast $ResolvedAppcastPath --public-key $EffectiveSparkleKey --artifacts-dir $artifactsDir
     Assert-Condition ($LASTEXITCODE -eq 0) "appcast Ed25519 signature verification failed"
     Write-Host "==> AppCast Ed25519 signature verification PASSED"
+}
+
+if (-not [string]::IsNullOrWhiteSpace($PortableAppcastPath)) {
+    Assert-Condition (Test-Path -LiteralPath $PortableAppcastPath -PathType Leaf) "portable appcast file not found: $PortableAppcastPath"
+    Assert-Condition (-not [string]::IsNullOrWhiteSpace($SparklePublicKey)) "PortableAppcastPath verification requires -SparklePublicKey or CROSSPASTE_SPARKLE_PUBLIC_ED_KEY"
+    $ResolvedPortableAppcastPath = (Resolve-Path -LiteralPath $PortableAppcastPath).Path
+    $EffectiveSparkleKey = $SparklePublicKey
+    if (Test-Path -LiteralPath $EffectiveSparkleKey -PathType Leaf) {
+        $EffectiveSparkleKey = (Resolve-Path -LiteralPath $EffectiveSparkleKey).Path
+    }
+    $pythonCmd = Get-Command "python3" -ErrorAction SilentlyContinue
+    if (-not $pythonCmd) {
+        $pythonCmd = Get-Command "python" -ErrorAction Stop
+    }
+    $appcastScript = Join-Path $ScriptDir "generate_appcast.py"
+    $artifactsDir = Split-Path -Parent $ResolvedPortableAppcastPath
+    & $pythonCmd.Source $appcastScript verify --kind portable --appcast $ResolvedPortableAppcastPath --public-key $EffectiveSparkleKey --artifacts-dir $artifactsDir
+    Assert-Condition ($LASTEXITCODE -eq 0) "portable appcast Ed25519 signature verification failed"
+    Write-Host "==> Portable AppCast Ed25519 signature verification PASSED"
 }
 
 if ($RunSmoke) {

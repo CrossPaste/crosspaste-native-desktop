@@ -168,7 +168,7 @@ jobs:
               pointers.append("metadata.properties")
           Path("pointer-meta-files.txt").write_text("\n".join(pointers) + ("\n" if pointers else ""), encoding="utf-8")
 
-          managed_feeds = ("appcast-macos.xml", "appcast-aarch64.rss", "appcast-amd64.rss", "appcast-windows.xml")
+          managed_feeds = ("appcast-macos.xml", "appcast-aarch64.rss", "appcast-amd64.rss", "appcast-windows.xml", "appcast-windows-portable.xml")
           present_feeds = [f for f in managed_feeds if f in meta_keys]
           absent_feeds = [f for f in managed_feeds if f not in meta_keys]
           Path("expected-feeds.txt").write_text("\n".join(present_feeds) + ("\n" if present_feeds else ""), encoding="utf-8")
@@ -207,7 +207,7 @@ jobs:
               HAS_PACKAGES="true"
             fi
             # Remove native-only feeds when rolling back to a legacy Kotlin Conveyor site.
-            printf '%s\n' "appcast-macos.xml" "appcast-windows.xml" > prune-feeds.txt
+            printf '%s\n' "appcast-macos.xml" "appcast-windows.xml" "appcast-windows-portable.xml" > prune-feeds.txt
           else
             echo "error: ${MANIFEST_URI} not found. Pass allow_legacy_rollback=true only when intentionally rolling back production to a pre-cutover Kotlin snapshot." >&2
             exit 1

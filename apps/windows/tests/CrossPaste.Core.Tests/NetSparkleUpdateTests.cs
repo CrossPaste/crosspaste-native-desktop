@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -27,7 +28,15 @@ public sealed class NetSparkleUpdateTests
     private sealed class FakeSparkleDriver : INetSparkleUpdateDriver
     {
         public WindowsUpdateChannel Channel { get; init; } = WindowsUpdateChannel.Sparkle;
-        public bool IsSparkleActive => Channel == WindowsUpdateChannel.Sparkle;
+        public bool IsSparkleActive => Channel is WindowsUpdateChannel.Sparkle or WindowsUpdateChannel.PortableZip;
+        public string? PendingApplyFailure { get; set; }
+
+        public string? ConsumePreviousApplyFailure()
+        {
+            var detail = PendingApplyFailure;
+            PendingApplyFailure = null;
+            return detail;
+        }
 
         public SparkleCheckOutcome NextCheckOutcome { get; set; } =
             new(Succeeded: true, HasUpdate: false, Candidate: null);
@@ -797,6 +806,540 @@ public sealed class NetSparkleUpdateTests
             if (Directory.Exists(dir))
             {
                 Directory.Delete(dir, recursive: true);
+            }
+        }
+    }
+
+    private static byte[] BuildPortableZipBytes(Dictionary<string, byte[]>? entries = null, bool addSymlink = false)
+    {
+        entries ??= new Dictionary<string, byte[]>
+        {
+            ["bin/CrossPaste.exe"] = Encoding.UTF8.GetBytes("MZ-new-gui"),
+            ["bin/crosspaste_ffi.dll"] = Encoding.UTF8.GetBytes("MZ-new-ffi"),
+            ["bin/NetSparkle_Ed25519.pub"] = Encoding.UTF8.GetBytes("pub-key"),
+            ["app/bin/crosspaste-cli.exe"] = Encoding.UTF8.GetBytes("MZ-new-cli"),
+            ["LICENSE"] = Encoding.UTF8.GetBytes("AGPL-3.0"),
+        };
+
+        using var ms = new MemoryStream();
+        using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach (var (name, content) in entries)
+            {
+                var entry = zip.CreateEntry(name);
+                using var stream = entry.Open();
+                stream.Write(content, 0, content.Length);
+            }
+
+            if (addSymlink)
+            {
+                var sym = zip.CreateEntry("bin/evil-link");
+                sym.ExternalAttributes = (0xA1FF << 16);
+                using var stream = sym.Open();
+                var target = Encoding.UTF8.GetBytes("../outside");
+                stream.Write(target, 0, target.Length);
+            }
+        }
+
+        return ms.ToArray();
+    }
+
+    private static string CreatePortableInstallTree(string rootDir, string? publicKeyBase64 = null)
+    {
+        var binDir = Path.Combine(rootDir, "bin");
+        var appBinDir = Path.Combine(rootDir, "app", "bin");
+        Directory.CreateDirectory(binDir);
+        Directory.CreateDirectory(appBinDir);
+        File.WriteAllText(Path.Combine(binDir, "CrossPaste.exe"), "old-gui");
+        File.WriteAllText(Path.Combine(binDir, "crosspaste_ffi.dll"), "old-ffi");
+        File.WriteAllText(Path.Combine(binDir, "stale-old-v300.dll"), "should-be-purged");
+        File.WriteAllText(Path.Combine(appBinDir, "crosspaste-cli.exe"), "old-cli");
+        File.WriteAllText(Path.Combine(rootDir, "LICENSE"), "old-license");
+        if (!string.IsNullOrWhiteSpace(publicKeyBase64))
+        {
+            File.WriteAllText(Path.Combine(binDir, "NetSparkle_Ed25519.pub"), publicKeyBase64 + "\n");
+        }
+        return binDir;
+    }
+
+    [Fact]
+    public void PortableZipChannelDetection_RespectsLayoutWritabilityAndKeyWithoutInstallerFallback()
+    {
+        var (publicKey, _) = GenerateEd25519KeyPair();
+        var root = Path.Combine(Path.GetTempPath(), "CrossPaste Portable Detect " + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var binDir = CreatePortableInstallTree(root, publicKey);
+            Assert.Equal(
+                Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                WindowsPortableZipUpdater.TryDetectPortableInstallRoot(binDir));
+
+            // Writable portable dir + embedded NetSparkle_Ed25519.pub -> PortableZip channel.
+            using var portableDriver = new NetSparkleUpdateDriver(
+                isPackagedStoreAppOverride: false,
+                baseDirectoryOverride: binDir,
+                isPortableDirWritableOverride: true);
+            Assert.Equal(WindowsUpdateChannel.PortableZip, portableDriver.Channel);
+            Assert.True(portableDriver.IsSparkleActive);
+            Assert.Equal(WindowsUpdatePackageKind.PortableZip, portableDriver.PackageKind);
+
+            // Read-only portable dir with valid key -> ManualFallback (NEVER Sparkle installer!).
+            using var readOnlyDriver = new NetSparkleUpdateDriver(
+                isPackagedStoreAppOverride: false,
+                baseDirectoryOverride: binDir,
+                isPortableDirWritableOverride: false);
+            Assert.Equal(WindowsUpdateChannel.ManualFallback, readOnlyDriver.Channel);
+            Assert.False(readOnlyDriver.IsSparkleActive);
+
+            // Keyless portable dir -> ManualFallback.
+            File.Delete(Path.Combine(binDir, "NetSparkle_Ed25519.pub"));
+            using var keylessDriver = new NetSparkleUpdateDriver(
+                isPackagedStoreAppOverride: false,
+                baseDirectoryOverride: binDir,
+                isPortableDirWritableOverride: true);
+            Assert.Equal(WindowsUpdateChannel.ManualFallback, keylessDriver.Channel);
+
+            // Inno Setup installed layout (unins000.exe present) is NOT treated as portable ZIP.
+            File.WriteAllText(Path.Combine(root, "unins000.exe"), "uninstaller");
+            Assert.Null(WindowsPortableZipUpdater.TryDetectPortableInstallRoot(binDir));
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void ResolvePortableAppcastUrl_DerivesSiblingPortableFeedPreservingChannelPrefix()
+    {
+        Assert.Equal(
+            "https://oss.crosspaste.com/site/appcast-windows-portable.xml",
+            WindowsPortableZipUpdater.ResolvePortableAppcastUrl("https://oss.crosspaste.com/site/appcast-windows.xml"));
+        Assert.Equal(
+            "https://oss.crosspaste.com/site-native/appcast-windows-portable.xml",
+            WindowsPortableZipUpdater.ResolvePortableAppcastUrl("https://oss.crosspaste.com/site-native/appcast-windows.xml"));
+        Assert.Equal(
+            WindowsPortableZipUpdater.DefaultPortableAppcastUrl,
+            WindowsPortableZipUpdater.ResolvePortableAppcastUrl(null));
+    }
+
+    [Fact]
+    public void CrossPasteWindowsAppCastFilter_PortableModeAcceptsSignedZipsAndRejectsInstallers()
+    {
+        var items = new List<AppCastItem>
+        {
+            new()
+            {
+                Version = "3.4.0.1",
+                ShortVersion = "3.4.0",
+                OperatingSystem = "windows-x64",
+                DownloadLink = "https://oss.crosspaste.com/3.4.0.1/CrossPaste-3.4.0-windows-x64-setup.exe",
+                DownloadSignature = "sig-exe",
+            },
+            new()
+            {
+                Version = "3.3.0.1",
+                ShortVersion = "3.3.0",
+                OperatingSystem = "windows-arm64",
+                DownloadLink = "https://oss.crosspaste.com/3.3.0.1/crosspaste-3.3.0-1-windows-arm64.zip",
+                DownloadSignature = "sig-arm64",
+            },
+            new()
+            {
+                Version = "3.2.0.1",
+                ShortVersion = "3.2.0",
+                OperatingSystem = "windows-x64",
+                DownloadLink = "https://oss.crosspaste.com/3.2.0.1/crosspaste-3.2.0-1-windows-amd64.zip",
+                DownloadSignature = "", // unsigned -> rejected
+            },
+            new()
+            {
+                Version = "3.1.0.2",
+                ShortVersion = "3.1.0",
+                OperatingSystem = "windows-x64",
+                DownloadLink = "https://oss.crosspaste.com/3.1.0.2/crosspaste-3.1.0-2-windows-amd64.zip",
+                DownloadSignature = "sig-amd64",
+            },
+        };
+
+        var x64PortableFilter = new CrossPasteWindowsAppCastFilter(
+            targetArch: Architecture.X64,
+            requireSignature: true,
+            packageKind: WindowsUpdatePackageKind.PortableZip);
+        var x64Matches = x64PortableFilter.GetFilteredAppCastItems(SemVerLike.Parse("3.0.0"), items).ToList();
+        Assert.Single(x64Matches);
+        Assert.Equal("3.1.0", x64Matches[0].ShortVersion);
+        Assert.EndsWith("-windows-amd64.zip", x64Matches[0].DownloadLink);
+
+        var arm64PortableFilter = new CrossPasteWindowsAppCastFilter(
+            targetArch: Architecture.Arm64,
+            requireSignature: true,
+            packageKind: WindowsUpdatePackageKind.PortableZip);
+        var arm64Matches = arm64PortableFilter.GetFilteredAppCastItems(SemVerLike.Parse("3.0.0"), items).ToList();
+        Assert.Single(arm64Matches);
+        Assert.Equal("3.3.0", arm64Matches[0].ShortVersion);
+    }
+
+    [Fact]
+    public void ExtractAndValidatePortableZip_AcceptsValidArchiveAndRejectsUnsafeOrMalformedArchives()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "CrossPaste Zip Extract " + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var validZip = Path.Combine(tempRoot, "valid.zip");
+            File.WriteAllBytes(validZip, BuildPortableZipBytes());
+            var validStaging = Path.Combine(tempRoot, "stage-valid");
+            Assert.True(WindowsPortableZipUpdater.ExtractAndValidatePortableZip(validZip, validStaging, out var err), err);
+            Assert.True(File.Exists(Path.Combine(validStaging, "bin", "CrossPaste.exe")));
+            Assert.True(File.Exists(Path.Combine(validStaging, "app", "bin", "crosspaste-cli.exe")));
+
+            var invalidCases = new Dictionary<string, byte[]>
+            {
+                ["zip-slip"] = BuildPortableZipBytes(new Dictionary<string, byte[]>
+                {
+                    ["bin/CrossPaste.exe"] = Encoding.UTF8.GetBytes("gui"),
+                    ["bin/crosspaste_ffi.dll"] = Encoding.UTF8.GetBytes("ffi"),
+                    ["app/bin/crosspaste-cli.exe"] = Encoding.UTF8.GetBytes("cli"),
+                    ["LICENSE"] = Encoding.UTF8.GetBytes("lic"),
+                    ["../escape.txt"] = Encoding.UTF8.GetBytes("bad"),
+                }),
+                ["symlink"] = BuildPortableZipBytes(addSymlink: true),
+                ["flat-root-exe"] = BuildPortableZipBytes(new Dictionary<string, byte[]>
+                {
+                    ["CrossPaste.exe"] = Encoding.UTF8.GetBytes("gui"),
+                    ["bin/CrossPaste.exe"] = Encoding.UTF8.GetBytes("gui"),
+                    ["bin/crosspaste_ffi.dll"] = Encoding.UTF8.GetBytes("ffi"),
+                    ["app/bin/crosspaste-cli.exe"] = Encoding.UTF8.GetBytes("cli"),
+                    ["LICENSE"] = Encoding.UTF8.GetBytes("lic"),
+                }),
+                ["wrong-cli-path"] = BuildPortableZipBytes(new Dictionary<string, byte[]>
+                {
+                    ["bin/CrossPaste.exe"] = Encoding.UTF8.GetBytes("gui"),
+                    ["bin/crosspaste_ffi.dll"] = Encoding.UTF8.GetBytes("ffi"),
+                    ["bin/bin/crosspaste-cli.exe"] = Encoding.UTF8.GetBytes("cli"),
+                    ["LICENSE"] = Encoding.UTF8.GetBytes("lic"),
+                }),
+                ["leaked-pdb"] = BuildPortableZipBytes(new Dictionary<string, byte[]>
+                {
+                    ["bin/CrossPaste.exe"] = Encoding.UTF8.GetBytes("gui"),
+                    ["bin/crosspaste_ffi.dll"] = Encoding.UTF8.GetBytes("ffi"),
+                    ["bin/CrossPaste.pdb"] = Encoding.UTF8.GetBytes("pdb"),
+                    ["app/bin/crosspaste-cli.exe"] = Encoding.UTF8.GetBytes("cli"),
+                    ["LICENSE"] = Encoding.UTF8.GetBytes("lic"),
+                }),
+            };
+
+            foreach (var (name, bytes) in invalidCases)
+            {
+                var badZip = Path.Combine(tempRoot, $"{name}.zip");
+                File.WriteAllBytes(badZip, bytes);
+                var badStaging = Path.Combine(tempRoot, $"stage-{name}");
+                Assert.False(WindowsPortableZipUpdater.ExtractAndValidatePortableZip(badZip, badStaging, out _), $"Expected {name} to fail");
+                Assert.False(Directory.Exists(badStaging), $"Expected failed staging dir for {name} to be cleaned up");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task NetSparkleUpdateDriver_PortableZipEndToEnd_VerifiesEd25519AndBlocksPostDownloadTampering()
+    {
+        var (publicKey, expandedPrivateKey) = GenerateEd25519KeyPair();
+        var zipPayload = BuildPortableZipBytes();
+        var validSig = Convert.ToBase64String(Ed25519.Sign(zipPayload, expandedPrivateKey));
+
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var baseUrl = $"http://127.0.0.1:{port}";
+
+        var portableAppcastXml = $"""
+            <?xml version="1.0" encoding="utf-8"?>
+            <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+              <channel>
+                <title>CrossPaste Windows Portable Updates</title>
+                <item>
+                  <title>Version 3.1.0 (x64)</title>
+                  <sparkle:releaseNotesLink>{baseUrl}/releases/tag/3.1.0.1</sparkle:releaseNotesLink>
+                  <enclosure url="{baseUrl}/crosspaste-3.1.0-1-windows-amd64.zip"
+                             sparkle:version="3.1.0.1"
+                             sparkle:shortVersionString="3.1.0"
+                             sparkle:os="windows-x64"
+                             sparkle:edSignature="{validSig}"
+                             length="{zipPayload.Length}"
+                             type="application/octet-stream" />
+                </item>
+              </channel>
+            </rss>
+            """;
+
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await listener.AcceptTcpClientAsync(serverCts.Token);
+                }
+                catch
+                {
+                    break;
+                }
+
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    using (var reader = new StreamReader(stream, Encoding.ASCII, leaveOpen: true))
+                    {
+                        var requestLine = await reader.ReadLineAsync();
+                        if (string.IsNullOrEmpty(requestLine))
+                        {
+                            return;
+                        }
+                        while (!string.IsNullOrEmpty(await reader.ReadLineAsync()))
+                        {
+                        }
+
+                        var path = requestLine.Split(' ')[1];
+                        byte[] body;
+                        string contentType;
+                        if (path.EndsWith("appcast-windows-portable.xml", StringComparison.Ordinal))
+                        {
+                            body = Encoding.UTF8.GetBytes(portableAppcastXml);
+                            contentType = "application/xml; charset=utf-8";
+                        }
+                        else if (path.EndsWith("crosspaste-3.1.0-1-windows-amd64.zip", StringComparison.Ordinal))
+                        {
+                            body = zipPayload;
+                            contentType = "application/octet-stream";
+                        }
+                        else
+                        {
+                            var notFound = Encoding.ASCII.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            await stream.WriteAsync(notFound);
+                            return;
+                        }
+
+                        var header = Encoding.ASCII.GetBytes(
+                            $"HTTP/1.1 200 OK\r\nContent-Type: {contentType}\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+                        await stream.WriteAsync(header);
+                        await stream.WriteAsync(body);
+                        await stream.FlushAsync();
+                    }
+                });
+            }
+        });
+
+        var tempRoot = Path.Combine(Path.GetTempPath(), "CrossPaste Portable E2E " + Guid.NewGuid().ToString("N"));
+        var installRoot = Path.Combine(tempRoot, "install");
+        var downloadDir = Path.Combine(tempRoot, "downloads");
+        try
+        {
+            var binDir = CreatePortableInstallTree(installRoot, publicKey);
+            using var driver = new NetSparkleUpdateDriver(
+                isPackagedStoreAppOverride: false,
+                targetArchitecture: Architecture.X64,
+                downloadDirectory: downloadDir,
+                baseDirectoryOverride: binDir,
+                isPortableDirWritableOverride: true);
+
+            Assert.Equal(WindowsUpdateChannel.PortableZip, driver.Channel);
+
+            var settings = SettingsStore.DefaultSnapshot() with { AppVersion = "3.0.0" };
+            // Pass the installer appcast URL — PortableZip channel automatically derives `appcast-windows-portable.xml`.
+            var check = await driver.CheckForUpdatesAsync(
+                settings,
+                $"{baseUrl}/appcast-windows.xml",
+                $"{baseUrl}/releases",
+                CancellationToken.None);
+            Assert.True(check.Succeeded);
+            Assert.True(check.HasUpdate);
+            Assert.NotNull(check.Candidate);
+            Assert.Equal("3.1.0", check.Candidate!.Version);
+
+            var download = await driver.DownloadUpdateAsync(
+                settings,
+                check.Candidate,
+                onProgressPercent: null,
+                CancellationToken.None);
+            Assert.True(download.Succeeded, download.ErrorMessage);
+            Assert.NotNull(download.DownloadedFilePath);
+            Assert.EndsWith(".zip", download.DownloadedFilePath!);
+
+            // Valid signed ZIP must pass NetSparkle.InstallUpdate + pre-install Ed25519 verification +
+            // ZIP extraction/layout validation and reach the atomic exit gate (DeferredByApp cleans staging dir).
+            var validExitChecked = false;
+            var deferredResult = await driver.InstallUpdateAsync(
+                check.Candidate,
+                download.DownloadedFilePath!,
+                tryBeginExitForUpdateAsync: () =>
+                {
+                    validExitChecked = true;
+                    return Task.FromResult(false);
+                },
+                onAbortExitForUpdate: null,
+                closeApplicationAsync: () => Task.CompletedTask,
+                CancellationToken.None);
+            Assert.Equal(SparkleInstallResult.DeferredByApp, deferredResult);
+            Assert.True(validExitChecked);
+            Assert.Empty(Directory.GetDirectories(downloadDir, "portable-staging-*"));
+
+            // Post-download tampering on disk MUST be rejected by pre-install Ed25519 verification before exiting.
+            File.WriteAllBytes(download.DownloadedFilePath!, Encoding.UTF8.GetBytes("tampered-after-download"));
+            var exitReserved = false;
+            var installResult = await driver.InstallUpdateAsync(
+                check.Candidate,
+                download.DownloadedFilePath!,
+                tryBeginExitForUpdateAsync: () =>
+                {
+                    exitReserved = true;
+                    return Task.FromResult(true);
+                },
+                onAbortExitForUpdate: null,
+                closeApplicationAsync: () => Task.CompletedTask,
+                CancellationToken.None);
+            Assert.Equal(SparkleInstallResult.Failed, installResult);
+            Assert.False(exitReserved);
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            await Task.WhenAny(serverTask, Task.Delay(500));
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void UpdateCheckStore_SurfacesPreviousPortableApplyFailureMarkerOnce()
+    {
+        var fakeDriver = new FakeSparkleDriver
+        {
+            Channel = WindowsUpdateChannel.PortableZip,
+            PendingApplyFailure = "apply-update failed: apply code 8, rolled back ok",
+        };
+        var dispatcher = new ImmediateDispatcher();
+        var localeStore = new LocaleStore(dispatcher);
+        var notificationStore = new NotificationStore(dispatcher);
+        using var store = new UpdateCheckStore(
+            dispatcher,
+            _ => { },
+            getEndpoints: () => TestEndpoints(),
+            sparkleDriver: fakeDriver);
+
+        Assert.True(store.SurfacePreviousApplyFailureIfAny(localeStore, notificationStore));
+        Assert.Equal("update_apply_failed", store.FailureReasonKey);
+        Assert.Equal(UpdateInstallPhase.Failed, store.InstallPhase);
+
+        // Consumed once -> second call is a no-op.
+        Assert.False(store.SurfacePreviousApplyFailureIfAny(localeStore, notificationStore));
+    }
+
+    [Fact]
+    public async Task StaticPortableZipApplyScript_MirrorsUpgradeAndRollsBackOnMissingStagedBinary()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var tempRoot = Path.Combine(Path.GetTempPath(), "CrossPaste Portable Apply " + Guid.NewGuid().ToString("N"));
+        try
+        {
+            // 1. Happy path: mirror v3.1.0 staged tree over v3.0.0 install dir, purge stale file, clean temp artifacts.
+            var installDir = Path.Combine(tempRoot, "CrossPaste Install");
+            var stagingDir = Path.Combine(tempRoot, "staging-ok");
+            var backupDir = Path.Combine(tempRoot, "backup-ok");
+            var zipPath = Path.Combine(tempRoot, "CrossPaste-update-0123456789abcdef.zip");
+            var markerPath = Path.Combine(tempRoot, WindowsPortableZipUpdater.ApplyFailureMarkerFileName);
+            var logPath = Path.Combine(tempRoot, WindowsPortableZipUpdater.ApplyLogFileName);
+
+            CreatePortableInstallTree(installDir);
+            File.WriteAllBytes(zipPath, BuildPortableZipBytes());
+            Assert.True(WindowsPortableZipUpdater.ExtractAndValidatePortableZip(zipPath, stagingDir, out var err), err);
+
+            var okPsi = WindowsPortableZipUpdater.BuildPortableZipApplyStartInfo(
+                stagingDir: stagingDir,
+                installRoot: installDir,
+                backupDir: backupDir,
+                parentProcessId: 0,
+                zipPathToClean: zipPath,
+                logPath: logPath,
+                failureMarkerPath: markerPath,
+                relaunchExecutablePath: string.Empty,
+                waitTimeoutSeconds: 5);
+            Assert.NotNull(okPsi);
+
+            using (var proc = System.Diagnostics.Process.Start(okPsi!))
+            {
+                Assert.NotNull(proc);
+                await proc!.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(20));
+                Assert.Equal(0, proc.ExitCode);
+            }
+
+            Assert.Equal("MZ-new-gui", File.ReadAllText(Path.Combine(installDir, "bin", "CrossPaste.exe")));
+            Assert.Equal("MZ-new-cli", File.ReadAllText(Path.Combine(installDir, "app", "bin", "crosspaste-cli.exe")));
+            Assert.False(File.Exists(Path.Combine(installDir, "bin", "stale-old-v300.dll")));
+            Assert.False(Directory.Exists(stagingDir));
+            Assert.False(Directory.Exists(backupDir));
+            Assert.False(File.Exists(zipPath));
+            Assert.False(File.Exists(markerPath));
+
+            // 2. Incomplete staging (e.g., AV removed staged exe before apply) leaves install untouched and writes marker.
+            var badStaging = Path.Combine(tempRoot, "staging-bad");
+            var badBackup = Path.Combine(tempRoot, "backup-bad");
+            var badZip = Path.Combine(tempRoot, "CrossPaste-update-fedcba9876543210.zip");
+            File.WriteAllBytes(badZip, BuildPortableZipBytes());
+            Assert.True(WindowsPortableZipUpdater.ExtractAndValidatePortableZip(badZip, badStaging, out _));
+
+            var badPsi = WindowsPortableZipUpdater.BuildPortableZipApplyStartInfo(
+                stagingDir: badStaging,
+                installRoot: installDir,
+                backupDir: badBackup,
+                parentProcessId: 0,
+                zipPathToClean: badZip,
+                logPath: logPath,
+                failureMarkerPath: markerPath,
+                relaunchExecutablePath: string.Empty,
+                waitTimeoutSeconds: 5);
+            Assert.NotNull(badPsi);
+
+            // Simulate AV stripping the staged CLI after BuildPortableZipApplyStartInfo but before apply runs.
+            File.Delete(Path.Combine(badStaging, "app", "bin", "crosspaste-cli.exe"));
+
+            using (var proc = System.Diagnostics.Process.Start(badPsi!))
+            {
+                Assert.NotNull(proc);
+                await proc!.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(20));
+                Assert.Equal(1, proc.ExitCode);
+            }
+
+            Assert.Equal("MZ-new-gui", File.ReadAllText(Path.Combine(installDir, "bin", "CrossPaste.exe")));
+            Assert.True(File.Exists(markerPath));
+            Assert.NotNull(WindowsPortableZipUpdater.ConsumePreviousApplyFailure(tempRoot));
+            Assert.False(File.Exists(markerPath));
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
             }
         }
     }

@@ -148,6 +148,8 @@ public sealed class UpdateCheckStore : IDisposable
             return;
         }
 
+        SurfacePreviousApplyFailureIfAny(localeStore, notificationStore);
+
         var period = interval is TimeSpan custom && custom >= TimeSpan.FromSeconds(1)
             ? custom
             : DefaultPeriodicCheckInterval;
@@ -210,6 +212,41 @@ public sealed class UpdateCheckStore : IDisposable
             }
             cts.Dispose();
         }
+    }
+
+    /// <summary>
+    /// Surfaces any failure marker left behind by a rolled-back portable ZIP self-update so
+    /// an unsuccessful apply never appears to have succeeded silently on relaunch.
+    /// </summary>
+    public bool SurfacePreviousApplyFailureIfAny(LocaleStore localeStore, NotificationStore notificationStore)
+    {
+        var failureDetail = _sparkleDriver.ConsumePreviousApplyFailure();
+        if (string.IsNullOrWhiteSpace(failureDetail))
+        {
+            return false;
+        }
+
+        _dispatcher.TryEnqueue(() =>
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _failureReasonKey = "update_apply_failed";
+            if (_installPhase == UpdateInstallPhase.Idle)
+            {
+                _installPhase = UpdateInstallPhase.Failed;
+            }
+
+            notificationStore.PushLocal(
+                title: localeStore.T("update_apply_failed"),
+                messageType: NotificationMessageType.Error,
+                durationMs: 6_000);
+            StateChanged?.Invoke();
+        });
+
+        return true;
     }
 
     public void DismissDialog()

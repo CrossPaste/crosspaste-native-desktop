@@ -65,7 +65,7 @@ Outputs are written under `apps/windows/dist/`:
 |---|---|---|
 | Published folder | `dist/<mode>-win-<arch>/` | Contains `CrossPaste.exe`, `crosspaste_ffi.dll`, `bin\crosspaste-cli.exe`, `LICENSE` |
 | Desktop Installer (Inno Setup 6) | `dist/CrossPaste-<ver>-windows-<arch>-setup.exe` | Embeds `NetSparkle_Ed25519.pub` → **NetSparkleUpdater 3** signed in-app update |
-| Portable ZIP | `dist/crosspaste-<ver>-<rev>-windows-<amd64\|arm64>.zip` | Stages WinUI 3 payload under `bin/` (`bin\CrossPaste.exe`) and standalone CLI under `app\bin\crosspaste-cli.exe` to match Kotlin `WindowsZipUpdater.kt` and `CliSymlinkService` `PATH` entries for seamless 2.x → 3.0.0 upgrades; strips `NetSparkle_Ed25519.pub` → **ManualFallback** (dedicated native portable ZIP self-update tracked as follow-up) |
+| Portable ZIP | `dist/crosspaste-<ver>-<rev>-windows-<amd64\|arm64>.zip` | Stages WinUI 3 payload under `bin/` (`bin\CrossPaste.exe`, `bin\NetSparkle_Ed25519.pub`) and standalone CLI under `app\bin\crosspaste-cli.exe` to match Kotlin `WindowsZipUpdater.kt` and `CliSymlinkService` `PATH` entries; writable directories use **PortableZip** Ed25519-verified in-place ZIP self-update via `appcast-windows-portable.xml` (read-only/keyless directories stay on **ManualFallback**) |
 | Microsoft Store MSIX (x64) | `dist/crosspaste-<ver>-store.x64.msix` | Strips `NetSparkle_Ed25519.pub`, manifest Version `x.y.z.0`, includes CLI execution aliases (`crosspaste.exe`, `crosspaste-cli.exe`) & inbound TCP/UDP firewall rules → **Microsoft Store** (multi-arch `x64 + ARM64` `.msixbundle` tracked in #151) |
 
 > **Version alignment**: `build.ps1` reads the workspace version from the root `Cargo.toml` and refuses mismatched `-AppVersion` values, because the Rust host (`CARGO_PKG_VERSION`) and `NetSparkleUpdater` report the compiled workspace version. Bump `Cargo.toml` before cutting a new release.
@@ -90,9 +90,24 @@ python3 apps/windows/scripts/generate_appcast.py generate \
   --output apps/windows/dist/appcast-windows.xml \
   --checksum-out apps/windows/dist/checksum.txt
 
+# Sign x64 / ARM64 portable ZIPs and emit appcast-windows-portable.xml
+python3 apps/windows/scripts/generate_appcast.py generate \
+  --kind portable \
+  --version 3.0.0 \
+  --full-version 3.0.0.1 \
+  --base-url https://oss.crosspaste.com/3.0.0.1 \
+  --installer apps/windows/dist/crosspaste-3.0.0-1-windows-amd64.zip \
+  --private-key sparkle-private.key \
+  --output apps/windows/dist/appcast-windows-portable.xml
+
 # Verify XML structure, file sizes, and Ed25519 signatures
 python3 apps/windows/scripts/generate_appcast.py verify \
   --appcast apps/windows/dist/appcast-windows.xml \
+  --public-key NetSparkle_Ed25519.pub \
+  --artifacts-dir apps/windows/dist
+python3 apps/windows/scripts/generate_appcast.py verify \
+  --kind portable \
+  --appcast apps/windows/dist/appcast-windows-portable.xml \
   --public-key NetSparkle_Ed25519.pub \
   --artifacts-dir apps/windows/dist
 ```
