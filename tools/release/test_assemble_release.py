@@ -71,7 +71,7 @@ def _make_portable_zip_bytes(entries: dict[str, bytes] | None = None) -> bytes:
         entries = {
             "bin/CrossPaste.exe": b"MZ-gui",
             "bin/crosspaste_ffi.dll": b"MZ-ffi",
-            "bin/bin/crosspaste-cli.exe": b"MZ-cli",
+            "app/bin/crosspaste-cli.exe": b"MZ-cli",
             "bin/LICENSE": b"AGPL-3.0",
             "bin/Assets/Icons/crosspaste.ico": b"ICO",
             "LICENSE": b"AGPL-3.0",
@@ -527,7 +527,8 @@ class TestUnifiedReleaseAssembly(unittest.TestCase):
                 0,
             )
 
-            # Reject flat root `CrossPaste.exe` layout, leaked Sparkle key, PDB symbols, and zip-slip.
+            # Reject flat root `CrossPaste.exe` layout, wrong CLI path (`bin/bin/` instead of `app/bin/`),
+            # leaked Sparkle key, PDB symbols, and zip-slip.
             invalid_cases = {
                 "flat-layout": {
                     "CrossPaste.exe": b"MZ-gui",
@@ -535,10 +536,18 @@ class TestUnifiedReleaseAssembly(unittest.TestCase):
                     "bin/crosspaste-cli.exe": b"MZ-cli",
                     "LICENSE": b"AGPL-3.0",
                 },
-                "leaked-sparkle-key": {
+                "wrong-cli-path": {
                     "bin/CrossPaste.exe": b"MZ-gui",
                     "bin/crosspaste_ffi.dll": b"MZ-ffi",
                     "bin/bin/crosspaste-cli.exe": b"MZ-cli",
+                    "bin/LICENSE": b"AGPL-3.0",
+                    "bin/Assets/Icons/crosspaste.ico": b"ICO",
+                    "LICENSE": b"AGPL-3.0",
+                },
+                "leaked-sparkle-key": {
+                    "bin/CrossPaste.exe": b"MZ-gui",
+                    "bin/crosspaste_ffi.dll": b"MZ-ffi",
+                    "app/bin/crosspaste-cli.exe": b"MZ-cli",
                     "bin/LICENSE": b"AGPL-3.0",
                     "bin/Assets/Icons/crosspaste.ico": b"ICO",
                     "bin/NetSparkle_Ed25519.pub": b"key",
@@ -547,7 +556,7 @@ class TestUnifiedReleaseAssembly(unittest.TestCase):
                 "leaked-pdb": {
                     "bin/CrossPaste.exe": b"MZ-gui",
                     "bin/crosspaste_ffi.dll": b"MZ-ffi",
-                    "bin/bin/crosspaste-cli.exe": b"MZ-cli",
+                    "app/bin/crosspaste-cli.exe": b"MZ-cli",
                     "bin/LICENSE": b"AGPL-3.0",
                     "bin/Assets/Icons/crosspaste.ico": b"ICO",
                     "bin/CrossPaste.pdb": b"pdb",
@@ -556,7 +565,7 @@ class TestUnifiedReleaseAssembly(unittest.TestCase):
                 "zip-slip": {
                     "bin/CrossPaste.exe": b"MZ-gui",
                     "bin/crosspaste_ffi.dll": b"MZ-ffi",
-                    "bin/bin/crosspaste-cli.exe": b"MZ-cli",
+                    "app/bin/crosspaste-cli.exe": b"MZ-cli",
                     "bin/LICENSE": b"AGPL-3.0",
                     "bin/Assets/Icons/crosspaste.ico": b"ICO",
                     "../escape.txt": b"bad",

@@ -225,14 +225,34 @@ fn resolve_cli_binary_from_exe(current_exe: Option<&Path>) -> Option<PathBuf> {
         &["crosspaste-cli", "crosspaste"]
     };
 
+    resolve_cli_binary_from_exe_with_names(current_exe, cli_names)
+}
+
+fn resolve_cli_binary_from_exe_with_names(
+    current_exe: Option<&Path>,
+    cli_names: &[&str],
+) -> Option<PathBuf> {
     if let Some(exe) = current_exe {
         if let Some(exe_dir) = exe.parent() {
-            // Packaged macOS bundle: Contents/Resources/bin/crosspaste-cli (matches Kotlin layout)
-            if let Some(contents_dir) = exe_dir.parent() {
+            if let Some(parent_dir) = exe_dir.parent() {
+                // Packaged macOS bundle: Contents/Resources/bin/crosspaste-cli (matches Kotlin layout)
                 for name in cli_names {
-                    let bundled = contents_dir.join("Resources").join("bin").join(name);
+                    let bundled = parent_dir.join("Resources").join("bin").join(name);
                     if is_usable_cli_candidate(&bundled, Some(exe)) {
                         return Some(bundled);
+                    }
+                }
+                // Packaged Windows portable ZIP layout: <root>/bin/CrossPaste.exe alongside
+                // <root>/app/bin/crosspaste-cli.exe (matches Kotlin CliSymlinkService PATH layout)
+                if exe_dir
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
+                {
+                    for name in cli_names {
+                        let portable_app_bin = parent_dir.join("app").join("bin").join(name);
+                        if is_usable_cli_candidate(&portable_app_bin, Some(exe)) {
+                            return Some(portable_app_bin);
+                        }
                     }
                 }
             }
@@ -1568,6 +1588,39 @@ mod tests {
                 Some(appdir.as_os_str()),
             ),
             None
+        );
+    }
+
+    #[test]
+    fn resolve_cli_binary_supports_windows_portable_app_bin_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let gui_dir = dir.path().join("bin");
+        let app_bin_dir = dir.path().join("app").join("bin");
+        fs::create_dir_all(&gui_dir).unwrap();
+        fs::create_dir_all(&app_bin_dir).unwrap();
+
+        let gui_exe = gui_dir.join("CrossPaste.exe");
+        let cli_exe = app_bin_dir.join("crosspaste-cli.exe");
+        fs::write(&gui_exe, b"gui").unwrap();
+        fs::write(&cli_exe, b"cli").unwrap();
+
+        assert_eq!(
+            resolve_cli_binary_from_exe_with_names(Some(&gui_exe), &["crosspaste-cli.exe"]),
+            Some(cli_exe.clone())
+        );
+
+        // Non-`bin` install directories must not accidentally resolve a sibling `../app/bin/`.
+        let installed_dir = dir.path().join("CrossPaste");
+        let installed_bin = installed_dir.join("bin");
+        fs::create_dir_all(&installed_bin).unwrap();
+        let installed_gui = installed_dir.join("CrossPaste.exe");
+        let installed_cli = installed_bin.join("crosspaste-cli.exe");
+        fs::write(&installed_gui, b"gui").unwrap();
+        fs::write(&installed_cli, b"cli").unwrap();
+
+        assert_eq!(
+            resolve_cli_binary_from_exe_with_names(Some(&installed_gui), &["crosspaste-cli.exe"]),
+            Some(installed_cli)
         );
     }
 }

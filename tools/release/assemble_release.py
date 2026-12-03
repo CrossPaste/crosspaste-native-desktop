@@ -367,7 +367,7 @@ def verify_appcast_against_release(
 WINDOWS_PORTABLE_ZIP_REQUIRED_FILES = (
     "bin/CrossPaste.exe",
     "bin/crosspaste_ffi.dll",
-    "bin/bin/crosspaste-cli.exe",
+    "app/bin/crosspaste-cli.exe",
     "bin/LICENSE",
     "bin/Assets/Icons/crosspaste.ico",
     "LICENSE",
@@ -375,6 +375,7 @@ WINDOWS_PORTABLE_ZIP_REQUIRED_FILES = (
 WINDOWS_PORTABLE_ZIP_FORBIDDEN_LOWER = frozenset(
     {
         "crosspaste.exe",
+        "bin/bin/crosspaste-cli.exe",
         "netsparkle_ed25519.pub",
         "bin/netsparkle_ed25519.pub",
     }

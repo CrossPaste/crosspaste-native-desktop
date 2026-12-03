@@ -65,7 +65,7 @@ Outputs are written under `apps/windows/dist/`:
 |---|---|---|
 | Published folder | `dist/<mode>-win-<arch>/` | Contains `CrossPaste.exe`, `crosspaste_ffi.dll`, `bin\crosspaste-cli.exe`, `LICENSE` |
 | Desktop Installer (Inno Setup 6) | `dist/CrossPaste-<ver>-windows-<arch>-setup.exe` | Embeds `NetSparkle_Ed25519.pub` → **NetSparkleUpdater 3** signed in-app update |
-| Portable ZIP | `dist/crosspaste-<ver>-<rev>-windows-<amd64\|arm64>.zip` | Stages WinUI 3 payload under `bin/` (`bin\CrossPaste.exe`) to match Kotlin `WindowsZipUpdater.kt` for seamless 2.x → 3.0.0 upgrades; strips `NetSparkle_Ed25519.pub` → **ManualFallback** (dedicated native portable ZIP self-update tracked as follow-up) |
+| Portable ZIP | `dist/crosspaste-<ver>-<rev>-windows-<amd64\|arm64>.zip` | Stages WinUI 3 payload under `bin/` (`bin\CrossPaste.exe`) and standalone CLI under `app\bin\crosspaste-cli.exe` to match Kotlin `WindowsZipUpdater.kt` and `CliSymlinkService` `PATH` entries for seamless 2.x → 3.0.0 upgrades; strips `NetSparkle_Ed25519.pub` → **ManualFallback** (dedicated native portable ZIP self-update tracked as follow-up) |
 | Microsoft Store MSIX (x64) | `dist/crosspaste-<ver>-store.x64.msix` | Strips `NetSparkle_Ed25519.pub`, manifest Version `x.y.z.0`, includes CLI execution aliases (`crosspaste.exe`, `crosspaste-cli.exe`) & inbound TCP/UDP firewall rules → **Microsoft Store** (multi-arch `x64 + ARM64` `.msixbundle` tracked in #151) |
 
 > **Version alignment**: `build.ps1` reads the workspace version from the root `Cargo.toml` and refuses mismatched `-AppVersion` values, because the Rust host (`CARGO_PKG_VERSION`) and `NetSparkleUpdater` report the compiled workspace version. Bump `Cargo.toml` before cutting a new release.

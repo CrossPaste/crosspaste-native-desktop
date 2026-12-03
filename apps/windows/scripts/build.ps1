@@ -257,13 +257,24 @@ if ($WantZip) {
         Remove-Item -LiteralPath $ZipPath -Force
     }
     $ZipStage = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-zip-stage-" + [Guid]::NewGuid().ToString("N"))
-    # Stage the entire published WinUI 3 payload under `bin/` so Kotlin 2.x WindowsZipUpdater's
-    # `robocopy /MIR` apply script finds `bin\CrossPaste.exe`, preserves existing shortcuts/autostart,
-    # and keeps `AppContext.BaseDirectory` self-contained inside `bin\`.
+    # Stage the WinUI 3 runtime under `bin/` (`bin\CrossPaste.exe`) and move the standalone CLI
+    # binary to `app\bin\crosspaste-cli.exe` so Kotlin 2.x WindowsZipUpdater's `robocopy /MIR`
+    # apply script finds `bin\CrossPaste.exe`, preserves existing shortcuts/autostart, AND keeps
+    # existing Kotlin `<install_dir>\app\bin` user PATH entries working without duplication.
     $ZipBinStage = Join-Path $ZipStage "bin"
-    New-Item -ItemType Directory -Force -Path $ZipBinStage | Out-Null
+    $ZipAppBinStage = Join-Path $ZipStage "app\bin"
+    New-Item -ItemType Directory -Force -Path $ZipBinStage, $ZipAppBinStage | Out-Null
     try {
         Copy-Item -Path (Join-Path $OutDir "*") -Destination $ZipBinStage -Recurse -Force
+        $NestedCliPath = Join-Path $ZipBinStage "bin\crosspaste-cli.exe"
+        if (-not (Test-Path -LiteralPath $NestedCliPath -PathType Leaf)) {
+            throw "Expected staged CLI binary missing: $NestedCliPath"
+        }
+        Move-Item -LiteralPath $NestedCliPath -Destination (Join-Path $ZipAppBinStage "crosspaste-cli.exe") -Force
+        $NestedBinDir = Join-Path $ZipBinStage "bin"
+        if ((Test-Path -LiteralPath $NestedBinDir -PathType Container) -and ((Get-ChildItem -LiteralPath $NestedBinDir -Force | Measure-Object).Count -eq 0)) {
+            Remove-Item -LiteralPath $NestedBinDir -Force
+        }
         $RootLicense = Join-Path $OutDir "LICENSE"
         if (-not (Test-Path -LiteralPath $RootLicense -PathType Leaf)) {
             throw "Expected LICENSE file missing from publish directory: $RootLicense"
