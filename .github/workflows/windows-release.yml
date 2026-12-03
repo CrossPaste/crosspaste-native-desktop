@@ -68,13 +68,13 @@ jobs:
 
           REV="${INPUT_REVISION:-1}"
           REV="${REV:-1}"
-          if [[ ! "$REV" =~ ^[0-9]+$ ]] || (( REV < 0 || REV > 65535 )); then
-            echo "Invalid revision '$REV': expected integer 0..65535." >&2
+          if [[ ! "$REV" =~ ^(0|[1-9][0-9]*)$ ]] || (( 10#$REV < 0 || 10#$REV > 65535 )); then
+            echo "Invalid revision '$REV': expected canonical decimal integer 0..65535 (no leading zeros)." >&2
             exit 1
           fi
 
-          X64_ENTRY='{"platform":"x64","arch":"x64","rust_target":"x86_64-pc-windows-msvc","formats":"PortableZip,Installer,Msix","build_msix":true,"run_native_e2e":true}'
-          ARM64_ENTRY='{"platform":"ARM64","arch":"arm64","rust_target":"aarch64-pc-windows-msvc","formats":"PortableZip,Installer","build_msix":false,"run_native_e2e":false}'
+          X64_ENTRY='{"platform":"x64","arch":"x64","zip_arch":"amd64","rust_target":"x86_64-pc-windows-msvc","formats":"PortableZip,Installer,Msix","build_msix":true,"run_native_e2e":true}'
+          ARM64_ENTRY='{"platform":"ARM64","arch":"arm64","zip_arch":"arm64","rust_target":"aarch64-pc-windows-msvc","formats":"PortableZip,Installer","build_msix":false,"run_native_e2e":false}'
           if [[ "$INPUT_BUILD_ARM64" == "true" ]]; then
             MATRIX="{\"include\":[${X64_ENTRY},${ARM64_ENTRY}]}"
           else
@@ -160,7 +160,9 @@ jobs:
         env:
           CROSSPASTE_SPARKLE_PUBLIC_ED_KEY: ${{ secrets.WINDOWS_SPARKLE_PUBLIC_ED_KEY }}
           META_VERSION: ${{ needs.prepare.outputs.version }}
+          META_REVISION: ${{ needs.prepare.outputs.revision }}
           MATRIX_ARCH: ${{ matrix.arch }}
+          MATRIX_ZIP_ARCH: ${{ matrix.zip_arch }}
           MATRIX_PLATFORM: ${{ matrix.platform }}
           MATRIX_BUILD_MSIX: ${{ matrix.build_msix }}
           MATRIX_RUN_NATIVE_E2E: ${{ matrix.run_native_e2e }}
@@ -168,13 +170,16 @@ jobs:
           INPUT_RUN_INSTALLER_E2E: ${{ inputs.run_installer_e2e }}
         run: |
           $ver = $env:META_VERSION
+          $rev = $env:META_REVISION
           $arch = $env:MATRIX_ARCH
+          $zipArch = $env:MATRIX_ZIP_ARCH
           $mode = $env:INPUT_PUBLISH_MODE.ToLowerInvariant()
           $verifyArgs = @{
             PublishDir      = "apps\windows\dist\$mode-win-$arch"
             Platform        = $env:MATRIX_PLATFORM
             Version         = $ver
-            PortableZipPath = "apps\windows\dist\crosspaste-$ver-windows-$arch.zip"
+            Revision        = $rev
+            PortableZipPath = "apps\windows\dist\crosspaste-$ver-$rev-windows-$zipArch.zip"
             InstallerPath   = "apps\windows\dist\CrossPaste-$ver-windows-$arch-setup.exe"
           }
           if ($env:MATRIX_BUILD_MSIX -eq "true") {
@@ -200,7 +205,7 @@ jobs:
           name: windows-dist-${{ matrix.arch }}
           path: |
             apps/windows/dist/CrossPaste-*-windows-${{ matrix.arch }}-setup.exe
-            apps/windows/dist/crosspaste-*-windows-${{ matrix.arch }}.zip
+            apps/windows/dist/crosspaste-*-windows-${{ matrix.zip_arch }}.zip
             apps/windows/dist/crosspaste-*-store.${{ matrix.arch }}.msix
           if-no-files-found: error
 
@@ -273,6 +278,18 @@ jobs:
           else
             echo "WINDOWS_SPARKLE_PRIVATE_ED_KEY not configured; generating checksum.txt only."
             (cd dist-windows && sha256sum -- * > checksum.txt)
+          fi
+
+          # Guard the Kotlin WindowsZipUpdater.kt contract: x64 portable ZIP must exist under its
+          # exact `<version>-<revision>-windows-amd64.zip` filename and appear in checksum.txt.
+          EXPECTED_AMD64_ZIP="crosspaste-${VER}-${REV}-windows-amd64.zip"
+          if [[ ! -f "dist-windows/${EXPECTED_AMD64_ZIP}" ]]; then
+            echo "Missing required Kotlin-compatible Windows portable ZIP: dist-windows/${EXPECTED_AMD64_ZIP}" >&2
+            exit 1
+          fi
+          if ! awk -v target="${EXPECTED_AMD64_ZIP}" '$0 ~ /^[0-9a-fA-F]{64}  / && substr($0, 67) == target { found = 1 } END { exit(found ? 0 : 1) }' dist-windows/checksum.txt; then
+            echo "checksum.txt is missing exact SHA-256 entry for ${EXPECTED_AMD64_ZIP}" >&2
+            exit 1
           fi
 
           # Always emit authoritative version/revision metadata (even when Sparkle signing is skipped)

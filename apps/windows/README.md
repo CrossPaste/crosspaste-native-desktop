@@ -65,7 +65,7 @@ Outputs are written under `apps/windows/dist/`:
 |---|---|---|
 | Published folder | `dist/<mode>-win-<arch>/` | Contains `CrossPaste.exe`, `crosspaste_ffi.dll`, `bin\crosspaste-cli.exe`, `LICENSE` |
 | Desktop Installer (Inno Setup 6) | `dist/CrossPaste-<ver>-windows-<arch>-setup.exe` | Embeds `NetSparkle_Ed25519.pub` → **NetSparkleUpdater 3** signed in-app update |
-| Portable ZIP | `dist/crosspaste-<ver>-windows-<arch>.zip` | Strips `NetSparkle_Ed25519.pub` → **ManualFallback** (opens Releases page) |
+| Portable ZIP | `dist/crosspaste-<ver>-<rev>-windows-<amd64\|arm64>.zip` | Stages WinUI 3 payload under `bin/` (`bin\CrossPaste.exe`) and standalone CLI under `app\bin\crosspaste-cli.exe` to match Kotlin `WindowsZipUpdater.kt` and `CliSymlinkService` `PATH` entries for seamless 2.x → 3.0.0 upgrades; strips `NetSparkle_Ed25519.pub` → **ManualFallback** (dedicated native portable ZIP self-update tracked as follow-up) |
 | Microsoft Store MSIX (x64) | `dist/crosspaste-<ver>-store.x64.msix` | Strips `NetSparkle_Ed25519.pub`, manifest Version `x.y.z.0`, includes CLI execution aliases (`crosspaste.exe`, `crosspaste-cli.exe`) & inbound TCP/UDP firewall rules → **Microsoft Store** (multi-arch `x64 + ARM64` `.msixbundle` tracked in #151) |
 
 > **Version alignment**: `build.ps1` reads the workspace version from the root `Cargo.toml` and refuses mismatched `-AppVersion` values, because the Rust host (`CARGO_PKG_VERSION`) and `NetSparkleUpdater` report the compiled workspace version. Bump `Cargo.toml` before cutting a new release.
@@ -84,7 +84,7 @@ python3 apps/windows/scripts/generate_appcast.py generate \
   --full-version 3.0.0.1 \
   --base-url https://oss.crosspaste.com/3.0.0.1 \
   --installer apps/windows/dist/CrossPaste-3.0.0-windows-x64-setup.exe \
-  --checksum-extra apps/windows/dist/crosspaste-3.0.0-windows-x64.zip \
+  --checksum-extra apps/windows/dist/crosspaste-3.0.0-1-windows-amd64.zip \
   --checksum-extra apps/windows/dist/crosspaste-3.0.0-store.x64.msix \
   --private-key sparkle-private.key \
   --output apps/windows/dist/appcast-windows.xml \
@@ -108,7 +108,8 @@ Run automated static + runtime smoke + silent installer lifecycle verification o
   -PublishDir .\apps\windows\dist\selfcontained-win-x64 `
   -Platform x64 `
   -Version 3.0.0 `
-  -PortableZipPath .\apps\windows\dist\crosspaste-3.0.0-windows-x64.zip `
+  -Revision 1 `
+  -PortableZipPath .\apps\windows\dist\crosspaste-3.0.0-1-windows-amd64.zip `
   -InstallerPath .\apps\windows\dist\CrossPaste-3.0.0-windows-x64-setup.exe `
   -MsixPath .\apps\windows\dist\crosspaste-3.0.0-store.x64.msix `
   -AppcastPath .\apps\windows\dist\appcast-windows.xml `
