@@ -73,8 +73,8 @@ jobs:
           fi
 
           REV="${INPUT_REVISION:-1}"
-          if [[ ! "${REV}" =~ ^[0-9]+$ ]] || (( REV < 0 || REV > 65535 )); then
-            echo "Invalid revision '${REV}' (expected integer 0..65535)" >&2
+          if [[ ! "${REV}" =~ ^(0|[1-9][0-9]*)$ ]] || (( 10#${REV} < 0 || 10#${REV} > 65535 )); then
+            echo "Invalid revision '${REV}' (expected canonical decimal integer 0..65535 without leading zeros)" >&2
             exit 1
           fi
 
@@ -327,6 +327,7 @@ jobs:
           META_REVISION: ${{ needs.prepare.outputs.revision }}
           META_FULL_VERSION: ${{ needs.prepare.outputs.full_version }}
           DOWNLOAD_BASE_URL: ${{ needs.prepare.outputs.download_base_url }}
+          INPUT_ARCH_MODE: ${{ inputs.arch_mode }}
           INPUT_EMIT_LEGACY_RSS: ${{ inputs.emit_legacy_rss }}
           SPARKLE_PRIV: ${{ secrets.MACOS_SPARKLE_PRIVATE_ED_KEY }}
           LEGACY_SPARKLE_PRIV: ${{ secrets.LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY }}
@@ -340,6 +341,15 @@ jobs:
             exit 1
           fi
 
+          # Only universal or dual-arch split builds may emit the shared appcast-macos.xml feed.
+          # Single-architecture dispatches emit an arch-scoped feed so Apple Silicon clients can
+          # never accidentally receive an x86_64-only build from the shared feed URL.
+          if [[ "${INPUT_ARCH_MODE}" == "universal" || "${INPUT_ARCH_MODE}" == "split" ]]; then
+            APPCAST_OUT="dist/appcast-macos.xml"
+          else
+            APPCAST_OUT="dist/appcast-macos-${INPUT_ARCH_MODE}.xml"
+          fi
+
           if [[ -n "${SPARKLE_PRIV}" ]]; then
             GEN_ARGS=(
               generate
@@ -348,7 +358,7 @@ jobs:
               --cargo-toml Cargo.toml
               --base-url "${DOWNLOAD_BASE_URL}"
               --private-key -
-              --output dist/appcast-macos.xml
+              --output "${APPCAST_OUT}"
               --metadata-out dist/metadata.properties
               --desktop-json-out dist/desktop.json
               --checksum-out dist/checksum.txt
@@ -373,7 +383,7 @@ jobs:
             PUB_KEY="$(printf '%s' "${SPARKLE_PRIV}" | python3 apps/macos/scripts/generate_appcast.py pubkey --private-key -)"
             VER_ARGS=(
               verify
-              --appcast dist/appcast-macos.xml
+              --appcast "${APPCAST_OUT}"
               --public-key "${PUB_KEY}"
               --artifacts-dir dist
               --version "${META_VERSION}"

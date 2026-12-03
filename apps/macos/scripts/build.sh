@@ -243,8 +243,8 @@ fi
 APP_VERSION="${APP_VERSION:-${WORKSPACE_VERSION}}"
 
 if [[ -n "${REVISION}" ]]; then
-    if [[ ! "${REVISION}" =~ ^[0-9]+$ ]] || (( REVISION < 0 || REVISION > 65535 )); then
-        echo "error: invalid --revision '${REVISION}' (expected integer 0..65535)" >&2
+    if [[ ! "${REVISION}" =~ ^(0|[1-9][0-9]*)$ ]] || (( 10#${REVISION} < 0 || 10#${REVISION} > 65535 )); then
+        echo "error: invalid --revision '${REVISION}' (expected canonical decimal integer 0..65535 without leading zeros)" >&2
         exit 1
     fi
     if [[ -z "${BUNDLE_VERSION}" ]]; then

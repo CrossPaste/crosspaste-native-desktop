@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Generate, sign, and verify Sparkle 2 macOS appcast feeds and release metadata.
 
-Uses zero-dependency RFC 8032 PureEdDSA (Ed25519) signing and verification via
-OpenSSL (with automatic fallback to Python `cryptography` when available) so CI
-runners and developer machines on macOS, Linux, and Windows can generate and
-audit `appcast-macos.xml`, optional legacy Conveyor `appcast-{aarch64,amd64}.rss`
-migration feeds, `metadata.properties`, `desktop.json`, and `checksum.txt`.
+Supports zero-dependency RFC 8032 PureEdDSA (Ed25519) signing and verification
+via OpenSSL 3+ (auto-skipping macOS Apple LibreSSL, with automatic fallback to
+Python `cryptography` when available) plus cross-platform signing for 96-byte
+legacy Sparkle / Hydraulic Conveyor exported Ed25519 keys (`conveyor keys export`).
 
 Key formats accepted:
   - Raw 32-byte Ed25519 public key encoded as Base64 (44 chars; Sparkle `SUPublicEDKey`)
-  - Raw 32-byte Ed25519 seed private key encoded as Base64 (Sparkle 2 `generate_keys` format)
+  - Raw 32-byte Ed25519 seed private key encoded as Base64 (Sparkle 2.6+ `generate_keys` format)
   - 64-byte expanded Ed25519 private key (seed || public) encoded as Base64
+  - 96-byte legacy Sparkle / Conveyor `sparkle.key` (pre-hashed scalar || prefix || public) Base64
   - PKCS#8 PEM Ed25519 private key file
 """
 
@@ -31,6 +31,7 @@ import tempfile
 import urllib.parse
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
@@ -46,9 +47,29 @@ ARCH_PATTERNS = {
 ED25519_PKCS8_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
 ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 
+# RFC 8032 Section 5.1 Ed25519 curve constants (used only for 96-byte legacy
+# pre-hashed Sparkle / Conveyor keys that OpenSSL pkeyutl cannot load directly).
+_ED25519_P = (1 << 255) - 19
+_ED25519_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED25519_D = (-121665 * pow(121666, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+_ED25519_BY = (4 * pow(5, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+_ED25519_BX = 15112221349535400772501151409588531511454012693041857206046113283949847762202
+_ED25519_BASE = (_ED25519_BX, _ED25519_BY, 1, (_ED25519_BX * _ED25519_BY) % _ED25519_P)
+
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$")
-QUAD_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+\.\d+$")
+REVISION_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+QUAD_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+\.(?:0|[1-9][0-9]*)$")
 MIN_OS_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
+
+
+@dataclass(frozen=True)
+class Ed25519SigningKey:
+    """Normalized Ed25519 signing key supporting both 32-byte seeds and 96-byte legacy Sparkle keys."""
+
+    public_key: bytes
+    seed: bytes | None = None
+    expanded_scalar: bytes | None = None
+    expanded_prefix: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +80,71 @@ class ArchiveArtifact:
     signature: str
     length: int
     sha256: str
+
+
+def _ed_point_add(
+    p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]
+) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    p = _ED25519_P
+    a = ((y1 - x1) * (y2 - x2)) % p
+    b = ((y1 + x1) * (y2 + x2)) % p
+    c = (t1 * 2 * _ED25519_D * t2) % p
+    d = (z1 * 2 * z2) % p
+    e = (b - a) % p
+    f = (d - c) % p
+    g = (d + c) % p
+    h = (b + a) % p
+    return ((e * f) % p, (g * h) % p, (f * g) % p, (e * h) % p)
+
+
+def _ed_scalar_mult_base(scalar: int) -> tuple[int, int, int, int]:
+    q = (0, 1, 1, 0)
+    pt = _ED25519_BASE
+    k = scalar
+    while k > 0:
+        if k & 1:
+            q = _ed_point_add(q, pt)
+        pt = _ed_point_add(pt, pt)
+        k >>= 1
+    return q
+
+
+def _ed_encode_point(pt: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = pt
+    inv_z = pow(z, _ED25519_P - 2, _ED25519_P)
+    x = (x * inv_z) % _ED25519_P
+    y = (y * inv_z) % _ED25519_P
+    enc = bytearray(y.to_bytes(32, "little"))
+    enc[31] |= (x & 1) << 7
+    return bytes(enc)
+
+
+def _sha512_file_with_prefix(file_path: Path, *prefixes: bytes) -> bytes:
+    digest = hashlib.sha512()
+    for prefix in prefixes:
+        digest.update(prefix)
+    with file_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.digest()
+
+
+def _sign_file_expanded_ed25519(
+    file_path: Path, scalar_bytes: bytes, prefix_bytes: bytes, public_key: bytes
+) -> str:
+    """Sign raw file bytes using a 96-byte Sparkle/Conveyor pre-hashed Ed25519 key."""
+    a = int.from_bytes(scalar_bytes, "little")
+    r_hash = _sha512_file_with_prefix(file_path, prefix_bytes)
+    r = int.from_bytes(r_hash, "little") % _ED25519_L
+    r_enc = _ed_encode_point(_ed_scalar_mult_base(r))
+
+    k_hash = _sha512_file_with_prefix(file_path, r_enc, public_key)
+    k = int.from_bytes(k_hash, "little") % _ED25519_L
+    s = (r + k * a) % _ED25519_L
+    sig = r_enc + s.to_bytes(32, "little")
+    return base64.b64encode(sig).decode("ascii")
 
 
 def _der_to_pem(der: bytes, label: str) -> bytes:
@@ -75,19 +161,105 @@ def _pem_to_der(pem: bytes) -> bytes:
     return base64.b64decode("".join(lines))
 
 
-def _resolve_openssl() -> str:
-    exe = shutil.which("openssl")
-    if exe:
-        return exe
-    for candidate in (
+def _openssl_candidates() -> list[str]:
+    raw_candidates: list[str] = []
+    env_bin = os.environ.get("OPENSSL_BIN", "").strip()
+    if env_bin:
+        raw_candidates.append(env_bin)
+
+    # Prefer Homebrew OpenSSL 3+ (keg-only paths first) before macOS system /usr/bin/openssl (LibreSSL).
+    for fixed in (
+        "/opt/homebrew/opt/openssl@3/bin/openssl",
         "/opt/homebrew/bin/openssl",
+        "/usr/local/opt/openssl@3/bin/openssl",
         "/usr/local/bin/openssl",
-        "/usr/bin/openssl",
     ):
-        if Path(candidate).is_file():
+        raw_candidates.append(fixed)
+
+    which_exe = shutil.which("openssl")
+    if which_exe:
+        raw_candidates.append(which_exe)
+
+    raw_candidates.append("/usr/bin/openssl")
+
+    dedup: list[str] = []
+    seen: set[str] = set()
+    for candidate in raw_candidates:
+        p = Path(candidate)
+        if not p.is_file():
+            continue
+        try:
+            resolved = str(p.resolve())
+        except OSError:
+            resolved = candidate
+        if resolved not in seen:
+            seen.add(resolved)
+            dedup.append(candidate)
+    return dedup
+
+
+def _probe_openssl_ed25519(openssl_exe: str) -> bool:
+    """Return True iff `openssl_exe` supports Ed25519 key loading and `pkeyutl -rawin`."""
+    try:
+        ver_proc = subprocess.run(
+            [openssl_exe, "version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except OSError:
+        return False
+    if ver_proc.returncode != 0:
+        return False
+    ver_text = ver_proc.stdout.decode("utf-8", errors="replace").strip()
+    if "LibreSSL" in ver_text:
+        return False
+
+    # Probe real Ed25519 signing support (`pkeyutl -sign -rawin`) using RFC 8032 test vector 1 seed.
+    test_seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    priv_pem = _der_to_pem(ED25519_PKCS8_PREFIX + test_seed, "PRIVATE KEY")
+    with tempfile.TemporaryDirectory() as tmp:
+        priv_path = Path(tmp) / "probe.pem"
+        msg_path = Path(tmp) / "msg.bin"
+        sig_path = Path(tmp) / "sig.bin"
+        priv_path.write_bytes(priv_pem)
+        msg_path.write_bytes(b"")
+        proc = subprocess.run(
+            [
+                openssl_exe,
+                "pkeyutl",
+                "-sign",
+                "-inkey",
+                str(priv_path),
+                "-rawin",
+                "-in",
+                str(msg_path),
+                "-out",
+                str(sig_path),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        return proc.returncode == 0 and sig_path.is_file() and sig_path.stat().st_size == 64
+
+
+@lru_cache(maxsize=1)
+def _resolve_openssl() -> str:
+    found_any = False
+    for candidate in _openssl_candidates():
+        found_any = True
+        if _probe_openssl_ed25519(candidate):
             return candidate
+    if found_any:
+        raise RuntimeError(
+            "No Ed25519-capable OpenSSL binary found (macOS system LibreSSL does not support Ed25519 `pkeyutl -rawin`). "
+            "Install OpenSSL 3+ (e.g. `brew install openssl@3`), set `OPENSSL_BIN=/path/to/openssl`, "
+            "or install Python `cryptography`."
+        )
     raise RuntimeError(
-        "openssl executable not found on PATH (and Python `cryptography` is not installed)."
+        "openssl executable not found on PATH (and Python `cryptography` is not installed). "
+        "Install OpenSSL 3+ (e.g. `brew install openssl@3`), set `OPENSSL_BIN`, or install Python `cryptography`."
     )
 
 
@@ -114,13 +286,11 @@ def _run_openssl(args: list[str], *, check: bool = True) -> subprocess.Completed
     )
 
 
-def parse_private_key_seed(raw_text_or_path: str) -> bytes:
-    """Parse an Ed25519 private key from file path, '-' (stdin), or inline string into a 32-byte seed."""
+def _read_key_text(raw_text_or_path: str, *, allow_stdin: bool) -> str:
     candidate = raw_text_or_path.strip()
     if not candidate:
-        raise ValueError("Ed25519 private key is empty.")
-
-    if candidate == "-":
+        raise ValueError("Ed25519 key is empty.")
+    if allow_stdin and candidate == "-":
         content = sys.stdin.read().strip()
     else:
         path = Path(candidate)
@@ -128,23 +298,30 @@ def parse_private_key_seed(raw_text_or_path: str) -> bytes:
             content = path.read_text(encoding="utf-8").strip()
         else:
             content = candidate
-
     if not content:
-        raise ValueError("Ed25519 private key content is empty.")
+        raise ValueError("Ed25519 key content is empty.")
+    return content
+
+
+def parse_signing_key(raw_text_or_path: str) -> Ed25519SigningKey:
+    """Parse an Ed25519 signing key (32-byte seed, 64-byte seed||pub, 96-byte Sparkle/Conveyor legacy key, or PEM)."""
+    content = _read_key_text(raw_text_or_path, allow_stdin=True)
 
     if "-----BEGIN" in content:
         der = _pem_to_der(content.encode("ascii"))
         if der.startswith(ED25519_PKCS8_PREFIX) and len(der) == len(ED25519_PKCS8_PREFIX) + 32:
-            return der[len(ED25519_PKCS8_PREFIX) :]
+            seed = der[len(ED25519_PKCS8_PREFIX) :]
+            return Ed25519SigningKey(public_key=derive_public_key_bytes(seed), seed=seed)
         crypto = _try_import_cryptography()
         if crypto is not None:
             _, _, serialization = crypto
             key = serialization.load_pem_private_key(content.encode("ascii"), password=None)
-            return key.private_bytes(
+            seed = key.private_bytes(
                 encoding=serialization.Encoding.Raw,
                 format=serialization.PrivateFormat.Raw,
                 encryption_algorithm=serialization.NoEncryption(),
             )
+            return Ed25519SigningKey(public_key=derive_public_key_bytes(seed), seed=seed)
         raise ValueError("Unsupported PEM Ed25519 private key format.")
 
     try:
@@ -153,29 +330,60 @@ def parse_private_key_seed(raw_text_or_path: str) -> bytes:
         raise ValueError(f"Invalid Base64 Ed25519 private key: {exc}") from exc
 
     if len(raw) == 32:
-        return raw
+        return Ed25519SigningKey(public_key=derive_public_key_bytes(raw), seed=raw)
+
     if len(raw) == 64:
         seed, embedded_pub = raw[:32], raw[32:]
         derived_pub = derive_public_key_bytes(seed)
         if embedded_pub != derived_pub:
             raise ValueError("64-byte Ed25519 private key has mismatched embedded public key.")
-        return seed
+        return Ed25519SigningKey(public_key=derived_pub, seed=seed)
+
+    if len(raw) == 96:
+        # Sparkle < 2.6 & Hydraulic Conveyor (`conveyor keys export` -> `sparkle.key`) format:
+        # 32-byte scalar || 32-byte nonce prefix || 32-byte compressed public key.
+        # Note: Sparkle < 2.6 stores a pre-clamped scalar, whereas Conveyor exports an
+        # unclamped scalar whose public key is clamp(scalar) * B. Support both safely by
+        # matching the embedded public key.
+        scalar_bytes, prefix_bytes, embedded_pub = raw[:32], raw[32:64], raw[64:96]
+        clamped = bytearray(scalar_bytes)
+        clamped[0] &= 248
+        clamped[31] &= 63
+        clamped[31] |= 64
+        clamped_bytes = bytes(clamped)
+
+        if _ed_encode_point(_ed_scalar_mult_base(int.from_bytes(scalar_bytes, "little"))) == embedded_pub:
+            effective_scalar = scalar_bytes
+        elif _ed_encode_point(_ed_scalar_mult_base(int.from_bytes(clamped_bytes, "little"))) == embedded_pub:
+            effective_scalar = clamped_bytes
+        else:
+            raise ValueError("96-byte legacy Sparkle/Conveyor Ed25519 key has mismatched embedded public key.")
+        return Ed25519SigningKey(
+            public_key=embedded_pub,
+            expanded_scalar=effective_scalar,
+            expanded_prefix=prefix_bytes,
+        )
+
     raise ValueError(
-        f"Ed25519 private key must decode to 32 bytes (Sparkle seed) or 64 bytes (got {len(raw)} bytes)."
+        "Ed25519 private key must decode to 32 bytes (Sparkle 2 seed), "
+        f"64 bytes (seed || public), or 96 bytes (legacy Sparkle / Conveyor sparkle.key); got {len(raw)} bytes."
     )
+
+
+def parse_private_key_seed(raw_text_or_path: str) -> bytes:
+    """Parse an Ed25519 seed private key into 32 raw bytes."""
+    key = parse_signing_key(raw_text_or_path)
+    if key.seed is None:
+        raise ValueError(
+            "96-byte legacy Sparkle/Conveyor key is pre-hashed and has no raw 32-byte seed; "
+            "use parse_signing_key() instead."
+        )
+    return key.seed
 
 
 def parse_public_key_bytes(raw_text_or_path: str) -> bytes:
     """Parse an Ed25519 public key from file path or inline string into 32 raw bytes."""
-    candidate = raw_text_or_path.strip()
-    if not candidate:
-        raise ValueError("Ed25519 public key is empty.")
-
-    path = Path(candidate)
-    if "\n" not in candidate and path.is_file():
-        content = path.read_text(encoding="utf-8").strip()
-    else:
-        content = candidate
+    content = _read_key_text(raw_text_or_path, allow_stdin=False)
 
     if "-----BEGIN" in content:
         der = _pem_to_der(content.encode("ascii"))
@@ -218,12 +426,24 @@ def derive_public_key_bytes(seed: bytes) -> bytes:
         return der[len(ED25519_SPKI_PREFIX) :]
 
 
-def sign_file_ed25519(file_path: Path, seed: bytes) -> str:
+def sign_file_ed25519(file_path: Path, key: bytes | Ed25519SigningKey) -> str:
     """Sign raw file bytes with RFC 8032 PureEdDSA (Sparkle 2 `sparkle:edSignature`)."""
-    if len(seed) != 32:
-        raise ValueError("Ed25519 seed must be 32 bytes.")
     if not file_path.is_file():
         raise FileNotFoundError(f"Archive not found: {file_path}")
+
+    if isinstance(key, Ed25519SigningKey):
+        if key.seed is None:
+            if key.expanded_scalar is None or key.expanded_prefix is None:
+                raise ValueError("Invalid Ed25519SigningKey: missing both seed and expanded key.")
+            return _sign_file_expanded_ed25519(
+                file_path, key.expanded_scalar, key.expanded_prefix, key.public_key
+            )
+        seed = key.seed
+    else:
+        seed = key
+
+    if len(seed) != 32:
+        raise ValueError("Ed25519 seed must be 32 bytes.")
 
     crypto = _try_import_cryptography()
     if crypto is not None:
@@ -333,25 +553,33 @@ def validate_version(version: str) -> str:
 
 def validate_revision(revision: str | int) -> int:
     raw = str(revision).strip()
-    if not raw.isdigit():
-        raise ValueError(f"Invalid revision '{revision}' (expected integer 0..65535).")
-    rev = int(raw)
+    if not REVISION_RE.match(raw):
+        raise ValueError(
+            f"Invalid revision '{revision}' (expected canonical decimal integer 0..65535 without leading zeros)."
+        )
+    rev = int(raw, 10)
     if rev < 0 or rev > 65535:
         raise ValueError(f"Revision out of range 0..65535: {rev}")
     return rev
 
 
-def resolve_full_version(version: str, revision: int | None, full_version: str | None) -> tuple[str, int]:
+def resolve_full_version(
+    version: str, revision: str | int | None, full_version: str | None
+) -> tuple[str, int]:
     if full_version:
         fv = full_version.strip()
         if not QUAD_VERSION_RE.match(fv):
-            raise ValueError(f"Invalid --full-version '{fv}' (expected x.y.z.<revision>).")
+            raise ValueError(
+                f"Invalid --full-version '{fv}' (expected x.y.z.<revision> without leading zeros)."
+            )
         prefix, rev_str = fv.rsplit(".", 1)
         rev = validate_revision(rev_str)
         if prefix != version:
             raise ValueError(f"--full-version '{fv}' does not match --version '{version}'.")
-        if revision is not None and revision != rev:
-            raise ValueError(f"--revision {revision} conflicts with --full-version '{fv}'.")
+        if revision is not None:
+            parsed_rev = validate_revision(revision)
+            if parsed_rev != rev:
+                raise ValueError(f"--revision {revision} conflicts with --full-version '{fv}'.")
         return fv, rev
 
     if revision is None:
@@ -391,6 +619,10 @@ def validate_base_url(base_url: str, *, allow_http: bool = False) -> str:
             f"Invalid --base-url '{base_url}' (must be a valid {' or '.join(allowed_schemes)} URL)."
         )
     return base_url.strip().rstrip("/")
+
+
+def _is_shared_macos_feed_name(path: Path) -> bool:
+    return path.name.lower() == "appcast-macos.xml"
 
 
 def build_appcast_xml(
@@ -476,6 +708,7 @@ def verify_appcast_file(
     expected_version: str | None = None,
     expected_full_version: str | None = None,
     allow_http: bool = False,
+    allow_x86_64_only: bool = False,
 ) -> list[str]:
     """Verify an appcast XML/RSS file against public key and archive files on disk."""
     if not appcast_path.is_file():
@@ -577,6 +810,14 @@ def verify_appcast_file(
 
         verified_files.append(filename)
 
+    if len(seen_arches) == 1 and seen_arches[0] == "x86_64":
+        if _is_shared_macos_feed_name(appcast_path) and not allow_x86_64_only:
+            raise ValueError(
+                f"Shared feed '{appcast_path.name}' contains only an x86_64 archive; "
+                "Sparkle 2 on Apple Silicon would install it. Use a universal or split (arm64 + x86_64) build, "
+                "or write to an architecture-scoped feed (e.g. appcast-macos-x86_64.xml)."
+            )
+
     if len(seen_arches) > 1:
         if "universal" in seen_arches:
             raise ValueError("Appcast mixes universal and per-architecture items.")
@@ -641,16 +882,18 @@ def cmd_keygen(args: argparse.Namespace) -> int:
 
 
 def cmd_pubkey(args: argparse.Namespace) -> int:
-    seed = parse_private_key_seed(args.private_key)
-    pub_b64 = base64.b64encode(derive_public_key_bytes(seed)).decode("ascii")
+    key = parse_signing_key(args.private_key)
+    pub_b64 = base64.b64encode(key.public_key).decode("ascii")
     print(pub_b64)
     return 0
 
 
 def cmd_sign(args: argparse.Namespace) -> int:
-    seed = parse_private_key_seed(args.private_key)
+    key = parse_signing_key(args.private_key)
     archive = Path(args.archive)
-    sig = sign_file_ed25519(archive, seed)
+    sig = sign_file_ed25519(archive, key)
+    if not verify_file_ed25519(archive, key.public_key, sig):
+        raise RuntimeError(f"Self-verification failed after signing {archive.name}.")
     length = archive.stat().st_size
     if args.print_only_signature:
         print(sig)
@@ -673,8 +916,8 @@ def cmd_generate(args: argparse.Namespace) -> int:
         raise ValueError(f"Invalid --min-system-version '{args.min_system_version}'.")
     base_url = validate_base_url(args.base_url, allow_http=args.allow_http)
 
-    seed = parse_private_key_seed(args.private_key)
-    pub = derive_public_key_bytes(seed)
+    signing_key = parse_signing_key(args.private_key)
+    out_path = Path(args.output)
 
     artifacts: list[ArchiveArtifact] = []
     seen_arches: set[str] = set()
@@ -687,8 +930,8 @@ def cmd_generate(args: argparse.Namespace) -> int:
             raise ValueError(f"Duplicate macOS archive architecture '{arch}' ({path.name}).")
         seen_arches.add(arch)
 
-        sig = sign_file_ed25519(path, seed)
-        if not verify_file_ed25519(path, pub, sig):
+        sig = sign_file_ed25519(path, signing_key)
+        if not verify_file_ed25519(path, signing_key.public_key, sig):
             raise RuntimeError(f"Self-verification failed after signing {path.name}.")
 
         url = f"{base_url}/{urllib.parse.quote(path.name)}"
@@ -708,6 +951,14 @@ def cmd_generate(args: argparse.Namespace) -> int:
             "Cannot mix a 'universal' archive with per-architecture ('arm64'/'x86_64') archives in one feed."
         )
 
+    if seen_arches == {"x86_64"} and _is_shared_macos_feed_name(out_path) and not args.allow_x86_64_only:
+        raise ValueError(
+            f"Refusing to write an x86_64-only archive to shared feed '{out_path.name}': "
+            "Sparkle 2 on Apple Silicon would install the Intel-only package. "
+            "Use a universal or split (arm64 + x86_64) build, write to an architecture-scoped filename "
+            "(e.g. appcast-macos-x86_64.xml), or pass --allow-x86-64-only explicitly."
+        )
+
     release_notes_url = (
         args.release_notes_url
         or f"https://github.com/CrossPaste/crosspaste-desktop/releases/tag/{full_version}"
@@ -720,7 +971,6 @@ def cmd_generate(args: argparse.Namespace) -> int:
         min_system_version=args.min_system_version.strip(),
         release_notes_url=release_notes_url,
     )
-    out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(xml_text, encoding="utf-8")
     print(f"Wrote Sparkle 2 appcast: {out_path} ({len(artifacts)} item(s))")
@@ -729,10 +979,9 @@ def cmd_generate(args: argparse.Namespace) -> int:
     if args.legacy_rss_dir:
         legacy_dir = Path(args.legacy_rss_dir)
         legacy_dir.mkdir(parents=True, exist_ok=True)
-        legacy_seed = (
-            parse_private_key_seed(args.legacy_private_key) if args.legacy_private_key else seed
+        legacy_key = (
+            parse_signing_key(args.legacy_private_key) if args.legacy_private_key else signing_key
         )
-        legacy_pub = derive_public_key_bytes(legacy_seed)
         by_arch = {a.arch: a for a in artifacts}
 
         legacy_targets = [
@@ -744,10 +993,10 @@ def cmd_generate(args: argparse.Namespace) -> int:
                 continue
             legacy_sig = (
                 art.signature
-                if legacy_seed == seed
-                else sign_file_ed25519(art.path, legacy_seed)
+                if legacy_key == signing_key
+                else sign_file_ed25519(art.path, legacy_key)
             )
-            if not verify_file_ed25519(art.path, legacy_pub, legacy_sig):
+            if not verify_file_ed25519(art.path, legacy_key.public_key, legacy_sig):
                 raise RuntimeError(f"Self-verification failed for legacy feed {filename}.")
             legacy_art = ArchiveArtifact(
                 path=art.path,
@@ -799,6 +1048,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         expected_version=args.version,
         expected_full_version=args.full_version,
         allow_http=args.allow_http,
+        allow_x86_64_only=args.allow_x86_64_only,
     )
     print(f"Verified {args.appcast}: OK ({', '.join(verified)})")
 
@@ -818,6 +1068,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
                     expected_version=args.version,
                     expected_full_version=args.full_version,
                     allow_http=args.allow_http,
+                    allow_x86_64_only=True,
                 )
                 print(f"Verified legacy feed {feed_path}: OK ({', '.join(files)})")
                 found_legacy += 1
@@ -879,7 +1130,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_keygen.add_argument("--public-out", required=True, help="Output file for Base64 SUPublicEDKey.")
     p_keygen.set_defaults(func=cmd_keygen)
 
-    p_pub = sub.add_parser("pubkey", help="Derive Base64 SUPublicEDKey from a private key.")
+    p_pub = sub.add_parser("pubkey", help="Derive Base64 SUPublicEDKey from a private key (32/64/96-byte or PEM).")
     p_pub.add_argument("--private-key", required=True, help="Private key file, inline Base64/PEM, or '-' for stdin.")
     p_pub.set_defaults(func=cmd_pubkey)
 
@@ -889,20 +1140,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_sign.add_argument("-p", "--print-only-signature", action="store_true", help="Print only the Base64 signature.")
     p_sign.set_defaults(func=cmd_sign)
 
-    p_gen = sub.add_parser("generate", help="Sign archives and emit Sparkle 2 appcast-macos.xml + release metadata.")
+    p_gen = sub.add_parser("generate", help="Sign archives and emit Sparkle 2 appcast + release metadata.")
     p_gen.add_argument("--version", required=True, help="SemVer version (e.g. 3.0.0).")
-    p_gen.add_argument("--revision", type=int, help="Numeric revision 0..65535 (CFBundleVersion = version.revision).")
+    p_gen.add_argument("--revision", help="Canonical decimal revision 0..65535 without leading zeros.")
     p_gen.add_argument("--full-version", help="Explicit 4-part CFBundleVersion (e.g. 3.0.0.1).")
     p_gen.add_argument("--cargo-toml", help="Optional Cargo.toml path to enforce workspace version alignment.")
     p_gen.add_argument("--base-url", required=True, help="Public HTTPS base URL hosting the release archives.")
     p_gen.add_argument("--allow-http", action="store_true", help="Allow http:// URLs (for local testing only).")
+    p_gen.add_argument(
+        "--allow-x86-64-only",
+        action="store_true",
+        help="Explicitly allow writing an x86_64-only archive into shared appcast-macos.xml.",
+    )
     p_gen.add_argument("--min-system-version", default="14.0", help="Sparkle minimumSystemVersion (default: 14.0).")
     p_gen.add_argument("--release-notes-url", help="Override sparkle:releaseNotesLink URL.")
     p_gen.add_argument("--archive", action="append", required=True, help="Archive file (.zip/.dmg); repeatable.")
     p_gen.add_argument("--private-key", required=True, help="Ed25519 private key file, inline string, or '-' for stdin.")
-    p_gen.add_argument("--output", required=True, help="Output path for appcast-macos.xml.")
+    p_gen.add_argument("--output", required=True, help="Output path for appcast XML.")
     p_gen.add_argument("--legacy-rss-dir", help="Optional directory to also emit legacy Conveyor appcast-{aarch64,amd64}.rss.")
-    p_gen.add_argument("--legacy-private-key", help="Optional separate Ed25519 key for legacy Conveyor RSS migration feeds.")
+    p_gen.add_argument("--legacy-private-key", help="Optional separate Ed25519 key (32/64/96-byte) for legacy Conveyor RSS migration feeds.")
     p_gen.add_argument("--metadata-out", help="Optional output path for metadata.properties.")
     p_gen.add_argument("--desktop-json-out", help="Optional output path for desktop.json.")
     p_gen.add_argument("--checksum-out", help="Optional output path for SHA-256 checksum.txt.")
@@ -910,12 +1166,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.set_defaults(func=cmd_generate)
 
     p_ver = sub.add_parser("verify", help="Verify appcast XML, Ed25519 signatures, metadata, and checksums.")
-    p_ver.add_argument("--appcast", required=True, help="Path to appcast-macos.xml.")
+    p_ver.add_argument("--appcast", required=True, help="Path to appcast XML.")
     p_ver.add_argument("--public-key", required=True, help="Base64 SUPublicEDKey string or file path.")
     p_ver.add_argument("--artifacts-dir", required=True, help="Directory containing the referenced archive files.")
     p_ver.add_argument("--version", help="Expected sparkle:shortVersionString.")
     p_ver.add_argument("--full-version", help="Expected sparkle:version.")
     p_ver.add_argument("--allow-http", action="store_true", help="Allow http:// enclosure URLs (local testing only).")
+    p_ver.add_argument(
+        "--allow-x86-64-only",
+        action="store_true",
+        help="Allow verifying an x86_64-only archive inside shared appcast-macos.xml.",
+    )
     p_ver.add_argument("--legacy-rss-dir", help="Optional directory containing legacy appcast-{aarch64,amd64}.rss to verify.")
     p_ver.add_argument("--legacy-public-key", help="Optional separate public key for legacy RSS feeds.")
     p_ver.add_argument("--metadata", help="Optional metadata.properties to verify.")

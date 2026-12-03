@@ -6,7 +6,7 @@ Native SwiftUI + AppKit desktop client for CrossPaste on macOS (`macOS 14+`), wi
 
 - Rust toolchain (`cargo`, plus `aarch64-apple-darwin` and `x86_64-apple-darwin` targets for universal/cross-arch builds)
 - Xcode / Swift 5.10+ on macOS 14+
-- Python 3 + OpenSSL (for Sparkle 2 Ed25519 appcast generation/verification)
+- Python 3 + OpenSSL 3+ (`brew install openssl@3`, or Python `cryptography`; `generate_appcast.py` automatically skips macOS system LibreSSL and checks Homebrew `openssl@3` / `OPENSSL_BIN`)
 
 ## Local Development Build & Run
 
@@ -55,6 +55,20 @@ With a real certificate, macOS attaches a stable Designated Requirement (`CFBund
 > - When `--notarize` is enabled, `CrossPaste.app` is notarized and stapled **before** creating the Sparkle `.zip` and `.dmg`, and the `.dmg` is signed, notarized, and stapled afterwards.
 
 ### 2. Sparkle 2 Ed25519 Keypair, `appcast-macos.xml` & Legacy Conveyor Migration Feeds
+
+`generate_appcast.py` accepts standard 32-byte Sparkle 2 Ed25519 seeds, 64-byte `(seed || public)` keys, PKCS#8 PEM keys, **and 96-byte legacy Sparkle / Hydraulic Conveyor `sparkle.key` files**.
+
+If you are migrating existing `CrossPaste/crosspaste-desktop` macOS users built with Hydraulic Conveyor (using your Conveyor root mnemonic), export Conveyor's derived Sparkle Ed25519 key once locally:
+
+```bash
+# Inside ~/crosspaste-desktop (never commit exported keys)
+conveyor -Kapp.signing-key="$(cat /path/to/conveyor_root_mnemonic.txt)" keys export -o /tmp/conveyor-keys
+# /tmp/conveyor-keys/sparkle.key (96-byte Base64) can be stored directly as
+# LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY (or reused as MACOS_SPARKLE_PRIVATE_ED_KEY).
+python3 apps/macos/scripts/generate_appcast.py pubkey --private-key /tmp/conveyor-keys/sparkle.key
+```
+
+To generate a fresh Sparkle 2 Ed25519 keypair or sign release feeds:
 
 ```bash
 # Generate a Sparkle 2 Ed25519 keypair (once; keep the private seed in GitHub Secrets)

@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import os
 import plistlib
+import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -81,6 +85,134 @@ class TestSparkleEd25519Vectors(unittest.TestCase):
         bad_pub = bytes([pub[0] ^ 0xFF]) + pub[1:]
         with self.assertRaises(ValueError):
             ga.parse_private_key_seed(base64.b64encode(seed + bad_pub).decode("ascii"))
+
+    def test_96_byte_legacy_sparkle_conveyor_key_matches_rfc8032(self) -> None:
+        """96-byte Sparkle < 2.6 / `conveyor keys export` sparkle.key format matches RFC 8032 byte for byte."""
+        seed = bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+        expected_pub = bytes.fromhex(
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+        )
+        expected_sig = bytes.fromhex(
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+            "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+        )
+
+        # Build the exact 96-byte orlp/Sparkle/Conveyor pre-hashed key layout:
+        # clamped SHA-512(seed)[0:32] || SHA-512(seed)[32:64] || public_key[0:32]
+        h = bytearray(hashlib.sha512(seed).digest())
+        h[0] &= 248
+        h[31] &= 63
+        h[31] |= 64
+        legacy_96 = bytes(h) + expected_pub
+        self.assertEqual(len(legacy_96), 96)
+        legacy_b64 = base64.b64encode(legacy_96).decode("ascii")
+
+        parsed = ga.parse_signing_key(legacy_b64)
+        self.assertEqual(parsed.public_key, expected_pub)
+        self.assertIsNone(parsed.seed)
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            msg_file = tmp / "one.bin"
+            msg_file.write_bytes(b"\x72")
+            sig_b64 = ga.sign_file_ed25519(msg_file, parsed)
+            self.assertEqual(base64.b64decode(sig_b64), expected_sig)
+            self.assertTrue(ga.verify_file_ed25519(msg_file, expected_pub, sig_b64))
+
+            # Full CLI round-trip with 96-byte key used as --legacy-private-key AND --private-key.
+            zip_path = tmp / "CrossPaste-3.0.0-macos-universal.zip"
+            zip_path.write_bytes(b"conveyor-migration-archive")
+            key_file = tmp / "sparkle.key"
+            key_file.write_text(legacy_b64 + "\n", encoding="utf-8")
+            pub_b64 = base64.b64encode(expected_pub).decode("ascii")
+            appcast = tmp / "appcast-macos.xml"
+            legacy_dir = tmp / "legacy"
+
+            self.assertEqual(
+                ga.main(
+                    [
+                        "generate",
+                        "--version",
+                        "3.0.0",
+                        "--revision",
+                        "5",
+                        "--base-url",
+                        "https://oss.crosspaste.com/3.0.0.5",
+                        "--archive",
+                        str(zip_path),
+                        "--private-key",
+                        str(key_file),
+                        "--legacy-rss-dir",
+                        str(legacy_dir),
+                        "--legacy-private-key",
+                        str(key_file),
+                        "--output",
+                        str(appcast),
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                ga.main(
+                    [
+                        "verify",
+                        "--appcast",
+                        str(appcast),
+                        "--public-key",
+                        pub_b64,
+                        "--artifacts-dir",
+                        str(tmp),
+                        "--legacy-rss-dir",
+                        str(legacy_dir),
+                        "--legacy-public-key",
+                        pub_b64,
+                    ]
+                ),
+                0,
+            )
+
+        # Unclamped 96-byte scalar (Hydraulic Conveyor `conveyor keys export` layout) must also sign & verify.
+        unclamped_h = bytearray(hashlib.sha512(seed).digest())
+        unclamped_h[0] |= 0x04  # Deliberately set a low bit cleared by Ed25519 clamping
+        conveyor_96 = bytes(unclamped_h) + expected_pub
+        conveyor_parsed = ga.parse_signing_key(base64.b64encode(conveyor_96).decode("ascii"))
+        self.assertEqual(conveyor_parsed.public_key, expected_pub)
+        with tempfile.TemporaryDirectory() as tmp_str:
+            msg_file = Path(tmp_str) / "one.bin"
+            msg_file.write_bytes(b"\x72")
+            conv_sig = ga.sign_file_ed25519(msg_file, conveyor_parsed)
+            self.assertEqual(base64.b64decode(conv_sig), expected_sig)
+            self.assertTrue(ga.verify_file_ed25519(msg_file, expected_pub, conv_sig))
+
+        # Corrupted public key inside 96-byte legacy key must be rejected.
+        bad_legacy = bytes(h) + bytes([expected_pub[0] ^ 0x01]) + expected_pub[1:]
+        with self.assertRaises(ValueError):
+            ga.parse_signing_key(base64.b64encode(bad_legacy).decode("ascii"))
+
+    def test_openssl_probe_skips_libressl_and_prefers_ed25519_backend(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            fake_libressl = tmp / "fake-libressl"
+            fake_libressl.write_text("#!/bin/sh\necho 'LibreSSL 3.3.6'\n", encoding="utf-8")
+            fake_libressl.chmod(stat.S_IRWXU)
+
+            self.assertFalse(ga._probe_openssl_ed25519(str(fake_libressl)))
+
+            # If only a LibreSSL candidate exists, _resolve_openssl raises a clear instructional error.
+            ga._resolve_openssl.cache_clear()
+            try:
+                with mock.patch.object(ga, "_openssl_candidates", return_value=[str(fake_libressl)]):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        ga._resolve_openssl()
+                    self.assertIn("LibreSSL", str(ctx.exception))
+                    self.assertIn("openssl@3", str(ctx.exception))
+            finally:
+                ga._resolve_openssl.cache_clear()
+
+            # On macOS, the real /usr/bin/openssl (LibreSSL) must be rejected by the probe.
+            sys_openssl = Path("/usr/bin/openssl")
+            if sys.platform == "darwin" and sys_openssl.is_file():
+                self.assertFalse(ga._probe_openssl_ed25519(str(sys_openssl)))
 
 
 class TestMacosAppcastCLI(unittest.TestCase):
@@ -364,6 +496,91 @@ class TestMacosAppcastCLI(unittest.TestCase):
                 0,
             )
 
+    def test_x86_64_only_refused_for_shared_feed_but_allowed_for_arch_scoped_feed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            priv = tmp / "priv.key"
+            pub = tmp / "pub.key"
+            ga.main(["keygen", "--private-out", str(priv), "--public-out", str(pub)])
+
+            x64_zip = tmp / "CrossPaste-3.0.0-macos-x86_64.zip"
+            x64_zip.write_bytes(b"intel-only-archive")
+
+            # Writing x86_64-only to shared appcast-macos.xml must be rejected.
+            self.assertNotEqual(
+                ga.main(
+                    [
+                        "generate",
+                        "--version",
+                        "3.0.0",
+                        "--revision",
+                        "1",
+                        "--base-url",
+                        "https://oss.crosspaste.com/3.0.0.1",
+                        "--archive",
+                        str(x64_zip),
+                        "--private-key",
+                        str(priv),
+                        "--output",
+                        str(tmp / "appcast-macos.xml"),
+                    ]
+                ),
+                0,
+            )
+
+            # Arch-scoped feed + legacy appcast-amd64.rss succeeds and verifies cleanly.
+            scoped = tmp / "appcast-macos-x86_64.xml"
+            legacy_dir = tmp / "legacy"
+            self.assertEqual(
+                ga.main(
+                    [
+                        "generate",
+                        "--version",
+                        "3.0.0",
+                        "--revision",
+                        "1",
+                        "--base-url",
+                        "https://oss.crosspaste.com/3.0.0.1",
+                        "--archive",
+                        str(x64_zip),
+                        "--private-key",
+                        str(priv),
+                        "--output",
+                        str(scoped),
+                        "--legacy-rss-dir",
+                        str(legacy_dir),
+                    ]
+                ),
+                0,
+            )
+            self.assertTrue((legacy_dir / "appcast-amd64.rss").is_file())
+            self.assertFalse((legacy_dir / "appcast-aarch64.rss").is_file())
+            self.assertEqual(
+                ga.main(
+                    [
+                        "verify",
+                        "--appcast",
+                        str(scoped),
+                        "--public-key",
+                        str(pub),
+                        "--artifacts-dir",
+                        str(tmp),
+                        "--legacy-rss-dir",
+                        str(legacy_dir),
+                    ]
+                ),
+                0,
+            )
+
+    def test_revision_rejects_leading_zeros_consistently(self) -> None:
+        for valid in ("0", "1", "42", "65535"):
+            self.assertEqual(ga.validate_revision(valid), int(valid))
+        for invalid in ("00", "01", "08", "010", "-1", "65536", "abc"):
+            with self.assertRaises(ValueError, msg=f"revision {invalid!r} should be rejected"):
+                ga.validate_revision(invalid)
+        with self.assertRaises(ValueError):
+            ga.resolve_full_version("3.0.0", None, "3.0.0.010")
+
 
 class TestMacosBundleMetadataAndWorkflowPolicy(unittest.TestCase):
     def test_info_plist_matches_kotlin_continuity_and_sparkle_contract(self) -> None:
@@ -402,6 +619,12 @@ class TestMacosBundleMetadataAndWorkflowPolicy(unittest.TestCase):
         self.assertIn("workflow_dispatch:", text)
         on_section = text.split("\njobs:", 1)[0]
         self.assertNotRegex(on_section, r"(?m)^\s*(push|pull_request):")
+        # Leading-zero revision guard and single-arch feed isolation must stay intact.
+        self.assertIn("^(0|[1-9][0-9]*)$", text)
+        self.assertIn('APPCAST_OUT="dist/appcast-macos-${INPUT_ARCH_MODE}.xml"', text)
+
+        build_sh = (SCRIPT_DIR / "build.sh").read_text(encoding="utf-8")
+        self.assertIn("^(0|[1-9][0-9]*)$", build_sh)
 
 
 if __name__ == "__main__":
