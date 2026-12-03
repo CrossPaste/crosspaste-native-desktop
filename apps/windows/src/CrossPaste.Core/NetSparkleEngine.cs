@@ -108,9 +108,17 @@ public interface INetSparkleUpdateDriver : IDisposable
         Func<Task<bool>> tryBeginExitForUpdateAsync,
         Action? onAbortExitForUpdate,
         Func<Task> closeApplicationAsync,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        SettingsSnapshot? currentSettings = null);
 
     void CancelDownload();
+
+    /// <summary>
+    /// Returns <c>false</c> when live settings conflict with safe in-place update application
+    /// (for example, when a portable ZIP install's storage or large-file receive path points inside
+    /// the mirrored <c>bin\</c> or <c>app\bin\</c> subtrees).
+    /// </summary>
+    bool CanApplyUpdateWithSettings(SettingsSnapshot settings) => true;
 
     /// <summary>
     /// Consumes and clears any failure marker left behind by a rolled-back portable ZIP apply script.
@@ -1165,6 +1173,9 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
             : WindowsUpdatePackageKind.Installer;
     public string? PortableInstallRoot => _portableInstallRoot;
 
+    public bool CanApplyUpdateWithSettings(SettingsSnapshot settings) =>
+        !HasStorageInsideManagedSubtrees(settings);
+
     public string? ConsumePreviousApplyFailure() =>
         Channel == WindowsUpdateChannel.PortableZip
             ? WindowsPortableZipUpdater.ConsumePreviousApplyFailure(_downloadDirectory)
@@ -1425,9 +1436,11 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         Func<Task<bool>> tryBeginExitForUpdateAsync,
         Action? onAbortExitForUpdate,
         Func<Task> closeApplicationAsync,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        SettingsSnapshot? currentSettings = null)
     {
         if (!IsSparkleActive
+            || (currentSettings is not null && !CanApplyUpdateWithSettings(currentSettings))
             || string.IsNullOrWhiteSpace(downloadedFilePath)
             || !File.Exists(downloadedFilePath)
             || !WindowsInstallerLaunchSafety.IsSafeUpdateFilePath(

@@ -87,7 +87,8 @@ public sealed class NetSparkleUpdateTests
             Func<Task<bool>> tryBeginExitForUpdateAsync,
             Action? onAbortExitForUpdate,
             Func<Task> closeApplicationAsync,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            SettingsSnapshot? currentSettings = null)
         {
             InstallCalls++;
             if (OnInstall is not null)
@@ -1326,10 +1327,76 @@ public sealed class NetSparkleUpdateTests
                 },
                 onAbortExitForUpdate: null,
                 closeApplicationAsync: () => Task.CompletedTask,
-                CancellationToken.None);
+                CancellationToken.None,
+                currentSettings: settings);
             Assert.Equal(SparkleInstallResult.DeferredByApp, deferredResult);
             Assert.True(validExitChecked);
             Assert.Empty(Directory.GetDirectories(downloadDir, "portable-staging-*"));
+
+            // Changing large-file receive destination into bin\ AFTER download MUST block both direct
+            // driver install and UpdateCheckStore's ReadyToInstall primary action (falling back to manual download).
+            var receiveDirInBin = Path.Combine(installRoot, "bin", "received");
+            Directory.CreateDirectory(receiveDirInBin);
+            var receivedFile = Path.Combine(receiveDirInBin, "important.pdf");
+            File.WriteAllText(receivedFile, "keep-my-received-file");
+
+            var unsafePostDownloadSettings = settings with
+            {
+                LargeFileDestinationPath = receiveDirInBin,
+                ResolvedLargeFileDestinationPath = receiveDirInBin,
+            };
+
+            var unsafeDirectExitChecked = false;
+            var unsafeDirectResult = await driver.InstallUpdateAsync(
+                check.Candidate,
+                download.DownloadedFilePath!,
+                tryBeginExitForUpdateAsync: () =>
+                {
+                    unsafeDirectExitChecked = true;
+                    return Task.FromResult(true);
+                },
+                onAbortExitForUpdate: null,
+                closeApplicationAsync: () => Task.CompletedTask,
+                CancellationToken.None,
+                currentSettings: unsafePostDownloadSettings);
+            Assert.Equal(SparkleInstallResult.Failed, unsafeDirectResult);
+            Assert.False(unsafeDirectExitChecked);
+
+            string? openedManualUrl = null;
+            var storeExitChecked = false;
+            var dispatcher = new ImmediateDispatcher();
+            var localeStore = new LocaleStore(dispatcher);
+            var notificationStore = new NotificationStore(dispatcher);
+            using (var store = new UpdateCheckStore(
+                dispatcher,
+                url => openedManualUrl = url,
+                getEndpoints: () => TestEndpoints($"{baseUrl}/appcast-windows.xml"),
+                sparkleDriver: driver))
+            {
+                store.TryBeginExitForUpdateAsync = () =>
+                {
+                    storeExitChecked = true;
+                    return Task.FromResult(true);
+                };
+
+                await store.CheckForUpdatesAsync(
+                    settings with { AutoDownloadUpdate = true },
+                    localeStore,
+                    notificationStore,
+                    userInitiated: false);
+                Assert.Equal(UpdateInstallPhase.ReadyToInstall, store.InstallPhase);
+                Assert.True(store.HasReadyInstaller);
+
+                // User moves receive dir into bin\ after download completed, then clicks Restart Now.
+                await store.TriggerPrimaryUpdateActionAsync(
+                    unsafePostDownloadSettings,
+                    localeStore,
+                    notificationStore);
+                Assert.False(storeExitChecked);
+                Assert.False(store.HasReadyInstaller);
+                Assert.Equal($"{baseUrl}/releases/tag/3.1.0.1", openedManualUrl);
+                Assert.Equal("keep-my-received-file", File.ReadAllText(receivedFile));
+            }
 
             // Post-download tampering on disk MUST be rejected by pre-install Ed25519 verification before exiting.
             File.WriteAllBytes(download.DownloadedFilePath!, Encoding.UTF8.GetBytes("tampered-after-download"));
