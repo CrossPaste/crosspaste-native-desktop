@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -66,7 +67,14 @@ def _make_macos_bundle(
     return root
 
 
-def _make_portable_zip_bytes(entries: dict[str, bytes] | None = None) -> bytes:
+DUMMY_ED25519_PUB_B64 = base64.b64encode(bytes(range(32))).decode("ascii")
+
+
+def _make_portable_zip_bytes(
+    entries: dict[str, bytes] | None = None,
+    *,
+    include_sparkle_key: bool = True,
+) -> bytes:
     if entries is None:
         entries = {
             "bin/CrossPaste.exe": b"MZ-gui",
@@ -76,6 +84,8 @@ def _make_portable_zip_bytes(entries: dict[str, bytes] | None = None) -> bytes:
             "bin/Assets/Icons/crosspaste.ico": b"ICO",
             "LICENSE": b"AGPL-3.0",
         }
+        if include_sparkle_key:
+            entries["bin/NetSparkle_Ed25519.pub"] = (DUMMY_ED25519_PUB_B64 + "\n").encode("utf-8")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for name, content in entries.items():
@@ -92,10 +102,12 @@ def _make_windows_bundle(
     zip_name: str | None = None,
     zip_entries: dict[str, bytes] | None = None,
     include_arm64_zip: bool = False,
+    include_portable_appcast: bool = True,
+    include_sparkle_key: bool = True,
 ) -> Path:
     full_ver = f"{version}.{revision}"
     exe_data = b"MZ-windows-setup-installer"
-    zip_data = _make_portable_zip_bytes(zip_entries)
+    zip_data = _make_portable_zip_bytes(zip_entries, include_sparkle_key=include_sparkle_key)
     msix_data = b"PK\x03\x04windows-store-msix"
     exe_name = f"CrossPaste-{version}-windows-x64-setup.exe"
     effective_zip_name = zip_name or f"crosspaste-{version}-{revision}-windows-amd64.zip"
@@ -105,9 +117,11 @@ def _make_windows_bundle(
         effective_zip_name: _write_sha256(root / effective_zip_name, zip_data),
         msix_name: _write_sha256(root / msix_name, msix_data),
     }
+    arm64_zip_name = f"crosspaste-{version}-{revision}-windows-arm64.zip"
+    arm64_zip_data: bytes | None = None
     if include_arm64_zip:
-        arm64_zip_name = f"crosspaste-{version}-{revision}-windows-arm64.zip"
-        hashes[arm64_zip_name] = _write_sha256(root / arm64_zip_name, _make_portable_zip_bytes())
+        arm64_zip_data = _make_portable_zip_bytes(include_sparkle_key=include_sparkle_key)
+        hashes[arm64_zip_name] = _write_sha256(root / arm64_zip_name, arm64_zip_data)
 
     # Windows NetSparkle puts sparkle:version / sparkle:shortVersionString on <enclosure>.
     appcast_xml = f"""<?xml version="1.0" encoding="utf-8"?>
@@ -116,13 +130,33 @@ def _make_windows_bundle(
     <title>CrossPaste Windows Updates</title>
     <item>
       <title>Version {version} (x64)</title>
-      <enclosure url="{base_url}/{exe_name}" sparkle:version="{full_ver}" sparkle:shortVersionString="{version}" length="{len(exe_data)}" type="application/octet-stream" sparkle:edSignature="BBBB" sparkle:os="windows" />
+      <enclosure url="{base_url}/{exe_name}" sparkle:version="{full_ver}" sparkle:shortVersionString="{version}" length="{len(exe_data)}" type="application/octet-stream" sparkle:edSignature="BBBB" sparkle:os="windows-x64" />
     </item>
   </channel>
 </rss>
 """
     (root / "appcast-windows.xml").write_text(appcast_xml, encoding="utf-8")
-    (root / "NetSparkle_Ed25519.pub").write_text("dummy-pub-key\n", encoding="utf-8")
+    if include_portable_appcast:
+        arm64_item = ""
+        if arm64_zip_data is not None:
+            arm64_item = f"""
+    <item>
+      <title>Version {version} (arm64)</title>
+      <enclosure url="{base_url}/{arm64_zip_name}" sparkle:version="{full_ver}" sparkle:shortVersionString="{version}" length="{len(arm64_zip_data)}" type="application/octet-stream" sparkle:edSignature="CCCC" sparkle:os="windows-arm64" />
+    </item>"""
+        portable_appcast_xml = f"""<?xml version="1.0" encoding="utf-8"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+  <channel>
+    <title>CrossPaste Windows Portable Updates</title>
+    <item>
+      <title>Version {version} (x64)</title>
+      <enclosure url="{base_url}/{effective_zip_name}" sparkle:version="{full_ver}" sparkle:shortVersionString="{version}" length="{len(zip_data)}" type="application/octet-stream" sparkle:edSignature="DDDD" sparkle:os="windows-x64" />
+    </item>{arm64_item}
+  </channel>
+</rss>
+"""
+        (root / "appcast-windows-portable.xml").write_text(portable_appcast_xml, encoding="utf-8")
+    (root / "NetSparkle_Ed25519.pub").write_text(DUMMY_ED25519_PUB_B64 + "\n", encoding="utf-8")
     (root / "metadata.properties").write_text(
         f"app.version = {version}\napp.revision = {revision}\n", encoding="utf-8"
     )
@@ -256,6 +290,7 @@ class TestUnifiedReleaseAssembly(unittest.TestCase):
             self.assertTrue((meta_dir / "appcast-aarch64.rss").is_file())
             self.assertTrue((meta_dir / "appcast-amd64.rss").is_file())
             self.assertTrue((meta_dir / "appcast-windows.xml").is_file())
+            self.assertTrue((meta_dir / "appcast-windows-portable.xml").is_file())
             self.assertTrue((meta_dir / "metadata.properties").is_file())
             self.assertTrue((meta_dir / "desktop.json").is_file())
             self.assertTrue((meta_dir / "manifest.json").is_file())
@@ -528,7 +563,8 @@ class TestUnifiedReleaseAssembly(unittest.TestCase):
             )
 
             # Reject flat root `CrossPaste.exe` layout, wrong CLI path (`bin/bin/` instead of `app/bin/`),
-            # leaked Sparkle key, PDB symbols, and zip-slip.
+            # root Sparkle key, invalid/missing `bin/NetSparkle_Ed25519.pub` when portable appcast is staged,
+            # PDB symbols, and zip-slip.
             invalid_cases = {
                 "flat-layout": {
                     "CrossPaste.exe": b"MZ-gui",
@@ -542,15 +578,34 @@ class TestUnifiedReleaseAssembly(unittest.TestCase):
                     "bin/bin/crosspaste-cli.exe": b"MZ-cli",
                     "bin/LICENSE": b"AGPL-3.0",
                     "bin/Assets/Icons/crosspaste.ico": b"ICO",
+                    "bin/NetSparkle_Ed25519.pub": (DUMMY_ED25519_PUB_B64 + "\n").encode("utf-8"),
                     "LICENSE": b"AGPL-3.0",
                 },
-                "leaked-sparkle-key": {
+                "root-sparkle-key": {
                     "bin/CrossPaste.exe": b"MZ-gui",
                     "bin/crosspaste_ffi.dll": b"MZ-ffi",
                     "app/bin/crosspaste-cli.exe": b"MZ-cli",
                     "bin/LICENSE": b"AGPL-3.0",
                     "bin/Assets/Icons/crosspaste.ico": b"ICO",
-                    "bin/NetSparkle_Ed25519.pub": b"key",
+                    "bin/NetSparkle_Ed25519.pub": (DUMMY_ED25519_PUB_B64 + "\n").encode("utf-8"),
+                    "NetSparkle_Ed25519.pub": (DUMMY_ED25519_PUB_B64 + "\n").encode("utf-8"),
+                    "LICENSE": b"AGPL-3.0",
+                },
+                "missing-sparkle-key-with-portable-appcast": {
+                    "bin/CrossPaste.exe": b"MZ-gui",
+                    "bin/crosspaste_ffi.dll": b"MZ-ffi",
+                    "app/bin/crosspaste-cli.exe": b"MZ-cli",
+                    "bin/LICENSE": b"AGPL-3.0",
+                    "bin/Assets/Icons/crosspaste.ico": b"ICO",
+                    "LICENSE": b"AGPL-3.0",
+                },
+                "malformed-sparkle-key": {
+                    "bin/CrossPaste.exe": b"MZ-gui",
+                    "bin/crosspaste_ffi.dll": b"MZ-ffi",
+                    "app/bin/crosspaste-cli.exe": b"MZ-cli",
+                    "bin/LICENSE": b"AGPL-3.0",
+                    "bin/Assets/Icons/crosspaste.ico": b"ICO",
+                    "bin/NetSparkle_Ed25519.pub": b"not-valid-base64!!!",
                     "LICENSE": b"AGPL-3.0",
                 },
                 "leaked-pdb": {
@@ -559,6 +614,7 @@ class TestUnifiedReleaseAssembly(unittest.TestCase):
                     "app/bin/crosspaste-cli.exe": b"MZ-cli",
                     "bin/LICENSE": b"AGPL-3.0",
                     "bin/Assets/Icons/crosspaste.ico": b"ICO",
+                    "bin/NetSparkle_Ed25519.pub": (DUMMY_ED25519_PUB_B64 + "\n").encode("utf-8"),
                     "bin/CrossPaste.pdb": b"pdb",
                     "LICENSE": b"AGPL-3.0",
                 },
@@ -568,7 +624,18 @@ class TestUnifiedReleaseAssembly(unittest.TestCase):
                     "app/bin/crosspaste-cli.exe": b"MZ-cli",
                     "bin/LICENSE": b"AGPL-3.0",
                     "bin/Assets/Icons/crosspaste.ico": b"ICO",
+                    "bin/NetSparkle_Ed25519.pub": (DUMMY_ED25519_PUB_B64 + "\n").encode("utf-8"),
                     "../escape.txt": b"bad",
+                    "LICENSE": b"AGPL-3.0",
+                },
+                "outside-app-owned-paths": {
+                    "bin/CrossPaste.exe": b"MZ-gui",
+                    "bin/crosspaste_ffi.dll": b"MZ-ffi",
+                    "app/bin/crosspaste-cli.exe": b"MZ-cli",
+                    "bin/LICENSE": b"AGPL-3.0",
+                    "bin/Assets/Icons/crosspaste.ico": b"ICO",
+                    "bin/NetSparkle_Ed25519.pub": (DUMMY_ED25519_PUB_B64 + "\n").encode("utf-8"),
+                    "unexpected-root.txt": b"bad",
                     "LICENSE": b"AGPL-3.0",
                 },
             }
@@ -637,6 +704,7 @@ class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
             publish_text.index("Pass 2b: Copying root index/signature pointers last"),
         )
         self.assertIn("allow_legacy_rollback:", publish_text)
+        self.assertIn("appcast-windows-portable.xml", publish_text)
         self.assertIn("prune-feeds.txt", publish_text)
         self.assertIn("prune-repos.txt", publish_text)
         self.assertIn('managed_repos = ("debian/dists", "rpm/repodata")', publish_text)
@@ -649,6 +717,7 @@ class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
         self.assertIn("dist-windows/metadata.properties", win_text)
         self.assertIn("dist-windows/desktop.json", win_text)
         self.assertIn('EXPECTED_AMD64_ZIP="crosspaste-${VER}-${REV}-windows-amd64.zip"', win_text)
+        self.assertIn("dist-windows/appcast-windows-portable.xml", win_text)
         self.assertIn('^(0|[1-9][0-9]*)$', win_text)
 
 

@@ -163,10 +163,77 @@ class GenerateAppcastTests(unittest.TestCase):
             zip_file.write_bytes(b"zip")
             with self.assertRaises(ValueError):
                 generate_appcast.parse_installer_spec(str(zip_file))
+            exe_file = Path(tmp) / "CrossPaste-3.0.0-windows-x64-setup.exe"
+            exe_file.write_bytes(b"exe")
+            with self.assertRaises(ValueError):
+                generate_appcast.parse_installer_spec(str(exe_file), kind="portable")
         with self.assertRaises(ValueError):
             generate_appcast.validate_installer_url("https://oss.crosspaste.com/crosspaste.zip")
         with self.assertRaises(ValueError):
+            generate_appcast.validate_installer_url(
+                "https://oss.crosspaste.com/CrossPaste-setup.exe", kind="portable"
+            )
+        with self.assertRaises(ValueError):
             generate_appcast.validate_installer_url("file:///C:/CrossPaste.exe")
+
+    def test_portable_zip_appcast_sign_verify_roundtrip(self) -> None:
+        priv_b64, pub_b64 = generate_appcast.generate_keypair()
+        with tempfile.TemporaryDirectory(prefix="cp-portable-appcast-") as tmp:
+            tmp_dir = Path(tmp)
+            amd64_zip = tmp_dir / "crosspaste-3.1.0-2-windows-amd64.zip"
+            arm64_zip = tmp_dir / "crosspaste-3.1.0-2-windows-arm64.zip"
+            amd64_zip.write_bytes(b"PK\x03\x04portable-amd64-payload")
+            arm64_zip.write_bytes(b"PK\x03\x04portable-arm64-payload")
+
+            appcast_path = tmp_dir / "appcast-windows-portable.xml"
+            rc = generate_appcast.main(
+                [
+                    "generate",
+                    "--kind",
+                    "portable",
+                    "--version",
+                    "3.1.0",
+                    "--full-version",
+                    "3.1.0.2",
+                    "--base-url",
+                    "https://oss.crosspaste.com/3.1.0.2",
+                    "--installer",
+                    str(amd64_zip),
+                    "--installer",
+                    str(arm64_zip),
+                    "--private-key",
+                    priv_b64,
+                    "--expected-public-key",
+                    pub_b64,
+                    "--output",
+                    str(appcast_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                generate_appcast.main(
+                    [
+                        "verify",
+                        "--kind",
+                        "portable",
+                        "--appcast",
+                        str(appcast_path),
+                        "--public-key",
+                        pub_b64,
+                        "--artifacts-dir",
+                        str(tmp_dir),
+                    ]
+                ),
+                0,
+            )
+            # Installer mode verification must reject portable ZIP feed.
+            with self.assertRaises(ValueError):
+                generate_appcast.verify_appcast_xml(
+                    appcast_path,
+                    generate_appcast.parse_public_key_raw(pub_b64),
+                    artifacts_dir=tmp_dir,
+                    kind="installer",
+                )
 
 
 class WindowsPackagingConfigTests(unittest.TestCase):
@@ -254,7 +321,8 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn('crosspaste-$AppVersion-$RevisionInt-windows-$ZipArchTag.zip', build_ps1)
         self.assertIn('$ZipBinStage = Join-Path $ZipStage "bin"', build_ps1)
         self.assertIn('$ZipAppBinStage = Join-Path $ZipStage "app\\bin"', build_ps1)
-        self.assertIn('(Join-Path $ZipBinStage "NetSparkle_Ed25519.pub")', build_ps1)
+        self.assertIn('$RootSparklePub = Join-Path $ZipStage "NetSparkle_Ed25519.pub"', build_ps1)
+        self.assertNotIn('(Join-Path $ZipBinStage "NetSparkle_Ed25519.pub")', build_ps1)
         self.assertIn("MsixSignCertPath", build_ps1)
         self.assertIn('CertPath     = ""', build_ps1)
         self.assertIn('CertPassword = ""', build_ps1)
@@ -270,6 +338,7 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn('"app/bin/crosspaste-cli.exe"', verify_ps1)
         self.assertIn('"bin/bin/crosspaste-cli.exe"', verify_ps1)
         self.assertIn('"bin/NetSparkle_Ed25519.pub"', verify_ps1)
+        self.assertIn("$PortableAppcastPath", verify_ps1)
         self.assertIn('$runKeyWrite.DeleteValue("CrossPaste", $false)', verify_ps1)
         self.assertIn('$runKeyWrite.SetValue("CrossPaste", $prevRunValue, $prevRunKind)', verify_ps1)
         self.assertIn("$ResolvedMsixPath = (Resolve-Path -LiteralPath $MsixPath).Path", verify_ps1)

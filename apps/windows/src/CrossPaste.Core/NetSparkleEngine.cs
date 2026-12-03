@@ -23,11 +23,13 @@ namespace CrossPaste.Core;
 /// </summary>
 public enum WindowsUpdateChannel
 {
-    /// <summary>Unpackaged desktop build with a configured Ed25519 key managed by NetSparkleUpdater.</summary>
+    /// <summary>Unpackaged desktop installer build with a configured Ed25519 key managed by NetSparkleUpdater.</summary>
     Sparkle,
+    /// <summary>Writable portable ZIP build (<c>bin\CrossPaste.exe</c> + <c>app\bin\crosspaste-cli.exe</c>) with Ed25519-verified in-place ZIP self-update.</summary>
+    PortableZip,
     /// <summary>Microsoft Store (MSIX) packaged app — updates are managed by the Store.</summary>
     Store,
-    /// <summary>Unpackaged development build without an Ed25519 key — metadata check + browser download.</summary>
+    /// <summary>Unpackaged build without an Ed25519 key (or read-only portable dir) — metadata check + browser download.</summary>
     ManualFallback,
 }
 
@@ -106,9 +108,22 @@ public interface INetSparkleUpdateDriver : IDisposable
         Func<Task<bool>> tryBeginExitForUpdateAsync,
         Action? onAbortExitForUpdate,
         Func<Task> closeApplicationAsync,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        SettingsSnapshot? currentSettings = null);
 
     void CancelDownload();
+
+    /// <summary>
+    /// Returns <c>false</c> when live settings conflict with safe in-place update application
+    /// (for example, when a portable ZIP install's storage or large-file receive path points inside
+    /// the mirrored <c>bin\</c> or <c>app\bin\</c> subtrees).
+    /// </summary>
+    bool CanApplyUpdateWithSettings(SettingsSnapshot settings) => true;
+
+    /// <summary>
+    /// Consumes and clears any failure marker left behind by a rolled-back portable ZIP apply script.
+    /// </summary>
+    string? ConsumePreviousApplyFailure() => null;
 }
 
 /// <summary>
@@ -261,6 +276,10 @@ public static class WindowsInstallerLaunchSafety
         @"^[A-Za-z0-9._-]+\.(exe|msi)$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    private static readonly Regex SafePortableZipFileNameRegex = new(
+        @"^[A-Za-z0-9._-]+\.zip$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
     // 100% static script with zero dynamic string interpolation. Every input is read from
     // ProcessStartInfo.Environment:
     // 1. Polls parent PID until it exits; aborts (exit 1) if still running after timeout.
@@ -298,7 +317,16 @@ public static class WindowsInstallerLaunchSafety
     /// Validates an HTTP(S) download URL and returns <c>".exe"</c> or <c>".msi"</c>, or <c>null</c>
     /// for unsupported extensions, directory/trailing-slash endpoints, or invalid URLs.
     /// </summary>
-    public static string? TryResolveSupportedInstallerExtension(string? downloadUrl)
+    public static string? TryResolveSupportedInstallerExtension(string? downloadUrl) =>
+        TryResolveSupportedUpdateExtension(downloadUrl, WindowsUpdatePackageKind.Installer);
+
+    /// <summary>
+    /// Validates an HTTP(S) download URL against the allowed extensions for <paramref name="packageKind"/>
+    /// (<c>.exe</c>/<c>.msi</c> for desktop installers, <c>.zip</c> for portable ZIP builds).
+    /// </summary>
+    public static string? TryResolveSupportedUpdateExtension(
+        string? downloadUrl,
+        WindowsUpdatePackageKind packageKind)
     {
         if (string.IsNullOrWhiteSpace(downloadUrl)
             || !Uri.TryCreate(downloadUrl.Trim(), UriKind.Absolute, out var uri)
@@ -322,6 +350,11 @@ public static class WindowsInstallerLaunchSafety
         }
 
         var ext = Path.GetExtension(fileName);
+        if (packageKind == WindowsUpdatePackageKind.PortableZip)
+        {
+            return string.Equals(ext, ".zip", StringComparison.OrdinalIgnoreCase) ? ".zip" : null;
+        }
+
         if (string.Equals(ext, ".exe", StringComparison.OrdinalIgnoreCase))
         {
             return ".exe";
@@ -336,11 +369,18 @@ public static class WindowsInstallerLaunchSafety
 
     /// <summary>
     /// Generates a deterministic, app-controlled alphanumeric filename for saving and verifying
-    /// the downloaded installer so untrusted appcast filename characters never reach disk or OS launchers.
+    /// the downloaded update artifact so untrusted appcast filename characters never reach disk or OS launchers.
     /// </summary>
-    public static string? BuildSafeInstallerFileName(string? version, string? downloadUrl, string? signature)
+    public static string? BuildSafeInstallerFileName(string? version, string? downloadUrl, string? signature) =>
+        BuildSafeUpdateFileName(version, downloadUrl, signature, WindowsUpdatePackageKind.Installer);
+
+    public static string? BuildSafeUpdateFileName(
+        string? version,
+        string? downloadUrl,
+        string? signature,
+        WindowsUpdatePackageKind packageKind)
     {
-        var ext = TryResolveSupportedInstallerExtension(downloadUrl);
+        var ext = TryResolveSupportedUpdateExtension(downloadUrl, packageKind);
         if (ext is null)
         {
             return null;
@@ -350,6 +390,64 @@ public static class WindowsInstallerLaunchSafety
         var hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(fingerprintInput));
         var shortHash = Convert.ToHexString(hashBytes.AsSpan(0, 8)).ToLowerInvariant();
         return $"CrossPaste-update-{shortHash}{ext}";
+    }
+
+    /// <summary>
+    /// Verifies that <paramref name="downloadFilePath"/> resides directly inside <paramref name="allowedDownloadDirectory"/>
+    /// with a strict safe filename and extension matching <paramref name="packageKind"/>.
+    /// </summary>
+    public static bool IsSafeUpdateFilePath(
+        string? downloadFilePath,
+        string? allowedDownloadDirectory,
+        WindowsUpdatePackageKind packageKind,
+        out string fullPath,
+        out string relativeFileName)
+    {
+        fullPath = string.Empty;
+        relativeFileName = string.Empty;
+
+        if (string.IsNullOrWhiteSpace(downloadFilePath)
+            || string.IsNullOrWhiteSpace(allowedDownloadDirectory))
+        {
+            return false;
+        }
+
+        string fullDir;
+        try
+        {
+            fullPath = Path.GetFullPath(downloadFilePath);
+            fullDir = Path.GetFullPath(allowedDownloadDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+        }
+        catch
+        {
+            fullPath = string.Empty;
+            return false;
+        }
+
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        if (!fullPath.StartsWith(fullDir, comparison))
+        {
+            fullPath = string.Empty;
+            return false;
+        }
+
+        relativeFileName = fullPath[fullDir.Length..];
+        var regex = packageKind == WindowsUpdatePackageKind.PortableZip
+            ? SafePortableZipFileNameRegex
+            : SafeInstallerFileNameRegex;
+        if (relativeFileName.IndexOfAny([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]) >= 0
+            || !regex.IsMatch(relativeFileName))
+        {
+            fullPath = string.Empty;
+            relativeFileName = string.Empty;
+            return false;
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -364,38 +462,12 @@ public static class WindowsInstallerLaunchSafety
         string? relaunchExecutablePath = null,
         int waitTimeoutSeconds = 90)
     {
-        if (string.IsNullOrWhiteSpace(downloadFilePath)
-            || string.IsNullOrWhiteSpace(allowedDownloadDirectory))
-        {
-            return null;
-        }
-
-        string fullPath;
-        string fullDir;
-        try
-        {
-            fullPath = Path.GetFullPath(downloadFilePath);
-            fullDir = Path.GetFullPath(allowedDownloadDirectory)
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                + Path.DirectorySeparatorChar;
-        }
-        catch
-        {
-            return null;
-        }
-
-        var comparison = OperatingSystem.IsWindows()
-            ? StringComparison.OrdinalIgnoreCase
-            : StringComparison.Ordinal;
-        if (!fullPath.StartsWith(fullDir, comparison))
-        {
-            return null;
-        }
-
-        // Reject subdirectories inside allowedDownloadDirectory as well as unsafe characters.
-        var relative = fullPath[fullDir.Length..];
-        if (relative.IndexOfAny([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]) >= 0
-            || !SafeInstallerFileNameRegex.IsMatch(relative))
+        if (!IsSafeUpdateFilePath(
+            downloadFilePath,
+            allowedDownloadDirectory,
+            WindowsUpdatePackageKind.Installer,
+            out var fullPath,
+            out var relative))
         {
             return null;
         }
@@ -441,13 +513,16 @@ public sealed class CrossPasteWindowsAppCastFilter : IAppCastFilter
 {
     private readonly Architecture _targetArch;
     private readonly bool _requireSignature;
+    private readonly WindowsUpdatePackageKind _packageKind;
 
     public CrossPasteWindowsAppCastFilter(
         Architecture? targetArch = null,
-        bool requireSignature = true)
+        bool requireSignature = true,
+        WindowsUpdatePackageKind packageKind = WindowsUpdatePackageKind.Installer)
     {
         _targetArch = targetArch ?? RuntimeInformation.ProcessArchitecture;
         _requireSignature = requireSignature;
+        _packageKind = packageKind;
     }
 
     public IEnumerable<AppCastItem> GetFilteredAppCastItems(SemVerLike installed, IEnumerable<AppCastItem> items)
@@ -465,7 +540,7 @@ public sealed class CrossPasteWindowsAppCastFilter : IAppCastFilter
                 continue;
             }
 
-            if (WindowsInstallerLaunchSafety.TryResolveSupportedInstallerExtension(item.DownloadLink) is null)
+            if (WindowsInstallerLaunchSafety.TryResolveSupportedUpdateExtension(item.DownloadLink, _packageKind) is null)
             {
                 continue;
             }
@@ -591,14 +666,20 @@ internal sealed class InMemorySparkleConfiguration : Configuration
 internal sealed class CrossPasteSparkleUpdater : SparkleUpdater
 {
     private readonly string _allowedDownloadDirectory;
+    private readonly WindowsUpdatePackageKind _packageKind;
+    private readonly string? _portableInstallRoot;
 
     public CrossPasteSparkleUpdater(
         string appcastUrl,
         ISignatureVerifier signatureVerifier,
-        string allowedDownloadDirectory)
+        string allowedDownloadDirectory,
+        WindowsUpdatePackageKind packageKind = WindowsUpdatePackageKind.Installer,
+        string? portableInstallRoot = null)
         : base(appcastUrl, signatureVerifier, referenceAssembly: null, factory: null)
     {
         _allowedDownloadDirectory = allowedDownloadDirectory;
+        _packageKind = packageKind;
+        _portableInstallRoot = portableInstallRoot;
     }
 
     public Func<Task<bool>>? TryBeginExitForUpdateAsync { get; set; }
@@ -616,22 +697,69 @@ internal sealed class CrossPasteSparkleUpdater : SparkleUpdater
             return;
         }
 
-        var psi = WindowsInstallerLaunchSafety.BuildInstallerLaunchStartInfo(
-            downloadFilePath,
-            _allowedDownloadDirectory,
-            Environment.ProcessId);
-        if (psi is null)
+        string? stagingDirToCleanOnAbort = null;
+        ProcessStartInfo? psi;
+        if (_packageKind == WindowsUpdatePackageKind.PortableZip)
         {
-            return;
+            if (string.IsNullOrWhiteSpace(_portableInstallRoot)
+                || !WindowsInstallerLaunchSafety.IsSafeUpdateFilePath(
+                    downloadFilePath,
+                    _allowedDownloadDirectory,
+                    WindowsUpdatePackageKind.PortableZip,
+                    out var safeZipPath,
+                    out _))
+            {
+                return;
+            }
+
+            var runToken = Guid.NewGuid().ToString("N");
+            var stagingDir = Path.Combine(_allowedDownloadDirectory, $"portable-staging-{runToken}");
+            var backupDir = Path.Combine(_allowedDownloadDirectory, $"portable-backup-{runToken}");
+            if (!WindowsPortableZipUpdater.ExtractAndValidatePortableZip(safeZipPath, stagingDir, out _))
+            {
+                return;
+            }
+
+            psi = WindowsPortableZipUpdater.BuildPortableZipApplyStartInfo(
+                stagingDir: stagingDir,
+                installRoot: _portableInstallRoot,
+                backupDir: backupDir,
+                parentProcessId: Environment.ProcessId,
+                zipPathToClean: safeZipPath,
+                logPath: Path.Combine(_allowedDownloadDirectory, WindowsPortableZipUpdater.ApplyLogFileName),
+                failureMarkerPath: Path.Combine(_allowedDownloadDirectory, WindowsPortableZipUpdater.ApplyFailureMarkerFileName));
+            if (psi is null)
+            {
+                WindowsPortableZipUpdater.TryDeleteDirectory(stagingDir);
+                return;
+            }
+
+            stagingDirToCleanOnAbort = stagingDir;
+        }
+        else
+        {
+            psi = WindowsInstallerLaunchSafety.BuildInstallerLaunchStartInfo(
+                downloadFilePath,
+                _allowedDownloadDirectory,
+                Environment.ProcessId);
+            if (psi is null)
+            {
+                return;
+            }
         }
 
         // Atomically reserve application exit on the UI thread AFTER Ed25519 signature
-        // verification succeeds and IMMEDIATELY BEFORE launching the installer process.
+        // verification (and portable ZIP extraction/layout validation) succeeds and
+        // IMMEDIATELY BEFORE launching the update process.
         if (TryBeginExitForUpdateAsync is not null)
         {
             var reserved = await TryBeginExitForUpdateAsync().ConfigureAwait(false);
             if (!reserved)
             {
+                if (stagingDirToCleanOnAbort is not null)
+                {
+                    WindowsPortableZipUpdater.TryDeleteDirectory(stagingDirToCleanOnAbort);
+                }
                 ExitDeferredByApp = true;
                 return;
             }
@@ -642,12 +770,20 @@ internal sealed class CrossPasteSparkleUpdater : SparkleUpdater
             using var proc = Process.Start(psi);
             if (proc is null)
             {
+                if (stagingDirToCleanOnAbort is not null)
+                {
+                    WindowsPortableZipUpdater.TryDeleteDirectory(stagingDirToCleanOnAbort);
+                }
                 OnAbortExitForUpdate?.Invoke();
                 return;
             }
         }
         catch
         {
+            if (stagingDirToCleanOnAbort is not null)
+            {
+                WindowsPortableZipUpdater.TryDeleteDirectory(stagingDirToCleanOnAbort);
+            }
             OnAbortExitForUpdate?.Invoke();
             return;
         }
@@ -779,14 +915,19 @@ internal sealed class CrossPasteUpdateFileDownloader : IUpdateDownloader, IDispo
 {
     private readonly SettingsSnapshot _settings;
     private readonly TimeSpan _timeout;
+    private readonly WindowsUpdatePackageKind _packageKind;
     private CancellationTokenSource? _activeCts;
     private volatile bool _isDownloading;
     private volatile bool _hasStartedDownload;
 
-    public CrossPasteUpdateFileDownloader(SettingsSnapshot settings, TimeSpan? timeout = null)
+    public CrossPasteUpdateFileDownloader(
+        SettingsSnapshot settings,
+        TimeSpan? timeout = null,
+        WindowsUpdatePackageKind packageKind = WindowsUpdatePackageKind.Installer)
     {
         _settings = settings;
         _timeout = timeout ?? TimeSpan.FromMinutes(15);
+        _packageKind = packageKind;
     }
 
     public bool IsDownloading => _isDownloading;
@@ -918,10 +1059,11 @@ internal sealed class CrossPasteUpdateFileDownloader : IUpdateDownloader, IDispo
     public Task<string?> RetrieveDestinationFileNameAsync(AppCastItem item)
     {
         var version = string.IsNullOrWhiteSpace(item.ShortVersion) ? item.Version : item.ShortVersion;
-        return Task.FromResult(WindowsInstallerLaunchSafety.BuildSafeInstallerFileName(
+        return Task.FromResult(WindowsInstallerLaunchSafety.BuildSafeUpdateFileName(
             version,
             item.DownloadLink,
-            item.DownloadSignature));
+            item.DownloadSignature,
+            _packageKind));
     }
 
     public void Dispose()
@@ -956,6 +1098,7 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
     private readonly string? _appcastUrlOverride;
     private readonly Architecture _targetArchitecture;
     private readonly string _downloadDirectory;
+    private readonly string? _portableInstallRoot;
     private readonly TimeSpan _checkTimeout;
     private readonly object _downloadGate = new();
     private SparkleUpdater? _activeDownloadUpdater;
@@ -967,23 +1110,52 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         string? appcastUrlOverride = null,
         Architecture? targetArchitecture = null,
         string? downloadDirectory = null,
-        TimeSpan? checkTimeout = null)
+        TimeSpan? checkTimeout = null,
+        string? baseDirectoryOverride = null,
+        bool? isPortableDirWritableOverride = null)
     {
         _targetArchitecture = targetArchitecture ?? RuntimeInformation.ProcessArchitecture;
         _appcastUrlOverride = NormalizeOptional(appcastUrlOverride)
             ?? NormalizeOptional(Environment.GetEnvironmentVariable("CROSSPASTE_SPARKLE_APPCAST_URL"));
-        _publicEd25519Key = ResolvePublicEd25519Key(publicEd25519KeyOverride);
+        var effectiveBaseDir = string.IsNullOrWhiteSpace(baseDirectoryOverride)
+            ? AppContext.BaseDirectory
+            : baseDirectoryOverride;
+        _publicEd25519Key = ResolvePublicEd25519Key(publicEd25519KeyOverride, effectiveBaseDir);
         _downloadDirectory = string.IsNullOrWhiteSpace(downloadDirectory)
             ? Path.Combine(Path.GetTempPath(), "CrossPaste", "updates")
             : downloadDirectory;
         _checkTimeout = checkTimeout ?? TimeSpan.FromSeconds(15);
 
         var isStore = isPackagedStoreAppOverride ?? WindowsPackageIdentityDetector.IsPackagedStoreApp();
+        var hasValidKey = StrictEd25519SoftwareDownloadVerifier.IsValidBase64Ed25519PublicKey(_publicEd25519Key);
+        var portableLayout = isStore
+            ? default
+            : WindowsPortableZipUpdater.TryDetectPortableLayout(effectiveBaseDir);
+
         if (isStore)
         {
             Channel = WindowsUpdateChannel.Store;
         }
-        else if (StrictEd25519SoftwareDownloadVerifier.IsValidBase64Ed25519PublicKey(_publicEd25519Key))
+        else if (portableLayout.IsPortableLayout)
+        {
+            var canSelfUpdate = !portableLayout.IsFilesystemRoot
+                && portableLayout.InstallRoot is not null
+                && hasValidKey
+                && (isPortableDirWritableOverride
+                    ?? WindowsPortableZipUpdater.IsDirectoryWritable(portableLayout.InstallRoot));
+            if (canSelfUpdate)
+            {
+                _portableInstallRoot = portableLayout.InstallRoot;
+                Channel = WindowsUpdateChannel.PortableZip;
+            }
+            else
+            {
+                // Portable layouts at a drive root (e.g. E:\), without write permission, or without
+                // an Ed25519 key stay on ManualFallback and must never run the desktop installer.
+                Channel = WindowsUpdateChannel.ManualFallback;
+            }
+        }
+        else if (hasValidKey)
         {
             Channel = WindowsUpdateChannel.Sparkle;
         }
@@ -994,7 +1166,20 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
     }
 
     public WindowsUpdateChannel Channel { get; }
-    public bool IsSparkleActive => Channel == WindowsUpdateChannel.Sparkle;
+    public bool IsSparkleActive => Channel is WindowsUpdateChannel.Sparkle or WindowsUpdateChannel.PortableZip;
+    public WindowsUpdatePackageKind PackageKind =>
+        Channel == WindowsUpdateChannel.PortableZip
+            ? WindowsUpdatePackageKind.PortableZip
+            : WindowsUpdatePackageKind.Installer;
+    public string? PortableInstallRoot => _portableInstallRoot;
+
+    public bool CanApplyUpdateWithSettings(SettingsSnapshot settings) =>
+        !HasStorageInsideManagedSubtrees(settings);
+
+    public string? ConsumePreviousApplyFailure() =>
+        Channel == WindowsUpdateChannel.PortableZip
+            ? WindowsPortableZipUpdater.ConsumePreviousApplyFailure(_downloadDirectory)
+            : null;
 
     public async Task<SparkleCheckOutcome> CheckForUpdatesAsync(
         SettingsSnapshot settings,
@@ -1007,7 +1192,17 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
             return new SparkleCheckOutcome(Succeeded: false, HasUpdate: false, Candidate: null);
         }
 
-        var effectiveUrl = _appcastUrlOverride ?? appcastUrl;
+        // Refuse in-place portable self-update if the user relocated storage or large-file receive
+        // directories inside the app-owned `bin\` or `app\bin\` subtrees (fall back to manual update).
+        if (HasStorageInsideManagedSubtrees(settings))
+        {
+            return new SparkleCheckOutcome(Succeeded: false, HasUpdate: false, Candidate: null);
+        }
+
+        var effectiveUrl = _appcastUrlOverride
+            ?? (Channel == WindowsUpdateChannel.PortableZip
+                ? WindowsPortableZipUpdater.ResolvePortableAppcastUrl(appcastUrl)
+                : appcastUrl);
         if (string.IsNullOrWhiteSpace(effectiveUrl))
         {
             return new SparkleCheckOutcome(Succeeded: false, HasUpdate: false, Candidate: null);
@@ -1070,18 +1265,19 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         Action<int>? onProgressPercent,
         CancellationToken cancellationToken)
     {
-        if (!IsSparkleActive)
+        if (!IsSparkleActive || HasStorageInsideManagedSubtrees(settings))
         {
             return new SparkleDownloadOutcome(false, false, false, null, "Sparkle updater is not active.");
         }
 
-        var safeFileName = WindowsInstallerLaunchSafety.BuildSafeInstallerFileName(
+        var safeFileName = WindowsInstallerLaunchSafety.BuildSafeUpdateFileName(
             candidate.Version,
             candidate.DownloadUrl,
-            candidate.Signature);
+            candidate.Signature,
+            PackageKind);
         if (safeFileName is null)
         {
-            return new SparkleDownloadOutcome(false, false, false, null, "Unsupported Windows installer URL or file type.");
+            return new SparkleDownloadOutcome(false, false, false, null, "Unsupported Windows update URL or file type.");
         }
 
         var item = candidate.RawItem ?? new AppCastItem
@@ -1240,15 +1436,27 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         Func<Task<bool>> tryBeginExitForUpdateAsync,
         Action? onAbortExitForUpdate,
         Func<Task> closeApplicationAsync,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        SettingsSnapshot? currentSettings = null)
     {
         if (!IsSparkleActive
+            || (currentSettings is not null && !CanApplyUpdateWithSettings(currentSettings))
             || string.IsNullOrWhiteSpace(downloadedFilePath)
             || !File.Exists(downloadedFilePath)
-            || WindowsInstallerLaunchSafety.BuildInstallerLaunchStartInfo(
+            || !WindowsInstallerLaunchSafety.IsSafeUpdateFilePath(
                 downloadedFilePath,
                 _downloadDirectory,
-                Environment.ProcessId) is null)
+                PackageKind,
+                out _,
+                out _))
+        {
+            return SparkleInstallResult.Failed;
+        }
+
+        // Always re-verify the Ed25519 signature immediately before extracting or executing the
+        // downloaded artifact so post-download tampering on disk can never be applied.
+        var preInstallVerifier = new StrictEd25519SoftwareDownloadVerifier(_publicEd25519Key);
+        if (preInstallVerifier.VerifySignatureOfFile(candidate.Signature, downloadedFilePath) != ValidationResult.Valid)
         {
             return SparkleInstallResult.Failed;
         }
@@ -1330,6 +1538,13 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         CancelDownload();
     }
 
+    private bool HasStorageInsideManagedSubtrees(SettingsSnapshot settings) =>
+        Channel == WindowsUpdateChannel.PortableZip
+        && (WindowsPortableZipUpdater.IsPathInsideManagedSubtrees(settings.EffectiveStoragePath, _portableInstallRoot)
+            || WindowsPortableZipUpdater.IsPathInsideManagedSubtrees(settings.StoragePath, _portableInstallRoot)
+            || WindowsPortableZipUpdater.IsPathInsideManagedSubtrees(settings.ResolvedLargeFileDestinationPath, _portableInstallRoot)
+            || WindowsPortableZipUpdater.IsPathInsideManagedSubtrees(settings.LargeFileDestinationPath, _portableInstallRoot));
+
     private CrossPasteSparkleUpdater CreateSparkleUpdater(
         SettingsSnapshot settings,
         string appcastUrl,
@@ -1338,9 +1553,14 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
     {
         var verifier = new StrictEd25519SoftwareDownloadVerifier(_publicEd25519Key);
         var dataDownloader = new CrossPasteAppCastDataDownloader(settings, _checkTimeout, cancellationToken);
-        fileDownloader = new CrossPasteUpdateFileDownloader(settings);
+        fileDownloader = new CrossPasteUpdateFileDownloader(settings, packageKind: PackageKind);
 
-        var sparkle = new CrossPasteSparkleUpdater(appcastUrl, verifier, _downloadDirectory)
+        var sparkle = new CrossPasteSparkleUpdater(
+            appcastUrl,
+            verifier,
+            _downloadDirectory,
+            packageKind: PackageKind,
+            portableInstallRoot: _portableInstallRoot)
         {
             UIFactory = null,
             Configuration = new InMemorySparkleConfiguration(settings.AppVersion),
@@ -1352,11 +1572,12 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         };
         sparkle.AppCastHelper.AppCastFilter = new CrossPasteWindowsAppCastFilter(
             targetArch: _targetArchitecture,
-            requireSignature: true);
+            requireSignature: true,
+            packageKind: PackageKind);
         return sparkle;
     }
 
-    private static string? ResolvePublicEd25519Key(string? explicitOverride)
+    private static string? ResolvePublicEd25519Key(string? explicitOverride, string baseDirectory)
     {
         var direct = NormalizeOptional(explicitOverride);
         if (direct is not null)
@@ -1372,7 +1593,7 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
 
         try
         {
-            var pubKeyPath = Path.Combine(AppContext.BaseDirectory, "NetSparkle_Ed25519.pub");
+            var pubKeyPath = Path.Combine(baseDirectory, "NetSparkle_Ed25519.pub");
             if (File.Exists(pubKeyPath))
             {
                 return NormalizeOptional(File.ReadAllText(pubKeyPath));

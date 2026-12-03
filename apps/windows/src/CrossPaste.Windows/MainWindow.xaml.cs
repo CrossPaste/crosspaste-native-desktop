@@ -3816,7 +3816,10 @@ public sealed partial class MainWindow : Window
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!_dispatcher.TryEnqueue(() =>
         {
-            if (_isQuitting || _isExitingForUpdate || _storageStore.IsMigrating)
+            if (_isQuitting
+                || _isExitingForUpdate
+                || _storageStore.IsMigrating
+                || !_updateStore.CanApplyUpdateWithSettings(_settingsStore.Snapshot))
             {
                 tcs.TrySetResult(false);
                 return;

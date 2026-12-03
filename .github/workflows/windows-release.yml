@@ -275,6 +275,29 @@ jobs:
               --appcast dist-windows/appcast-windows.xml \
               --public-key dist-windows/NetSparkle_Ed25519.pub \
               --artifacts-dir dist-windows
+
+            PORTABLE_ARGS=()
+            for f in dist-windows/crosspaste-*-windows-*.zip; do
+              PORTABLE_ARGS+=(--installer "$f")
+            done
+            if [[ "${#PORTABLE_ARGS[@]}" -eq 0 ]]; then
+              echo "Expected at least one Windows portable ZIP in dist-windows/" >&2
+              exit 1
+            fi
+            python3 apps/windows/scripts/generate_appcast.py generate \
+              --kind portable \
+              --version "$VER" \
+              --full-version "$FULL_VER" \
+              --base-url "$BASE_URL" \
+              "${PORTABLE_ARGS[@]}" \
+              "${VERIFY_ARGS[@]}" \
+              --output dist-windows/appcast-windows-portable.xml
+
+            python3 apps/windows/scripts/generate_appcast.py verify \
+              --kind portable \
+              --appcast dist-windows/appcast-windows-portable.xml \
+              --public-key dist-windows/NetSparkle_Ed25519.pub \
+              --artifacts-dir dist-windows
           else
             echo "WINDOWS_SPARKLE_PRIVATE_ED_KEY not configured; generating checksum.txt only."
             (cd dist-windows && sha256sum -- * > checksum.txt)

@@ -33,6 +33,8 @@ from pathlib import Path
 
 SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 ALLOWED_INSTALLER_EXTS = (".exe", ".msi")
+ALLOWED_PORTABLE_EXTS = (".zip",)
+FEED_KINDS = ("installer", "portable")
 ARCH_PATTERNS = {
     "arm64": ("arm64", "aarch64"),
     "x64": ("x64", "amd64", "x86_64", "win64"),
@@ -301,14 +303,23 @@ def detect_arch_from_filename(filename: str) -> str:
     )
 
 
-def validate_installer_url(url: str) -> None:
+def allowed_exts_for_kind(kind: str) -> tuple[str, ...]:
+    if kind == "installer":
+        return ALLOWED_INSTALLER_EXTS
+    if kind == "portable":
+        return ALLOWED_PORTABLE_EXTS
+    raise ValueError(f"Unsupported appcast kind '{kind}'; expected one of {FEED_KINDS}.")
+
+
+def validate_installer_url(url: str, *, kind: str = "installer") -> None:
+    allowed_exts = allowed_exts_for_kind(kind)
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("https", "http") or not parsed.netloc:
-        raise ValueError(f"Invalid installer download URL: '{url}'")
+        raise ValueError(f"Invalid Windows update download URL: '{url}'")
     path_lower = parsed.path.lower()
-    if not any(path_lower.endswith(ext) for ext in ALLOWED_INSTALLER_EXTS):
+    if not any(path_lower.endswith(ext) for ext in allowed_exts):
         raise ValueError(
-            f"Installer URL must end with one of {ALLOWED_INSTALLER_EXTS} (required by NetSparkleEngine), got '{url}'"
+            f"Windows {kind} URL must end with one of {allowed_exts} (required by NetSparkleEngine), got '{url}'"
         )
 
 
@@ -318,13 +329,16 @@ def build_appcast_xml(
     artifacts: list[InstallerArtifact],
     release_notes_url: str,
     pub_date: str | None = None,
+    *,
+    kind: str = "installer",
 ) -> str:
+    allowed_exts_for_kind(kind)
     if not SEMVER_RE.match(short_version):
         raise ValueError(f"Invalid short version '{short_version}'; expected SemVer x.y.z")
     if not QUAD_VERSION_RE.match(full_version):
         raise ValueError(f"Invalid full version '{full_version}'; expected x.y.z or x.y.z.rev")
     if not artifacts:
-        raise ValueError("At least one Windows installer artifact is required.")
+        raise ValueError(f"At least one Windows {kind} artifact is required.")
 
     ET.register_namespace("sparkle", SPARKLE_NS)
     rss = ET.Element(
@@ -335,9 +349,17 @@ def build_appcast_xml(
         },
     )
     channel = ET.SubElement(rss, "channel")
-    ET.SubElement(channel, "title").text = "CrossPaste Windows Updates"
+    ET.SubElement(channel, "title").text = (
+        "CrossPaste Windows Portable Updates"
+        if kind == "portable"
+        else "CrossPaste Windows Updates"
+    )
     ET.SubElement(channel, "link").text = "https://crosspaste.com"
-    ET.SubElement(channel, "description").text = "Signed release updates for CrossPaste Desktop on Windows."
+    ET.SubElement(channel, "description").text = (
+        "Signed portable ZIP release updates for CrossPaste Desktop on Windows."
+        if kind == "portable"
+        else "Signed release updates for CrossPaste Desktop on Windows."
+    )
     ET.SubElement(channel, "language").text = "en"
 
     effective_date = pub_date or email.utils.format_datetime(
@@ -345,7 +367,7 @@ def build_appcast_xml(
     )
 
     for artifact in artifacts:
-        validate_installer_url(artifact.url)
+        validate_installer_url(artifact.url, kind=kind)
         item = ET.SubElement(channel, "item")
         ET.SubElement(item, "title").text = f"Version {short_version} ({artifact.arch})"
         ET.SubElement(item, "pubDate").text = effective_date
@@ -376,8 +398,11 @@ def verify_appcast_xml(
     appcast_path: Path,
     public_key_raw: bytes,
     artifacts_dir: Path | None = None,
+    *,
+    kind: str = "installer",
 ) -> list[dict[str, str]]:
-    """Parse and validate `appcast-windows.xml`, optionally checking local files and Ed25519 signatures."""
+    """Parse and validate a Windows Sparkle appcast, optionally checking local files and Ed25519 signatures."""
+    allowed_exts_for_kind(kind)
     tree = ET.parse(appcast_path)
     root = tree.getroot()
     if root.tag != "rss":
@@ -400,7 +425,7 @@ def verify_appcast_xml(
             raise ValueError("Appcast <item> is missing <enclosure>.")
 
         url = enclosure.attrib.get("url", "").strip()
-        validate_installer_url(url)
+        validate_installer_url(url, kind=kind)
 
         version = enclosure.attrib.get(f"{{{SPARKLE_NS}}}version", "").strip()
         short_version = enclosure.attrib.get(f"{{{SPARKLE_NS}}}shortVersionString", "").strip()
@@ -448,7 +473,8 @@ def verify_appcast_xml(
     return verified
 
 
-def parse_installer_spec(spec: str) -> tuple[str, Path]:
+def parse_installer_spec(spec: str, *, kind: str = "installer") -> tuple[str, Path]:
+    allowed_exts = allowed_exts_for_kind(kind)
     if "=" in spec:
         arch, raw_path = spec.split("=", 1)
         arch = arch.strip().lower()
@@ -459,12 +485,12 @@ def parse_installer_spec(spec: str) -> tuple[str, Path]:
         path = Path(spec.strip())
         arch = detect_arch_from_filename(path.name)
 
-    if path.suffix.lower() not in ALLOWED_INSTALLER_EXTS:
+    if path.suffix.lower() not in allowed_exts:
         raise ValueError(
-            f"Unsupported installer extension for '{path.name}'; expected {ALLOWED_INSTALLER_EXTS}."
+            f"Unsupported Windows {kind} extension for '{path.name}'; expected {allowed_exts}."
         )
     if not path.is_file():
-        raise FileNotFoundError(f"Installer file not found: {path}")
+        raise FileNotFoundError(f"Windows {kind} file not found: {path}")
     return arch, path
 
 
@@ -508,9 +534,9 @@ def cmd_generate(args: argparse.Namespace) -> int:
     artifacts: list[InstallerArtifact] = []
     seen_arches: set[str] = set()
     for spec in args.installer:
-        arch, path = parse_installer_spec(spec)
+        arch, path = parse_installer_spec(spec, kind=args.kind)
         if arch in seen_arches:
-            raise ValueError(f"Duplicate installer specified for architecture '{arch}'.")
+            raise ValueError(f"Duplicate {args.kind} artifact specified for architecture '{arch}'.")
         seen_arches.add(arch)
 
         signature = sign_file_ed25519(path, seed)
@@ -534,6 +560,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
         artifacts=artifacts,
         release_notes_url=release_notes_url,
         pub_date=args.pub_date,
+        kind=args.kind,
     )
 
     output_path = Path(args.output)
@@ -570,7 +597,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
     pub_input = args.public_key or os.environ.get("CROSSPASTE_SPARKLE_PUBLIC_ED_KEY", "")
     pub_raw = parse_public_key_raw(pub_input)
     artifacts_dir = Path(args.artifacts_dir) if args.artifacts_dir else None
-    verified = verify_appcast_xml(Path(args.appcast), pub_raw, artifacts_dir=artifacts_dir)
+    verified = verify_appcast_xml(
+        Path(args.appcast), pub_raw, artifacts_dir=artifacts_dir, kind=args.kind
+    )
     for entry in verified:
         print(
             f"OK {entry['os']} {entry['version']} ({entry['short_version']}) -> {entry['filename']} ({entry['length']} bytes)"
@@ -589,7 +618,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_keygen.add_argument("--public-out", help="Write Base64 32-byte public key (NetSparkle_Ed25519.pub) to this path.")
     p_keygen.set_defaults(func=cmd_keygen)
 
-    p_gen = sub.add_parser("generate", help="Sign Windows installers and write appcast-windows.xml.")
+    p_gen = sub.add_parser("generate", help="Sign Windows installers or portable ZIPs and write a Sparkle appcast.")
+    p_gen.add_argument(
+        "--kind",
+        choices=FEED_KINDS,
+        default="installer",
+        help="Artifact feed type: 'installer' (.exe/.msi -> appcast-windows.xml) or 'portable' (.zip -> appcast-windows-portable.xml).",
+    )
     p_gen.add_argument("--version", required=True, help="Short SemVer version (e.g. 3.0.0).")
     p_gen.add_argument("--full-version", required=True, help="Full monotonic version (e.g. 3.0.0.1).")
     p_gen.add_argument(
@@ -623,8 +658,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_gen.set_defaults(func=cmd_generate)
 
-    p_ver = sub.add_parser("verify", help="Validate appcast-windows.xml and verify Ed25519 signatures.")
-    p_ver.add_argument("--appcast", required=True, help="Path to appcast-windows.xml.")
+    p_ver = sub.add_parser("verify", help="Validate Windows Sparkle appcast XML and verify Ed25519 signatures.")
+    p_ver.add_argument(
+        "--kind",
+        choices=FEED_KINDS,
+        default="installer",
+        help="Expected artifact feed type ('installer' or 'portable').",
+    )
+    p_ver.add_argument("--appcast", required=True, help="Path to appcast-windows.xml or appcast-windows-portable.xml.")
     p_ver.add_argument(
         "--public-key",
         help="Base64 public key or path to NetSparkle_Ed25519.pub. Defaults to $CROSSPASTE_SPARKLE_PUBLIC_ED_KEY.",
