@@ -62,6 +62,7 @@ use crate::search_keys::{
 };
 use crate::session::{DisplayServer, SessionCapabilities};
 use crate::sound::{SoundEffect, play_sound_if_enabled};
+use crate::source_icon_cropper::side_card_request_size;
 use crate::ui::bubble_editor::{BubbleEditorAnchor, BubbleEditorCallbacks, BubbleEditorWindow};
 use crate::ui::card_strip::{CardStripCallbacks, HorizontalCardStrip};
 use crate::ui::color_picker::open_color_picker_dialog;
@@ -1017,6 +1018,18 @@ impl ShellController {
             let shell = self.clone();
             self.window.connect_map(move |_| {
                 shell.schedule_x11_bottom_dock();
+            });
+        }
+
+        // Re-request HiDPI source icons whenever the window's monitor scale factor changes
+        // while visible (e.g. moving between 1x/2x monitors, live display scale changes, or
+        // initial Wayland surface enter on a HiDPI output).
+        {
+            let shell = self.clone();
+            self.window.connect_scale_factor_notify(move |_| {
+                if shell.window_visible.get() && !shell.store.borrow().items().is_empty() {
+                    shell.schedule_media_rerender();
+                }
             });
         }
 
@@ -2200,8 +2213,12 @@ impl ShellController {
             MediaResult::CardImage { path, decoded } => {
                 cache.insert_decoded_image(path, decoded);
             }
-            MediaResult::SourceIcon { path, decoded } => {
-                cache.insert_decoded_source_icon(path, decoded);
+            MediaResult::SourceIcon {
+                path,
+                request_size_px,
+                decoded,
+            } => {
+                cache.insert_decoded_source_icon(path, request_size_px, decoded);
             }
             MediaResult::FileMeta { paste_id, meta } => {
                 let video_thumb = meta.video_thumb_path.clone();
@@ -2265,8 +2282,15 @@ impl ShellController {
                 .collect()
         };
 
-        // Update active image paths for bounded eviction and queue missing media decodes.
+        let scale_factor = self.window.scale_factor().max(1) as u32;
+        let source_icon_request_px = side_card_request_size(
+            (metrics.card_title_height.max(1) as u32).saturating_mul(scale_factor),
+        );
+
+        // Update active image/source-icon sets for bounded eviction and queue missing media decodes.
         let mut active_paths = HashSet::new();
+        let mut active_source_icon_keys = HashSet::new();
+        let mut active_source_icon_paths = HashSet::new();
         {
             let mut cache = self.media_cache.borrow_mut();
             for item in &items {
@@ -2287,12 +2311,15 @@ impl ShellController {
                         });
                     }
                 }
-                if let Some(icon_path) = item.source_icon_path.as_deref()
-                    && cache.mark_source_icon_in_flight(icon_path)
-                {
-                    self.media_worker.request(MediaRequest::SourceIcon {
-                        path: icon_path.to_owned(),
-                    });
+                if let Some(icon_path) = item.source_icon_path.as_deref() {
+                    active_source_icon_keys.insert((icon_path.to_owned(), source_icon_request_px));
+                    active_source_icon_paths.insert(icon_path.to_owned());
+                    if cache.mark_source_icon_in_flight(icon_path, source_icon_request_px) {
+                        self.media_worker.request(MediaRequest::SourceIcon {
+                            path: icon_path.to_owned(),
+                            request_size_px: source_icon_request_px,
+                        });
+                    }
                 }
                 if item.kind == PasteKind::File
                     && let Some(file_path) = item.primary_file_path.as_deref()
@@ -2311,6 +2338,7 @@ impl ShellController {
                 }
             }
             cache.set_active_image_paths(active_paths);
+            cache.set_active_source_icons(active_source_icon_keys, active_source_icon_paths);
         }
 
         let card_callbacks = self.build_card_callbacks();
@@ -2326,7 +2354,7 @@ impl ShellController {
             let cached_source_icon = card
                 .source_icon_path
                 .as_deref()
-                .and_then(|p| cache_ref.get_source_icon(p));
+                .and_then(|p| cache_ref.get_source_icon(p, source_icon_request_px));
             let cached_file_meta = cache_ref.get_file_meta(card.id);
             let cached_video_thumb = cached_file_meta
                 .and_then(|m| m.video_thumb_path.as_deref())
@@ -2342,7 +2370,7 @@ impl ShellController {
                 relative_time_text: relative_times.get(index).map(String::as_str),
                 sync_progress: progress_ref.get(&card.id).copied(),
                 cached_image,
-                cached_source_icon,
+                cached_source_icon: cached_source_icon.as_ref(),
                 cached_file_meta,
                 cached_video_thumb,
                 callbacks: &card_callbacks,
@@ -3855,5 +3883,8 @@ mod tests {
         coord.dispose();
         assert!(tags_pop.parent().is_none());
         assert!(sync_pop.parent().is_none());
+
+        // 3. Validate flush full-height cropped source icon canvas geometry inside GTK4 header.
+        crate::ui::paste_card::assert_xvfb_source_icon_canvas_layout();
     }
 }

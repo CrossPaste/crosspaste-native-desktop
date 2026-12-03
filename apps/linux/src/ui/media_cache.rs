@@ -19,7 +19,8 @@ use image::codecs::webp::WebPDecoder;
 use image::imageops::FilterType;
 
 use crate::card_helpers::{SmartImageDisplayStrategy, is_animated_image_path, is_video_file_path};
-use crate::color::{ArgbColor, extract_dominant_icon_color_from_bytes};
+use crate::color::{ArgbColor, extract_dominant_icon_color_from_rgba};
+use crate::source_icon_cropper::{crop_for_side_card, rgba_to_cairo_argb32};
 
 /// Minimum animation frame duration (`20 ms`) matching Kotlin `SkiaAnimatedImageView` / macOS / Windows.
 pub const MIN_ANIMATION_FRAME_MS: u64 = 20;
@@ -31,6 +32,9 @@ const MAX_ANIMATED_DECODED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DECODE_DIM: u32 = 1024;
 /// Maximum inactive entries retained in each media cache.
 const MAX_INACTIVE_CACHE: usize = 128;
+/// Maximum cropped source app icon entries retained in the dedicated source-icon cache
+/// (isolated from thumbnail eviction, matching macOS `ImageCache` and Windows `CardImageCache`).
+const MAX_SOURCE_ICON_CACHE: usize = 256;
 
 /// Decoded RGBA image frame ready to upload to a `gdk::MemoryTexture` on the GTK main thread.
 #[derive(Clone)]
@@ -69,11 +73,20 @@ impl CachedCardImage {
     }
 }
 
-/// Cached source app icon texture + extracted dominant header color.
+/// Cached cropped source app icon surface + extracted dominant header color.
 #[derive(Clone)]
 pub struct CachedSourceIcon {
-    pub texture: Option<gdk::Texture>,
+    pub surface: Option<gtk4::cairo::ImageSurface>,
+    pub width: i32,
+    pub height: i32,
     pub dominant_color: Option<ArgbColor>,
+}
+
+#[derive(Clone)]
+struct CachedSourceIconSurface {
+    surface: gtk4::cairo::ImageSurface,
+    width: i32,
+    height: i32,
 }
 
 /// Off-thread decoded source app icon payload.
@@ -101,6 +114,7 @@ pub enum MediaRequest {
     },
     SourceIcon {
         path: String,
+        request_size_px: u32,
     },
     FileMeta {
         paste_id: i64,
@@ -117,6 +131,7 @@ pub enum MediaResult {
     },
     SourceIcon {
         path: String,
+        request_size_px: u32,
         decoded: DecodedSourceIcon,
     },
     FileMeta {
@@ -155,9 +170,16 @@ impl MediaWorker {
                             );
                             MediaResult::CardImage { path, decoded }
                         }
-                        MediaRequest::SourceIcon { path } => {
-                            let decoded = decode_source_icon(Path::new(&path));
-                            MediaResult::SourceIcon { path, decoded }
+                        MediaRequest::SourceIcon {
+                            path,
+                            request_size_px,
+                        } => {
+                            let decoded = decode_source_icon(Path::new(&path), request_size_px);
+                            MediaResult::SourceIcon {
+                                path,
+                                request_size_px,
+                                decoded,
+                            }
                         }
                         MediaRequest::FileMeta {
                             paste_id,
@@ -188,8 +210,13 @@ pub struct MediaCache {
     images_in_flight: HashSet<String>,
     active_image_paths: HashSet<String>,
 
-    source_icons: HashMap<String, CachedSourceIcon>,
-    source_icons_in_flight: HashSet<String>,
+    source_icons: HashMap<(String, u32), Option<CachedSourceIconSurface>>,
+    source_icon_order: VecDeque<(String, u32)>,
+    source_icons_in_flight: HashSet<(String, u32)>,
+    active_source_icon_keys: HashSet<(String, u32)>,
+    source_icon_colors: HashMap<String, Option<ArgbColor>>,
+    source_icon_color_order: VecDeque<String>,
+    active_source_icon_paths: HashSet<String>,
 
     file_meta: HashMap<i64, FileCardMeta>,
     file_meta_in_flight: HashSet<i64>,
@@ -235,27 +262,105 @@ impl MediaCache {
         self.evict_inactive_images();
     }
 
-    pub fn get_source_icon(&self, path: &str) -> Option<&CachedSourceIcon> {
-        self.source_icons.get(path)
+    pub fn set_active_source_icons(
+        &mut self,
+        active_keys: HashSet<(String, u32)>,
+        active_paths: HashSet<String>,
+    ) {
+        self.active_source_icon_keys = active_keys;
+        self.active_source_icon_paths = active_paths;
+        self.evict_inactive_source_icons();
+        self.evict_inactive_source_icon_colors();
     }
 
-    pub fn mark_source_icon_in_flight(&mut self, path: &str) -> bool {
-        if self.source_icons.contains_key(path) {
+    pub fn get_source_icon(&self, path: &str, request_size_px: u32) -> Option<CachedSourceIcon> {
+        let dominant_color = self.source_icon_colors.get(path).copied().flatten();
+        let exact_key = (path.to_owned(), request_size_px);
+        if let Some(entry) = self.source_icons.get(&exact_key) {
+            return Some(match entry {
+                Some(icon) => CachedSourceIcon {
+                    surface: Some(icon.surface.clone()),
+                    width: icon.width,
+                    height: icon.height,
+                    dominant_color,
+                },
+                None => CachedSourceIcon {
+                    surface: None,
+                    width: 0,
+                    height: 0,
+                    dominant_color,
+                },
+            });
+        }
+
+        // Smooth transition across window resize / DPI changes: reuse the closest cached cropped
+        // size for the same icon path while the new `request_size_px` decodes asynchronously.
+        let fallback_icon = self
+            .source_icons
+            .iter()
+            .filter_map(|((cached_path, cached_size), entry)| {
+                if cached_path == path {
+                    entry
+                        .as_ref()
+                        .map(|icon| (cached_size.abs_diff(request_size_px), icon))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|(diff, _)| *diff)
+            .map(|(_, icon)| icon);
+
+        if let Some(icon) = fallback_icon {
+            return Some(CachedSourceIcon {
+                surface: Some(icon.surface.clone()),
+                width: icon.width,
+                height: icon.height,
+                dominant_color,
+            });
+        }
+
+        dominant_color.map(|color| CachedSourceIcon {
+            surface: None,
+            width: 0,
+            height: 0,
+            dominant_color: Some(color),
+        })
+    }
+
+    pub fn mark_source_icon_in_flight(&mut self, path: &str, request_size_px: u32) -> bool {
+        let key = (path.to_owned(), request_size_px);
+        if self.source_icons.contains_key(&key) {
             return false;
         }
-        self.source_icons_in_flight.insert(path.to_owned())
+        self.source_icons_in_flight.insert(key)
     }
 
-    pub fn insert_decoded_source_icon(&mut self, path: String, decoded: DecodedSourceIcon) {
-        self.source_icons_in_flight.remove(&path);
-        let texture = decoded.frame.map(frame_to_texture);
-        self.source_icons.insert(
-            path,
-            CachedSourceIcon {
-                texture,
-                dominant_color: decoded.dominant_color,
-            },
-        );
+    pub fn insert_decoded_source_icon(
+        &mut self,
+        path: String,
+        request_size_px: u32,
+        decoded: DecodedSourceIcon,
+    ) {
+        let key = (path.clone(), request_size_px);
+        self.source_icons_in_flight.remove(&key);
+
+        if decoded.dominant_color.is_some() || !self.source_icon_colors.contains_key(&path) {
+            let is_new_color = !self.source_icon_colors.contains_key(&path);
+            self.source_icon_colors
+                .insert(path.clone(), decoded.dominant_color);
+            if is_new_color {
+                self.source_icon_color_order.push_back(path);
+            }
+            self.evict_inactive_source_icon_colors();
+        }
+
+        let cached_surface = decoded.frame.and_then(frame_to_cairo_surface);
+        let is_new = !self.source_icons.contains_key(&key);
+        self.source_icons.insert(key.clone(), cached_surface);
+        if is_new {
+            self.source_icon_order.push_back(key);
+        }
+        self.evict_inactive_source_icons();
     }
 
     pub fn get_file_meta(&self, paste_id: i64) -> Option<&FileCardMeta> {
@@ -295,6 +400,75 @@ impl MediaCache {
         }
         self.image_order = retained;
     }
+
+    fn evict_inactive_source_icons(&mut self) {
+        let mut inactive = self
+            .source_icons
+            .keys()
+            .filter(|k| !self.active_source_icon_keys.contains(*k))
+            .count();
+        if inactive <= MAX_SOURCE_ICON_CACHE {
+            return;
+        }
+        let mut retained = VecDeque::with_capacity(self.source_icon_order.len());
+        while let Some(key) = self.source_icon_order.pop_front() {
+            if inactive > MAX_SOURCE_ICON_CACHE && !self.active_source_icon_keys.contains(&key) {
+                if self.source_icons.remove(&key).is_some() {
+                    inactive -= 1;
+                }
+            } else if self.source_icons.contains_key(&key) {
+                retained.push_back(key);
+            }
+        }
+        self.source_icon_order = retained;
+    }
+
+    fn evict_inactive_source_icon_colors(&mut self) {
+        let mut inactive = self
+            .source_icon_colors
+            .keys()
+            .filter(|k| !self.active_source_icon_paths.contains(k.as_str()))
+            .count();
+        if inactive <= MAX_SOURCE_ICON_CACHE {
+            return;
+        }
+        let mut retained = VecDeque::with_capacity(self.source_icon_color_order.len());
+        while let Some(key) = self.source_icon_color_order.pop_front() {
+            if inactive > MAX_SOURCE_ICON_CACHE
+                && !self.active_source_icon_paths.contains(key.as_str())
+            {
+                if self.source_icon_colors.remove(&key).is_some() {
+                    inactive -= 1;
+                }
+            } else if self.source_icon_colors.contains_key(&key) {
+                retained.push_back(key);
+            }
+        }
+        self.source_icon_color_order = retained;
+    }
+}
+
+fn frame_to_cairo_surface(frame: DecodedRgbaFrame) -> Option<CachedSourceIconSurface> {
+    if frame.width <= 0 || frame.height <= 0 {
+        return None;
+    }
+    let width = frame.width as u32;
+    let height = frame.height as u32;
+    let stride = gtk4::cairo::Format::ARgb32.stride_for_width(width).ok()? as usize;
+    let argb32 = rgba_to_cairo_argb32(&frame.pixels, width, height, stride);
+    let surface = gtk4::cairo::ImageSurface::create_for_data(
+        argb32,
+        gtk4::cairo::Format::ARgb32,
+        frame.width,
+        frame.height,
+        stride as i32,
+    )
+    .ok()?;
+    Some(CachedSourceIconSurface {
+        surface,
+        width: frame.width,
+        height: frame.height,
+    })
 }
 
 fn frame_to_texture(frame: DecodedRgbaFrame) -> gdk::Texture {
@@ -532,27 +706,97 @@ fn decode_via_pixbuf(
     })
 }
 
-fn decode_source_icon(path: &Path) -> DecodedSourceIcon {
-    let Ok(bytes) = fs::read(path) else {
+fn decode_source_icon(path: &Path, request_size_px: u32) -> DecodedSourceIcon {
+    let req = request_size_px.clamp(1, MAX_DECODE_DIM);
+    if let Ok(bytes) = fs::read(path) {
+        let decoded = decode_source_icon_from_bytes(&bytes, req);
+        if decoded.frame.is_some() {
+            return decoded;
+        }
+    }
+
+    // Fallback to gdk_pixbuf for SVG or other system-supported icon formats.
+    if let Ok(pixbuf) = gdk_pixbuf::Pixbuf::from_file_at_scale(path, req as i32, req as i32, true)
+        && let Ok(rowstride) = usize::try_from(pixbuf.rowstride())
+    {
+        let width = pixbuf.width().max(0) as u32;
+        let height = pixbuf.height().max(0) as u32;
+        if width > 0 && height > 0 {
+            let raw = pixbuf.read_pixel_bytes();
+            let rgba = if pixbuf.has_alpha() {
+                tighten_rgba(&raw, width as usize, height as usize, rowstride)
+            } else {
+                rgb_to_rgba(&raw, width as usize, height as usize, rowstride)
+            };
+            let dominant_color = Some(extract_dominant_icon_color_from_rgba(
+                &rgba,
+                width as usize,
+                height as usize,
+            ));
+            let (cropped, out_w, out_h) = crop_for_side_card(&rgba, width, height);
+            return DecodedSourceIcon {
+                frame: Some(DecodedRgbaFrame {
+                    width: out_w as i32,
+                    height: out_h as i32,
+                    rowstride: (out_w as usize) * 4,
+                    pixels: cropped,
+                    delay: Duration::ZERO,
+                }),
+                dominant_color,
+            };
+        }
+    }
+
+    DecodedSourceIcon {
+        frame: None,
+        dominant_color: None,
+    }
+}
+
+/// Decodes an in-memory source app icon image, extracts its dominant header background color from
+/// the uncropped pixels, downscales (without upscaling) to `request_size_px`, and applies the
+/// Kotlin `AppSourceIconCropTransformation` (symmetric alpha trim + 12% top/bottom/right bleed).
+fn decode_source_icon_from_bytes(bytes: &[u8], request_size_px: u32) -> DecodedSourceIcon {
+    let Ok(img) = image::load_from_memory(bytes) else {
         return DecodedSourceIcon {
             frame: None,
             dominant_color: None,
         };
     };
-    let dominant_color = extract_dominant_icon_color_from_bytes(&bytes);
-    let frame = image::load_from_memory(&bytes).ok().map(|img| {
-        let resized = img.resize(96, 96, FilterType::Triangle).to_rgba8();
-        let (w, h) = resized.dimensions();
-        DecodedRgbaFrame {
-            width: w as i32,
-            height: h as i32,
-            rowstride: (w as usize) * 4,
-            pixels: resized.into_raw(),
-            delay: Duration::ZERO,
-        }
-    });
+
+    let req = request_size_px.clamp(1, MAX_DECODE_DIM);
+    let orig_w = img.width();
+    let orig_h = img.height();
+    if orig_w == 0 || orig_h == 0 {
+        return DecodedSourceIcon {
+            frame: None,
+            dominant_color: None,
+        };
+    }
+
+    let orig_rgba = img.to_rgba8();
+    let dominant_color = Some(extract_dominant_icon_color_from_rgba(
+        orig_rgba.as_raw(),
+        orig_w as usize,
+        orig_h as usize,
+    ));
+
+    let scaled = if orig_w > req || orig_h > req {
+        img.resize(req, req, FilterType::Lanczos3).to_rgba8()
+    } else {
+        orig_rgba
+    };
+    let (sw, sh) = scaled.dimensions();
+    let (cropped, out_w, out_h) = crop_for_side_card(scaled.as_raw(), sw, sh);
+
     DecodedSourceIcon {
-        frame,
+        frame: Some(DecodedRgbaFrame {
+            width: out_w as i32,
+            height: out_h as i32,
+            rowstride: (out_w as usize) * 4,
+            pixels: cropped,
+            delay: Duration::ZERO,
+        }),
         dominant_color,
     }
 }
@@ -705,5 +949,117 @@ mod tests {
             make_solid_frame(200, 200, 40),
         ];
         assert!(stream_scale_animated_frames(over_budget, 100, 100, 1024, 1024).is_none());
+    }
+
+    fn encode_padded_blue_png(size: u32, pad: u32) -> Vec<u8> {
+        let mut img = image::RgbaImage::from_pixel(size, size, image::Rgba([0, 0, 0, 0]));
+        for y in pad..(size - pad) {
+            for x in pad..(size - pad) {
+                img.put_pixel(x, y, image::Rgba([35, 110, 220, 255]));
+            }
+        }
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .expect("encode png");
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn decode_source_icon_trims_crops_extracts_color_and_avoids_upscaling() {
+        // 200x200 icon with 20px transparent padding requested at 100px:
+        // Downscaled to 100x100 -> ~10px padding -> symmetric trim + 12% top/bottom/right crop.
+        let large_png = encode_padded_blue_png(200, 20);
+        let decoded = decode_source_icon_from_bytes(&large_png, 100);
+        let frame = decoded.frame.expect("cropped source icon frame");
+        let color = decoded.dominant_color.expect("extracted dominant color");
+        assert!(color.b > color.r && color.b > color.g);
+        // Cropped width > height because left is 0% while right/top/bottom are 12% (~0.88/0.76).
+        assert!(
+            frame.width > frame.height,
+            "expected landscape cropped aspect, got {}x{}",
+            frame.width,
+            frame.height
+        );
+        assert!(frame.width <= 88 && frame.height <= 76);
+
+        // Small 64x64 full-bleed icon requested at 186px must NOT be upscaled before cropping.
+        let small_png = encode_padded_blue_png(64, 0);
+        let small_decoded = decode_source_icon_from_bytes(&small_png, 186);
+        let small_frame = small_decoded.frame.expect("small cropped frame");
+        // 64 * 0.88 = 56.32 -> 64 - 8 = 56; 64 * 0.76 -> 64 - 16 = 48
+        assert_eq!((small_frame.width, small_frame.height), (56, 48));
+    }
+
+    #[test]
+    fn source_icon_cache_isolates_from_thumbnails_and_bridges_resize_smoothly() {
+        let mut cache = MediaCache::default();
+        let png = encode_padded_blue_png(128, 12);
+        let decoded_1x = decode_source_icon_from_bytes(&png, 93);
+
+        assert!(cache.mark_source_icon_in_flight("/icons/app.png", 93));
+        // Singleflight deduplicates repeated requests for the same (path, request_size_px).
+        assert!(!cache.mark_source_icon_in_flight("/icons/app.png", 93));
+
+        cache.insert_decoded_source_icon("/icons/app.png".into(), 93, decoded_1x);
+        // Cached key is no longer marked in flight.
+        assert!(!cache.mark_source_icon_in_flight("/icons/app.png", 93));
+
+        let exact = cache
+            .get_source_icon("/icons/app.png", 93)
+            .expect("cached 1x icon");
+        assert!(exact.surface.is_some());
+        assert!(exact.dominant_color.is_some());
+
+        // Switching to 2x (186px) triggers a new decode while still returning the cached icon &
+        // color as a flicker-free transitional fallback.
+        assert!(cache.mark_source_icon_in_flight("/icons/app.png", 186));
+        let transitional = cache
+            .get_source_icon("/icons/app.png", 186)
+            .expect("transitional fallback icon");
+        assert!(transitional.surface.is_some());
+        assert_eq!(transitional.dominant_color, exact.dominant_color);
+
+        // Thumbnail eviction never removes source icons.
+        cache.set_active_image_paths(HashSet::new());
+        assert!(cache.get_source_icon("/icons/app.png", 93).is_some());
+    }
+
+    #[test]
+    fn source_icon_cache_protects_active_entries_above_capacity_and_evicts_inactive() {
+        let mut cache = MediaCache::default();
+        let png = encode_padded_blue_png(64, 4);
+        let total = MAX_SOURCE_ICON_CACHE + 4; // 260 active icons (> 256)
+        let paths: Vec<String> = (0..total).map(|i| format!("/icons/app-{i}.png")).collect();
+        let active_keys: HashSet<(String, u32)> = paths.iter().map(|p| (p.clone(), 93)).collect();
+        let active_paths: HashSet<String> = paths.iter().cloned().collect();
+
+        cache.set_active_source_icons(active_keys, active_paths);
+
+        for path in &paths {
+            assert!(cache.mark_source_icon_in_flight(path, 93));
+            let decoded = decode_source_icon_from_bytes(&png, 93);
+            cache.insert_decoded_source_icon(path.clone(), 93, decoded);
+        }
+
+        // All 260 active icons and their colors must survive without triggering re-decode loops.
+        for path in &paths {
+            assert!(
+                !cache.mark_source_icon_in_flight(path, 93),
+                "active source icon {path} should not be evicted or re-queued"
+            );
+            let entry = cache
+                .get_source_icon(path, 93)
+                .expect("active icon must stay cached");
+            assert!(entry.surface.is_some());
+            assert!(entry.dominant_color.is_some());
+        }
+
+        // Once cards leave the active strip, inactive entries beyond MAX_SOURCE_ICON_CACHE evict FIFO.
+        cache.set_active_source_icons(HashSet::new(), HashSet::new());
+        assert_eq!(cache.source_icons.len(), MAX_SOURCE_ICON_CACHE);
+        assert_eq!(cache.source_icon_colors.len(), MAX_SOURCE_ICON_CACHE);
+        assert!(cache.get_source_icon(&paths[0], 93).is_none());
+        assert!(cache.get_source_icon(&paths[total - 1], 93).is_some());
     }
 }

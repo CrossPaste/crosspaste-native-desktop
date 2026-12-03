@@ -20,6 +20,7 @@ pub mod paste_panel_model;
 pub mod search_keys;
 pub mod session;
 pub mod sound;
+pub mod source_icon_cropper;
 pub mod ui;
 pub mod update_check;
 pub mod wayland_layer_shell;
