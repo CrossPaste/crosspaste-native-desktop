@@ -25,7 +25,8 @@ use crate::card_helpers::{
 };
 use crate::color::ArgbColor;
 use crate::icons::CrossPasteIcon;
-use crate::layout_metrics::{SearchWindowMetrics, paste_kind_i18n_key};
+use crate::layout_metrics::{MAX_SIDE_ICON_WIDTH_RATIO, SearchWindowMetrics, paste_kind_i18n_key};
+use crate::source_icon_cropper::side_card_display_size;
 use crate::ui::icons::icon_image;
 use crate::ui::media_cache::{CachedCardImage, CachedSourceIcon, FileCardMeta};
 use crate::ui::theme_css::bottom_gradient_css;
@@ -1180,6 +1181,8 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> gtk4::Box {
     // Prevent `icon_box.set_vexpand(true)` from propagating upward and expanding the
     // header to half the card height on cards using the default type icon badge.
     header.set_vexpand(false);
+    // Clip flush top-right source icons cleanly to the header's top-right corner radius.
+    header.set_overflow(gtk4::Overflow::Hidden);
     apply_inline_css(
         &header,
         &format!(
@@ -1331,15 +1334,14 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> gtk4::Box {
 
     header.append(&left_col);
 
-    // Right: source app icon if cached, else Kotlin SideDefaultPasteTypeIcon (rounded-left badge).
-    if let Some(tex) = ctx.cached_source_icon.and_then(|c| c.texture.as_ref()) {
-        let icon_px = (ctx.metrics.card_title_height - 16).clamp(28, 44);
-        let pic = gtk4::Picture::for_paintable(tex);
-        pic.set_size_request(icon_px, icon_px);
-        pic.set_can_shrink(true);
-        pic.set_valign(gtk4::Align::Center);
-        pic.set_margin_end(12);
-        header.append(&pic);
+    // Right: cropped source app icon flush to top-right (Kotlin `SideAppSourceIcon`),
+    // else Kotlin `SideDefaultPasteTypeIcon` (rounded-left badge).
+    if let Some(icon) = ctx.cached_source_icon
+        && let Some(surface) = icon.surface.as_ref()
+    {
+        let canvas =
+            build_source_icon_canvas(surface.clone(), icon.width, icon.height, ctx.metrics);
+        header.append(&canvas);
     } else {
         let pair = palette.type_icon_for_kind(card.kind);
         let icon_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -1362,6 +1364,77 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> gtk4::Box {
     }
 
     header
+}
+
+fn source_icon_slot_dimensions(
+    image_width: i32,
+    image_height: i32,
+    metrics: SearchWindowMetrics,
+) -> (i32, i32, f64, f64) {
+    let title_h = f64::from(metrics.card_title_height.max(1));
+    let max_icon_width = (f64::from(metrics.card_size) * MAX_SIDE_ICON_WIDTH_RATIO).max(36.0);
+    let (display_w, display_h) = side_card_display_size(
+        f64::from(image_width),
+        f64::from(image_height),
+        title_h,
+        max_icon_width,
+    );
+    let slot_w = display_w.round().max(1.0) as i32;
+    let slot_h = metrics.card_title_height.max(1);
+    (slot_w, slot_h, display_w, display_h)
+}
+
+/// Renders a pre-cropped source app icon flush against the top-right edge of the card header,
+/// matching Kotlin `SideAppSourceIcon`, macOS `PasteCardRowView`, and Windows `PasteCardControl`.
+fn build_source_icon_canvas(
+    surface: gtk4::cairo::ImageSurface,
+    image_width: i32,
+    image_height: i32,
+    metrics: SearchWindowMetrics,
+) -> gtk4::DrawingArea {
+    let (slot_w, slot_h, _display_w, display_h) =
+        source_icon_slot_dimensions(image_width, image_height, metrics);
+    let fills_height = (display_h - f64::from(slot_h)).abs() < 0.5;
+
+    let area = gtk4::DrawingArea::new();
+    area.add_css_class("cp-card-source-icon");
+    area.set_content_width(slot_w);
+    area.set_content_height(slot_h);
+    area.set_hexpand(false);
+    area.set_vexpand(false);
+    area.set_halign(gtk4::Align::End);
+    area.set_valign(gtk4::Align::Fill);
+    area.set_can_target(false);
+
+    area.set_draw_func(move |_, cr, width, height| {
+        let surf_w = f64::from(surface.width());
+        let surf_h = f64::from(surface.height());
+        if surf_w <= 0.0 || surf_h <= 0.0 || width <= 0 || height <= 0 {
+            return;
+        }
+        let alloc_w = f64::from(width);
+        let alloc_h = f64::from(height);
+        let (draw_w, draw_h) = if fills_height {
+            (alloc_w, alloc_h)
+        } else {
+            let h = (alloc_w * (surf_h / surf_w)).min(alloc_h);
+            (alloc_w, h)
+        };
+        let draw_x = (alloc_w - draw_w).max(0.0);
+        let draw_y = (alloc_h - draw_h) / 2.0;
+
+        let _ = cr.save();
+        cr.rectangle(0.0, 0.0, alloc_w, alloc_h);
+        cr.clip();
+        cr.translate(draw_x, draw_y);
+        cr.scale(draw_w / surf_w, draw_h / surf_h);
+        let _ = cr.set_source_surface(&surface, 0.0, 0.0);
+        cr.source().set_filter(gtk4::cairo::Filter::Best);
+        let _ = cr.paint();
+        let _ = cr.restore();
+    });
+
+    area
 }
 
 // ============================================================================
@@ -2362,6 +2435,50 @@ pub fn sanitize_for_gtk_label(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// Helper invoked from the single-threaded Xvfb GTK4 test harness in `ui::tests`.
+#[cfg(test)]
+pub(super) fn assert_xvfb_source_icon_canvas_layout() {
+    let metrics = SearchWindowMetrics::default();
+    let stride = gtk4::cairo::Format::ARgb32
+        .stride_for_width(88)
+        .expect("stride") as usize;
+    let data = vec![0xFFu8; stride * 76];
+    let surface = gtk4::cairo::ImageSurface::create_for_data(
+        data,
+        gtk4::cairo::Format::ARgb32,
+        88,
+        76,
+        stride as i32,
+    )
+    .expect("surface");
+
+    let canvas = build_source_icon_canvas(surface, 88, 76, metrics);
+    let expected_w = (60.0f64 * (88.0 / 76.0)).round() as i32;
+    assert!(canvas.has_css_class("cp-card-source-icon"));
+    assert_eq!(canvas.content_height(), metrics.card_title_height);
+    assert_eq!(canvas.content_width(), expected_w);
+    assert_eq!(canvas.margin_top(), 0);
+    assert_eq!(canvas.margin_bottom(), 0);
+    assert_eq!(canvas.margin_start(), 0);
+    assert_eq!(canvas.margin_end(), 0);
+    assert_eq!(canvas.halign(), gtk4::Align::End);
+    assert_eq!(canvas.valign(), gtk4::Align::Fill);
+    assert!(!canvas.can_target());
+
+    // Measure inside a header box to verify GTK4 does not inflate height beyond `card_title_height`.
+    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    header.set_size_request(-1, metrics.card_title_height);
+    header.set_vexpand(false);
+    header.set_overflow(gtk4::Overflow::Hidden);
+    header.append(&canvas);
+    let (min_h, nat_h, _, _) = header.measure(gtk4::Orientation::Vertical, -1);
+    assert_eq!(min_h, metrics.card_title_height);
+    assert_eq!(nat_h, metrics.card_title_height);
+    let (min_w, nat_w, _, _) = canvas.measure(gtk4::Orientation::Horizontal, -1);
+    assert_eq!(min_w, expected_w);
+    assert_eq!(nat_w, expected_w);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2439,6 +2556,26 @@ mod tests {
             let m = SearchWindowMetrics::from_height(h);
             assert_eq!(file_icon_pixel_sizes(m, false).0, 84);
             assert_eq!(file_icon_pixel_sizes(m, true), (84, 76));
+        }
+    }
+
+    #[test]
+    fn source_icon_slot_fills_header_height_and_caps_wide_icons() {
+        for height in [250u32, 332, 420] {
+            let m = SearchWindowMetrics::from_height(height);
+            // Standard cropped square icon (88x76, aspect ~1.158) fills full title height.
+            let (slot_w, slot_h, display_w, display_h) = source_icon_slot_dimensions(88, 76, m);
+            assert_eq!(slot_h, m.card_title_height);
+            assert!((display_h - f64::from(m.card_title_height)).abs() < 1e-6);
+            assert_eq!(slot_w, display_w.round() as i32);
+            assert!(f64::from(slot_w) <= f64::from(m.card_size) * MAX_SIDE_ICON_WIDTH_RATIO + 1.0);
+
+            // Wide panoramic icon (320x48) is capped at 45% of card_size and scaled down vertically.
+            let (wide_w, wide_h, _, wide_display_h) = source_icon_slot_dimensions(320, 48, m);
+            let max_w = (f64::from(m.card_size) * MAX_SIDE_ICON_WIDTH_RATIO).max(36.0);
+            assert_eq!(wide_w, max_w.round() as i32);
+            assert_eq!(wide_h, m.card_title_height);
+            assert!(wide_display_h < f64::from(m.card_title_height));
         }
     }
 }
