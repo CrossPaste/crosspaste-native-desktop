@@ -90,6 +90,12 @@ def _make_windows_bundle(root: Path, *, version: str, revision: int, base_url: s
 """
     (root / "appcast-windows.xml").write_text(appcast_xml, encoding="utf-8")
     (root / "NetSparkle_Ed25519.pub").write_text("dummy-pub-key\n", encoding="utf-8")
+    (root / "metadata.properties").write_text(
+        f"app.version = {version}\napp.revision = {revision}\n", encoding="utf-8"
+    )
+    (root / "desktop.json").write_text(
+        json.dumps({"version": version, "revision": str(revision)}) + "\n", encoding="utf-8"
+    )
     (root / "checksum.txt").write_text(
         f"{exe_hash}  {exe_name}\n{msix_hash}  {msix_name}\n{zip_hash}  {zip_name}\n",
         encoding="utf-8",
@@ -393,6 +399,37 @@ class TestUnifiedReleaseAssembly(unittest.TestCase):
                 0,
             )
 
+    def test_rejects_unsigned_windows_bundle_missing_version_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            win = _make_windows_bundle(
+                tmp / "win",
+                version="3.0.0",
+                revision=2,
+                base_url="https://oss.crosspaste.com/native-releases/3.0.0.2",
+            )
+            # Simulate an unsigned Windows bundle lacking metadata.properties & desktop.json.
+            (win / "appcast-windows.xml").unlink()
+            (win / "metadata.properties").unlink()
+            (win / "desktop.json").unlink()
+
+            rc = ar.main(
+                [
+                    "stage",
+                    "--version",
+                    "3.0.0",
+                    "--revision",
+                    "1",
+                    "--channel",
+                    "native-preview",
+                    "--windows-dir",
+                    str(win),
+                    "--output-dir",
+                    str(tmp / "out-no-meta"),
+                ]
+            )
+            self.assertNotEqual(rc, 0)
+
 
 class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
     def test_stage_and_publish_workflows_are_manual_and_isolated(self) -> None:
@@ -410,14 +447,34 @@ class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
             self.assertIn(confirm_token, text)
             self.assertIn("concurrency:", text)
 
+        stage_text = (REPO_ROOT / ".github" / "workflows" / "stage-release.yml").read_text(
+            encoding="utf-8"
+        )
+        # Refuse overwriting already-staged snapshots or versioned downloads.
+        self.assertIn('ossutil stat "oss://${BUCKET}/${STAGING_PREFIX}/staging-complete"', stage_text)
+        self.assertIn('ossutil stat "oss://${BUCKET}/${RELEASE_PREFIX}/checksum.txt"', stage_text)
+
         publish_text = (REPO_ROOT / ".github" / "workflows" / "publish-release.yml").read_text(
             encoding="utf-8"
         )
-        # Packages MUST be copied before metadata.
+        # Packages MUST be copied before metadata; root pointers MUST be copied after non-pointer meta;
+        # legacy Kotlin rollback and stale-feed pruning must stay wired.
         self.assertLess(
             publish_text.index("Pass 1 - Publish immutable packages"),
             publish_text.index("Pass 2 - Publish mutable update metadata"),
         )
+        self.assertLess(
+            publish_text.index("Pass 2a: Copying non-pointer meta/ files"),
+            publish_text.index("Pass 2b: Copying root index/signature pointers last"),
+        )
+        self.assertIn("allow_legacy_rollback:", publish_text)
+        self.assertIn("prune-feeds.txt", publish_text)
+
+        win_text = (REPO_ROOT / ".github" / "workflows" / "windows-release.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("dist-windows/metadata.properties", win_text)
+        self.assertIn("dist-windows/desktop.json", win_text)
 
 
 if __name__ == "__main__":

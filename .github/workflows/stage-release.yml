@@ -207,11 +207,20 @@ jobs:
           BUCKET: ${{ steps.meta.outputs.bucket }}
           RELEASE_PREFIX: ${{ steps.meta.outputs.release_prefix }}
           STAGING_PREFIX: ${{ steps.meta.outputs.staging_prefix }}
+          FULL_VER: ${{ steps.meta.outputs.full_version }}
         run: |
           set -euo pipefail
-          # Drop any marker left by a previous run of this version first so an interrupted
-          # re-upload can never expose staging-complete over partial contents.
-          ossutil rm -f "oss://${BUCKET}/${STAGING_PREFIX}/staging-complete" || true
+          # Refuse to overwrite an already-completed staging snapshot or already-uploaded
+          # versioned release archive: published appcasts cache downloads for 30 days and
+          # pin exact byte lengths + Ed25519 signatures. Increment `revision` for rebuilt artifacts.
+          if ossutil stat "oss://${BUCKET}/${STAGING_PREFIX}/staging-complete" >/dev/null 2>&1; then
+            echo "error: oss://${BUCKET}/${STAGING_PREFIX}/staging-complete already exists; refusing to overwrite completed snapshot ${FULL_VER}. Bump revision for rebuilt artifacts." >&2
+            exit 1
+          fi
+          if ossutil stat "oss://${BUCKET}/${RELEASE_PREFIX}/checksum.txt" >/dev/null 2>&1; then
+            echo "error: oss://${BUCKET}/${RELEASE_PREFIX}/checksum.txt already exists; refusing to overwrite immutable release archive ${FULL_VER}. Bump revision for rebuilt artifacts." >&2
+            exit 1
+          fi
 
           echo "==> Uploading versioned release files to oss://${BUCKET}/${RELEASE_PREFIX}/..."
           ossutil cp -r -f \

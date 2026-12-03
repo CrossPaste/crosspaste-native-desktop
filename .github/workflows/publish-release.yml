@@ -1,12 +1,15 @@
 name: Publish Staged Update Site
 
 # Publishes a previously staged update site (`<staging_prefix>/<full_version>/`) to the live
-# update prefix (`<live_prefix>/`) via two-pass server-side OSS copy:
-#   1. Copy immutable `packages/` first (Cache-Control: max-age=2592000)
-#   2. Copy mutable `meta/` last (Cache-Control: max-age=300)
-# so clients never fetch update metadata referencing missing packages.
+# update prefix (`<live_prefix>/`) via ordered server-side OSS copy:
+#   1. Pass 1: Copy immutable `packages/` first (Cache-Control: max-age=2592000)
+#   2. Pass 2a: Copy non-pointer `meta/` files (Packages*, repodata payloads, appcasts, keyrings)
+#   3. Pass 2b: Copy root index/signature pointers last (InRelease, Release*, repomd.xml*, metadata.properties)
+#   4. Prune any top-level appcast feeds not present in the target snapshot so rollbacks never leave stale feeds.
 #
-# Rolling back is simply re-dispatching this workflow with an earlier staged `full_version`.
+# Rolling back is re-dispatching this workflow with an earlier staged `full_version`
+# (pass `allow_legacy_rollback: true` when rolling back to a pre-cutover Kotlin snapshot
+# under `site-staging/<ver>/` that predates `meta/manifest.json`).
 #
 # Safety isolation while crosspaste-native-desktop runs alongside Kotlin crosspaste-desktop:
 #   - Trigger is `workflow_dispatch` ONLY (never auto-flips on tag or GitHub Release).
@@ -18,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       full_version:
-        description: "Full staged version to publish or roll back to (e.g. 3.0.0.1)"
+        description: "Full staged version to publish or roll back to (e.g. 3.0.0.1 or legacy 2.3.1.2400)"
         required: true
       channel:
         description: "Target live update channel (keep native-preview until Kotlin cutover)"
@@ -32,6 +35,11 @@ on:
         description: "Required when channel=production: type PUBLISH-PRODUCTION-SITE"
         required: false
         default: ""
+      allow_legacy_rollback:
+        description: "Allow rolling back production to a pre-cutover Kotlin snapshot without meta/manifest.json"
+        required: false
+        type: boolean
+        default: false
       oss_bucket:
         description: "OSS bucket name"
         required: false
@@ -66,11 +74,16 @@ jobs:
           INPUT_FULL_VER: ${{ inputs.full_version }}
           INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_CONFIRM: ${{ inputs.confirm_production }}
+          INPUT_LEGACY: ${{ inputs.allow_legacy_rollback }}
           INPUT_BUCKET: ${{ inputs.oss_bucket }}
         run: |
           set -euo pipefail
           if [[ "${INPUT_CHANNEL}" == "production" && "${INPUT_CONFIRM}" != "PUBLISH-PRODUCTION-SITE" ]]; then
             echo "error: refusing to flip production site/ without confirm_production='PUBLISH-PRODUCTION-SITE'" >&2
+            exit 1
+          fi
+          if [[ "${INPUT_LEGACY}" == "true" && "${INPUT_CHANNEL}" != "production" ]]; then
+            echo "error: allow_legacy_rollback is only valid for channel=production" >&2
             exit 1
           fi
 
@@ -101,6 +114,7 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
           REVISION: ${{ steps.meta.outputs.revision }}
           CHANNEL: ${{ steps.meta.outputs.channel }}
+          ALLOW_LEGACY: ${{ inputs.allow_legacy_rollback }}
         run: |
           set -euo pipefail
           ossutil cp -f "oss://${BUCKET}/${STAGING_PREFIX}/staging-complete" staged-complete.txt
@@ -111,9 +125,16 @@ jobs:
           fi
 
           ossutil cp -f "oss://${BUCKET}/${STAGING_PREFIX}/meta/metadata.properties" staged-metadata.properties
-          ossutil cp -f "oss://${BUCKET}/${STAGING_PREFIX}/meta/manifest.json" staged-manifest.json
 
-          HAS_PACKAGES="$(python3 - "${VERSION}" "${REVISION}" "${FULL_VER}" "${CHANNEL}" "${BUCKET}" <<'PY'
+          IS_LEGACY="false"
+          HAS_PACKAGES="false"
+          : > pointer-meta-files.txt
+          : > expected-feeds.txt
+          : > prune-feeds.txt
+
+          if ossutil stat "oss://${BUCKET}/${STAGING_PREFIX}/meta/manifest.json" >/dev/null 2>&1; then
+            ossutil cp -f "oss://${BUCKET}/${STAGING_PREFIX}/meta/manifest.json" staged-manifest.json
+            HAS_PACKAGES="$(python3 - "${VERSION}" "${REVISION}" "${FULL_VER}" "${CHANNEL}" "${BUCKET}" <<'PY'
           import json, sys
           from pathlib import Path
           sys.path.insert(0, "tools/release")
@@ -133,11 +154,53 @@ jobs:
               raise SystemExit(f"error: staged manifest.json bucket={manifest.get('oss', {}).get('bucket')!r} != {exp_bucket!r}")
           if exp_chan == "production" and set(manifest.get("platforms", [])) != {"macos", "windows", "linux"}:
               raise SystemExit(f"error: production publish requires all 3 platforms (staged={manifest.get('platforms')})")
+
+          meta_keys = set(manifest.get("meta", {}).keys())
+          pointer_suffixes = ("/InRelease", "/Release", "/Release.gpg", "/repomd.xml", "/repomd.xml.asc")
+          pointers = sorted(k for k in meta_keys if k.endswith(pointer_suffixes))
+          if "metadata.properties" in meta_keys:
+              pointers.append("metadata.properties")
+          Path("pointer-meta-files.txt").write_text("\n".join(pointers) + ("\n" if pointers else ""), encoding="utf-8")
+
+          managed_feeds = ("appcast-macos.xml", "appcast-aarch64.rss", "appcast-amd64.rss", "appcast-windows.xml")
+          present_feeds = [f for f in managed_feeds if f in meta_keys]
+          absent_feeds = [f for f in managed_feeds if f not in meta_keys]
+          Path("expected-feeds.txt").write_text("\n".join(present_feeds) + ("\n" if present_feeds else ""), encoding="utf-8")
+          Path("prune-feeds.txt").write_text("\n".join(absent_feeds) + ("\n" if absent_feeds else ""), encoding="utf-8")
+
           print("true" if manifest.get("packages") else "false")
           PY
           )"
-          echo "has_packages=${HAS_PACKAGES}" >> "${GITHUB_OUTPUT}"
-          echo "Verified staged site: ${FULL_VER} (channel=${CHANNEL}, has_packages=${HAS_PACKAGES})"
+          elif [[ "${ALLOW_LEGACY}" == "true" ]]; then
+            echo "==> No meta/manifest.json found; proceeding in explicit legacy Kotlin rollback mode."
+            IS_LEGACY="true"
+            python3 - "${VERSION}" "${REVISION}" "${FULL_VER}" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "tools/release")
+          import assemble_release as ar
+
+          exp_ver, exp_rev, exp_full = sys.argv[1:4]
+          got_ver, got_rev = ar.parse_metadata_properties(Path("staged-metadata.properties").read_text(encoding="utf-8"))
+          if got_ver != exp_ver or got_rev != exp_rev:
+              raise SystemExit(f"error: legacy staged metadata.properties reports {got_ver}.{got_rev}, expected {exp_full}")
+          PY
+            PKG_LISTING="$(ossutil ls "oss://${BUCKET}/${STAGING_PREFIX}/packages/" || true)"
+            if [[ "${PKG_LISTING}" == *"oss://${BUCKET}/${STAGING_PREFIX}/packages/"* ]]; then
+              HAS_PACKAGES="true"
+            fi
+            # Remove native-only feeds when rolling back to a legacy Kotlin Conveyor site.
+            printf '%s\n' "appcast-macos.xml" "appcast-windows.xml" > prune-feeds.txt
+          else
+            echo "error: oss://${BUCKET}/${STAGING_PREFIX}/meta/manifest.json not found. Pass allow_legacy_rollback=true only when intentionally rolling back production to a pre-cutover Kotlin snapshot." >&2
+            exit 1
+          fi
+
+          {
+            echo "is_legacy=${IS_LEGACY}"
+            echo "has_packages=${HAS_PACKAGES}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Verified staged site: ${FULL_VER} (channel=${CHANNEL}, legacy=${IS_LEGACY}, has_packages=${HAS_PACKAGES})"
 
       - name: Pass 1 - Publish immutable packages
         if: steps.verify_staged.outputs.has_packages == 'true'
@@ -153,20 +216,50 @@ jobs:
             "oss://${BUCKET}/${STAGING_PREFIX}/packages/" \
             "oss://${BUCKET}/${LIVE_PREFIX}/"
 
-      - name: Pass 2 - Publish mutable update metadata
+      - name: Pass 2 - Publish mutable update metadata (root pointers last) and prune stale feeds
         env:
           BUCKET: ${{ steps.meta.outputs.bucket }}
           STAGING_PREFIX: ${{ steps.meta.outputs.staging_prefix }}
           LIVE_PREFIX: ${{ steps.meta.outputs.live_prefix }}
+          IS_LEGACY: ${{ steps.verify_staged.outputs.is_legacy }}
         run: |
           set -euo pipefail
-          echo "==> Copying mutable meta/ to oss://${BUCKET}/${LIVE_PREFIX}/..."
+          echo "==> Pass 2a: Copying non-pointer meta/ files (indexes, keyrings, appcasts)..."
           ossutil cp -r -f \
             --meta "Cache-Control:public, max-age=300" \
+            --exclude "*InRelease" \
+            --exclude "*Release" \
+            --exclude "*Release.gpg" \
+            --exclude "*repomd.xml" \
+            --exclude "*repomd.xml.asc" \
+            --exclude "*metadata.properties" \
             "oss://${BUCKET}/${STAGING_PREFIX}/meta/" \
             "oss://${BUCKET}/${LIVE_PREFIX}/"
 
-      - name: Verify live published metadata
+          echo "==> Pass 2b: Copying root index/signature pointers last..."
+          if [[ "${IS_LEGACY}" == "false" ]]; then
+            while IFS= read -r rel; do
+              [[ -n "${rel}" ]] || continue
+              echo "    pointer -> ${rel}"
+              ossutil cp -f \
+                --meta "Cache-Control:public, max-age=300" \
+                "oss://${BUCKET}/${STAGING_PREFIX}/meta/${rel}" \
+                "oss://${BUCKET}/${LIVE_PREFIX}/${rel}"
+            done < pointer-meta-files.txt
+          else
+            ossutil cp -r -f \
+              --meta "Cache-Control:public, max-age=300" \
+              "oss://${BUCKET}/${STAGING_PREFIX}/meta/" \
+              "oss://${BUCKET}/${LIVE_PREFIX}/"
+          fi
+
+          while IFS= read -r stale_feed; do
+            [[ -n "${stale_feed}" ]] || continue
+            echo "==> Pruning absent top-level feed ${LIVE_PREFIX}/${stale_feed}..."
+            ossutil rm -f "oss://${BUCKET}/${LIVE_PREFIX}/${stale_feed}" || true
+          done < prune-feeds.txt
+
+      - name: Verify live published metadata and feeds
         env:
           BUCKET: ${{ steps.meta.outputs.bucket }}
           LIVE_PREFIX: ${{ steps.meta.outputs.live_prefix }}
@@ -188,6 +281,20 @@ jobs:
               raise SystemExit(f"error: live {live_prefix}/metadata.properties reports {got_ver}.{got_rev}, expected {exp_full}")
           print(f"{live_prefix}/ now serves {exp_full} (CDN edges converge within max-age=300).")
           PY
+
+          while IFS= read -r feed; do
+            [[ -n "${feed}" ]] || continue
+            ossutil stat "oss://${BUCKET}/${LIVE_PREFIX}/${feed}" >/dev/null
+            echo "    verified live feed: ${LIVE_PREFIX}/${feed}"
+          done < expected-feeds.txt
+
+          while IFS= read -r pruned; do
+            [[ -n "${pruned}" ]] || continue
+            if ossutil stat "oss://${BUCKET}/${LIVE_PREFIX}/${pruned}" >/dev/null 2>&1; then
+              echo "error: stale feed ${LIVE_PREFIX}/${pruned} still exists after publish" >&2
+              exit 1
+            fi
+          done < prune-feeds.txt
 
       - name: Refresh Alibaba Cloud DCDN directory cache
         if: inputs.refresh_cdn == true

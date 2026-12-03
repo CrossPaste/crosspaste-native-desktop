@@ -43,20 +43,55 @@ Dispatch `.github/workflows/stage-release.yml`:
 - Pass `version`, `revision`, `channel` (`native-preview` or `production`), and the platform run IDs.
 - Leave `upload_to_oss: false` first to audit the assembled `release-staging-<channel>-<full_version>` GitHub artifact (`release/checksum.txt`, `site-staging/packages/`, `site-staging/meta/manifest.json`).
 - Re-run with `upload_to_oss: true` to upload:
-  1. `release/` → `oss://crosspaste-desktop/<release_prefix>/` (`Cache-Control: public, max-age=2592000`)
-  2. `site-staging/packages/` → `oss://crosspaste-desktop/<staging_prefix>/packages/` (`Cache-Control: public, max-age=2592000`)
-  3. `site-staging/meta/` → `oss://crosspaste-desktop/<staging_prefix>/meta/` (`Cache-Control: public, max-age=300`)
-  4. `staging-complete` written last.
+  1. Verifies neither `<staging_prefix>/staging-complete` nor `<release_prefix>/checksum.txt` already exists (refuses to overwrite already-staged immutable artifacts; increment `revision` for rebuilt or re-signed packages).
+  2. `release/` → `oss://crosspaste-desktop/<release_prefix>/` (`Cache-Control: public, max-age=2592000`)
+  3. `site-staging/packages/` → `oss://crosspaste-desktop/<staging_prefix>/packages/` (`Cache-Control: public, max-age=2592000`)
+  4. `site-staging/meta/` → `oss://crosspaste-desktop/<staging_prefix>/meta/` (`Cache-Control: public, max-age=300`)
+  5. `staging-complete` written last.
 
 ### 3. Publish Staged Update Site (or Roll Back)
 
 Dispatch `.github/workflows/publish-release.yml`:
 - Pass `full_version` (e.g. `3.0.0.1`) and `channel`.
-- The workflow verifies `staging-complete`, `meta/metadata.properties`, and `meta/manifest.json`, then performs a two-pass server-side OSS copy:
+- The workflow verifies `staging-complete`, `meta/metadata.properties`, and `meta/manifest.json`, then performs an ordered server-side OSS copy:
   - **Pass 1**: `packages/` → `<live_prefix>/` (`max-age=2592000`)
-  - **Pass 2**: `meta/` → `<live_prefix>/` (`max-age=300`)
-- Verifies live `<live_prefix>/metadata.properties` and runs a best-effort Alibaba Cloud DCDN directory refresh.
-- **Instant rollback**: re-dispatch `publish-release.yml` with any previously staged `full_version`.
+  - **Pass 2a**: non-pointer `meta/` files (`Packages*`, `repodata` payloads, appcasts, keyrings) → `<live_prefix>/` (`max-age=300`)
+  - **Pass 2b**: root index/signature pointers (`InRelease`, `Release`, `Release.gpg`, `repomd.xml`, `repomd.xml.asc`, `metadata.properties`) copied last (`max-age=300`)
+  - **Prune stale feeds**: removes any managed top-level appcast feed (`appcast-macos.xml`, `appcast-aarch64.rss`, `appcast-amd64.rss`, `appcast-windows.xml`) absent from the target snapshot so partial preview rollbacks never leave newer feeds behind.
+- Verifies live `<live_prefix>/metadata.properties` and expected/pruned feeds, then runs a best-effort Alibaba Cloud DCDN directory refresh.
+- **Instant rollback**:
+  - Rolling back to an earlier native staged version: re-dispatch `publish-release.yml` with the earlier `full_version`.
+  - Rolling back `production` to a **pre-cutover Kotlin staged snapshot** (under `site-staging/<kotlin_ver>/`, which predates `meta/manifest.json`): set `channel: production`, `confirm_production: PUBLISH-PRODUCTION-SITE`, and `allow_legacy_rollback: true`.
+
+### 4. Testing `native-preview` Updates on Desktop Clients
+
+Because `download_base_url` only configures the enclosure URLs inside the generated appcast, desktop clients still default to checking the production `site/` feed unless overridden for preview testing:
+
+- **macOS (Sparkle 2)**:
+  ```bash
+  CROSSPASTE_SPARKLE_APPCAST_URL="https://oss.crosspaste.com/site-native/appcast-macos.xml" \
+    /Applications/CrossPaste.app/Contents/MacOS/CrossPaste
+  ```
+- **Windows (NetSparkle 3, PowerShell)**:
+  ```powershell
+  $env:CROSSPASTE_SPARKLE_APPCAST_URL = "https://oss.crosspaste.com/site-native/appcast-windows.xml"
+  & "$env:LOCALAPPDATA\CrossPaste\CrossPaste.exe"
+  ```
+- **Linux (metadata check + APT/DNF preview repos)**:
+  ```bash
+  CROSSPASTE_UPDATE_BASE_URL="https://oss.crosspaste.com/site-native" crosspaste-linux
+  ```
+  (Linux packages built with `rpm_repo_url=https://oss.crosspaste.com/site-native/rpm/` and `apt_repo_url=https://oss.crosspaste.com/site-native/debian` already subscribe their system package manager to `site-native/`.)
+
+## Kotlin 2.x → Native 3.0.0 Direct Upgrade Pre-Cutover Checklist
+
+Before flipping `channel: production` to migrate existing `CrossPaste/crosspaste-desktop` Kotlin users directly onto native 3.0.0:
+
+- [ ] **macOS (Conveyor → Native Sparkle 2)**: Export the existing 96-byte Conveyor `sparkle.key` via `conveyor keys export` and configure `LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY` so `appcast-aarch64.rss` and `appcast-amd64.rss` upgrade existing 2.3.x installs seamlessly; verify one real 2.3.x → 3.0.0 in-place upgrade on Apple Silicon and Intel.
+- [ ] **Windows Portable ZIP (`WindowsZipUpdater.kt`) — cutover blocker**: Existing Kotlin Windows portable ZIP clients look up `crosspaste-<version>-<revision>-windows-amd64.zip` in `<full_version>/checksum.txt` and mirror the extracted archive over their existing Conveyor directory layout, whereas native builds currently emit `crosspaste-<version>-windows-x64.zip` with a flat WinUI 3 layout. Before flipping `production`, design and verify on a real Windows machine either a compatible transition ZIP archive (plus `checksum.txt` entry) or an explicit in-app/release-note migration path for legacy portable ZIP users.
+- [ ] **Windows Installed / Microsoft Store**: Verify Inno Setup upgrade path / Microsoft Store MSIX submission (`windows-msstore-publish.yml`) against an installed Kotlin 2.3.x copy.
+- [ ] **Linux APT & DNF**: Verify `apt upgrade` (Debian/Ubuntu) and `dnf upgrade` (EL9/Fedora) from Kotlin 2.3.x to native 3.0.0 using the existing `APT_SIGNING_KEY` / `RPM_SIGNING_KEY`.
+- [ ] **Legacy Rollback Dry-Run**: Confirm the last Kotlin `site-staging/2.3.x.<rev>/staging-complete` and `meta/metadata.properties` remain intact on OSS before cutover so `publish-release.yml` with `allow_legacy_rollback: true` can restore `site/` immediately if needed.
 
 ## Local Dry-Run & Verification
 

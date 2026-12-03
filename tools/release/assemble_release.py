@@ -239,6 +239,13 @@ def _copy_file_checked(src: Path, dst: Path) -> None:
 
 def _validate_platform_metadata(platform: str, platform_dir: Path, version: str, revision: int) -> None:
     meta_file = platform_dir / "metadata.properties"
+    dj_file = platform_dir / "desktop.json"
+    if not meta_file.is_file() and not dj_file.is_file():
+        raise FileNotFoundError(
+            f"{platform} bundle {platform_dir} is missing version metadata (expected metadata.properties or desktop.json "
+            f"confirming {version}.{revision})."
+        )
+
     if meta_file.is_file():
         got_ver, got_rev = parse_metadata_properties(meta_file.read_text(encoding="utf-8"))
         if got_ver != version or got_rev != str(revision):
@@ -246,7 +253,6 @@ def _validate_platform_metadata(platform: str, platform_dir: Path, version: str,
                 f"{platform} metadata.properties reports {got_ver}.{got_rev}, expected {version}.{revision}."
             )
 
-    dj_file = platform_dir / "desktop.json"
     if dj_file.is_file():
         dj = json.loads(dj_file.read_text(encoding="utf-8"))
         got_ver = str(dj.get("version", ""))
