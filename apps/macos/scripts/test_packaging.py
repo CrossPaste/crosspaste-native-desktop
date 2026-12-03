@@ -27,22 +27,22 @@ import generate_appcast as ga  # noqa: E402
 class TestSparkleEd25519Vectors(unittest.TestCase):
     """Pin PureEdDSA (RFC 8032 Section 7.1) byte-for-byte compatibility with Sparkle 2."""
 
-    def test_rfc8032_test_vector_1_empty_message(self) -> None:
-        seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    def test_rfc8032_test_vector_3_two_bytes(self) -> None:
+        seed = bytes.fromhex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
         expected_pub = bytes.fromhex(
-            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+            "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
         )
         expected_sig = bytes.fromhex(
-            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
-            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+            "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac"
+            "18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"
         )
 
         pub = ga.derive_public_key_bytes(seed)
         self.assertEqual(pub, expected_pub)
 
         with tempfile.TemporaryDirectory() as tmp:
-            msg_file = Path(tmp) / "empty.bin"
-            msg_file.write_bytes(b"")
+            msg_file = Path(tmp) / "two.bin"
+            msg_file.write_bytes(b"\xaf\x82")
             sig_b64 = ga.sign_file_ed25519(msg_file, seed)
             self.assertEqual(base64.b64decode(sig_b64), expected_sig)
             self.assertTrue(ga.verify_file_ed25519(msg_file, pub, sig_b64))
@@ -213,6 +213,79 @@ class TestSparkleEd25519Vectors(unittest.TestCase):
             sys_openssl = Path("/usr/bin/openssl")
             if sys.platform == "darwin" and sys_openssl.is_file():
                 self.assertFalse(ga._probe_openssl_ed25519(str(sys_openssl)))
+
+    def test_openssl_only_backend_derives_signs_and_verifies_without_cryptography(self) -> None:
+        """Exercise the pure OpenSSL 3+ backend with Python `cryptography` disabled."""
+        seed = bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+        expected_pub = bytes.fromhex(
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+        )
+        expected_sig = bytes.fromhex(
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+            "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+        )
+
+        ga._resolve_openssl.cache_clear()
+        try:
+            with mock.patch.object(ga, "_try_import_cryptography", return_value=None):
+                openssl_exe = ga._resolve_openssl()
+                self.assertTrue(Path(openssl_exe).is_file())
+                self.assertEqual(ga.derive_public_key_bytes(seed), expected_pub)
+
+                with tempfile.TemporaryDirectory() as tmp_str:
+                    tmp = Path(tmp_str)
+                    msg_file = tmp / "one.bin"
+                    msg_file.write_bytes(b"\x72")
+                    sig_b64 = ga.sign_file_ed25519(msg_file, seed)
+                    self.assertEqual(base64.b64decode(sig_b64), expected_sig)
+                    self.assertTrue(ga.verify_file_ed25519(msg_file, expected_pub, sig_b64))
+
+                    # Full CLI generate + verify purely via OpenSSL 3+.
+                    zip_path = tmp / "CrossPaste-3.0.0-macos-universal.zip"
+                    zip_path.write_bytes(b"PK\x03\x04openssl-only-archive")
+                    priv_path = tmp / "priv.key"
+                    pub_path = tmp / "pub.key"
+                    self.assertEqual(
+                        ga.main(["keygen", "--private-out", str(priv_path), "--public-out", str(pub_path)]),
+                        0,
+                    )
+                    appcast = tmp / "appcast-macos.xml"
+                    self.assertEqual(
+                        ga.main(
+                            [
+                                "generate",
+                                "--version",
+                                "3.0.0",
+                                "--revision",
+                                "1",
+                                "--base-url",
+                                "https://oss.crosspaste.com/3.0.0.1",
+                                "--archive",
+                                str(zip_path),
+                                "--private-key",
+                                str(priv_path),
+                                "--output",
+                                str(appcast),
+                            ]
+                        ),
+                        0,
+                    )
+                    self.assertEqual(
+                        ga.main(
+                            [
+                                "verify",
+                                "--appcast",
+                                str(appcast),
+                                "--public-key",
+                                str(pub_path),
+                                "--artifacts-dir",
+                                str(tmp),
+                            ]
+                        ),
+                        0,
+                    )
+        finally:
+            ga._resolve_openssl.cache_clear()
 
 
 class TestMacosAppcastCLI(unittest.TestCase):

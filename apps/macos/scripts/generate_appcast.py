@@ -167,20 +167,20 @@ def _openssl_candidates() -> list[str]:
     if env_bin:
         raw_candidates.append(env_bin)
 
-    # Prefer Homebrew OpenSSL 3+ (keg-only paths first) before macOS system /usr/bin/openssl (LibreSSL).
-    for fixed in (
-        "/opt/homebrew/opt/openssl@3/bin/openssl",
-        "/opt/homebrew/bin/openssl",
-        "/usr/local/opt/openssl@3/bin/openssl",
-        "/usr/local/bin/openssl",
-    ):
-        raw_candidates.append(fixed)
-
     which_exe = shutil.which("openssl")
     if which_exe:
         raw_candidates.append(which_exe)
 
-    raw_candidates.append("/usr/bin/openssl")
+    # Fallback to standard Homebrew OpenSSL locations (including keg-only openssl@3) when
+    # PATH points to macOS system /usr/bin/openssl (LibreSSL), which `_probe_openssl_ed25519` skips.
+    for fixed in (
+        "/opt/homebrew/bin/openssl",
+        "/opt/homebrew/opt/openssl@3/bin/openssl",
+        "/usr/local/bin/openssl",
+        "/usr/local/opt/openssl@3/bin/openssl",
+        "/usr/bin/openssl",
+    ):
+        raw_candidates.append(fixed)
 
     dedup: list[str] = []
     seen: set[str] = set()
@@ -215,15 +215,20 @@ def _probe_openssl_ed25519(openssl_exe: str) -> bool:
     if "LibreSSL" in ver_text:
         return False
 
-    # Probe real Ed25519 signing support (`pkeyutl -sign -rawin`) using RFC 8032 test vector 1 seed.
-    test_seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    # Probe real Ed25519 signing support (`pkeyutl -sign -rawin`) using non-empty RFC 8032 test vector 2
+    # (OpenSSL 3 `pkeyutl -rawin` rejects 0-byte input files with "Could not allocate 0 bytes").
+    test_seed = bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    expected_sig = bytes.fromhex(
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+        "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+    )
     priv_pem = _der_to_pem(ED25519_PKCS8_PREFIX + test_seed, "PRIVATE KEY")
     with tempfile.TemporaryDirectory() as tmp:
         priv_path = Path(tmp) / "probe.pem"
         msg_path = Path(tmp) / "msg.bin"
         sig_path = Path(tmp) / "sig.bin"
         priv_path.write_bytes(priv_pem)
-        msg_path.write_bytes(b"")
+        msg_path.write_bytes(b"\x72")
         proc = subprocess.run(
             [
                 openssl_exe,
@@ -241,7 +246,7 @@ def _probe_openssl_ed25519(openssl_exe: str) -> bool:
             stderr=subprocess.PIPE,
             check=False,
         )
-        return proc.returncode == 0 and sig_path.is_file() and sig_path.stat().st_size == 64
+        return proc.returncode == 0 and sig_path.is_file() and sig_path.read_bytes() == expected_sig
 
 
 @lru_cache(maxsize=1)
