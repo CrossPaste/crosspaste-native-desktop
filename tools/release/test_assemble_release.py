@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -64,17 +66,48 @@ def _make_macos_bundle(
     return root
 
 
-def _make_windows_bundle(root: Path, *, version: str, revision: int, base_url: str) -> Path:
+def _make_portable_zip_bytes(entries: dict[str, bytes] | None = None) -> bytes:
+    if entries is None:
+        entries = {
+            "bin/CrossPaste.exe": b"MZ-gui",
+            "bin/crosspaste_ffi.dll": b"MZ-ffi",
+            "bin/bin/crosspaste-cli.exe": b"MZ-cli",
+            "bin/LICENSE": b"AGPL-3.0",
+            "bin/Assets/Icons/crosspaste.ico": b"ICO",
+            "LICENSE": b"AGPL-3.0",
+        }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, content in entries.items():
+            zf.writestr(name, content)
+    return buf.getvalue()
+
+
+def _make_windows_bundle(
+    root: Path,
+    *,
+    version: str,
+    revision: int,
+    base_url: str,
+    zip_name: str | None = None,
+    zip_entries: dict[str, bytes] | None = None,
+    include_arm64_zip: bool = False,
+) -> Path:
     full_ver = f"{version}.{revision}"
     exe_data = b"MZ-windows-setup-installer"
-    zip_data = b"PK\x03\x04windows-portable-zip"
+    zip_data = _make_portable_zip_bytes(zip_entries)
     msix_data = b"PK\x03\x04windows-store-msix"
     exe_name = f"CrossPaste-{version}-windows-x64-setup.exe"
-    zip_name = f"crosspaste-{version}-windows-x64.zip"
+    effective_zip_name = zip_name or f"crosspaste-{version}-{revision}-windows-amd64.zip"
     msix_name = f"crosspaste-{version}-store.x64.msix"
-    exe_hash = _write_sha256(root / exe_name, exe_data)
-    zip_hash = _write_sha256(root / zip_name, zip_data)
-    msix_hash = _write_sha256(root / msix_name, msix_data)
+    hashes = {
+        exe_name: _write_sha256(root / exe_name, exe_data),
+        effective_zip_name: _write_sha256(root / effective_zip_name, zip_data),
+        msix_name: _write_sha256(root / msix_name, msix_data),
+    }
+    if include_arm64_zip:
+        arm64_zip_name = f"crosspaste-{version}-{revision}-windows-arm64.zip"
+        hashes[arm64_zip_name] = _write_sha256(root / arm64_zip_name, _make_portable_zip_bytes())
 
     # Windows NetSparkle puts sparkle:version / sparkle:shortVersionString on <enclosure>.
     appcast_xml = f"""<?xml version="1.0" encoding="utf-8"?>
@@ -97,7 +130,7 @@ def _make_windows_bundle(root: Path, *, version: str, revision: int, base_url: s
         json.dumps({"version": version, "revision": str(revision)}) + "\n", encoding="utf-8"
     )
     (root / "checksum.txt").write_text(
-        f"{exe_hash}  {exe_name}\n{msix_hash}  {msix_name}\n{zip_hash}  {zip_name}\n",
+        "".join(f"{hashes[name]}  {name}\n" for name in sorted(hashes)),
         encoding="utf-8",
     )
     return root
@@ -231,6 +264,11 @@ class TestUnifiedReleaseAssembly(unittest.TestCase):
             # NetSparkle_Ed25519.pub must NOT leak into flat downloadable release/ dir.
             self.assertFalse((rel_dir / "NetSparkle_Ed25519.pub").exists())
             self.assertTrue((rel_dir / "checksum.txt").is_file())
+            checksum_text = (rel_dir / "checksum.txt").read_text(encoding="utf-8")
+            self.assertRegex(
+                checksum_text,
+                r"(?m)^[0-9a-f]{64}  crosspaste-3\.0\.0-1-windows-amd64\.zip$",
+            )
 
             # Full verification passes.
             self.assertEqual(
@@ -430,6 +468,126 @@ class TestUnifiedReleaseAssembly(unittest.TestCase):
             )
             self.assertNotEqual(rc, 0)
 
+    def test_windows_portable_zip_kotlin_upgrade_contract(self) -> None:
+        base_url = "https://oss.crosspaste.com/native-releases/3.0.0.1"
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+
+            # Valid x64 + ARM64 portable ZIPs with Kotlin-compatible naming and `bin/` layout pass.
+            win_ok = _make_windows_bundle(
+                tmp / "win-ok",
+                version="3.0.0",
+                revision=1,
+                base_url=base_url,
+                include_arm64_zip=True,
+            )
+            self.assertEqual(
+                ar.main(
+                    [
+                        "stage",
+                        "--version",
+                        "3.0.0",
+                        "--revision",
+                        "1",
+                        "--channel",
+                        "native-preview",
+                        "--windows-dir",
+                        str(win_ok),
+                        "--output-dir",
+                        str(tmp / "out-ok"),
+                    ]
+                ),
+                0,
+            )
+
+            # Reject legacy-incompatible `crosspaste-3.0.0-windows-x64.zip` filename.
+            win_bad_name = _make_windows_bundle(
+                tmp / "win-bad-name",
+                version="3.0.0",
+                revision=1,
+                base_url=base_url,
+                zip_name="crosspaste-3.0.0-windows-x64.zip",
+            )
+            self.assertNotEqual(
+                ar.main(
+                    [
+                        "stage",
+                        "--version",
+                        "3.0.0",
+                        "--revision",
+                        "1",
+                        "--channel",
+                        "native-preview",
+                        "--windows-dir",
+                        str(win_bad_name),
+                        "--output-dir",
+                        str(tmp / "out-bad-name"),
+                    ]
+                ),
+                0,
+            )
+
+            # Reject flat root `CrossPaste.exe` layout, leaked Sparkle key, PDB symbols, and zip-slip.
+            invalid_cases = {
+                "flat-layout": {
+                    "CrossPaste.exe": b"MZ-gui",
+                    "crosspaste_ffi.dll": b"MZ-ffi",
+                    "bin/crosspaste-cli.exe": b"MZ-cli",
+                    "LICENSE": b"AGPL-3.0",
+                },
+                "leaked-sparkle-key": {
+                    "bin/CrossPaste.exe": b"MZ-gui",
+                    "bin/crosspaste_ffi.dll": b"MZ-ffi",
+                    "bin/bin/crosspaste-cli.exe": b"MZ-cli",
+                    "bin/LICENSE": b"AGPL-3.0",
+                    "bin/Assets/Icons/crosspaste.ico": b"ICO",
+                    "bin/NetSparkle_Ed25519.pub": b"key",
+                    "LICENSE": b"AGPL-3.0",
+                },
+                "leaked-pdb": {
+                    "bin/CrossPaste.exe": b"MZ-gui",
+                    "bin/crosspaste_ffi.dll": b"MZ-ffi",
+                    "bin/bin/crosspaste-cli.exe": b"MZ-cli",
+                    "bin/LICENSE": b"AGPL-3.0",
+                    "bin/Assets/Icons/crosspaste.ico": b"ICO",
+                    "bin/CrossPaste.pdb": b"pdb",
+                    "LICENSE": b"AGPL-3.0",
+                },
+                "zip-slip": {
+                    "bin/CrossPaste.exe": b"MZ-gui",
+                    "bin/crosspaste_ffi.dll": b"MZ-ffi",
+                    "bin/bin/crosspaste-cli.exe": b"MZ-cli",
+                    "bin/LICENSE": b"AGPL-3.0",
+                    "bin/Assets/Icons/crosspaste.ico": b"ICO",
+                    "../escape.txt": b"bad",
+                    "LICENSE": b"AGPL-3.0",
+                },
+            }
+            for case_name, entries in invalid_cases.items():
+                win_bad = _make_windows_bundle(
+                    tmp / f"win-{case_name}",
+                    version="3.0.0",
+                    revision=1,
+                    base_url=base_url,
+                    zip_entries=entries,
+                )
+                rc = ar.main(
+                    [
+                        "stage",
+                        "--version",
+                        "3.0.0",
+                        "--revision",
+                        "1",
+                        "--channel",
+                        "native-preview",
+                        "--windows-dir",
+                        str(win_bad),
+                        "--output-dir",
+                        str(tmp / f"out-{case_name}"),
+                    ]
+                )
+                self.assertNotEqual(rc, 0, f"Expected staging to reject invalid portable ZIP case: {case_name}")
+
 
 class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
     def test_stage_and_publish_workflows_are_manual_and_isolated(self) -> None:
@@ -481,6 +639,8 @@ class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
         )
         self.assertIn("dist-windows/metadata.properties", win_text)
         self.assertIn("dist-windows/desktop.json", win_text)
+        self.assertIn('EXPECTED_AMD64_ZIP="crosspaste-${VER}-${REV}-windows-amd64.zip"', win_text)
+        self.assertIn('^(0|[1-9][0-9]*)$', win_text)
 
 
 if __name__ == "__main__":

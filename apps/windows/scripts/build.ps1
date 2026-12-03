@@ -94,8 +94,9 @@ if ([string]::IsNullOrWhiteSpace($AppVersion)) {
 
 $RevisionInt = 0
 if (-not [string]::IsNullOrWhiteSpace($Revision)) {
-    if (-not [int]::TryParse($Revision.Trim(), [ref]$RevisionInt) -or $RevisionInt -lt 0 -or $RevisionInt -gt 65535) {
-        throw "Revision must be an integer between 0 and 65535, got '$Revision'."
+    $trimmedRevision = $Revision.Trim()
+    if ($trimmedRevision -notmatch '^(0|[1-9][0-9]*)$' -or -not [int]::TryParse($trimmedRevision, [ref]$RevisionInt) -or $RevisionInt -lt 0 -or $RevisionInt -gt 65535) {
+        throw "Revision must be a canonical decimal integer between 0 and 65535 (no leading zeros), got '$Revision'."
     }
 }
 $QuadVersion = "$AppVersion.$RevisionInt"
@@ -115,6 +116,9 @@ if (-not [string]::IsNullOrWhiteSpace($SparklePublicEdKey)) {
 $RustProfile = if ($Configuration -eq "Release") { "release" } else { "debug" }
 $Rid = if ($Platform -eq "ARM64") { "win-arm64" } else { "win-x64" }
 $ArchTag = if ($Platform -eq "ARM64") { "arm64" } else { "x64" }
+# Match legacy Kotlin WindowsZipUpdater.kt naming (`crosspaste-<ver>-<rev>-windows-amd64.zip`)
+# so existing Kotlin 2.x portable ZIP installs upgrade directly onto native 3.0.0.
+$ZipArchTag = if ($Platform -eq "ARM64") { "arm64" } else { "amd64" }
 
 $WantZip = ($Formats -contains "All") -or ($Formats -contains "PortableZip")
 $WantInstaller = ($Formats -contains "All") -or ($Formats -contains "Installer")
@@ -248,19 +252,33 @@ Write-Host "    bin\crosspaste-cli:  $CliMb MB"
 Write-Host "    NetSparkle key:      $(if ($null -ne $NormalizedSparkleKey) { 'embedded' } else { 'not set (ManualFallback)' })"
 
 if ($WantZip) {
-    $ZipPath = Join-Path $DistDir "crosspaste-$AppVersion-windows-$ArchTag.zip"
+    $ZipPath = Join-Path $DistDir "crosspaste-$AppVersion-$RevisionInt-windows-$ZipArchTag.zip"
     if (Test-Path -LiteralPath $ZipPath -PathType Leaf) {
         Remove-Item -LiteralPath $ZipPath -Force
     }
     $ZipStage = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-zip-stage-" + [Guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Force -Path $ZipStage | Out-Null
+    # Stage the entire published WinUI 3 payload under `bin/` so Kotlin 2.x WindowsZipUpdater's
+    # `robocopy /MIR` apply script finds `bin\CrossPaste.exe`, preserves existing shortcuts/autostart,
+    # and keeps `AppContext.BaseDirectory` self-contained inside `bin\`.
+    $ZipBinStage = Join-Path $ZipStage "bin"
+    New-Item -ItemType Directory -Force -Path $ZipBinStage | Out-Null
     try {
-        Copy-Item -Path (Join-Path $OutDir "*") -Destination $ZipStage -Recurse -Force
+        Copy-Item -Path (Join-Path $OutDir "*") -Destination $ZipBinStage -Recurse -Force
+        $RootLicense = Join-Path $OutDir "LICENSE"
+        if (-not (Test-Path -LiteralPath $RootLicense -PathType Leaf)) {
+            throw "Expected LICENSE file missing from publish directory: $RootLicense"
+        }
+        Copy-Item -LiteralPath $RootLicense -Destination (Join-Path $ZipStage "LICENSE") -Force
         Get-ChildItem -LiteralPath $ZipStage -Recurse -Filter "*.pdb" -File -ErrorAction SilentlyContinue | Remove-Item -Force
-        # Keep portable ZIP on ManualFallback so users are never redirected into an installer overwrite.
-        $ZipSparklePub = Join-Path $ZipStage "NetSparkle_Ed25519.pub"
-        if (Test-Path -LiteralPath $ZipSparklePub -PathType Leaf) {
-            Remove-Item -LiteralPath $ZipSparklePub -Force
+        # Keep portable ZIP on ManualFallback until dedicated portable ZIP self-update lands,
+        # so users are never redirected into an Inno Setup installer overwrite.
+        foreach ($sparklePub in @(
+            (Join-Path $ZipStage "NetSparkle_Ed25519.pub"),
+            (Join-Path $ZipBinStage "NetSparkle_Ed25519.pub")
+        )) {
+            if (Test-Path -LiteralPath $sparklePub -PathType Leaf) {
+                Remove-Item -LiteralPath $sparklePub -Force
+            }
         }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [System.IO.Compression.ZipFile]::CreateFromDirectory($ZipStage, $ZipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
