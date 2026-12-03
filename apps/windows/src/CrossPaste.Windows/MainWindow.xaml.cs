@@ -969,9 +969,13 @@ public sealed partial class MainWindow : Window
                     FirstLaunchHandler.HandleFirstLaunch(
                         firstLaunch: isFirstLaunch,
                         firstLaunchCompleted: _firstLaunchCompleted,
-                        showMainWindow: () => OpenManagementWindow(
-                            route: MainWindowRoute.Devices,
-                            trigger: MainWindowTrigger.System),
+                        showMainWindow: () =>
+                        {
+                            OpenManagementWindow(
+                                route: MainWindowRoute.Devices,
+                                trigger: MainWindowTrigger.System);
+                            _managementWindow?.ShowFirstLaunchTrayPinTip();
+                        },
                         markFirstLaunchCompleted: MarkFirstLaunchCompleted);
                     if (!isFirstLaunch)
                     {

@@ -666,6 +666,38 @@ public sealed class InteractionAndOnboardingParityTests
         Assert.Equal("https://crosspaste.com/en/download", CrossPasteWebUrlBuilder.DownloadUrl("de"));
     }
 
+    [Fact]
+    public void WindowsTaskbarSettings_OpensOfficialSettingsUriAndControlsFirstLaunchTip()
+    {
+        string? launchedUri = null;
+        var opened = WindowsTaskbarSettings.OpenTaskbarSettings(uri =>
+        {
+            launchedUri = uri;
+            return true;
+        });
+        Assert.True(opened);
+        Assert.Equal("ms-settings:taskbar", launchedUri);
+
+        var tipState = new FirstLaunchTrayPinTipState();
+        Assert.False(tipState.IsVisible);
+        Assert.False(tipState.ShouldShowOnRoute(MainWindowRoute.Devices));
+
+        Assert.True(tipState.ShowForFirstLaunch());
+        Assert.False(tipState.ShowForFirstLaunch());
+        Assert.True(tipState.IsVisible);
+        Assert.True(tipState.ShouldShowOnRoute(MainWindowRoute.Devices));
+        Assert.True(tipState.ShouldShowOnRoute(MainWindowRoute.Settings));
+        // Appearance settings already hosts the dedicated Taskbar row, so avoid duplicate banner.
+        Assert.False(tipState.ShouldShowOnRoute(MainWindowRoute.AppearanceSettings));
+
+        Assert.True(tipState.Dismiss());
+        Assert.False(tipState.IsVisible);
+        Assert.False(tipState.ShouldShowOnRoute(MainWindowRoute.Devices));
+        // Once dismissed, re-triggering first-launch does not bring it back.
+        Assert.False(tipState.ShowForFirstLaunch());
+        Assert.False(tipState.IsVisible);
+    }
+
     // =========================================================================
     // 5. Color Picker Edit & RTF External App Open + Deactivation Guards
     // =========================================================================
