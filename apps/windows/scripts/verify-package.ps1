@@ -8,6 +8,8 @@ param(
 
     [string]$Version = "",
 
+    [string]$Revision = "",
+
     [string]$PortableZipPath = "",
 
     [string]$InstallerPath = "",
@@ -31,6 +33,7 @@ $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ArchTag = if ($Platform -eq "ARM64") { "arm64" } else { "x64" }
+$ZipArchTag = if ($Platform -eq "ARM64") { "arm64" } else { "amd64" }
 
 function Assert-Condition {
     param(
@@ -46,16 +49,38 @@ function Invoke-RuntimeSmoke {
     param(
         [string]$InstallRoot,
         [string]$Label,
-        [int]$TimeoutSeconds
+        [int]$TimeoutSeconds,
+        [string]$ExeRelativePath = "CrossPaste.exe",
+        [string]$CliRelativePath = "bin\crosspaste-cli.exe"
     )
 
-    $exePath = Join-Path $InstallRoot "CrossPaste.exe"
-    $cliPath = Join-Path $InstallRoot "bin\crosspaste-cli.exe"
-    Assert-Condition (Test-Path -LiteralPath $exePath -PathType Leaf) "[$Label] missing CrossPaste.exe"
-    Assert-Condition (Test-Path -LiteralPath $cliPath -PathType Leaf) "[$Label] missing bin\crosspaste-cli.exe"
+    $exePath = Join-Path $InstallRoot $ExeRelativePath
+    $cliPath = Join-Path $InstallRoot $CliRelativePath
+    Assert-Condition (Test-Path -LiteralPath $exePath -PathType Leaf) "[$Label] missing $ExeRelativePath"
+    Assert-Condition (Test-Path -LiteralPath $cliPath -PathType Leaf) "[$Label] missing $CliRelativePath"
 
     $tempDataDir = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-win-e2e-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $tempDataDir | Out-Null
+
+    # Snapshot HKCU\...\Run\CrossPaste before starting the Release GUI, which syncs launch-at-login
+    # using AppConfig defaults (`enableAutoStartUp = true`). Always restore it after the process exits
+    # so temporary smoke directories never leave a dangling Run entry or trip -TestInstallerLifecycle.
+    $runSubKeyPath = "Software\Microsoft\Windows\CurrentVersion\Run"
+    $hadRunValue = $false
+    $prevRunValue = $null
+    $prevRunKind = $null
+    $runKeyRead = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($runSubKeyPath, $false)
+    if ($null -ne $runKeyRead) {
+        try {
+            $prevRunValue = $runKeyRead.GetValue("CrossPaste", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if ($null -ne $prevRunValue) {
+                $hadRunValue = $true
+                $prevRunKind = $runKeyRead.GetValueKind("CrossPaste")
+            }
+        } finally {
+            $runKeyRead.Dispose()
+        }
+    }
 
     $proc = $null
     $prevDataDir = $env:CROSSPASTE_USER_DATA_DIR
@@ -117,6 +142,18 @@ function Invoke-RuntimeSmoke {
         if ($null -ne $proc) {
             $proc.Dispose()
         }
+        $runKeyWrite = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($runSubKeyPath, $true)
+        if ($null -ne $runKeyWrite) {
+            try {
+                if ($hadRunValue) {
+                    $runKeyWrite.SetValue("CrossPaste", $prevRunValue, $prevRunKind)
+                } else {
+                    $runKeyWrite.DeleteValue("CrossPaste", $false)
+                }
+            } finally {
+                $runKeyWrite.Dispose()
+            }
+        }
         if ($null -eq $prevDataDir) {
             Remove-Item Env:\CROSSPASTE_USER_DATA_DIR -ErrorAction SilentlyContinue
         } else {
@@ -164,13 +201,33 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 if (-not [string]::IsNullOrWhiteSpace($PortableZipPath)) {
     Assert-Condition (Test-Path -LiteralPath $PortableZipPath -PathType Leaf) "portable ZIP not found: $PortableZipPath"
     $ResolvedPortableZipPath = (Resolve-Path -LiteralPath $PortableZipPath).Path
+    if (-not [string]::IsNullOrWhiteSpace($Version) -and -not [string]::IsNullOrWhiteSpace($Revision)) {
+        $trimmedRev = $Revision.Trim()
+        Assert-Condition ($trimmedRev -match '^(0|[1-9][0-9]*)$') "Revision must be canonical decimal integer, got '$Revision'"
+        $expectedZipName = "crosspaste-$Version-$trimmedRev-windows-$ZipArchTag.zip"
+        $actualZipName = Split-Path -Leaf $ResolvedPortableZipPath
+        Assert-Condition ($actualZipName -eq $expectedZipName) "portable ZIP filename '$actualZipName' must match Kotlin WindowsZipUpdater contract '$expectedZipName'"
+    }
     $zip = [System.IO.Compression.ZipFile]::OpenRead($ResolvedPortableZipPath)
     try {
         $entries = @($zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
-        foreach ($req in @("CrossPaste.exe", "crosspaste_ffi.dll", "bin/crosspaste-cli.exe", "LICENSE")) {
+        foreach ($entry in $entries) {
+            Assert-Condition (-not $entry.StartsWith("/") -and $entry -notmatch '^[A-Za-z]:' -and (($entry -split '/') -notcontains '..')) "portable ZIP contains unsafe path entry '$entry'"
+        }
+        foreach ($req in @(
+            "bin/CrossPaste.exe",
+            "bin/crosspaste_ffi.dll",
+            "app/bin/crosspaste-cli.exe",
+            "bin/LICENSE",
+            "bin/Assets/Icons/crosspaste.ico",
+            "LICENSE"
+        )) {
             Assert-Condition ($entries -contains $req) "portable ZIP missing '$req'"
         }
+        Assert-Condition (-not ($entries -contains "CrossPaste.exe")) "portable ZIP must place CrossPaste.exe under bin/ (not archive root) to match Kotlin WindowsZipUpdater layout"
+        Assert-Condition (-not ($entries -contains "bin/bin/crosspaste-cli.exe")) "portable ZIP must stage crosspaste-cli.exe under app/bin/ (not duplicated under bin/bin/) to preserve Kotlin PATH entries"
         Assert-Condition (-not ($entries -contains "NetSparkle_Ed25519.pub")) "portable ZIP must not contain NetSparkle_Ed25519.pub"
+        Assert-Condition (-not ($entries -contains "bin/NetSparkle_Ed25519.pub")) "portable ZIP must not contain bin/NetSparkle_Ed25519.pub"
         Assert-Condition (-not ($entries | Where-Object { $_.EndsWith(".pdb", [StringComparison]::OrdinalIgnoreCase) })) "portable ZIP must not contain .pdb symbols"
     } finally {
         $zip.Dispose()
@@ -242,6 +299,22 @@ if (-not [string]::IsNullOrWhiteSpace($AppcastPath)) {
 
 if ($RunSmoke) {
     Invoke-RuntimeSmoke -InstallRoot $ResolvedPublishDir -Label "PublishDir" -TimeoutSeconds $SmokeTimeoutSeconds
+    if (-not [string]::IsNullOrWhiteSpace($PortableZipPath)) {
+        $tempZipExtract = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-zip-e2e-" + [Guid]::NewGuid().ToString("N"))
+        try {
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($ResolvedPortableZipPath, $tempZipExtract)
+            Invoke-RuntimeSmoke `
+                -InstallRoot $tempZipExtract `
+                -Label "PortableZip" `
+                -TimeoutSeconds $SmokeTimeoutSeconds `
+                -ExeRelativePath "bin\CrossPaste.exe" `
+                -CliRelativePath "app\bin\crosspaste-cli.exe"
+        } finally {
+            if (Test-Path -LiteralPath $tempZipExtract) {
+                Remove-Item -LiteralPath $tempZipExtract -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
 }
 
 if ($TestInstallerLifecycle) {

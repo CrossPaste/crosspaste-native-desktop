@@ -159,7 +159,7 @@ class GenerateAppcastTests(unittest.TestCase):
 
     def test_rejects_unsupported_extensions(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cp-ext-test-") as tmp:
-            zip_file = Path(tmp) / "crosspaste-3.0.0-windows-x64.zip"
+            zip_file = Path(tmp) / "crosspaste-3.0.0-1-windows-amd64.zip"
             zip_file.write_bytes(b"zip")
             with self.assertRaises(ValueError):
                 generate_appcast.parse_installer_spec(str(zip_file))
@@ -249,6 +249,12 @@ class WindowsPackagingConfigTests(unittest.TestCase):
     def test_build_and_verify_script_invariants(self) -> None:
         build_ps1 = (SCRIPTS_DIR / "build.ps1").read_text(encoding="utf-8")
         self.assertIn("AppVersion '$AppVersion' does not match Cargo.toml workspace version", build_ps1)
+        self.assertIn("^(0|[1-9][0-9]*)$", build_ps1)
+        self.assertIn('$ZipArchTag = if ($Platform -eq "ARM64") { "arm64" } else { "amd64" }', build_ps1)
+        self.assertIn('crosspaste-$AppVersion-$RevisionInt-windows-$ZipArchTag.zip', build_ps1)
+        self.assertIn('$ZipBinStage = Join-Path $ZipStage "bin"', build_ps1)
+        self.assertIn('$ZipAppBinStage = Join-Path $ZipStage "app\\bin"', build_ps1)
+        self.assertIn('(Join-Path $ZipBinStage "NetSparkle_Ed25519.pub")', build_ps1)
         self.assertIn("MsixSignCertPath", build_ps1)
         self.assertIn('CertPath     = ""', build_ps1)
         self.assertIn('CertPassword = ""', build_ps1)
@@ -259,6 +265,13 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn("Refusing to run -TestInstallerLifecycle", verify_ps1)
         self.assertIn("{7E4B6A18-2D9C-4A8F-B1E7-5F9D2C8A3E14}_is1", verify_ps1)
         self.assertIn("$ResolvedPortableZipPath = (Resolve-Path -LiteralPath $PortableZipPath).Path", verify_ps1)
+        self.assertIn("crosspaste-$Version-$trimmedRev-windows-$ZipArchTag.zip", verify_ps1)
+        self.assertIn('"bin/CrossPaste.exe"', verify_ps1)
+        self.assertIn('"app/bin/crosspaste-cli.exe"', verify_ps1)
+        self.assertIn('"bin/bin/crosspaste-cli.exe"', verify_ps1)
+        self.assertIn('"bin/NetSparkle_Ed25519.pub"', verify_ps1)
+        self.assertIn('$runKeyWrite.DeleteValue("CrossPaste", $false)', verify_ps1)
+        self.assertIn('$runKeyWrite.SetValue("CrossPaste", $prevRunValue, $prevRunKind)', verify_ps1)
         self.assertIn("$ResolvedMsixPath = (Resolve-Path -LiteralPath $MsixPath).Path", verify_ps1)
 
         package_msix_ps1 = (SCRIPTS_DIR / "package-msix.ps1").read_text(encoding="utf-8")

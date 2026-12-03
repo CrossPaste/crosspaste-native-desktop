@@ -29,9 +29,11 @@ import hashlib
 import json
 import re
 import shutil
+import stat
 import sys
 import urllib.parse
 import xml.etree.ElementTree as ET
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -362,6 +364,111 @@ def verify_appcast_against_release(
     return referenced
 
 
+WINDOWS_PORTABLE_ZIP_REQUIRED_FILES = (
+    "bin/CrossPaste.exe",
+    "bin/crosspaste_ffi.dll",
+    "app/bin/crosspaste-cli.exe",
+    "bin/LICENSE",
+    "bin/Assets/Icons/crosspaste.ico",
+    "LICENSE",
+)
+WINDOWS_PORTABLE_ZIP_FORBIDDEN_LOWER = frozenset(
+    {
+        "crosspaste.exe",
+        "bin/bin/crosspaste-cli.exe",
+        "netsparkle_ed25519.pub",
+        "bin/netsparkle_ed25519.pub",
+    }
+)
+
+
+def verify_windows_portable_zip(zip_path: Path) -> None:
+    """Validate Windows portable ZIP layout against the Kotlin WindowsZipUpdater.kt contract."""
+    if not zip_path.is_file():
+        raise FileNotFoundError(f"Windows portable ZIP not found: {zip_path}")
+
+    files: set[str] = set()
+    files_lower: set[str] = set()
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for info in zf.infolist():
+                raw_name = info.filename
+                normalized = raw_name.replace("\\", "/")
+                if (
+                    normalized.startswith("/")
+                    or re.match(r"^[A-Za-z]:", normalized)
+                    or ".." in normalized.split("/")
+                ):
+                    raise ValueError(
+                        f"{zip_path.name}: unsafe path traversal entry '{raw_name}'."
+                    )
+                mode = info.external_attr >> 16
+                if stat.S_ISLNK(mode):
+                    raise ValueError(
+                        f"{zip_path.name}: symlinks are forbidden in Windows portable ZIP ('{raw_name}')."
+                    )
+                if normalized.endswith("/"):
+                    continue
+                files.add(normalized)
+                lower = normalized.lower()
+                files_lower.add(lower)
+                if lower.endswith(".pdb"):
+                    raise ValueError(
+                        f"{zip_path.name}: debug symbols (.pdb) must not be shipped ('{raw_name}')."
+                    )
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"{zip_path.name}: invalid ZIP archive ({exc}).") from exc
+
+    for forbidden in sorted(WINDOWS_PORTABLE_ZIP_FORBIDDEN_LOWER):
+        if forbidden in files_lower:
+            raise ValueError(
+                f"{zip_path.name}: forbidden entry '{forbidden}' found "
+                "(portable ZIP must place CrossPaste.exe under bin/ and omit NetSparkle_Ed25519.pub)."
+            )
+
+    missing = [req for req in WINDOWS_PORTABLE_ZIP_REQUIRED_FILES if req not in files]
+    if missing:
+        raise ValueError(
+            f"{zip_path.name}: missing required portable ZIP entries for Kotlin WindowsZipUpdater "
+            f"compatibility: {', '.join(missing)}."
+        )
+
+
+def verify_windows_portable_zips_in_release(
+    release_dir: Path, *, version: str, revision: int
+) -> None:
+    """Ensure release_dir contains the Kotlin-compatible x64 portable ZIP and valid Windows ZIPs."""
+    expected_amd64 = f"crosspaste-{version}-{revision}-windows-amd64.zip"
+    allowed_names = {
+        expected_amd64,
+        f"crosspaste-{version}-{revision}-windows-arm64.zip",
+    }
+
+    windows_zips = sorted(
+        entry
+        for entry in release_dir.iterdir()
+        if entry.is_file()
+        and entry.name.lower().endswith(".zip")
+        and "windows" in entry.name.lower()
+    )
+
+    unexpected = [z.name for z in windows_zips if z.name not in allowed_names]
+    if unexpected:
+        raise ValueError(
+            f"Unexpected Windows portable ZIP filename(s) in {release_dir}: {', '.join(unexpected)} "
+            f"(expected {expected_amd64} per Kotlin WindowsZipUpdater.kt contract)."
+        )
+
+    amd64_path = release_dir / expected_amd64
+    if not amd64_path.is_file():
+        raise FileNotFoundError(
+            f"Missing required Kotlin-compatible Windows x64 portable ZIP '{expected_amd64}' in {release_dir}."
+        )
+
+    for zpath in windows_zips:
+        verify_windows_portable_zip(zpath)
+
+
 def _collect_tree_hashes(root_dir: Path) -> dict[str, dict[str, int | str]]:
     records: dict[str, dict[str, int | str]] = {}
     if not root_dir.is_dir():
@@ -519,6 +626,13 @@ def cmd_stage(args: argparse.Namespace) -> int:
                 "Production staging requires signed Linux APT (site/debian) and DNF (site/rpm) repositories."
             )
 
+    # Verify Windows portable ZIP naming and internal `bin/CrossPaste.exe` layout
+    # required for seamless upgrades from existing Kotlin 2.x WindowsZipUpdater installs.
+    if "windows" in platform_dirs:
+        verify_windows_portable_zips_in_release(
+            release_dir, version=version, revision=revision
+        )
+
     # Verify every staged appcast references valid files in `release/` and matches the target channel prefix.
     expected_base = None if args.skip_url_prefix_check else paths.download_base_url
     for appcast in staged_appcasts:
@@ -673,6 +787,11 @@ def cmd_verify_staging(args: argparse.Namespace) -> int:
         actual_release = _collect_tree_hashes(release_dir)
         if actual_release != manifest.get("release"):
             raise ValueError("release/ tree does not match manifest.json inventory/hashes.")
+
+        if "windows" in manifest.get("platforms", []):
+            verify_windows_portable_zips_in_release(
+                release_dir, version=version, revision=revision
+            )
 
         expected_base = (
             None
