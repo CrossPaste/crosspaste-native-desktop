@@ -13,7 +13,7 @@ While `crosspaste-native-desktop` is developed alongside the active Kotlin `Cros
 
 Guardrails built into the workflows and [tools/release/assemble_release.py](../tools/release/assemble_release.py):
 - `stage-release.yml` and `publish-release.yml` never trigger automatically on `push`, `pull_request`, `tags`, or `release`.
-- Staging to `production` requires all 3 platform run IDs (`macos_run_id`, `windows_run_id`, `linux_run_id`), signed `appcast-macos.xml` + `appcast-windows.xml`, signed Linux APT/DNF repositories, matching enclosure URL prefixes (`https://oss.crosspaste.com/<full_version>/`), and typing `STAGE-PRODUCTION` into `confirm_production`.
+- Staging to `production` requires all 3 platform run IDs (`macos_run_id`, `windows_run_id`, `linux_run_id`), signed `appcast-macos.xml` + `appcast-windows.xml` + `appcast-windows-portable.xml`, signed Linux APT/DNF repositories, matching enclosure URL prefixes (`https://oss.crosspaste.com/<full_version>/`), and typing `STAGE-PRODUCTION` into `confirm_production`.
 - Publishing `production` requires typing `PUBLISH-PRODUCTION-SITE` into `confirm_production` and verifying `staging-complete`, `meta/metadata.properties`, and `meta/manifest.json` (`channel == "production"`, all 3 platforms present).
 
 ## End-to-End Release Flow
@@ -57,7 +57,7 @@ Dispatch `.github/workflows/publish-release.yml`:
   - **Pass 1**: `packages/` → `<live_prefix>/` (`max-age=2592000`)
   - **Pass 2a**: non-pointer `meta/` files (`Packages*`, `repodata` payloads, appcasts, keyrings) → `<live_prefix>/` (`max-age=300`)
   - **Pass 2b**: root index/signature pointers (`InRelease`, `Release`, `Release.gpg`, `repomd.xml`, `repomd.xml.asc`, `metadata.properties`) copied last (`max-age=300`)
-  - **Prune stale feeds**: removes any managed top-level appcast feed (`appcast-macos.xml`, `appcast-aarch64.rss`, `appcast-amd64.rss`, `appcast-windows.xml`) absent from the target snapshot so partial preview rollbacks never leave newer feeds behind.
+  - **Prune stale feeds**: removes any managed top-level appcast feed (`appcast-macos.xml`, `appcast-aarch64.rss`, `appcast-amd64.rss`, `appcast-windows.xml`, `appcast-windows-portable.xml`) absent from the target snapshot so partial preview rollbacks never leave newer feeds behind.
 - Verifies live `<live_prefix>/metadata.properties` and expected/pruned feeds, then runs a best-effort Alibaba Cloud DCDN directory refresh.
 - **Instant rollback**:
   - Rolling back to an earlier native staged version: re-dispatch `publish-release.yml` with the earlier `full_version`.
@@ -77,6 +77,11 @@ Because `download_base_url` only configures the enclosure URLs inside the genera
   $env:CROSSPASTE_SPARKLE_APPCAST_URL = "https://oss.crosspaste.com/site-native/appcast-windows.xml"
   & "$env:LOCALAPPDATA\Programs\CrossPaste\CrossPaste.exe"
   ```
+- **Windows Portable ZIP (Ed25519-signed in-place self-update, PowerShell)**:
+  ```powershell
+  $env:CROSSPASTE_SPARKLE_APPCAST_URL = "https://oss.crosspaste.com/site-native/appcast-windows-portable.xml"
+  & "C:\path\to\CrossPaste\bin\CrossPaste.exe"
+  ```
 - **Linux (metadata check + APT/DNF preview repos)**:
   ```bash
   CROSSPASTE_UPDATE_BASE_URL="https://oss.crosspaste.com/site-native" crosspaste-linux
@@ -88,7 +93,7 @@ Because `download_base_url` only configures the enclosure URLs inside the genera
 Before flipping `channel: production` to migrate existing `CrossPaste/crosspaste-desktop` Kotlin users directly onto native 3.0.0:
 
 - [ ] **macOS (Conveyor → Native Sparkle 2)**: Export the existing 96-byte Conveyor `sparkle.key` via `conveyor keys export` and configure `LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY` so `appcast-aarch64.rss` and `appcast-amd64.rss` upgrade existing 2.3.x installs seamlessly; verify one real 2.3.x → 3.0.0 in-place upgrade on Apple Silicon and Intel.
-- [ ] **Windows Portable ZIP (`WindowsZipUpdater.kt`)**: Native packaging now emits `crosspaste-<version>-<revision>-windows-amd64.zip` (and `...-windows-arm64.zip`) with the WinUI 3 payload staged under `bin/` (`bin/CrossPaste.exe`, `bin/crosspaste_ffi.dll`, `LICENSE`) and the standalone CLI staged at Kotlin's exact `app/bin/crosspaste-cli.exe` path (preserving existing `<install_dir>\app\bin` user `PATH` entries), and enforces this layout + `checksum.txt` entry during `windows-release.yml` and `assemble_release.py` staging. Before flipping `production`, verify one real Kotlin 2.3.x → native 3.0.0 portable ZIP apply + relaunch cycle on Windows (including preserving existing shortcuts, autostart, and CLI `PATH`), and ensure native portable ZIP self-update is in place for 3.0.0 → 3.0.1+.
+- [ ] **Windows Portable ZIP (`WindowsZipUpdater.kt` + native Ed25519 self-update)**: Native packaging emits `crosspaste-<version>-<revision>-windows-amd64.zip` (and `...-windows-arm64.zip`) with the WinUI 3 payload under `bin/` (`bin/CrossPaste.exe`, `bin/crosspaste_ffi.dll`, `bin/NetSparkle_Ed25519.pub`), the standalone CLI under `app/bin/crosspaste-cli.exe` (preserving existing `<install_dir>\app\bin` user `PATH` entries), and a signed `appcast-windows-portable.xml` feed for native 3.0.0 → 3.0.1+ in-place ZIP self-updates with backup & rollback. Before flipping `production`, verify one real Kotlin 2.3.x → native 3.0.0 portable ZIP upgrade and one native 3.0.0 → 3.0.0+ portable ZIP self-update on Windows.
 - [ ] **Windows Installed / Microsoft Store**: Verify Microsoft Store MSIX submission (`windows-msstore-publish.yml`) against an installed Kotlin 2.3.x Store copy and Inno Setup (`CrossPaste-<ver>-windows-x64-setup.exe`) lifecycle. Note: legacy Conveyor self-signed `.appinstaller` Windows installs are intentionally not bridged; note the migration to Microsoft Store / Inno Setup / Portable ZIP in release notes.
 - [ ] **Linux APT & DNF**: Verify `apt upgrade` (Debian/Ubuntu) and `dnf upgrade` (EL9/Fedora) from Kotlin 2.3.x to native 3.0.0 using the existing `APT_SIGNING_KEY` / `RPM_SIGNING_KEY`.
 - [ ] **Legacy Rollback Dry-Run**: Confirm the last Kotlin `site-staging/2.3.x.<rev>/staging-complete` and `meta/metadata.properties` remain intact on OSS before cutover so `publish-release.yml` with `allow_legacy_rollback: true` can restore `site/` immediately if needed.

@@ -281,15 +281,12 @@ if ($WantZip) {
         }
         Copy-Item -LiteralPath $RootLicense -Destination (Join-Path $ZipStage "LICENSE") -Force
         Get-ChildItem -LiteralPath $ZipStage -Recurse -Filter "*.pdb" -File -ErrorAction SilentlyContinue | Remove-Item -Force
-        # Keep portable ZIP on ManualFallback until dedicated portable ZIP self-update lands,
-        # so users are never redirected into an Inno Setup installer overwrite.
-        foreach ($sparklePub in @(
-            (Join-Path $ZipStage "NetSparkle_Ed25519.pub"),
-            (Join-Path $ZipBinStage "NetSparkle_Ed25519.pub")
-        )) {
-            if (Test-Path -LiteralPath $sparklePub -PathType Leaf) {
-                Remove-Item -LiteralPath $sparklePub -Force
-            }
+        # Keep bin\NetSparkle_Ed25519.pub (when configured) so portable ZIP installs activate
+        # Ed25519-verified in-place ZIP self-update via appcast-windows-portable.xml, while ensuring
+        # no duplicate key exists at the archive root.
+        $RootSparklePub = Join-Path $ZipStage "NetSparkle_Ed25519.pub"
+        if (Test-Path -LiteralPath $RootSparklePub -PathType Leaf) {
+            Remove-Item -LiteralPath $RootSparklePub -Force
         }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [System.IO.Compression.ZipFile]::CreateFromDirectory($ZipStage, $ZipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)

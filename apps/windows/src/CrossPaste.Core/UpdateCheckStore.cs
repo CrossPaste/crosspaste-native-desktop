@@ -122,6 +122,8 @@ public sealed class UpdateCheckStore : IDisposable
     public WindowsUpdateChannel Channel => _sparkleDriver.Channel;
     public bool UsesSparkleUpdater => _sparkleDriver.IsSparkleActive;
     public bool SupportsAutoDownloadSetting => Channel != WindowsUpdateChannel.Store;
+    public bool CanApplyUpdateWithSettings(SettingsSnapshot settings) =>
+        _sparkleDriver.CanApplyUpdateWithSettings(settings);
 
     public bool IsChecking => _isChecking;
     public UpdateCheckEvaluation? LatestEvaluation => _latestEvaluation;
@@ -147,6 +149,8 @@ public sealed class UpdateCheckStore : IDisposable
         {
             return;
         }
+
+        SurfacePreviousApplyFailureIfAny(localeStore, notificationStore);
 
         var period = interval is TimeSpan custom && custom >= TimeSpan.FromSeconds(1)
             ? custom
@@ -210,6 +214,41 @@ public sealed class UpdateCheckStore : IDisposable
             }
             cts.Dispose();
         }
+    }
+
+    /// <summary>
+    /// Surfaces any failure marker left behind by a rolled-back portable ZIP self-update so
+    /// an unsuccessful apply never appears to have succeeded silently on relaunch.
+    /// </summary>
+    public bool SurfacePreviousApplyFailureIfAny(LocaleStore localeStore, NotificationStore notificationStore)
+    {
+        var failureDetail = _sparkleDriver.ConsumePreviousApplyFailure();
+        if (string.IsNullOrWhiteSpace(failureDetail))
+        {
+            return false;
+        }
+
+        _dispatcher.TryEnqueue(() =>
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _failureReasonKey = "update_apply_failed";
+            if (_installPhase == UpdateInstallPhase.Idle)
+            {
+                _installPhase = UpdateInstallPhase.Failed;
+            }
+
+            notificationStore.PushLocal(
+                title: localeStore.T("update_apply_failed"),
+                messageType: NotificationMessageType.Error,
+                durationMs: 6_000);
+            StateChanged?.Invoke();
+        });
+
+        return true;
     }
 
     public void DismissDialog()
@@ -278,11 +317,25 @@ public sealed class UpdateCheckStore : IDisposable
 
         if (HasReadyInstaller)
         {
-            return InstallDownloadedUpdateAsync(localeStore, notificationStore, cancellationToken);
+            if (!_sparkleDriver.CanApplyUpdateWithSettings(settings))
+            {
+                ClearReadyUpdateState();
+                OpenReleasePage();
+                return Task.CompletedTask;
+            }
+
+            return InstallDownloadedUpdateAsync(settings, localeStore, notificationStore, cancellationToken);
         }
 
         if (UsesSparkleUpdater && _activeCandidate is not null)
         {
+            if (!_sparkleDriver.CanApplyUpdateWithSettings(settings))
+            {
+                ClearReadyUpdateState();
+                OpenReleasePage();
+                return Task.CompletedTask;
+            }
+
             return DownloadCandidateAsync(
                 settings,
                 _activeCandidate,
@@ -451,9 +504,11 @@ public sealed class UpdateCheckStore : IDisposable
 
                 if (evaluation.HasUpdate)
                 {
-                    _activeCandidate = discoveredCandidate;
+                    var canApply = _sparkleDriver.CanApplyUpdateWithSettings(settings);
+                    _activeCandidate = canApply ? discoveredCandidate : null;
                     var alreadyReadyForThisVersion =
-                        _downloadedVersion is not null
+                        canApply
+                        && _downloadedVersion is not null
                         && string.Equals(_downloadedVersion, evaluation.LatestVersion, StringComparison.Ordinal)
                         && !string.IsNullOrWhiteSpace(_downloadedFilePath)
                         && File.Exists(_downloadedFilePath);
@@ -668,7 +723,22 @@ public sealed class UpdateCheckStore : IDisposable
         }, cancellationToken);
     }
 
+    private void ClearReadyUpdateState()
+    {
+        _activeCandidate = null;
+        _downloadedFilePath = null;
+        _downloadedVersion = null;
+        _downloadProgressPercent = 0;
+        _failureReasonKey = null;
+        if (_installPhase == UpdateInstallPhase.ReadyToInstall)
+        {
+            _installPhase = UpdateInstallPhase.Available;
+        }
+        StateChanged?.Invoke();
+    }
+
     private Task InstallDownloadedUpdateAsync(
+        SettingsSnapshot settings,
         LocaleStore localeStore,
         NotificationStore notificationStore,
         CancellationToken cancellationToken)
@@ -711,7 +781,8 @@ public sealed class UpdateCheckStore : IDisposable
                         await exitCallback().ConfigureAwait(false);
                     }
                 },
-                cancellationToken: cancellationToken).ConfigureAwait(false);
+                cancellationToken: cancellationToken,
+                currentSettings: settings).ConfigureAwait(false);
 
             if (result == SparkleInstallResult.DeferredByApp)
             {
