@@ -174,7 +174,10 @@ jobs:
           Path("expected-feeds.txt").write_text("\n".join(present_feeds) + ("\n" if present_feeds else ""), encoding="utf-8")
           Path("prune-feeds.txt").write_text("\n".join(absent_feeds) + ("\n" if absent_feeds else ""), encoding="utf-8")
 
-          managed_repos = ("debian", "rpm")
+          # Track only mutable repository index prefixes (`debian/dists/`, `rpm/repodata/`) so
+          # partial preview rollbacks remove stale index entry points while preserving immutable
+          # versioned `.deb` (`debian/pool/`) and `.rpm` (`rpm/*.rpm`) packages for cached clients.
+          managed_repos = ("debian/dists", "rpm/repodata")
           present_repos = [r for r in managed_repos if any(k.startswith(f"{r}/") for k in meta_keys)]
           absent_repos = [r for r in managed_repos if r not in present_repos]
           Path("expected-repos.txt").write_text("\n".join(present_repos) + ("\n" if present_repos else ""), encoding="utf-8")

@@ -472,6 +472,7 @@ class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
         self.assertIn("allow_legacy_rollback:", publish_text)
         self.assertIn("prune-feeds.txt", publish_text)
         self.assertIn("prune-repos.txt", publish_text)
+        self.assertIn('managed_repos = ("debian/dists", "rpm/repodata")', publish_text)
         self.assertNotIn("ossutil stat", publish_text)
         self.assertNotIn("ossutil ls \"oss://${BUCKET}/${STAGING_PREFIX}/packages/\" || true", publish_text)
 
