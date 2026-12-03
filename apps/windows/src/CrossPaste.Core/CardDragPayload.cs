@@ -212,3 +212,125 @@ public static class CardDragPayloadBuilder
         return entries;
     }
 }
+
+public readonly record struct CardDragPreviewSize(
+    int Width,
+    int Height);
+
+public readonly record struct CardDragAnchorPoint(double X, double Y);
+
+/// <summary>
+/// Drag preview geometry and premultiplied BGRA8 alpha scaling for Windows card drag-and-drop so
+/// clipboard cards shrink slightly into a translucent ghost that keeps external drop targets
+/// clearly visible beneath the pointer.
+/// </summary>
+public static class CardDragVisualHelper
+{
+    /// <summary>Linear scale applied to the dragged card snapshot (15% smaller).</summary>
+    public const double PreviewScale = 0.85;
+
+    /// <summary>Translucency applied to the dragged ghost bitmap so drop targets remain visible.</summary>
+    public const double PreviewOpacity = 0.70;
+
+    /// <summary>Opacity applied to the source card in the strip while dragging is active.</summary>
+    public const double SourceDimOpacity = 0.45;
+
+    /// <summary>Subtle scale applied to the source card in the strip while dragging is active.</summary>
+    public const double SourceDragScale = 0.96;
+
+    /// <summary>
+    /// Computes the target dimensions passed to <c>RenderTargetBitmap.RenderAsync</c> for
+    /// <c>DragUI.SetContentFromSoftwareBitmap</c>. WinUI 3 applies display DPI scaling to the
+    /// supplied <c>SoftwareBitmap</c> automatically (ignoring <c>DpiX</c>/<c>DpiY</c>), so the
+    /// rendered bitmap dimensions stay in logical DIPs rather than being pre-multiplied by
+    /// <c>RasterizationScale</c>.
+    /// </summary>
+    public static CardDragPreviewSize ComputePreviewSize(
+        double cardWidthDip,
+        double cardHeightDip)
+    {
+        var safeWidth = double.IsFinite(cardWidthDip) && cardWidthDip > 0.0 ? cardWidthDip : 0.0;
+        var safeHeight = double.IsFinite(cardHeightDip) && cardHeightDip > 0.0 ? cardHeightDip : 0.0;
+        if (safeWidth <= 0.0 || safeHeight <= 0.0)
+        {
+            return new CardDragPreviewSize(0, 0);
+        }
+
+        var width = Math.Max(1, (int)Math.Round(safeWidth * PreviewScale, MidpointRounding.AwayFromZero));
+        var height = Math.Max(1, (int)Math.Round(safeHeight * PreviewScale, MidpointRounding.AwayFromZero));
+
+        return new CardDragPreviewSize(width, height);
+    }
+
+    /// <summary>
+    /// Maps the pointer grab position inside the source card (DIPs) proportionally into the
+    /// rendered drag bitmap's pixel coordinate space so the card shrinks smoothly around the cursor.
+    /// </summary>
+    public static CardDragAnchorPoint ComputeAnchorPoint(
+        double grabXDip,
+        double grabYDip,
+        double cardWidthDip,
+        double cardHeightDip,
+        int bitmapPixelWidth,
+        int bitmapPixelHeight)
+    {
+        if (bitmapPixelWidth <= 0 || bitmapPixelHeight <= 0)
+        {
+            return new CardDragAnchorPoint(0.0, 0.0);
+        }
+
+        var normX = double.IsFinite(grabXDip) && double.IsFinite(cardWidthDip) && cardWidthDip > 0.0
+            ? Math.Clamp(grabXDip / cardWidthDip, 0.0, 1.0)
+            : 0.5;
+        var normY = double.IsFinite(grabYDip) && double.IsFinite(cardHeightDip) && cardHeightDip > 0.0
+            ? Math.Clamp(grabYDip / cardHeightDip, 0.0, 1.0)
+            : 0.5;
+
+        return new CardDragAnchorPoint(
+            Math.Clamp(normX * bitmapPixelWidth, 0.0, bitmapPixelWidth),
+            Math.Clamp(normY * bitmapPixelHeight, 0.0, bitmapPixelHeight));
+    }
+
+    /// <summary>
+    /// Scales a premultiplied BGRA8 pixel buffer's opacity in-place while preserving the
+    /// premultiplied-alpha invariant (<c>B, G, R &lt;= A</c>) and keeping transparent pixels zero.
+    /// </summary>
+    public static void ApplyPremultipliedOpacity(Span<byte> bgraPixels, double opacity)
+    {
+        var clamped = double.IsFinite(opacity) ? Math.Clamp(opacity, 0.0, 1.0) : 1.0;
+        var scale255 = (int)Math.Round(clamped * 255.0, MidpointRounding.AwayFromZero);
+        if (scale255 >= 255)
+        {
+            return;
+        }
+
+        var length = bgraPixels.Length - (bgraPixels.Length % 4);
+        if (scale255 <= 0)
+        {
+            bgraPixels[..length].Clear();
+            return;
+        }
+
+        for (var i = 0; i < length; i += 4)
+        {
+            var a = bgraPixels[i + 3];
+            if (a == 0)
+            {
+                bgraPixels[i] = 0;
+                bgraPixels[i + 1] = 0;
+                bgraPixels[i + 2] = 0;
+                continue;
+            }
+
+            var newA = (a * scale255 + 127) / 255;
+            var newB = (bgraPixels[i] * scale255 + 127) / 255;
+            var newG = (bgraPixels[i + 1] * scale255 + 127) / 255;
+            var newR = (bgraPixels[i + 2] * scale255 + 127) / 255;
+
+            bgraPixels[i] = (byte)Math.Min(newB, newA);
+            bgraPixels[i + 1] = (byte)Math.Min(newG, newA);
+            bgraPixels[i + 2] = (byte)Math.Min(newR, newA);
+            bgraPixels[i + 3] = (byte)newA;
+        }
+    }
+}
