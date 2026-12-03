@@ -902,6 +902,132 @@ public sealed class NetSparkleUpdateTests
             // Inno Setup installed layout (unins000.exe present) is NOT treated as portable ZIP.
             File.WriteAllText(Path.Combine(root, "unins000.exe"), "uninstaller");
             Assert.Null(WindowsPortableZipUpdater.TryDetectPortableInstallRoot(binDir));
+            Assert.False(WindowsPortableZipUpdater.TryDetectPortableLayout(binDir).IsPortableLayout);
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void PortableZipAtDriveRoot_RoutesToManualFallbackInsteadOfDesktopInstaller()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var (publicKey, _) = GenerateEd25519KeyPair();
+        var backingDir = Path.Combine(Path.GetTempPath(), "CrossPaste DriveRoot " + Guid.NewGuid().ToString("N"));
+        string? mappedDrive = null;
+        try
+        {
+            CreatePortableInstallTree(backingDir, publicKey);
+
+            // Pick an unused drive letter and mount backingDir as its root via subst.exe.
+            var usedDrives = new HashSet<string>(
+                DriveInfo.GetDrives().Select(d => d.Name[..2]),
+                StringComparer.OrdinalIgnoreCase);
+            for (var letter = 'Z'; letter >= 'M'; letter--)
+            {
+                var candidate = $"{letter}:";
+                if (usedDrives.Contains(candidate))
+                {
+                    continue;
+                }
+
+                using var subst = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "subst.exe",
+                    Arguments = $"{candidate} \"{backingDir}\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                });
+                subst?.WaitForExit(5000);
+                if (subst is not null && subst.ExitCode == 0)
+                {
+                    mappedDrive = candidate;
+                    break;
+                }
+            }
+
+            Assert.NotNull(mappedDrive);
+            var driveRootBin = $"{mappedDrive}\\bin";
+
+            var layout = WindowsPortableZipUpdater.TryDetectPortableLayout(driveRootBin);
+            Assert.True(layout.IsPortableLayout);
+            Assert.True(layout.IsFilesystemRoot);
+            Assert.Null(layout.InstallRoot);
+
+            using var driver = new NetSparkleUpdateDriver(
+                isPackagedStoreAppOverride: false,
+                baseDirectoryOverride: driveRootBin);
+            Assert.Equal(WindowsUpdateChannel.ManualFallback, driver.Channel);
+            Assert.False(driver.IsSparkleActive);
+            Assert.Null(driver.PortableInstallRoot);
+        }
+        finally
+        {
+            if (mappedDrive is not null)
+            {
+                try
+                {
+                    using var unsubst = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = "subst.exe",
+                        Arguments = $"{mappedDrive} /D",
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                    });
+                    unsubst?.WaitForExit(5000);
+                }
+                catch
+                {
+                    // Best-effort drive cleanup.
+                }
+            }
+
+            if (Directory.Exists(backingDir))
+            {
+                Directory.Delete(backingDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task PortableZipUpdater_AllowsSiblingDataDirButBlocksStorageInsideManagedSubtrees()
+    {
+        var (publicKey, _) = GenerateEd25519KeyPair();
+        var root = Path.Combine(Path.GetTempPath(), "CrossPaste Storage Guard " + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var binDir = CreatePortableInstallTree(root, publicKey);
+            Assert.False(WindowsPortableZipUpdater.IsPathInsideManagedSubtrees(Path.Combine(root, "data"), root));
+            Assert.True(WindowsPortableZipUpdater.IsPathInsideManagedSubtrees(Path.Combine(root, "bin", "data"), root));
+            Assert.True(WindowsPortableZipUpdater.IsPathInsideManagedSubtrees(Path.Combine(root, "app", "bin", "data"), root));
+
+            using var driver = new NetSparkleUpdateDriver(
+                isPackagedStoreAppOverride: false,
+                baseDirectoryOverride: binDir,
+                isPortableDirWritableOverride: true);
+            Assert.Equal(WindowsUpdateChannel.PortableZip, driver.Channel);
+
+            var dangerousSettings = SettingsStore.DefaultSnapshot() with
+            {
+                AppVersion = "3.0.0",
+                EffectiveStoragePath = Path.Combine(root, "bin", "storage"),
+            };
+            var check = await driver.CheckForUpdatesAsync(
+                dangerousSettings,
+                "https://example.test/appcast-windows.xml",
+                "https://example.test/releases",
+                CancellationToken.None);
+            Assert.False(check.Succeeded);
+            Assert.False(check.HasUpdate);
         }
         finally
         {
@@ -1030,6 +1156,14 @@ public sealed class NetSparkleUpdateTests
                     ["bin/CrossPaste.pdb"] = Encoding.UTF8.GetBytes("pdb"),
                     ["app/bin/crosspaste-cli.exe"] = Encoding.UTF8.GetBytes("cli"),
                     ["LICENSE"] = Encoding.UTF8.GetBytes("lic"),
+                }),
+                ["outside-app-owned-paths"] = BuildPortableZipBytes(new Dictionary<string, byte[]>
+                {
+                    ["bin/CrossPaste.exe"] = Encoding.UTF8.GetBytes("gui"),
+                    ["bin/crosspaste_ffi.dll"] = Encoding.UTF8.GetBytes("ffi"),
+                    ["app/bin/crosspaste-cli.exe"] = Encoding.UTF8.GetBytes("cli"),
+                    ["LICENSE"] = Encoding.UTF8.GetBytes("lic"),
+                    ["unexpected-root.txt"] = Encoding.UTF8.GetBytes("nope"),
                 }),
             };
 
@@ -1271,6 +1405,16 @@ public sealed class NetSparkleUpdateTests
             var logPath = Path.Combine(tempRoot, WindowsPortableZipUpdater.ApplyLogFileName);
 
             CreatePortableInstallTree(installDir);
+            // Seed user files in the portable root, a relocated clipboard data subdir, and sibling app/ folder.
+            var userDataDir = Path.Combine(installDir, "data");
+            Directory.CreateDirectory(userDataDir);
+            var userDbPath = Path.Combine(userDataDir, "crosspaste.db");
+            var userNotePath = Path.Combine(installDir, "my-personal-notes.txt");
+            var appSiblingPath = Path.Combine(installDir, "app", "custom-user.txt");
+            File.WriteAllText(userDbPath, "user-clipboard-history-db");
+            File.WriteAllText(userNotePath, "do-not-delete-me");
+            File.WriteAllText(appSiblingPath, "keep-sibling-app-file");
+
             File.WriteAllBytes(zipPath, BuildPortableZipBytes());
             Assert.True(WindowsPortableZipUpdater.ExtractAndValidatePortableZip(zipPath, stagingDir, out var err), err);
 
@@ -1295,13 +1439,67 @@ public sealed class NetSparkleUpdateTests
 
             Assert.Equal("MZ-new-gui", File.ReadAllText(Path.Combine(installDir, "bin", "CrossPaste.exe")));
             Assert.Equal("MZ-new-cli", File.ReadAllText(Path.Combine(installDir, "app", "bin", "crosspaste-cli.exe")));
+            Assert.Equal("AGPL-3.0", File.ReadAllText(Path.Combine(installDir, "LICENSE")));
             Assert.False(File.Exists(Path.Combine(installDir, "bin", "stale-old-v300.dll")));
+            // User data and unrelated files outside bin/ and app/bin/ MUST survive untouched.
+            Assert.Equal("user-clipboard-history-db", File.ReadAllText(userDbPath));
+            Assert.Equal("do-not-delete-me", File.ReadAllText(userNotePath));
+            Assert.Equal("keep-sibling-app-file", File.ReadAllText(appSiblingPath));
             Assert.False(Directory.Exists(stagingDir));
             Assert.False(Directory.Exists(backupDir));
             Assert.False(File.Exists(zipPath));
             Assert.False(File.Exists(markerPath));
 
-            // 2. Incomplete staging (e.g., AV removed staged exe before apply) leaves install untouched and writes marker.
+            // 2. Real mid-apply failure (LICENSE exclusively read-locked so backup succeeds, bin/ and app/bin/
+            //    mirror new bytes, then LICENSE overwrite fails) MUST roll back bin/ and app/bin/ to prior state
+            //    while keeping user files untouched and writing the failure marker.
+            var rbStaging = Path.Combine(tempRoot, "staging-rollback");
+            var rbBackup = Path.Combine(tempRoot, "backup-rollback");
+            var rbZip = Path.Combine(tempRoot, "CrossPaste-update-1122334455667788.zip");
+            File.WriteAllBytes(rbZip, BuildPortableZipBytes(new Dictionary<string, byte[]>
+            {
+                ["bin/CrossPaste.exe"] = Encoding.UTF8.GetBytes("MZ-v320-gui"),
+                ["bin/crosspaste_ffi.dll"] = Encoding.UTF8.GetBytes("MZ-v320-ffi"),
+                ["app/bin/crosspaste-cli.exe"] = Encoding.UTF8.GetBytes("MZ-v320-cli"),
+                ["LICENSE"] = Encoding.UTF8.GetBytes("AGPL-3.0-v320"),
+            }));
+            Assert.True(WindowsPortableZipUpdater.ExtractAndValidatePortableZip(rbZip, rbStaging, out _));
+
+            var rbPsi = WindowsPortableZipUpdater.BuildPortableZipApplyStartInfo(
+                stagingDir: rbStaging,
+                installRoot: installDir,
+                backupDir: rbBackup,
+                parentProcessId: 0,
+                zipPathToClean: rbZip,
+                logPath: logPath,
+                failureMarkerPath: markerPath,
+                relaunchExecutablePath: string.Empty,
+                waitTimeoutSeconds: 5);
+            Assert.NotNull(rbPsi);
+
+            using (var licLock = new FileStream(
+                Path.Combine(installDir, "LICENSE"),
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read))
+            {
+                using var proc = System.Diagnostics.Process.Start(rbPsi!);
+                Assert.NotNull(proc);
+                await proc!.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(20));
+                Assert.Equal(1, proc.ExitCode);
+            }
+
+            Assert.Equal("MZ-new-gui", File.ReadAllText(Path.Combine(installDir, "bin", "CrossPaste.exe")));
+            Assert.Equal("MZ-new-cli", File.ReadAllText(Path.Combine(installDir, "app", "bin", "crosspaste-cli.exe")));
+            Assert.Equal("AGPL-3.0", File.ReadAllText(Path.Combine(installDir, "LICENSE")));
+            Assert.Equal("user-clipboard-history-db", File.ReadAllText(userDbPath));
+            Assert.Equal("do-not-delete-me", File.ReadAllText(userNotePath));
+            Assert.Equal("keep-sibling-app-file", File.ReadAllText(appSiblingPath));
+            Assert.True(File.Exists(markerPath));
+            Assert.NotNull(WindowsPortableZipUpdater.ConsumePreviousApplyFailure(tempRoot));
+            Assert.False(File.Exists(markerPath));
+
+            // 3. Incomplete staging (e.g., AV removed staged exe before apply) leaves install untouched and writes marker.
             var badStaging = Path.Combine(tempRoot, "staging-bad");
             var badBackup = Path.Combine(tempRoot, "backup-bad");
             var badZip = Path.Combine(tempRoot, "CrossPaste-update-fedcba9876543210.zip");

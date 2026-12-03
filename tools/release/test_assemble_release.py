@@ -628,6 +628,16 @@ class TestUnifiedReleaseAssembly(unittest.TestCase):
                     "../escape.txt": b"bad",
                     "LICENSE": b"AGPL-3.0",
                 },
+                "outside-app-owned-paths": {
+                    "bin/CrossPaste.exe": b"MZ-gui",
+                    "bin/crosspaste_ffi.dll": b"MZ-ffi",
+                    "app/bin/crosspaste-cli.exe": b"MZ-cli",
+                    "bin/LICENSE": b"AGPL-3.0",
+                    "bin/Assets/Icons/crosspaste.ico": b"ICO",
+                    "bin/NetSparkle_Ed25519.pub": (DUMMY_ED25519_PUB_B64 + "\n").encode("utf-8"),
+                    "unexpected-root.txt": b"bad",
+                    "LICENSE": b"AGPL-3.0",
+                },
             }
             for case_name, entries in invalid_cases.items():
                 win_bad = _make_windows_bundle(

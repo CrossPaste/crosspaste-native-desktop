@@ -1120,27 +1120,30 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
 
         var isStore = isPackagedStoreAppOverride ?? WindowsPackageIdentityDetector.IsPackagedStoreApp();
         var hasValidKey = StrictEd25519SoftwareDownloadVerifier.IsValidBase64Ed25519PublicKey(_publicEd25519Key);
-        var detectedPortableRoot = isStore
-            ? null
-            : WindowsPortableZipUpdater.TryDetectPortableInstallRoot(effectiveBaseDir);
+        var portableLayout = isStore
+            ? default
+            : WindowsPortableZipUpdater.TryDetectPortableLayout(effectiveBaseDir);
 
         if (isStore)
         {
             Channel = WindowsUpdateChannel.Store;
         }
-        else if (detectedPortableRoot is not null)
+        else if (portableLayout.IsPortableLayout)
         {
-            var isWritable = isPortableDirWritableOverride
-                ?? WindowsPortableZipUpdater.IsDirectoryWritable(detectedPortableRoot);
-            if (hasValidKey && isWritable)
+            var canSelfUpdate = !portableLayout.IsFilesystemRoot
+                && portableLayout.InstallRoot is not null
+                && hasValidKey
+                && (isPortableDirWritableOverride
+                    ?? WindowsPortableZipUpdater.IsDirectoryWritable(portableLayout.InstallRoot));
+            if (canSelfUpdate)
             {
-                _portableInstallRoot = detectedPortableRoot;
+                _portableInstallRoot = portableLayout.InstallRoot;
                 Channel = WindowsUpdateChannel.PortableZip;
             }
             else
             {
-                // Portable layouts without write permission or an Ed25519 key stay on ManualFallback
-                // and must never run the desktop installer over a separate directory.
+                // Portable layouts at a drive root (e.g. E:\), without write permission, or without
+                // an Ed25519 key stay on ManualFallback and must never run the desktop installer.
                 Channel = WindowsUpdateChannel.ManualFallback;
             }
         }
@@ -1174,6 +1177,13 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         CancellationToken cancellationToken)
     {
         if (!IsSparkleActive)
+        {
+            return new SparkleCheckOutcome(Succeeded: false, HasUpdate: false, Candidate: null);
+        }
+
+        // Refuse in-place portable self-update if the user relocated storage or large-file receive
+        // directories inside the app-owned `bin\` or `app\bin\` subtrees (fall back to manual update).
+        if (HasStorageInsideManagedSubtrees(settings))
         {
             return new SparkleCheckOutcome(Succeeded: false, HasUpdate: false, Candidate: null);
         }
@@ -1244,7 +1254,7 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         Action<int>? onProgressPercent,
         CancellationToken cancellationToken)
     {
-        if (!IsSparkleActive)
+        if (!IsSparkleActive || HasStorageInsideManagedSubtrees(settings))
         {
             return new SparkleDownloadOutcome(false, false, false, null, "Sparkle updater is not active.");
         }
@@ -1514,6 +1524,13 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
     {
         CancelDownload();
     }
+
+    private bool HasStorageInsideManagedSubtrees(SettingsSnapshot settings) =>
+        Channel == WindowsUpdateChannel.PortableZip
+        && (WindowsPortableZipUpdater.IsPathInsideManagedSubtrees(settings.EffectiveStoragePath, _portableInstallRoot)
+            || WindowsPortableZipUpdater.IsPathInsideManagedSubtrees(settings.StoragePath, _portableInstallRoot)
+            || WindowsPortableZipUpdater.IsPathInsideManagedSubtrees(settings.ResolvedLargeFileDestinationPath, _portableInstallRoot)
+            || WindowsPortableZipUpdater.IsPathInsideManagedSubtrees(settings.LargeFileDestinationPath, _portableInstallRoot));
 
     private CrossPasteSparkleUpdater CreateSparkleUpdater(
         SettingsSnapshot settings,

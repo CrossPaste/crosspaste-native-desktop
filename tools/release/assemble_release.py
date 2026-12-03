@@ -419,6 +419,15 @@ def verify_windows_portable_zip(
                     raise ValueError(
                         f"{zip_path.name}: debug symbols (.pdb) must not be shipped ('{raw_name}')."
                     )
+                if (
+                    not lower.startswith("bin/")
+                    and not lower.startswith("app/bin/")
+                    and lower != "license"
+                ):
+                    raise ValueError(
+                        f"{zip_path.name}: entry '{raw_name}' is outside app-owned portable paths "
+                        "(only bin/, app/bin/, and root LICENSE are permitted)."
+                    )
                 if lower == "bin/netsparkle_ed25519.pub":
                     sparkle_key_bytes = zf.read(info)
     except zipfile.BadZipFile as exc:

@@ -17,6 +17,17 @@ public enum WindowsUpdatePackageKind
 }
 
 /// <summary>
+/// Result of inspecting an unpackaged application directory for the portable ZIP layout.
+/// Distinguishes layout recognition from whether in-place self-update is permitted so
+/// drive-root or read-only portable installs always route to <see cref="WindowsUpdateChannel.ManualFallback"/>
+/// rather than falling through to the desktop installer channel.
+/// </summary>
+public readonly record struct PortableLayoutDetection(
+    bool IsPortableLayout,
+    string? InstallRoot,
+    bool IsFilesystemRoot);
+
+/// <summary>
 /// Helpers for native Windows portable ZIP self-update:
 /// - Detects portable ZIP installations (<c>&lt;root&gt;\bin\CrossPaste.exe</c> + <c>&lt;root&gt;\app\bin\crosspaste-cli.exe</c>)
 ///   and verifies directory writability so read-only folders fall back safely to <see cref="WindowsUpdateChannel.ManualFallback"/>.
@@ -54,9 +65,12 @@ public static class WindowsPortableZipUpdater
     // Every path and numeric parameter is read from ProcessStartInfo.Environment:
     // 1. Waits for parent PID to exit; aborts without touching install dir on timeout.
     // 2. Re-verifies staged bin\CrossPaste.exe and app\bin\crosspaste-cli.exe exist.
-    // 3. Backs up install dir into a writable backup dir under the update temp root.
-    // 4. Mirrors staged tree over install dir via `robocopy /MIR` and confirms both executables exist.
-    // 5. On any apply failure, rolls back from backup, writes failure marker, and relaunches previous build.
+    // 3. Backs up ONLY app-owned targets (bin\, app\bin\, and LICENSE) into a writable backup dir.
+    // 4. Mirrors ONLY staged bin\ -> dst\bin\ and staged app\bin\ -> dst\app\bin\, plus single-file
+    //    LICENSE copy. Never mirrors $dst root, so user data subdirectories (e.g. dst\data\) and
+    //    arbitrary user files in $dst or $dst\app\ are never touched or deleted.
+    // 5. On any apply failure, rolls back bin\, app\bin\, and LICENSE from backup, writes failure
+    //    marker, and relaunches previous build.
     // 6. On success, cleans up backup/staging/zip/marker and relaunches updated bin\CrossPaste.exe.
     public const string StaticPortableZipApplyScript =
         "$ErrorActionPreference = 'Continue'; " +
@@ -112,37 +126,69 @@ public static class WindowsPortableZipUpdater
         "    Start-Sleep -Milliseconds 250 " +
         "  } " +
         "}; " +
-        "if ([string]::IsNullOrWhiteSpace($srcExe) -or -not (Test-Path -LiteralPath $srcExe -PathType Leaf) -or [string]::IsNullOrWhiteSpace($srcCli) -or -not (Test-Path -LiteralPath $srcCli -PathType Leaf)) { " +
+        "$srcBin = Join-Path $src 'bin'; " +
+        "$srcAppBin = Join-Path $src 'app\\bin'; " +
+        "$srcLic = Join-Path $src 'LICENSE'; " +
+        "$dstBin = Join-Path $dst 'bin'; " +
+        "$dstAppBin = Join-Path $dst 'app\\bin'; " +
+        "$dstLic = Join-Path $dst 'LICENSE'; " +
+        "$bakBin = Join-Path $bak 'bin'; " +
+        "$bakAppBin = Join-Path $bak 'app\\bin'; " +
+        "$bakLic = Join-Path $bak 'LICENSE'; " +
+        "if ([string]::IsNullOrWhiteSpace($srcExe) -or -not (Test-Path -LiteralPath $srcExe -PathType Leaf) -or [string]::IsNullOrWhiteSpace($srcCli) -or -not (Test-Path -LiteralPath $srcCli -PathType Leaf) -or -not (Test-Path -LiteralPath $srcBin -PathType Container) -or -not (Test-Path -LiteralPath $srcAppBin -PathType Container)) { " +
         "  Write-CpMarker 'apply-update failed: staging incomplete (install untouched)'; " +
         "  Start-CpRelaunch $relaunch $dst; " +
         "  exit 1 " +
         "}; " +
         "if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Recurse -Force -ErrorAction SilentlyContinue }; " +
-        "& robocopy.exe $dst $bak /E /R:2 /W:1 /NP /NFL /NDL | Out-Null; " +
-        "$bk = $LASTEXITCODE; " +
-        "Write-CpLog ('backup exit=' + $bk); " +
-        "if ($bk -ge 8) { " +
-        "  Write-CpMarker ('apply-update failed: backup code ' + $bk + ' (install untouched)'); " +
+        "New-Item -ItemType Directory -Force -Path $bak | Out-Null; " +
+        "& robocopy.exe $dstBin $bakBin /E /R:2 /W:1 /NP /NFL /NDL | Out-Null; " +
+        "$bkBin = $LASTEXITCODE; " +
+        "& robocopy.exe $dstAppBin $bakAppBin /E /R:2 /W:1 /NP /NFL /NDL | Out-Null; " +
+        "$bkAppBin = $LASTEXITCODE; " +
+        "$hadDstLic = Test-Path -LiteralPath $dstLic -PathType Leaf; " +
+        "$bkLicFailed = $false; " +
+        "if ($hadDstLic) { try { Copy-Item -LiteralPath $dstLic -Destination $bakLic -Force -ErrorAction Stop } catch { $bkLicFailed = $true } }; " +
+        "Write-CpLog ('backup exit bin=' + $bkBin + ' appbin=' + $bkAppBin + ' licFailed=' + $bkLicFailed); " +
+        "if ($bkBin -ge 8 -or $bkAppBin -ge 8 -or $bkLicFailed) { " +
+        "  Write-CpMarker ('apply-update failed: backup bin=' + $bkBin + ' appbin=' + $bkAppBin + ' (install untouched)'); " +
+        "  if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Recurse -Force -ErrorAction SilentlyContinue }; " +
         "  if (Test-Path -LiteralPath $src) { Remove-Item -LiteralPath $src -Recurse -Force -ErrorAction SilentlyContinue }; " +
         "  Start-CpRelaunch $relaunch $dst; " +
         "  exit 1 " +
         "}; " +
-        "& robocopy.exe $src $dst /MIR /R:5 /W:2 /NP /NFL /NDL | Out-Null; " +
-        "$rc = $LASTEXITCODE; " +
-        "Write-CpLog ('apply exit=' + $rc); " +
+        "& robocopy.exe $srcBin $dstBin /MIR /R:5 /W:2 /NP /NFL /NDL | Out-Null; " +
+        "$rcBin = $LASTEXITCODE; " +
+        "$rcAppBin = 0; " +
+        "if ($rcBin -lt 8) { " +
+        "  & robocopy.exe $srcAppBin $dstAppBin /MIR /R:5 /W:2 /NP /NFL /NDL | Out-Null; " +
+        "  $rcAppBin = $LASTEXITCODE " +
+        "}; " +
+        "$licFailed = $false; " +
+        "if ($rcBin -lt 8 -and $rcAppBin -lt 8 -and (Test-Path -LiteralPath $srcLic -PathType Leaf)) { " +
+        "  try { Copy-Item -LiteralPath $srcLic -Destination $dstLic -Force -ErrorAction Stop } catch { $licFailed = $true } " +
+        "}; " +
+        "Write-CpLog ('apply exit bin=' + $rcBin + ' appbin=' + $rcAppBin + ' licFailed=' + $licFailed); " +
         "$exeOk = (-not [string]::IsNullOrWhiteSpace($exe)) -and (Test-Path -LiteralPath $exe -PathType Leaf); " +
         "$cliOk = (-not [string]::IsNullOrWhiteSpace($cli)) -and (Test-Path -LiteralPath $cli -PathType Leaf); " +
-        "if ($rc -ge 8 -or -not $exeOk -or -not $cliOk) { " +
-        "  Write-CpLog 'apply failed or binaries missing, restoring from backup'; " +
-        "  & robocopy.exe $bak $dst /MIR /R:5 /W:2 /NP /NFL /NDL | Out-Null; " +
-        "  $rb = $LASTEXITCODE; " +
-        "  Write-CpLog ('rollback exit=' + $rb); " +
+        "if ($rcBin -ge 8 -or $rcAppBin -ge 8 -or $licFailed -or -not $exeOk -or -not $cliOk) { " +
+        "  Write-CpLog 'apply failed or binaries missing, restoring app-owned paths from backup'; " +
+        "  & robocopy.exe $bakBin $dstBin /MIR /R:5 /W:2 /NP /NFL /NDL | Out-Null; " +
+        "  $rbBin = $LASTEXITCODE; " +
+        "  & robocopy.exe $bakAppBin $dstAppBin /MIR /R:5 /W:2 /NP /NFL /NDL | Out-Null; " +
+        "  $rbAppBin = $LASTEXITCODE; " +
+        "  $rbLicFailed = $false; " +
+        "  try { " +
+        "    if ($hadDstLic) { Copy-Item -LiteralPath $bakLic -Destination $dstLic -Force -ErrorAction Stop } " +
+        "    elseif (Test-Path -LiteralPath $dstLic -PathType Leaf) { Remove-Item -LiteralPath $dstLic -Force -ErrorAction Stop } " +
+        "  } catch { $rbLicFailed = $true }; " +
+        "  Write-CpLog ('rollback exit bin=' + $rbBin + ' appbin=' + $rbAppBin + ' licFailed=' + $rbLicFailed); " +
         "  if (Test-Path -LiteralPath $src) { Remove-Item -LiteralPath $src -Recurse -Force -ErrorAction SilentlyContinue }; " +
-        "  if ($rb -ge 8) { " +
-        "    Write-CpMarker ('apply-update failed: apply ' + $rc + ' AND rollback ' + $rb + ' - install may be broken') " +
+        "  if ($rbBin -ge 8 -or $rbAppBin -ge 8 -or $rbLicFailed) { " +
+        "    Write-CpMarker ('apply-update failed: apply bin=' + $rcBin + ' appbin=' + $rcAppBin + ' AND rollback bin=' + $rbBin + ' appbin=' + $rbAppBin + ' - install may be broken') " +
         "  } else { " +
         "    if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Recurse -Force -ErrorAction SilentlyContinue }; " +
-        "    Write-CpMarker ('apply-update failed: apply code ' + $rc + ', rolled back ok') " +
+        "    Write-CpMarker ('apply-update failed: apply bin=' + $rcBin + ' appbin=' + $rcAppBin + ', rolled back ok') " +
         "  }; " +
         "  Start-CpRelaunch $relaunch $dst; " +
         "  exit 1 " +
@@ -157,15 +203,16 @@ public static class WindowsPortableZipUpdater
         "exit 0";
 
     /// <summary>
-    /// Detects whether <paramref name="baseDirectory"/> represents a CrossPaste Windows portable ZIP layout
-    /// (<c>&lt;installRoot&gt;\bin\CrossPaste.exe</c> + <c>&lt;installRoot&gt;\app\bin\crosspaste-cli.exe</c>)
-    /// and returns <c>&lt;installRoot&gt;</c> without trailing separators, or <c>null</c> otherwise.
+    /// Detects whether <paramref name="baseDirectory"/> matches the CrossPaste Windows portable ZIP layout
+    /// (<c>&lt;installRoot&gt;\bin\CrossPaste.exe</c> + <c>&lt;installRoot&gt;\app\bin\crosspaste-cli.exe</c>),
+    /// including when extracted at a filesystem/drive root (e.g. <c>E:\</c>), so callers can keep drive-root
+    /// portable installs on <see cref="WindowsUpdateChannel.ManualFallback"/> instead of the desktop installer.
     /// </summary>
-    public static string? TryDetectPortableInstallRoot(string? baseDirectory)
+    public static PortableLayoutDetection TryDetectPortableLayout(string? baseDirectory)
     {
         if (string.IsNullOrWhiteSpace(baseDirectory))
         {
-            return null;
+            return default;
         }
 
         string fullBase;
@@ -176,38 +223,105 @@ public static class WindowsPortableZipUpdater
         }
         catch
         {
-            return null;
+            return default;
         }
 
         if (!string.Equals(Path.GetFileName(fullBase), "bin", StringComparison.OrdinalIgnoreCase))
         {
-            return null;
+            return default;
         }
 
-        var installRoot = Path.GetDirectoryName(fullBase)?
-            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        if (string.IsNullOrWhiteSpace(installRoot) || IsFilesystemRoot(installRoot))
+        var rawParent = Path.GetDirectoryName(fullBase);
+        if (string.IsNullOrWhiteSpace(rawParent))
         {
-            return null;
+            return default;
         }
+
+        var isRoot = IsFilesystemRoot(rawParent);
+        // Preserve trailing separator for Windows drive roots (`E:\`) so Path.Combine never
+        // resolves a drive-relative path (`E:app\bin\...`).
+        var parentForCombine = isRoot
+            ? rawParent
+            : rawParent.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 
         // Never treat MSIX WindowsApps or Inno Setup installs as portable ZIP directories.
-        if (installRoot.Contains($"{Path.DirectorySeparatorChar}WindowsApps{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
-            || installRoot.EndsWith($"{Path.DirectorySeparatorChar}WindowsApps", StringComparison.OrdinalIgnoreCase)
-            || File.Exists(Path.Combine(installRoot, "unins000.exe"))
+        if (parentForCombine.Contains($"{Path.DirectorySeparatorChar}WindowsApps{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+            || parentForCombine.EndsWith($"{Path.DirectorySeparatorChar}WindowsApps", StringComparison.OrdinalIgnoreCase)
+            || File.Exists(Path.Combine(parentForCombine, "unins000.exe"))
             || File.Exists(Path.Combine(fullBase, "unins000.exe")))
         {
-            return null;
+            return default;
         }
 
         var guiExe = Path.Combine(fullBase, "CrossPaste.exe");
-        var cliExe = Path.Combine(installRoot, "app", "bin", "crosspaste-cli.exe");
+        var cliExe = Path.Combine(parentForCombine, "app", "bin", "crosspaste-cli.exe");
         if (!File.Exists(guiExe) || !File.Exists(cliExe))
         {
-            return null;
+            return default;
         }
 
-        return installRoot;
+        return new PortableLayoutDetection(
+            IsPortableLayout: true,
+            InstallRoot: isRoot ? null : parentForCombine,
+            IsFilesystemRoot: isRoot);
+    }
+
+    /// <summary>
+    /// Detects a self-updatable (non-drive-root) portable ZIP install root, or returns <c>null</c>.
+    /// </summary>
+    public static string? TryDetectPortableInstallRoot(string? baseDirectory)
+    {
+        var detection = TryDetectPortableLayout(baseDirectory);
+        return detection.IsPortableLayout && !detection.IsFilesystemRoot
+            ? detection.InstallRoot
+            : null;
+    }
+
+    /// <summary>
+    /// Returns <c>true</c> if <paramref name="candidatePath"/> lies inside or equals the app-owned
+    /// portable subdirectories (<c>bin\</c> or <c>app\bin\</c>) that in-place updates mirror.
+    /// </summary>
+    public static bool IsPathInsideManagedSubtrees(string? candidatePath, string? installRoot)
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath) || string.IsNullOrWhiteSpace(installRoot))
+        {
+            return false;
+        }
+
+        string fullCandidate;
+        string fullRoot;
+        try
+        {
+            fullCandidate = Path.GetFullPath(candidatePath.Trim())
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            fullRoot = Path.GetFullPath(installRoot.Trim())
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return false;
+        }
+
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        string[] managedDirs =
+        [
+            Path.Combine(fullRoot, "bin"),
+            Path.Combine(fullRoot, "app", "bin"),
+        ];
+
+        foreach (var managed in managedDirs)
+        {
+            if (string.Equals(fullCandidate, managed, comparison)
+                || fullCandidate.StartsWith(managed + Path.DirectorySeparatorChar, comparison))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -395,6 +509,17 @@ public static class WindowsPortableZipUpdater
                 if (ForbiddenZipEntriesLower.Contains(lower) || lower.EndsWith(".pdb", StringComparison.Ordinal))
                 {
                     errorMessage = $"Portable update archive contains forbidden entry '{rawName}'.";
+                    TryDeleteDirectory(fullStagingDir);
+                    return false;
+                }
+
+                // Restrict archive payload strictly to app-owned subtrees (`bin/`, `app/bin/`, and root `LICENSE`)
+                // so scoped in-place updates never silently skip or overwrite files outside app-owned paths.
+                if (!lower.StartsWith("bin/", StringComparison.Ordinal)
+                    && !lower.StartsWith("app/bin/", StringComparison.Ordinal)
+                    && !string.Equals(lower, "license", StringComparison.Ordinal))
+                {
+                    errorMessage = $"Portable update archive contains entry outside app-owned paths: '{rawName}'.";
                     TryDeleteDirectory(fullStagingDir);
                     return false;
                 }
