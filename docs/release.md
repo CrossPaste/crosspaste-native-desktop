@@ -72,10 +72,10 @@ Because `download_base_url` only configures the enclosure URLs inside the genera
   CROSSPASTE_SPARKLE_APPCAST_URL="https://oss.crosspaste.com/site-native/appcast-macos.xml" \
     /Applications/CrossPaste.app/Contents/MacOS/CrossPaste
   ```
-- **Windows (NetSparkle 3, PowerShell)**:
+- **Windows (NetSparkle 3, PowerShell — default per-user Inno Setup install path; adjust if installed to a custom directory)**:
   ```powershell
   $env:CROSSPASTE_SPARKLE_APPCAST_URL = "https://oss.crosspaste.com/site-native/appcast-windows.xml"
-  & "$env:LOCALAPPDATA\CrossPaste\CrossPaste.exe"
+  & "$env:LOCALAPPDATA\Programs\CrossPaste\CrossPaste.exe"
   ```
 - **Linux (metadata check + APT/DNF preview repos)**:
   ```bash

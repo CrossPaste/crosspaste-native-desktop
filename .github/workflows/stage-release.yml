@@ -213,12 +213,20 @@ jobs:
           # Refuse to overwrite an already-completed staging snapshot or already-uploaded
           # versioned release archive: published appcasts cache downloads for 30 days and
           # pin exact byte lengths + Ed25519 signatures. Increment `revision` for rebuilt artifacts.
-          if ossutil stat "oss://${BUCKET}/${STAGING_PREFIX}/staging-complete" >/dev/null 2>&1; then
-            echo "error: oss://${BUCKET}/${STAGING_PREFIX}/staging-complete already exists; refusing to overwrite completed snapshot ${FULL_VER}. Bump revision for rebuilt artifacts." >&2
+          # Use standalone `ossutil ls` (not `stat`, which requires GetObjectACL, and not inside `if`
+          # where `set -e` is suppressed) so 403/503/network errors abort immediately instead of
+          # being misclassified as missing objects.
+          STAGING_MARKER_URI="oss://${BUCKET}/${STAGING_PREFIX}/staging-complete"
+          STAGING_MARKER_LISTING="$(ossutil ls "${STAGING_MARKER_URI}")"
+          if awk -v target="${STAGING_MARKER_URI}" '$NF == target { found = 1 } END { exit(found ? 0 : 1) }' <<< "${STAGING_MARKER_LISTING}"; then
+            echo "error: ${STAGING_MARKER_URI} already exists; refusing to overwrite completed snapshot ${FULL_VER}. Bump revision for rebuilt artifacts." >&2
             exit 1
           fi
-          if ossutil stat "oss://${BUCKET}/${RELEASE_PREFIX}/checksum.txt" >/dev/null 2>&1; then
-            echo "error: oss://${BUCKET}/${RELEASE_PREFIX}/checksum.txt already exists; refusing to overwrite immutable release archive ${FULL_VER}. Bump revision for rebuilt artifacts." >&2
+
+          RELEASE_CHECKSUM_URI="oss://${BUCKET}/${RELEASE_PREFIX}/checksum.txt"
+          RELEASE_CHECKSUM_LISTING="$(ossutil ls "${RELEASE_CHECKSUM_URI}")"
+          if awk -v target="${RELEASE_CHECKSUM_URI}" '$NF == target { found = 1 } END { exit(found ? 0 : 1) }' <<< "${RELEASE_CHECKSUM_LISTING}"; then
+            echo "error: ${RELEASE_CHECKSUM_URI} already exists; refusing to overwrite immutable release archive ${FULL_VER}. Bump revision for rebuilt artifacts." >&2
             exit 1
           fi
 

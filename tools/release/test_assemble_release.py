@@ -450,15 +450,17 @@ class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
         stage_text = (REPO_ROOT / ".github" / "workflows" / "stage-release.yml").read_text(
             encoding="utf-8"
         )
-        # Refuse overwriting already-staged snapshots or versioned downloads.
-        self.assertIn('ossutil stat "oss://${BUCKET}/${STAGING_PREFIX}/staging-complete"', stage_text)
-        self.assertIn('ossutil stat "oss://${BUCKET}/${RELEASE_PREFIX}/checksum.txt"', stage_text)
+        # Refuse overwriting already-staged snapshots or versioned downloads via fail-closed `ossutil ls`
+        # (never `ossutil stat`, which fails with 403 without GetObjectACL).
+        self.assertIn('STAGING_MARKER_URI="oss://${BUCKET}/${STAGING_PREFIX}/staging-complete"', stage_text)
+        self.assertIn('RELEASE_CHECKSUM_URI="oss://${BUCKET}/${RELEASE_PREFIX}/checksum.txt"', stage_text)
+        self.assertNotIn("ossutil stat", stage_text)
 
         publish_text = (REPO_ROOT / ".github" / "workflows" / "publish-release.yml").read_text(
             encoding="utf-8"
         )
         # Packages MUST be copied before metadata; root pointers MUST be copied after non-pointer meta;
-        # legacy Kotlin rollback and stale-feed pruning must stay wired.
+        # legacy Kotlin rollback, fail-closed `ossutil ls`, and stale feed/repo pruning must stay wired.
         self.assertLess(
             publish_text.index("Pass 1 - Publish immutable packages"),
             publish_text.index("Pass 2 - Publish mutable update metadata"),
@@ -469,6 +471,9 @@ class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
         )
         self.assertIn("allow_legacy_rollback:", publish_text)
         self.assertIn("prune-feeds.txt", publish_text)
+        self.assertIn("prune-repos.txt", publish_text)
+        self.assertNotIn("ossutil stat", publish_text)
+        self.assertNotIn("ossutil ls \"oss://${BUCKET}/${STAGING_PREFIX}/packages/\" || true", publish_text)
 
         win_text = (REPO_ROOT / ".github" / "workflows" / "windows-release.yml").read_text(
             encoding="utf-8"
