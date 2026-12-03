@@ -696,6 +696,13 @@ public sealed class InteractionAndOnboardingParityTests
         // Once dismissed, re-triggering first-launch does not bring it back.
         Assert.False(tipState.ShowForFirstLaunch());
         Assert.False(tipState.IsVisible);
+
+        // Verify fallback English localization covers taskbar guidance + dismiss a11y label.
+        using var locale = new LocaleStore(new ImmediateUiDispatcher());
+        Assert.Equal("Taskbar", locale.T("taskbar"));
+        Assert.Equal("Open taskbar settings", locale.T("open_taskbar_settings"));
+        Assert.Equal("Pin tray icon to taskbar", locale.T("windows_taskbar_tray_icon"));
+        Assert.Equal("Dismiss taskbar tip", locale.T("windows_taskbar_tray_icon_dismiss"));
     }
 
     // =========================================================================

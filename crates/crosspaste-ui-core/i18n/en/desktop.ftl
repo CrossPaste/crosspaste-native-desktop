@@ -185,3 +185,4 @@ update_to = Update to
 update_verifying = Verifying download…
 windows_taskbar_tray_icon = Pin tray icon to taskbar
 windows_taskbar_tray_icon_desc = Open Windows taskbar settings, or drag CrossPaste out of the overflow menu to keep it visible
+windows_taskbar_tray_icon_dismiss = Dismiss taskbar tip

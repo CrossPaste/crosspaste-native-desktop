@@ -185,3 +185,4 @@ update_to = به‌روزرسانی به
 update_verifying = در حال تأیید دانلود…
 windows_taskbar_tray_icon = سنجاق کردن نماد سینی به نوار وظیفه
 windows_taskbar_tray_icon_desc = تنظیمات نوار وظیفه ویندوز را باز کنید یا نماد CrossPaste را از منوی پنهان روی نوار وظیفه بکشید تا همیشه نمایش داده شود
+windows_taskbar_tray_icon_dismiss = بستن راهنمای نوار وظیفه

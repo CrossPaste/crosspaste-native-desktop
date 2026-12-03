@@ -185,3 +185,4 @@ update_to = Aktualisieren auf
 update_verifying = Download wird überprüft…
 windows_taskbar_tray_icon = Infobereichssymbol an Taskleiste anheften
 windows_taskbar_tray_icon_desc = Öffnen Sie die Windows-Taskleisteneinstellungen oder ziehen Sie CrossPaste aus dem Überlaufmenü auf die Taskleiste
+windows_taskbar_tray_icon_dismiss = Taskleisten-Hinweis schließen

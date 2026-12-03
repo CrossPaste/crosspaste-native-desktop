@@ -185,3 +185,4 @@ update_to = 更新到
 update_verifying = 正在校验下载…
 windows_taskbar_tray_icon = 在任务栏固定托盘图标
 windows_taskbar_tray_icon_desc = 打开 Windows 任务栏设置，或将 CrossPaste 图标从溢出菜单拖到任务栏以保持可见
+windows_taskbar_tray_icon_dismiss = 关闭任务栏提示

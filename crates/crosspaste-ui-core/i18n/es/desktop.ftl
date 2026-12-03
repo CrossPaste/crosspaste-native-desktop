@@ -185,3 +185,4 @@ update_to = Actualizar a
 update_verifying = Verificando descarga…
 windows_taskbar_tray_icon = Fijar icono en la barra de tareas
 windows_taskbar_tray_icon_desc = Abre la configuración de la barra de tareas de Windows o arrastra CrossPaste desde el menú oculto para mantenerlo visible
+windows_taskbar_tray_icon_dismiss = Descartar aviso de la barra de tareas

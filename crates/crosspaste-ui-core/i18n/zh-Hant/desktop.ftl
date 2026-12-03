@@ -185,3 +185,4 @@ update_to = 更新到
 update_verifying = 正在驗證下載…
 windows_taskbar_tray_icon = 在工作列釘選系統匣圖示
 windows_taskbar_tray_icon_desc = 開啟 Windows 工作列設定，或將 CrossPaste 圖示從溢位功能表拖到工作列以保持顯示
+windows_taskbar_tray_icon_dismiss = 關閉工作列提示

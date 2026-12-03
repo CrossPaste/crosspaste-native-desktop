@@ -427,6 +427,7 @@ public sealed class LocaleStore : IDisposable
         "taskbar" => "Taskbar",
         "windows_taskbar_tray_icon" => "Pin tray icon to taskbar",
         "windows_taskbar_tray_icon_desc" => "Open Windows taskbar settings, or drag CrossPaste out of the overflow menu to keep it visible",
+        "windows_taskbar_tray_icon_dismiss" => "Dismiss taskbar tip",
         "windows_network_discovery_blocked_warning" => "Windows is blocking CrossPaste device discovery on this network. This usually happens when the network is set to Public or Network Discovery is turned off. Switch to a Private network or turn on Network Discovery in Windows Settings.",
         "drop_to_import" => "Drop to use this file for import",
         "drop_import_hint" => "One CrossPaste export file (.data) at a time",

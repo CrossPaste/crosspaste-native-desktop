@@ -6,6 +6,7 @@ using Microsoft.UI.Input;
 using Microsoft.UI.Text;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
@@ -81,7 +82,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private bool _allowClose;
     private bool _isBackHeaderHovered;
     private bool _firstLaunchCompleted;
-    private readonly FirstLaunchTrayPinTipState _trayPinTipState = new();
+    private readonly FirstLaunchTrayPinTipState _trayPinTipState;
     private readonly Action _onOpenTutorial;
 
     internal CrossPasteMainWindow(
@@ -101,7 +102,8 @@ public sealed partial class CrossPasteMainWindow : Window
         Action onOpenTutorial,
         Action<DroppedPastePayload> onDropPastePayload,
         bool firstLaunchCompleted = false,
-        MainWindowRoute initialRoute = MainWindowRoute.Devices)
+        MainWindowRoute initialRoute = MainWindowRoute.Devices,
+        FirstLaunchTrayPinTipState? trayPinTipState = null)
     {
         _localeStore = localeStore;
         _settingsStore = settingsStore;
@@ -120,6 +122,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _onOpenTutorial = onOpenTutorial;
         _onDropPastePayload = onDropPastePayload;
         _firstLaunchCompleted = firstLaunchCompleted;
+        _trayPinTipState = trayPinTipState ?? new FirstLaunchTrayPinTipState();
 
         InitializeComponent();
 
@@ -232,12 +235,9 @@ public sealed partial class CrossPasteMainWindow : Window
         RebuildSidebar();
     }
 
-    public void ShowFirstLaunchTrayPinTip()
+    public void RefreshTrayPinTipBanner()
     {
-        if (_trayPinTipState.ShowForFirstLaunch())
-        {
-            UpdateTrayPinTipBanner();
-        }
+        UpdateTrayPinTipBanner();
     }
     public bool HasActiveModal =>
         _devicesModalOverlay.IsModalOpen
@@ -1215,6 +1215,9 @@ public sealed partial class CrossPasteMainWindow : Window
         TrayPinTipActionText.Text = _localeStore.T("open_taskbar_settings");
         TrayPinTipActionText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSecondaryContainer);
         TrayPinTipActionButton.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SecondaryContainer);
+        var dismissLabel = _localeStore.T("windows_taskbar_tray_icon_dismiss");
+        AutomationProperties.SetName(TrayPinTipDismissButton, dismissLabel);
+        ToolTipService.SetToolTip(TrayPinTipDismissButton, dismissLabel);
         TrayPinTipCloseIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant);
     }
 

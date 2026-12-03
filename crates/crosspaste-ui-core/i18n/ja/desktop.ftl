@@ -185,3 +185,4 @@ update_to = アップデート
 update_verifying = ダウンロードを検証中…
 windows_taskbar_tray_icon = トレイアイコンをタスクバーに固定
 windows_taskbar_tray_icon_desc = Windows のタスクバー設定を開くか、オーバーフローメニューから CrossPaste をタスクバーへドラッグして常時表示します
+windows_taskbar_tray_icon_dismiss = タスクバーのヒントを閉じる

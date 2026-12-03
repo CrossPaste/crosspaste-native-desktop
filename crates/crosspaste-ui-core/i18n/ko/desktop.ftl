@@ -185,3 +185,4 @@ update_to = 업데이트
 update_verifying = 다운로드 검증 중…
 windows_taskbar_tray_icon = 트레이 아이콘을 작업 표시줄에 고정
 windows_taskbar_tray_icon_desc = Windows 작업 표시줄 설정을 열거나 오버플로 메뉴에서 CrossPaste 아이콘을 작업 표시줄로 끌어 항상 표시합니다
+windows_taskbar_tray_icon_dismiss = 작업 표시줄 팁 닫기

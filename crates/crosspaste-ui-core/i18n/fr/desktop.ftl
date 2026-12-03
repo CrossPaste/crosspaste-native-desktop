@@ -185,3 +185,4 @@ update_to = Mettre à jour vers
 update_verifying = Vérification du téléchargement…
 windows_taskbar_tray_icon = Épingler l'icône dans la barre des tâches
 windows_taskbar_tray_icon_desc = Ouvrez les paramètres de la barre des tâches Windows ou faites glisser CrossPaste hors du menu déroulant pour la garder visible
+windows_taskbar_tray_icon_dismiss = Fermer l'astuce de la barre des tâches
