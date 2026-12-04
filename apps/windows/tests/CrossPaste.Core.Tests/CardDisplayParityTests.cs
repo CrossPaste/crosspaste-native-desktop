@@ -452,4 +452,32 @@ public sealed class CardDisplayParityTests
         Assert.Equal(130 * 33, cap32Plan.MergedFrameDelaysMs.Sum());
         Assert.Equal(33, cap32Plan.MergedFrameDelaysMs[^1]);
     }
+
+    [Fact]
+    public void ImageCardDisplayHelper_MetadataChipsSvgDimensionsAndInfoLabelTokensMatchKotlinAndMac()
+    {
+        // Metadata chips stay separated from externalFolderLabel so folder renders on its own top row.
+        var chips = ImageCardDisplayHelper.BuildImageMetadataChips(".webp", 1200, 800, 2048);
+        Assert.Equal(["WEBP", "1200 × 800", "2 KB"], chips);
+
+        // SVG root width/height & viewBox header parsing matches macOS ImageMetadataCache.parseSVGDimensions.
+        Assert.Equal((256, 128), ImageCardDisplayHelper.ParseSvgDimensions("""<svg width="256px" height="128px" xmlns="http://www.w3.org/2000/svg"></svg>"""));
+        Assert.Equal((640, 480), ImageCardDisplayHelper.ParseSvgDimensions("""<svg viewBox="0 0 640 480"></svg>"""));
+        Assert.Equal((100, 50), ImageCardDisplayHelper.ParseSvgDimensions("""<svg viewBox="-10,-20 100.4,49.6">"""));
+        Assert.Null(ImageCardDisplayHelper.ParseSvgDimensions("not an svg"));
+        Assert.Null(ImageCardDisplayHelper.ParseSvgDimensions("""<svg width="0" height="100"></svg>"""));
+
+        // Kotlin ImageInfoLabel.kt + AppUIFont.imageResolutionTextStyle exact tokens.
+        Assert.Equal(12.0, ImageCardDisplayHelper.ImageInfoLabelFontSize);
+        Assert.Equal(6.0, ImageCardDisplayHelper.ImageInfoLabelCornerRadius);
+        Assert.Equal(8.0, ImageCardDisplayHelper.ImageInfoLabelHorizontalPadding);
+        Assert.Equal(4.0, ImageCardDisplayHelper.ImageInfoLabelVerticalPadding);
+        Assert.Equal(0x8000_0000u, ImageCardDisplayHelper.ImageInfoLabelBackgroundArgb);
+        Assert.Equal(0.90, ImageCardDisplayHelper.ImageInfoLabelTextAlpha);
+        Assert.Equal(12.0, ImageCardDisplayHelper.ImageInfoLabelBottomMargin);
+
+        // Text card auto-size adapts within Kotlin 15..16 sp on compact search window heights.
+        Assert.Equal(15.0, ImageCardDisplayHelper.ResolveTextCardFontSize(new SearchWindowMetrics(250).CardContentHeight));
+        Assert.Equal(16.0, ImageCardDisplayHelper.ResolveTextCardFontSize(new SearchWindowMetrics(332).CardContentHeight));
+    }
 }

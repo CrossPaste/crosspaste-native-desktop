@@ -31,6 +31,15 @@ public readonly record struct SearchWindowMetrics
     public const double TagAddChipMinWidth = 44.0;
     public const string DefaultNewTagName = "Unnamed";
 
+    // Kotlin ToStartView.kt exact sizing & hover opacity (xxxLarge=36, xLarge=20, xxLarge=32)
+    public const double ToStartButtonSize = 36.0;
+    public const double ToStartIconSize = 20.0;
+    public const double ToStartEndMargin = 32.0;
+    public const double ToStartBottomMargin = 32.0 + Padding;
+    public const double ToStartIdleOpacity = 0.5;
+    public const double ToStartHoverOpacity = 1.0;
+    public const int ToStartScreenThreshold = 3;
+
     // Kotlin SearchTrailingIcon.kt exact menu sizing (AppUISize: xxLarge=32, tiny3X=4, tiny4X=2, tiny2X=6, small3X=10)
     public const double TypeFilterMenuMinWidth = 148.0;
     public const double TypeFilterMenuRowHeight = 32.0;
@@ -328,6 +337,17 @@ public readonly record struct TagChipPalette(
         _ => 1.0,
     };
 
+    /// <summary>
+    /// Crescent bottom-lip depth in effective pixels matching Kotlin <c>EditableTagChip.kt</c>
+    /// (<c>animatedLip</c>) and macOS <c>TagChipEdge.lipDepth</c>.
+    /// </summary>
+    public static double LipDepth(TagChipEdge edge) => edge switch
+    {
+        TagChipEdge.Hovered => 1.0,
+        TagChipEdge.Selected => 1.0,
+        _ => 0.0,
+    };
+
     public static TagChipPalette Resolve(long tagColor, bool isDark, uint surfaceArgb)
     {
         var accentBits = unchecked((uint)tagColor);
@@ -467,5 +487,75 @@ public readonly record struct TagChipPalette(
         var lg = -1.2684380046 * lLin + 2.6097574011 * mLin - 0.3413193965 * sLin;
         var lb = -0.0041960863 * lLin - 0.7034186147 * mLin + 1.7076147010 * sLin;
         return (LinearToSrgb(lr), LinearToSrgb(lg), LinearToSrgb(lb));
+    }
+}
+
+/// <summary>
+/// Pure viewport-anchoring helper matching Kotlin <c>SidePasteboardContentView.kt</c>:
+/// resets scroll to 0 on query/filter changes, keeps scroll pinned at 0 when new items are
+/// prepended at the start of the strip, and preserves the visible card anchor when scrolled away.
+/// </summary>
+public static class CardStripViewportAnchor
+{
+    private const double StartPinThresholdEpx = 0.5;
+
+    public static double? ComputeAdjustedScrollOffset(
+        IReadOnlyList<long> previousIds,
+        IReadOnlyList<long> nextIds,
+        bool generationChanged,
+        double currentHorizontalOffset,
+        double cardSize,
+        double spacing = SearchWindowMetrics.Padding)
+    {
+        if (generationChanged)
+        {
+            return 0.0;
+        }
+
+        if (previousIds.Count == 0 || nextIds.Count == 0)
+        {
+            return null;
+        }
+
+        var previousFirstId = previousIds[0];
+        if (nextIds[0] == previousFirstId)
+        {
+            return null;
+        }
+
+        var prependedCount = -1;
+        for (var i = 1; i < nextIds.Count; i++)
+        {
+            if (nextIds[i] == previousFirstId)
+            {
+                prependedCount = i;
+                break;
+            }
+        }
+
+        if (prependedCount <= 0)
+        {
+            return null;
+        }
+
+        if (currentHorizontalOffset <= StartPinThresholdEpx)
+        {
+            return 0.0;
+        }
+
+        var stride = Math.Max(1.0, cardSize + spacing);
+        return currentHorizontalOffset + prependedCount * stride;
+    }
+
+    public static bool ShouldShowToStart(
+        double horizontalOffset,
+        double viewportWidth,
+        double cardSize,
+        double spacing = SearchWindowMetrics.Padding)
+    {
+        var stride = Math.Max(1.0, cardSize + spacing);
+        var visibleCount = Math.Max(1, (int)Math.Floor(Math.Max(1.0, viewportWidth) / stride));
+        var firstVisibleIndex = (int)Math.Floor(Math.Max(0.0, horizontalOffset) / stride);
+        return firstVisibleIndex >= visibleCount * SearchWindowMetrics.ToStartScreenThreshold;
     }
 }

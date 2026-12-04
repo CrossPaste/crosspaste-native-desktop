@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using CrossPaste.FFI;
 
 namespace CrossPaste.Core;
@@ -563,20 +564,154 @@ public static class ImageCardDisplayHelper
         {
             labels.Add(externalFolderLabel.Trim());
         }
+        labels.AddRange(BuildImageMetadataChips(fileFormat, pixelWidth, pixelHeight, fileSizeBytes));
+        return labels;
+    }
+
+    /// <summary>
+    /// Builds the centered <c>FlowRow</c> metadata chips (<c>[format, resolution, size]</c>)
+    /// displayed below any optional <c>in_folder</c> pill row, matching Kotlin
+    /// <c>ImageSidePreviewView.kt</c> and macOS <c>ImageInfoLabelsView</c>.
+    /// </summary>
+    public static IReadOnlyList<string> BuildImageMetadataChips(
+        string? fileFormat,
+        int? pixelWidth,
+        int? pixelHeight,
+        long fileSizeBytes)
+    {
+        var chips = new List<string>(3);
         if (FormatLabel(fileFormat) is { } fmt)
         {
-            labels.Add(fmt);
+            chips.Add(fmt);
         }
         if (ResolutionLabel(pixelWidth, pixelHeight) is { } res)
         {
-            labels.Add(res);
+            chips.Add(res);
         }
         if (FileSizeLabel(fileSizeBytes) is { } size)
         {
-            labels.Add(size);
+            chips.Add(size);
         }
-        return labels;
+        return chips;
     }
+
+    private static readonly Regex SvgWidthRegex = new(
+        @"\bwidth\s*=\s*[""']\s*([0-9]+(?:\.[0-9]+)?)(?:px)?\s*[""']",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex SvgHeightRegex = new(
+        @"\bheight\s*=\s*[""']\s*([0-9]+(?:\.[0-9]+)?)(?:px)?\s*[""']",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex SvgViewBoxRegex = new(
+        @"\bviewBox\s*=\s*[""']\s*[-+0-9.]+\s*[,\s]\s*[-+0-9.]+\s*[,\s]\s*([0-9]+(?:\.[0-9]+)?)\s*[,\s]\s*([0-9]+(?:\.[0-9]+)?)\s*[""']",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>
+    /// Lightweight <c>&lt;svg&gt;</c> root header parser for <c>width</c>/<c>height</c> or
+    /// <c>viewBox</c> dimensions, matching macOS <c>ImageMetadataCache.parseSVGDimensions</c>.
+    /// </summary>
+    public static (int Width, int Height)? ParseSvgDimensions(string? headerText)
+    {
+        if (string.IsNullOrWhiteSpace(headerText))
+        {
+            return null;
+        }
+
+        var svgStart = headerText.IndexOf("<svg", StringComparison.OrdinalIgnoreCase);
+        if (svgStart < 0)
+        {
+            return null;
+        }
+        var svgEnd = headerText.IndexOf('>', svgStart);
+        if (svgEnd <= svgStart)
+        {
+            return null;
+        }
+        var tag = headerText[svgStart..(svgEnd + 1)];
+
+        var widthMatch = SvgWidthRegex.Match(tag);
+        var heightMatch = SvgHeightRegex.Match(tag);
+        if (widthMatch.Success
+            && heightMatch.Success
+            && TryParsePositiveDimension(widthMatch.Groups[1].Value, out var w)
+            && TryParsePositiveDimension(heightMatch.Groups[1].Value, out var h))
+        {
+            return (w, h);
+        }
+
+        var viewBoxMatch = SvgViewBoxRegex.Match(tag);
+        if (viewBoxMatch.Success
+            && TryParsePositiveDimension(viewBoxMatch.Groups[1].Value, out var vbW)
+            && TryParsePositiveDimension(viewBoxMatch.Groups[2].Value, out var vbH))
+        {
+            return (vbW, vbH);
+        }
+
+        return null;
+
+        static bool TryParsePositiveDimension(string raw, out int value)
+        {
+            value = 0;
+            if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var d)
+                || !double.IsFinite(d)
+                || d <= 0)
+            {
+                return false;
+            }
+            var rounded = Math.Round(d, MidpointRounding.AwayFromZero);
+            if (rounded is < 1 or > int.MaxValue)
+            {
+                return false;
+            }
+            value = (int)rounded;
+            return true;
+        }
+    }
+
+    public static (int Width, int Height)? TryParseSvgDimensionsFromFile(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return null;
+        }
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var buffer = new byte[Math.Min(4096, (int)Math.Min(fs.Length, 4096))];
+            var read = fs.Read(buffer, 0, buffer.Length);
+            if (read <= 0)
+            {
+                return null;
+            }
+            var header = Encoding.UTF8.GetString(buffer, 0, read);
+            return ParseSvgDimensions(header);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Exact Kotlin <c>ImageInfoLabel.kt</c> + <c>AppUIFont.imageResolutionTextStyle</c> visual tokens.
+    /// </summary>
+    public const double ImageInfoLabelFontSize = 12.0;
+    public const double ImageInfoLabelCornerRadius = 6.0;
+    public const double ImageInfoLabelHorizontalPadding = 8.0;
+    public const double ImageInfoLabelVerticalPadding = 4.0;
+    public const uint ImageInfoLabelBackgroundArgb = 0x8000_0000u; // Black @ 0.50
+    public const double ImageInfoLabelTextAlpha = 0.90;
+    public const double ImageInfoLabelBottomMargin = 12.0; // AppUISize.small2X
+    public const double ImageInfoLabelChipSpacing = 4.0;   // AppUISize.tiny3X
+    public const int ImageInfoLabelCharacterSpacing = 42;  // ~0.5sp at 12sp
+
+    /// <summary>
+    /// Adapts text card font size within Kotlin <c>AppUIFont.previewAutoSize</c> (<c>15..16 sp</c>)
+    /// when the Search Window is configured to a compact height.
+    /// </summary>
+    public static double ResolveTextCardFontSize(double cardContentHeight) =>
+        cardContentHeight < 155.0 ? 15.0 : 16.0;
 }
 
 // MARK: - URL Scheme Stripping & 60% Middle Ellipsis (1:1 with Kotlin UrlUtils.kt)
