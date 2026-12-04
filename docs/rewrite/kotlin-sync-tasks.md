@@ -53,32 +53,32 @@ Most substantive changes in Kotlin `2.3.2` are sync-engine, transport-stability,
 
 ## Priority 2 — Windows Functional & UI Parity
 
-- [x] **P2-1: Search Window IME composition guards**
+- [x] **P2-1: Search Window IME composition guards** *(PR `#172`)*
   - **Spec / Kotlin reference**: [ui-spec/search-window.md](ui-spec/search-window.md), `SideSearchInputView.kt`, `SearchWindowKeys.kt`.
   - **Windows targets**: `apps/windows/src/CrossPaste.Windows/MainWindow.xaml.cs`, `apps/windows/src/CrossPaste.Core/SearchWindowNavigation.cs`.
   - **Scope**: Track active IME composition (`TextCompositionStarted`/`TextCompositionEnded` or `WM_IME_STARTCOMPOSITION`/`VK_PROCESSKEY`), prevent `RootGrid_PreviewKeyDown` from intercepting `Escape`, `Tab`, arrows, `Enter`, or `HideWindow` while composing, and defer live search query submission until composition commits.
 
-- [x] **P2-2: Hide `Sync to` context submenu on remote paste cards**
+- [x] **P2-2: Hide `Sync to` context submenu on remote paste cards** *(PR `#172`)*
   - **Rust / macOS reference**: `crates/crosspaste-ui-core/src/host.rs` (`sync_paste_to_device` rejects `paste.remote == true`), `apps/macos/Sources/CrossPasteCore/PasteCardRowView.swift`.
   - **Windows target**: `apps/windows/src/CrossPaste.Windows/PasteCardControl.cs`.
   - **Scope**: Gate the `sync_to` submenu on `!_card.IsRemote` so received cards do not expose an action that always returns an error.
 
-- [x] **P2-3: `ShortcutAction.HideWindow` hides the Floating Quick Paste Panel**
+- [x] **P2-3: `ShortcutAction.HideWindow` hides the Floating Quick Paste Panel** *(PR `#172`)*
   - **macOS reference**: `apps/macos/Sources/CrossPasteCore/AppDelegate.swift`.
   - **Windows target**: `apps/windows/src/CrossPaste.Windows/MainWindow.xaml.cs`.
   - **Scope**: Call `_pastePanelController.HidePanel()` alongside hiding Bubble Editor, TypeFilterPopup, Main Window, and Search Window when `HideWindow` triggers.
 
-- [x] **P2-4: Portable ZIP tray menu `Update to vX.Y.Z` entry**
+- [x] **P2-4: Portable ZIP tray menu `Update to vX.Y.Z` entry** *(PR `#172`)*
   - **Spec / Kotlin reference**: [ui-spec/bubble-editor-and-paste-panel.md](ui-spec/bubble-editor-and-paste-panel.md), `TrayView.kt`.
   - **Windows target**: `apps/windows/src/CrossPaste.Windows/MainWindow.xaml.cs` (`OpenTrayContextMenu`).
   - **Scope**: When `UpdateCheckStore.HasPortableZipUpdateAvailable` is true, prepend the localized `update_to` (`Update to v<version>`) action and a divider at the top of the tray context menu, triggering the portable ZIP updater flow.
 
-- [x] **P2-5: Windows `legacySoftwareCompatibility` setting & `CF_TEXT` clipboard supplement**
+- [x] **P2-5: Windows `legacySoftwareCompatibility` setting & `CF_TEXT` clipboard supplement** *(PR `#172`)*
   - **Kotlin reference**: `WindowsPasteboardSettingsContentView.kt`, `DesktopAppConfig.kt`, `WindowsPasteboardService.kt` (`WindowClipboard.supplementCFText`).
   - **Targets**: `crates/crosspaste-app/src/config.rs`, `crates/crosspaste-platform/src/windows/pasteboard.rs`, `crates/crosspaste-ui-core/src/settings.rs`, `crates/crosspaste-ffi/src/lib.rs`, `apps/windows/src/CrossPaste.Windows/SettingsPagesBuilder.cs`.
   - **Scope**: Model `legacySoftwareCompatibility` in `AppConfig` and settings snapshot, add the Windows-only `legacy_app_compatibility` switch under `Settings → Pasteboard → Pasting`, and supplement ANSI `CF_TEXT` alongside `CF_UNICODETEXT` on text writes when enabled.
 
-- [x] **P2-6: Windows network interface compatibility with migrated Kotlin `useNetworkInterfaces` & localized adapter names**
+- [x] **P2-6: Windows network interface compatibility with migrated Kotlin `useNetworkInterfaces` & localized adapter names** *(PR `#172`)*
   - **Context**: Recorded in [divergences/network.md](divergences/network.md). `if-addrs` returns localized friendly names (`以太网`, `WLAN`), which miss Kotlin's JDK names (`eth0`, `wlan1`) and English LAN prefix ranking.
   - **Targets**: `crates/crosspaste-app/src/net/network_interface.rs`, `crates/crosspaste-ui-core/src/settings.rs`.
   - **Scope**: Use Win32 `GetAdaptersAddresses` (`IfType` Ethernet/IEEE80211, physical MAC address, and LUID/friendly name) to classify LAN vs virtual adapters accurately regardless of OS display language, and handle migrated Kotlin `useNetworkInterfaces` entries (`eth0`, `wlan1`, etc.): map legacy JDK names to their corresponding Win32 adapters when unambiguous, or surface a user-facing notice prompting interface re-selection instead of silently falling back to the top-ranked adapter when mapping cannot be resolved reliably. Verify with a two-adapter Windows setup carrying a migrated Kotlin config.
