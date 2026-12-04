@@ -548,15 +548,26 @@ impl LinuxAppStartUpService {
     }
 
     pub fn make_auto_start_up(&self) {
-        if self.is_auto_start_up() {
-            return;
+        let content =
+            render_linux_autostart_desktop(&self.executable_path, self.appimage_extract_and_run);
+        if let Ok(existing) = fs::read_to_string(&self.desktop_file_path) {
+            if existing == content {
+                return;
+            }
+            // Refresh stale CrossPaste-managed entries (e.g. Kotlin -> native 3.0.0 upgrade or a
+            // relocated AppImage/tarball) while leaving unrelated manual overrides intact.
+            let is_crosspaste_entry = existing.contains("[Desktop Entry]")
+                && existing
+                    .lines()
+                    .any(|line| line.trim() == format!("Name={APP_NAME}"));
+            if !is_crosspaste_entry {
+                return;
+            }
         }
         tracing::info!(
             path = %self.desktop_file_path.display(),
             "Make Linux auto startup"
         );
-        let content =
-            render_linux_autostart_desktop(&self.executable_path, self.appimage_extract_and_run);
         if let Err(error) =
             OneFilePersist::new(self.desktop_file_path.clone()).save_bytes(content.as_bytes())
         {
@@ -688,7 +699,7 @@ fn render_linux_autostart_desktop(
          Type=Application\n\
          Name={APP_NAME}\n\
          Exec={exec_value}\n\
-         Categories=Utility\n\
+         Categories=Utility;\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n\
          X-GNOME-Autostart-Delay=10\n\
@@ -1266,7 +1277,7 @@ mod tests {
 Type=Application
 Name=CrossPaste
 Exec=/opt/crosspaste/bin/crosspaste-linux --minimize
-Categories=Utility
+Categories=Utility;
 Terminal=false
 X-GNOME-Autostart-enabled=true
 X-GNOME-Autostart-Delay=10
@@ -1281,7 +1292,19 @@ X-KDE-autostart-after=panel";
             expected
         );
 
-        // Does not overwrite existing desktop entry.
+        // Refreshes stale CrossPaste-managed entries (e.g. Kotlin upgrade or moved AppImage).
+        fs::write(
+            service.desktop_file_path(),
+            "[Desktop Entry]\nType=Application\nName=CrossPaste\nExec=/usr/lib/crosspaste/bin/CrossPaste --minimize\n",
+        )
+        .unwrap();
+        service.make_auto_start_up();
+        assert_eq!(
+            fs::read_to_string(service.desktop_file_path()).unwrap(),
+            expected
+        );
+
+        // Does not overwrite unrelated custom files.
         fs::write(service.desktop_file_path(), "custom").unwrap();
         service.make_auto_start_up();
         assert_eq!(
