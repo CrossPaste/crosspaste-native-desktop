@@ -65,6 +65,7 @@ internal sealed class TrayGuideBubbleWindow : Window
     private bool _isGotItPressed;
     private bool _isRenderingSubscribed;
     private bool _animationsEnabled = true;
+    private int _lastPresentedX = int.MinValue;
     private int _lastPresentedY = int.MinValue;
     private DateTime _autoDismissDeadlineUtc;
     private double _pausedRemainingDismissMs = TrayGuideBubbleMetrics.AutoDismissMs;
@@ -528,15 +529,24 @@ internal sealed class TrayGuideBubbleWindow : Window
         var measuredBodyHeight = MeasureBodyHeightDip();
         _appliedBodyHeightDip = measuredBodyHeight;
         _placement = TrayGuideBubbleMetrics.ComputePlacement(probe, measuredBodyHeight);
+        _lastPresentedX = int.MinValue;
         _lastPresentedY = int.MinValue;
 
-        _bodyHost.Margin = _placement.TailEdge == TrayGuideTailEdge.Top
-            ? new Thickness(0, TrayGuideBubbleMetrics.TailHeight, 0, 0)
-            : new Thickness(0, 0, 0, TrayGuideBubbleMetrics.TailHeight);
+        _bodyHost.Margin = _placement.TailEdge switch
+        {
+            TrayGuideTailEdge.Top => new Thickness(0, TrayGuideBubbleMetrics.TailHeight, 0, 0),
+            TrayGuideTailEdge.Left => new Thickness(TrayGuideBubbleMetrics.TailHeight, 0, 0, 0),
+            TrayGuideTailEdge.Right => new Thickness(0, 0, TrayGuideBubbleMetrics.TailHeight, 0),
+            _ => new Thickness(0, 0, 0, TrayGuideBubbleMetrics.TailHeight),
+        };
 
-        _pointerArrowIcon.Icon = _placement.TailEdge == TrayGuideTailEdge.Top
-            ? CrossPasteIcon.KeyboardArrowUp
-            : CrossPasteIcon.KeyboardArrowDown;
+        _pointerArrowIcon.Icon = _placement.TailEdge switch
+        {
+            TrayGuideTailEdge.Top => CrossPasteIcon.KeyboardArrowUp,
+            TrayGuideTailEdge.Left => CrossPasteIcon.ChevronLeft,
+            TrayGuideTailEdge.Right => CrossPasteIcon.ChevronRight,
+            _ => CrossPasteIcon.KeyboardArrowDown,
+        };
 
         UpdateBubblePaths();
 
@@ -552,6 +562,7 @@ internal sealed class TrayGuideBubbleWindow : Window
                 tailEdge: _placement.TailEdge);
             initialRect = initialRect with
             {
+                X = _placement.WindowRect.X + (int)Math.Round(initialSample.OffsetXDip * _dpiScale),
                 Y = _placement.WindowRect.Y + (int)Math.Round(initialSample.OffsetYDip * _dpiScale),
             };
         }
@@ -566,6 +577,7 @@ internal sealed class TrayGuideBubbleWindow : Window
             Win32Interop.MoveResizeNoActivateTopMost(_hwnd, initialRect);
         }
 
+        _lastPresentedX = initialRect.X;
         _lastPresentedY = initialRect.Y;
     }
 
@@ -699,22 +711,27 @@ internal sealed class TrayGuideBubbleWindow : Window
     private void ApplyAnimationSample(TrayGuideAnimationSample sample)
     {
         _bodyHost.Opacity = sample.ContentOpacity;
+        _arrowTranslate.X = sample.ArrowOffsetXDip;
         _arrowTranslate.Y = sample.ArrowOffsetYDip;
         _accentBorderPath.Opacity = sample.AccentBorderOpacity;
 
+        var targetX = _placement.WindowRect.X + (int)Math.Round(sample.OffsetXDip * _dpiScale);
         var targetY = _placement.WindowRect.Y + (int)Math.Round(sample.OffsetYDip * _dpiScale);
-        if (targetY != _lastPresentedY && _placement.WindowRect.Width > 0)
+        if ((targetX != _lastPresentedX || targetY != _lastPresentedY) && _placement.WindowRect.Width > 0)
         {
+            _lastPresentedX = targetX;
             _lastPresentedY = targetY;
-            Win32Interop.MoveTrayGuideWindowNoActivate(_hwnd, _placement.WindowRect.X, targetY);
+            Win32Interop.MoveTrayGuideWindowNoActivate(_hwnd, targetX, targetY);
         }
     }
 
     private void SettleAtRest()
     {
         ApplyAnimationSample(new TrayGuideAnimationSample(
+            OffsetXDip: 0.0,
             OffsetYDip: 0.0,
             ContentOpacity: 1.0,
+            ArrowOffsetXDip: 0.0,
             ArrowOffsetYDip: 0.0,
             AccentBorderOpacity: 0.45,
             IsAnimating: false));
@@ -799,15 +816,18 @@ internal sealed class TrayGuideBubbleWindow : Window
         var innerWidth = right - left;
         var innerHeight = bottom - top;
 
+        var isSideTail = tailEdge is TrayGuideTailEdge.Left or TrayGuideTailEdge.Right;
+        var bodyDimX = isSideTail ? Math.Max(0.0, innerWidth - tailHeight) : innerWidth;
+        var bodyDimY = isSideTail ? innerHeight : Math.Max(0.0, innerHeight - tailHeight);
         var cr = Math.Min(
             Math.Max(0.0, cornerRadius - inset),
-            Math.Min(innerWidth / 2.0, Math.Max(0.0, (innerHeight - tailHeight) / 2.0)));
+            Math.Min(bodyDimX / 2.0, bodyDimY / 2.0));
         var halfTail = tailWidth / 2.0;
-        var cx = left + BubbleWindowMetrics.ComputeTailCenterX(innerWidth, cr, tailWidth, tailCenterFraction);
 
         PathFigure figure;
         if (tailEdge == TrayGuideTailEdge.Top)
         {
+            var cx = left + BubbleWindowMetrics.ComputeTailCenterX(innerWidth, cr, tailWidth, tailCenterFraction);
             var bodyTop = Math.Min(bottom - cr * 2.0, top + tailHeight);
             figure = new PathFigure
             {
@@ -855,8 +875,109 @@ internal sealed class TrayGuideBubbleWindow : Window
                 SweepDirection = SweepDirection.Clockwise,
             });
         }
+        else if (tailEdge == TrayGuideTailEdge.Left)
+        {
+            var cy = top + BubbleWindowMetrics.ComputeTailCenterX(innerHeight, cr, tailWidth, tailCenterFraction);
+            var bodyLeft = Math.Min(right - cr * 2.0, left + tailHeight);
+            figure = new PathFigure
+            {
+                StartPoint = new Point(bodyLeft + cr, top),
+                IsClosed = true,
+                IsFilled = true,
+            };
+
+            // Top edge -> top-right corner
+            figure.Segments.Add(new LineSegment { Point = new Point(right - cr, top) });
+            figure.Segments.Add(new ArcSegment
+            {
+                Point = new Point(right, top + cr),
+                Size = new Size(cr, cr),
+                SweepDirection = SweepDirection.Clockwise,
+            });
+
+            // Right edge -> bottom-right corner
+            figure.Segments.Add(new LineSegment { Point = new Point(right, bottom - cr) });
+            figure.Segments.Add(new ArcSegment
+            {
+                Point = new Point(right - cr, bottom),
+                Size = new Size(cr, cr),
+                SweepDirection = SweepDirection.Clockwise,
+            });
+
+            // Bottom edge -> bottom-left corner
+            figure.Segments.Add(new LineSegment { Point = new Point(bodyLeft + cr, bottom) });
+            figure.Segments.Add(new ArcSegment
+            {
+                Point = new Point(bodyLeft, bottom - cr),
+                Size = new Size(cr, cr),
+                SweepDirection = SweepDirection.Clockwise,
+            });
+
+            // Left edge below tail -> leftward tail tip -> left edge above tail -> top-left corner
+            figure.Segments.Add(new LineSegment { Point = new Point(bodyLeft, cy + halfTail) });
+            figure.Segments.Add(new LineSegment { Point = new Point(left, cy) });
+            figure.Segments.Add(new LineSegment { Point = new Point(bodyLeft, cy - halfTail) });
+            figure.Segments.Add(new LineSegment { Point = new Point(bodyLeft, top + cr) });
+            figure.Segments.Add(new ArcSegment
+            {
+                Point = new Point(bodyLeft + cr, top),
+                Size = new Size(cr, cr),
+                SweepDirection = SweepDirection.Clockwise,
+            });
+        }
+        else if (tailEdge == TrayGuideTailEdge.Right)
+        {
+            var cy = top + BubbleWindowMetrics.ComputeTailCenterX(innerHeight, cr, tailWidth, tailCenterFraction);
+            var bodyRight = Math.Max(left + cr * 2.0, right - tailHeight);
+            figure = new PathFigure
+            {
+                StartPoint = new Point(left + cr, top),
+                IsClosed = true,
+                IsFilled = true,
+            };
+
+            // Top edge -> top-right corner
+            figure.Segments.Add(new LineSegment { Point = new Point(bodyRight - cr, top) });
+            figure.Segments.Add(new ArcSegment
+            {
+                Point = new Point(bodyRight, top + cr),
+                Size = new Size(cr, cr),
+                SweepDirection = SweepDirection.Clockwise,
+            });
+
+            // Right edge above tail -> rightward tail tip -> right edge below tail -> bottom-right corner
+            figure.Segments.Add(new LineSegment { Point = new Point(bodyRight, cy - halfTail) });
+            figure.Segments.Add(new LineSegment { Point = new Point(right, cy) });
+            figure.Segments.Add(new LineSegment { Point = new Point(bodyRight, cy + halfTail) });
+            figure.Segments.Add(new LineSegment { Point = new Point(bodyRight, bottom - cr) });
+            figure.Segments.Add(new ArcSegment
+            {
+                Point = new Point(bodyRight - cr, bottom),
+                Size = new Size(cr, cr),
+                SweepDirection = SweepDirection.Clockwise,
+            });
+
+            // Bottom edge -> bottom-left corner
+            figure.Segments.Add(new LineSegment { Point = new Point(left + cr, bottom) });
+            figure.Segments.Add(new ArcSegment
+            {
+                Point = new Point(left, bottom - cr),
+                Size = new Size(cr, cr),
+                SweepDirection = SweepDirection.Clockwise,
+            });
+
+            // Left edge -> top-left corner
+            figure.Segments.Add(new LineSegment { Point = new Point(left, top + cr) });
+            figure.Segments.Add(new ArcSegment
+            {
+                Point = new Point(left + cr, top),
+                Size = new Size(cr, cr),
+                SweepDirection = SweepDirection.Clockwise,
+            });
+        }
         else
         {
+            var cx = left + BubbleWindowMetrics.ComputeTailCenterX(innerWidth, cr, tailWidth, tailCenterFraction);
             var bodyBottom = Math.Max(top + cr * 2.0, bottom - tailHeight);
             figure = new PathFigure
             {

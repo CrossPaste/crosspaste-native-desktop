@@ -168,8 +168,8 @@ internal static unsafe partial class Win32Interop
     }
 
     /// <summary>
-    /// Clips the tray guide window to a speech-bubble silhouette pointing either downward (standard
-    /// bottom taskbar) or upward (top-docked Windows 10 taskbar).
+    /// Clips the tray guide window to a speech-bubble silhouette pointing toward any of the four
+    /// taskbar edges (<c>Bottom</c>, <c>Top</c>, <c>Left</c>, or <c>Right</c>).
     /// </summary>
     public static void ApplyTrayGuideBubbleRegion(
         nint hWnd,
@@ -199,24 +199,68 @@ internal static unsafe partial class Win32Interop
             return;
         }
 
-        var clampedTailH = Math.Clamp(tailHeightPx, 0, Math.Max(0, heightPx - 2));
-        var cr = Math.Clamp(cornerRadiusPx, 0, Math.Min(widthPx / 2, Math.Max(0, (heightPx - clampedTailH) / 2)));
-        var bodyTop = clampedTailH;
-        var diameter = cr * 2;
         var halfTail = Math.Max(1.0, tailWidthPx / 2.0);
-        var cx = BubbleWindowMetrics.ComputeTailCenterX(widthPx, cr, Math.Max(2, tailWidthPx), tailCenterFraction);
+        nint bodyRgn;
+        var tailPoints = stackalloc Point[3];
 
-        var bodyRgn = CreateRoundRectRgn(0, bodyTop, widthPx + 1, heightPx + 1, diameter, diameter);
+        switch (tailEdge)
+        {
+            case TrayGuideTailEdge.Top:
+            {
+                var clampedTailH = Math.Clamp(tailHeightPx, 0, Math.Max(0, heightPx - 2));
+                var cr = Math.Clamp(cornerRadiusPx, 0, Math.Min(widthPx / 2, Math.Max(0, (heightPx - clampedTailH) / 2)));
+                var bodyTop = clampedTailH;
+                var diameter = cr * 2;
+                var cx = BubbleWindowMetrics.ComputeTailCenterX(widthPx, cr, Math.Max(2, tailWidthPx), tailCenterFraction);
+
+                bodyRgn = CreateRoundRectRgn(0, bodyTop, widthPx + 1, heightPx + 1, diameter, diameter);
+                var tailBaseY = Math.Min(heightPx, bodyTop + 1);
+                tailPoints[0] = new Point { X = (int)Math.Round(cx - halfTail), Y = tailBaseY };
+                tailPoints[1] = new Point { X = (int)Math.Round(cx), Y = 0 };
+                tailPoints[2] = new Point { X = (int)Math.Round(cx + halfTail), Y = tailBaseY };
+                break;
+            }
+
+            case TrayGuideTailEdge.Left:
+            {
+                var clampedTailW = Math.Clamp(tailHeightPx, 0, Math.Max(0, widthPx - 2));
+                var cr = Math.Clamp(cornerRadiusPx, 0, Math.Min(Math.Max(0, (widthPx - clampedTailW) / 2), heightPx / 2));
+                var bodyLeft = clampedTailW;
+                var diameter = cr * 2;
+                var cy = BubbleWindowMetrics.ComputeTailCenterX(heightPx, cr, Math.Max(2, tailWidthPx), tailCenterFraction);
+
+                bodyRgn = CreateRoundRectRgn(bodyLeft, 0, widthPx + 1, heightPx + 1, diameter, diameter);
+                var tailBaseX = Math.Min(widthPx, bodyLeft + 1);
+                tailPoints[0] = new Point { X = tailBaseX, Y = (int)Math.Round(cy - halfTail) };
+                tailPoints[1] = new Point { X = 0, Y = (int)Math.Round(cy) };
+                tailPoints[2] = new Point { X = tailBaseX, Y = (int)Math.Round(cy + halfTail) };
+                break;
+            }
+
+            case TrayGuideTailEdge.Right:
+            {
+                var clampedTailW = Math.Clamp(tailHeightPx, 0, Math.Max(0, widthPx - 2));
+                var cr = Math.Clamp(cornerRadiusPx, 0, Math.Min(Math.Max(0, (widthPx - clampedTailW) / 2), heightPx / 2));
+                var bodyRight = Math.Max(cr * 2, widthPx - clampedTailW);
+                var diameter = cr * 2;
+                var cy = BubbleWindowMetrics.ComputeTailCenterX(heightPx, cr, Math.Max(2, tailWidthPx), tailCenterFraction);
+
+                bodyRgn = CreateRoundRectRgn(0, 0, bodyRight + 1, heightPx + 1, diameter, diameter);
+                var tailBaseX = Math.Max(0, bodyRight - 1);
+                tailPoints[0] = new Point { X = tailBaseX, Y = (int)Math.Round(cy - halfTail) };
+                tailPoints[1] = new Point { X = widthPx, Y = (int)Math.Round(cy) };
+                tailPoints[2] = new Point { X = tailBaseX, Y = (int)Math.Round(cy + halfTail) };
+                break;
+            }
+
+            default:
+                return;
+        }
+
         if (bodyRgn == 0)
         {
             return;
         }
-
-        var tailPoints = stackalloc Point[3];
-        var tailBaseY = Math.Min(heightPx, bodyTop + 1);
-        tailPoints[0] = new Point { X = (int)Math.Round(cx - halfTail), Y = tailBaseY };
-        tailPoints[1] = new Point { X = (int)Math.Round(cx), Y = 0 };
-        tailPoints[2] = new Point { X = (int)Math.Round(cx + halfTail), Y = tailBaseY };
 
         var tailRgn = CreatePolygonRgn(tailPoints, 3, PolygonWinding);
         if (tailRgn == 0)

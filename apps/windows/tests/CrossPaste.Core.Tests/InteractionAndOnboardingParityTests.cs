@@ -1302,20 +1302,45 @@ public sealed class InteractionAndOnboardingParityTests
             TrayGuideBubbleMetrics.EntranceDurationMs + (TrayGuideBubbleMetrics.BobCycleDurationMs / 2.0),
             animationsEnabled: true,
             tailEdge: TrayGuideTailEdge.Top);
+        Assert.Equal(0.0, topMidBob.OffsetXDip, precision: 4);
         Assert.Equal(TrayGuideBubbleMetrics.BobAmplitudeDip, topMidBob.OffsetYDip, precision: 4);
+
+        // Left-tail animates horizontally (starts shifted right, pulls right & nudges left toward left taskbar).
+        var leftStart = TrayGuideBubbleMetrics.EvaluateAnimationFrame(0.0, animationsEnabled: true, tailEdge: TrayGuideTailEdge.Left);
+        Assert.Equal(TrayGuideBubbleMetrics.EntranceDropDip, leftStart.OffsetXDip, precision: 4);
+        Assert.Equal(0.0, leftStart.OffsetYDip, precision: 4);
+        var leftMidBob = TrayGuideBubbleMetrics.EvaluateAnimationFrame(
+            TrayGuideBubbleMetrics.EntranceDurationMs + (TrayGuideBubbleMetrics.BobCycleDurationMs / 2.0),
+            animationsEnabled: true,
+            tailEdge: TrayGuideTailEdge.Left);
+        Assert.Equal(TrayGuideBubbleMetrics.BobAmplitudeDip, leftMidBob.OffsetXDip, precision: 4);
+        Assert.Equal(0.0, leftMidBob.OffsetYDip, precision: 4);
+
+        // Right-tail animates horizontally (starts shifted left, pulls left & nudges right toward right taskbar).
+        var rightStart = TrayGuideBubbleMetrics.EvaluateAnimationFrame(0.0, animationsEnabled: true, tailEdge: TrayGuideTailEdge.Right);
+        Assert.Equal(-TrayGuideBubbleMetrics.EntranceDropDip, rightStart.OffsetXDip, precision: 4);
+        Assert.Equal(0.0, rightStart.OffsetYDip, precision: 4);
+        var rightMidBob = TrayGuideBubbleMetrics.EvaluateAnimationFrame(
+            TrayGuideBubbleMetrics.EntranceDurationMs + (TrayGuideBubbleMetrics.BobCycleDurationMs / 2.0),
+            animationsEnabled: true,
+            tailEdge: TrayGuideTailEdge.Right);
+        Assert.Equal(-TrayGuideBubbleMetrics.BobAmplitudeDip, rightMidBob.OffsetXDip, precision: 4);
+        Assert.Equal(0.0, rightMidBob.OffsetYDip, precision: 4);
 
         // After all bob cycles, settles cleanly at rest and stops animating.
         var settled = TrayGuideBubbleMetrics.EvaluateAnimationFrame(
             TrayGuideBubbleMetrics.TotalAnimationDurationMs + 10.0,
             animationsEnabled: true);
         Assert.False(settled.IsAnimating);
+        Assert.Equal(0.0, settled.OffsetXDip, precision: 4);
         Assert.Equal(0.0, settled.OffsetYDip, precision: 4);
+        Assert.Equal(0.0, settled.ArrowOffsetXDip, precision: 4);
         Assert.Equal(0.0, settled.ArrowOffsetYDip, precision: 4);
         Assert.Equal(1.0, settled.ContentOpacity, precision: 4);
     }
 
     [Fact]
-    public void TrayGuideBubbleMetrics_ShouldShowBubbleSkipsVisibleTrayIconAndVerticalTaskbars()
+    public void TrayGuideBubbleMetrics_SupportsLeftAndRightVerticalTaskbarsAndSkipsConfirmedVisibleIcon()
     {
         var monitor = new PixelRect(0, 0, 1920, 1080);
         var bottomWork = new PixelRect(0, 0, 1920, 1032);
@@ -1385,10 +1410,11 @@ public sealed class InteractionAndOnboardingParityTests
             fallbackPlacement.TailCenterFraction,
             precision: 4);
 
-        // Windows 10 right-docked vertical taskbar -> skip, and ResolveAnchor never collapses AnchorY to 0.
+        // Windows 10 right-docked vertical taskbar -> TailEdge.Right, bubble to the left of taskbar,
+        // vertically aligned to chevron and clamped within bottom margin while shifting tail downward.
         var rightTaskbar = new PixelRect(1880, 0, 40, 1080);
         var rightWork = new PixelRect(0, 0, 1880, 1080);
-        var rightChevron = new PixelRect(1885, 900, 30, 30);
+        var rightChevron = new PixelRect(1885, 1020, 30, 30); // center Y = 1035
         var rightProbe = new TrayAnchorProbe(
             MonitorBounds: monitor,
             WorkArea: rightWork,
@@ -1396,17 +1422,55 @@ public sealed class InteractionAndOnboardingParityTests
             TaskbarRect: rightTaskbar,
             OverflowChevronRect: rightChevron);
         Assert.True(TrayGuideBubbleMetrics.IsVerticalTaskbar(rightTaskbar));
-        Assert.False(TrayGuideBubbleMetrics.ShouldShowBubble(rightProbe));
-        Assert.Equal(900.0, TrayGuideBubbleMetrics.ResolveAnchor(rightProbe).AnchorY, precision: 3);
+        Assert.True(TrayGuideBubbleMetrics.ShouldShowBubble(rightProbe));
+        var rightPlacement = TrayGuideBubbleMetrics.ComputePlacement(rightProbe, measuredBodyHeightDip: 150.0);
+        Assert.Equal(TrayGuideTailEdge.Right, rightPlacement.TailEdge);
+        Assert.Equal((int)(TrayGuideBubbleMetrics.BodyWidth + TrayGuideBubbleMetrics.TailHeight), rightPlacement.WindowRect.Width);
+        Assert.Equal(150, rightPlacement.WindowRect.Height);
+        Assert.Equal(1880 - (int)TrayGuideBubbleMetrics.GapFromTaskbar - rightPlacement.WindowRect.Width, rightPlacement.WindowRect.X);
+        Assert.Equal(1080 - (int)TrayGuideBubbleMetrics.ScreenEdgeMargin - rightPlacement.WindowRect.Height, rightPlacement.WindowRect.Y);
+        Assert.Equal((1035.0 - rightPlacement.WindowRect.Y) / rightPlacement.WindowRect.Height, rightPlacement.TailCenterFraction, precision: 4);
 
-        // Windows 10 left-docked vertical taskbar -> skip.
+        // Windows 10 left-docked vertical taskbar -> TailEdge.Left, bubble immediately to the right of taskbar.
         var leftTaskbar = new PixelRect(0, 0, 40, 1080);
-        Assert.True(TrayGuideBubbleMetrics.IsVerticalTaskbar(leftTaskbar));
-        Assert.False(TrayGuideBubbleMetrics.ShouldShowBubble(new TrayAnchorProbe(
+        var leftWork = new PixelRect(40, 0, 1880, 1080);
+        var leftChevron = new PixelRect(5, 900, 30, 30); // center Y = 915
+        var leftProbe = new TrayAnchorProbe(
             MonitorBounds: monitor,
-            WorkArea: new PixelRect(40, 0, 1880, 1080),
+            WorkArea: leftWork,
             DpiScale: 1.0,
             TaskbarRect: leftTaskbar,
-            OverflowChevronRect: new PixelRect(5, 900, 30, 30))));
+            OverflowChevronRect: leftChevron);
+        Assert.True(TrayGuideBubbleMetrics.IsVerticalTaskbar(leftTaskbar));
+        Assert.True(TrayGuideBubbleMetrics.ShouldShowBubble(leftProbe));
+        var leftPlacement = TrayGuideBubbleMetrics.ComputePlacement(leftProbe, measuredBodyHeightDip: 150.0);
+        Assert.Equal(TrayGuideTailEdge.Left, leftPlacement.TailEdge);
+        Assert.Equal((int)(TrayGuideBubbleMetrics.BodyWidth + TrayGuideBubbleMetrics.TailHeight), leftPlacement.WindowRect.Width);
+        Assert.Equal(150, leftPlacement.WindowRect.Height);
+        Assert.Equal(40 + (int)TrayGuideBubbleMetrics.GapFromTaskbar, leftPlacement.WindowRect.X);
+        Assert.Equal(915 - 75, leftPlacement.WindowRect.Y);
+        Assert.Equal(0.5, leftPlacement.TailCenterFraction, precision: 4);
+
+        // Vertical taskbar TrayNotifyWnd fallback anchors near top of TrayNotifyWnd.
+        var rightNotifyAnchor = TrayGuideBubbleMetrics.ResolveAnchor(new TrayAnchorProbe(
+            MonitorBounds: monitor,
+            WorkArea: rightWork,
+            DpiScale: 1.0,
+            TaskbarRect: rightTaskbar,
+            TrayNotifyRect: new PixelRect(1880, 860, 40, 220)));
+        Assert.Equal(TrayAnchorSource.TrayNotifyArea, rightNotifyAnchor.Source);
+        Assert.Equal(TrayGuideTailEdge.Right, rightNotifyAnchor.TailEdge);
+        Assert.Equal(1880.0, rightNotifyAnchor.AnchorX, precision: 3);
+        Assert.Equal(860.0 + TrayGuideBubbleMetrics.TrayNotifyChevronInsetDip, rightNotifyAnchor.AnchorY, precision: 3);
+
+        // Confirmed directly-visible tray icon on a vertical taskbar still skips hidden-tray guide.
+        Assert.False(TrayGuideBubbleMetrics.ShouldShowBubble(new TrayAnchorProbe(
+            MonitorBounds: monitor,
+            WorkArea: rightWork,
+            DpiScale: 1.0,
+            TaskbarRect: rightTaskbar,
+            OverflowChevronRect: null,
+            TrayIconRect: rightChevron,
+            ChevronProbeCompleted: true)));
     }
 }
