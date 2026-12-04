@@ -11,17 +11,17 @@ Tracks remaining core, macOS, and Windows parity tasks against [crosspaste-deskt
 
 Most substantive changes in Kotlin `2.3.2` are sync-engine, transport-stability, and security improvements that still need to be ported to `crates/crosspaste-app`.
 
-- [x] **P1-1: Record observed peer source IP on authenticated sync & pairing requests** *(Kotlin `#5350`)*
+- [x] **P1-1: Record observed peer source IP on authenticated sync & pairing requests** *(Kotlin `#5350`, PR `#171`)*
   - **Kotlin reference**: `NetUtils.normalizeRoutableIpv4`, `PairingV3Routing.kt`, `SyncRouting.kt`, `GeneralSyncManager.trustSyncInfo`, `SyncResolver.heartbeat`, `AddDeviceDialog.kt` (`updateSyncInfoAndReconnect`).
   - **Rust targets**: `crates/crosspaste-app/src/net/routing/sync.rs`, `crates/crosspaste-app/src/net/routing/pairing_v3.rs`, `crates/crosspaste-app/src/sync/sync_manager.rs`, `crates/crosspaste-app/src/sync/sync_resolver.rs`, `crates/crosspaste-ui-core/src/devices.rs`.
   - **Scope**: Extract `ConnectInfo<SocketAddr>` on authenticated `/sync/pairing/v3/commit`, `/sync/trust`, and `/sync/heartbeat/syncInfo`, normalize non-loopback/non-unspecified IPv4 (unwrapping `::ffff:` IPv4-mapped IPv6), add it as a candidate `HostInfo` without forcing `CONNECTED`, and trigger `fast_reconnect()` when a `DISCONNECTED` peer learns a new candidate address (supporting cross-VPN / Tailscale discovery). On first contact / `force_resolve` / local interface change, send one authenticated `POST /sync/heartbeat/syncInfo` even when no same-subnet host matches. Re-entering an existing peer's IP in Add Device should update it and reconnect immediately.
 
-- [x] **P1-2: Avoid blocking outbound heartbeats when local server port is not ready** *(Kotlin `#5353`)*
+- [x] **P1-2: Avoid blocking outbound heartbeats when local server port is not ready** *(Kotlin `#5353`, PR `#171`)*
   - **Kotlin reference**: `EndpointInfoFactory.createEndpointInfoIfReady()`, `SyncInfoFactory.createSyncInfoIfReady()`, `SyncResolver.kt` (`pendingHeartbeatAdvertise`, `flushPendingHeartbeatAdvertise()`).
   - **Rust targets**: `crates/crosspaste-app/src/endpoint_info_factory.rs`, `crates/crosspaste-app/src/sync/sync_resolver.rs`.
   - **Scope**: Add non-blocking `create_endpoint_info_if_ready()` / `create_sync_info_if_ready()` returning `None` when `server_port == 0` instead of awaiting `wait_for(|p| *p > 0)`. Fall back to plain `GET /sync/heartbeat` while recording the peer as pending advertisement, then flush the deferred advertisement once `port > 0` (including on healthy WebSocket paths) without tearing down healthy sockets on transient `POST` failures.
 
-- [x] **P1-3: WebSocket pause gating, inbound business queue budget, and `fastReconnect` retry / poll deadline preservation** *(Kotlin `#5345`, `#5346`, `#5369`)*
+- [x] **P1-3: WebSocket pause gating, inbound business queue budget, and `fastReconnect` retry / poll deadline preservation** *(Kotlin `#5345`, `#5346`, `#5369`, PR `#171`)*
   - **Kotlin reference**: `WsSessionManager.kt`, `WsClientConnector.kt`, `WsRouting.kt`, `WsMessageHandler.kt`, `SyncPollingManager.kt`, `SyncResolver.kt`, `GeneralSyncHandler.kt`.
   - **Rust targets**: `crates/crosspaste-app/src/net/ws/{mod,session_manager}.rs`, `crates/crosspaste-app/src/sync/{sync_handler,sync_polling_manager,sync_resolver}.rs`.
   - **Scope**:
@@ -29,22 +29,22 @@ Most substantive changes in Kotlin `2.3.2` are sync-engine, transport-stability,
     - Decouple control frames from per-session inbound business message dispatch with a bounded queue (`128 MiB` payload bytes / `256` messages), closing overflowing sessions with `TRY_AGAIN_LATER` (`1013`).
     - Add `reset_backoff_preserving_earlier_deadline()` and `fail_preserving_earlier_deadline()` to `SyncPollingManager` so `fast_reconnect()` preserves any earlier scheduled deadline and falls back to the short retry step when `SyncEvent::ForceResolve` lands in `DISCONNECTED` (instead of waiting the full 60 s default interval).
 
-- [x] **P1-4: Enforce encrypted `/pull/*` requests when `enable_encrypt_sync` is enabled** *(Kotlin `#5355`)*
+- [x] **P1-4: Enforce encrypted `/pull/*` requests when `enable_encrypt_sync` is enabled** *(Kotlin `#5355`, PR `#171`)*
   - **Kotlin reference**: `PullRouting.kt`, `ServerEncryptPluginFactory.kt`, `ClientDecryptPlugin.kt`, `PullClientApi.kt`.
   - **Rust targets**: `crates/crosspaste-app/src/net/routing/pull.rs`, `crates/crosspaste-app/src/net/client_api/`.
   - **Scope**: Reject unencrypted `/pull/{file,pasteBatch,pasteBatchById,paste}` requests with `DECRYPT_FAIL` when local `enable_encrypt_sync` is enabled (matching Kotlin `PullRouting.requireSecureIfEnabled`), leaving `/sync/paste` unchanged so Kotlin 2.3.2 senders with encryption disabled keep working over HTTP. Ensure the pull client retries encrypted on `DECRYPT_FAIL` and caches per-peer encryption capability.
 
-- [x] **P1-5: Attach `SyncInfo` header on Pairing v3 `commit` and register peer immediately**
+- [x] **P1-5: Attach `SyncInfo` header on Pairing v3 `commit` and register peer immediately** *(PR `#171`)*
   - **Kotlin reference**: `PairingV3ClientApi.kt`, `PairingV3Routing.kt`.
   - **Rust targets**: `crates/crosspaste-app/src/net/client_api/pairing_v3.rs`, `crates/crosspaste-app/src/net/routing/pairing_v3.rs`.
   - **Scope**: Wire the existing `crosspaste_core::net::sync_info_header` into `PairingV3ClientApi::send_commit` and have the `/sync/pairing/v3/commit` route call `sync_manager.trust_sync_info` from nearby records or the commit header so paired peers register for sync immediately instead of waiting for the first encrypted heartbeat.
 
-- [x] **P1-6: Live file & image clipboard relay (`enableClipboardRelay`)**
+- [x] **P1-6: Live file & image clipboard relay (`enableClipboardRelay`)** *(PR `#171`)*
   - **Kotlin reference**: `PasteReleaseService.kt`, `PasteSyncService.kt`.
   - **Rust targets**: `crates/crosspaste-app/src/sync/{file_pull_service,file_push_service,push_session_manager,paste_sync_service}.rs`, `crates/crosspaste-app/src/net/routing/pull.rs`.
   - **Scope**: When `enable_clipboard_relay` is enabled and a received file or image paste finishes landing, relay its actual payload to eligible downstream peers rather than sending plain `/sync/paste` metadata alone (since `routing/pull.rs` only serves local non-remote pastes). Reuse the existing chunked file-push transport (`FilePushService`) for relayed file/image pastes, define explicit fallback handling and scoped pull authorization if a downstream peer must fall back to `/pull/file`, and verify end-to-end across three devices that downstream receives byte-identical files.
 
-- [x] **P1-7: Active per-device mDNS lookups, multi-record address merging, and virtual adapter MAC OUI detection**
+- [x] **P1-7: Active per-device mDNS lookups, multi-record address merging, and virtual adapter MAC OUI detection** *(PR `#171`)*
   - **Kotlin reference**: `DesktopPasteBonjourService.kt`, `AbstractNetworkInterfaceService.kt`.
   - **Rust targets**: `crates/crosspaste-app/src/net/mdns.rs`, `crates/crosspaste-app/src/net/network_interface.rs`, `crates/crosspaste-app/src/sync/sync_handler.rs`.
   - **Scope**: Support per-device active mDNS refresh from `SyncEvent::RefreshSyncInfo`, merge IPv4 addresses across multiple active DNS-SD records for the same peer, and add MAC OUI virtual-adapter detection (VMware, VirtualBox, Hyper-V, Docker, QEMU, Xen) alongside interface-name heuristics.
