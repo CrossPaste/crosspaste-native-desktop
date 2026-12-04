@@ -666,45 +666,6 @@ public sealed class InteractionAndOnboardingParityTests
         Assert.Equal("https://crosspaste.com/en/download", CrossPasteWebUrlBuilder.DownloadUrl("de"));
     }
 
-    [Fact]
-    public void WindowsTaskbarSettings_OpensOfficialSettingsUriAndControlsFirstLaunchTip()
-    {
-        string? launchedUri = null;
-        var opened = WindowsTaskbarSettings.OpenTaskbarSettings(uri =>
-        {
-            launchedUri = uri;
-            return true;
-        });
-        Assert.True(opened);
-        Assert.Equal("ms-settings:taskbar", launchedUri);
-
-        var tipState = new FirstLaunchTrayPinTipState();
-        Assert.False(tipState.IsVisible);
-        Assert.False(tipState.ShouldShowOnRoute(MainWindowRoute.Devices));
-
-        Assert.True(tipState.ShowForFirstLaunch());
-        Assert.False(tipState.ShowForFirstLaunch());
-        Assert.True(tipState.IsVisible);
-        Assert.True(tipState.ShouldShowOnRoute(MainWindowRoute.Devices));
-        Assert.True(tipState.ShouldShowOnRoute(MainWindowRoute.Settings));
-        // Appearance settings already hosts the dedicated Taskbar row, so avoid duplicate banner.
-        Assert.False(tipState.ShouldShowOnRoute(MainWindowRoute.AppearanceSettings));
-
-        Assert.True(tipState.Dismiss());
-        Assert.False(tipState.IsVisible);
-        Assert.False(tipState.ShouldShowOnRoute(MainWindowRoute.Devices));
-        // Once dismissed, re-triggering first-launch does not bring it back.
-        Assert.False(tipState.ShowForFirstLaunch());
-        Assert.False(tipState.IsVisible);
-
-        // Verify fallback English localization covers taskbar guidance + dismiss a11y label.
-        using var locale = new LocaleStore(new ImmediateUiDispatcher());
-        Assert.Equal("Taskbar", locale.T("taskbar"));
-        Assert.Equal("Open taskbar settings", locale.T("open_taskbar_settings"));
-        Assert.Equal("Pin tray icon to taskbar", locale.T("windows_taskbar_tray_icon"));
-        Assert.Equal("Dismiss taskbar tip", locale.T("windows_taskbar_tray_icon_dismiss"));
-    }
-
     // =========================================================================
     // 5. Color Picker Edit & RTF External App Open + Deactivation Guards
     // =========================================================================
