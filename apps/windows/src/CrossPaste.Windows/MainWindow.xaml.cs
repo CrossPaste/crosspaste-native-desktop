@@ -820,13 +820,19 @@ public sealed partial class MainWindow : Window
 
     private void PortableUpdateButton_Click(object sender, RoutedEventArgs e)
     {
+        var settings = _settingsStore.Snapshot;
+        var shouldOpenChangeLog = _updateStore.ShouldOpenChangeLogForPrimaryUpdateAction(settings);
         _updateStore.TriggerPrimaryUpdateAction(
-            _settingsStore.Snapshot,
+            settings,
             _localeStore,
             _notificationStore);
         if (_isPanelVisible)
         {
             HidePanel(restorePreviousFocus: false);
+        }
+        if (shouldOpenChangeLog)
+        {
+            OpenManagementWindow(MainWindowRoute.ChangeLog, MainWindowTrigger.User);
         }
     }
 
@@ -1462,7 +1468,9 @@ public sealed partial class MainWindow : Window
         var scrollTargetId = _historyStore.PrimaryScrollTargetPasteId;
         var showTop9 = _historyStore.ShowTop9Badges;
         var fontUri = _settingsStore.Snapshot.Font;
-        var showHasMoreSlot = items.Count > 0 && _historyStore.HasMore;
+        var showHasMoreSlot = items.Count > 0
+            && _historyStore.HasMore
+            && !_historyStore.IsAutoLoadMorePaused;
 
         var currentGeneration = _historyStore.DisplayedGeneration;
         var generationChanged = currentGeneration != _renderedGeneration;
@@ -1637,15 +1645,15 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        var preservedScrolledAnchor = adjustedScrollOffset is double preserved && preserved > 0.5;
-        if (!preservedScrolledAnchor
+        var viewportAnchored = adjustedScrollOffset.HasValue;
+        if (!viewportAnchored
             && (scrollTargetId != _lastScrolledSelectedPasteId || currentGeneration != _lastScrolledGeneration))
         {
             _lastScrolledSelectedPasteId = scrollTargetId;
             _lastScrolledGeneration = currentGeneration;
             EnsureSelectedCardVisible(metrics);
         }
-        else if (preservedScrolledAnchor)
+        else if (viewportAnchored)
         {
             _lastScrolledSelectedPasteId = scrollTargetId;
             _lastScrolledGeneration = currentGeneration;
@@ -1690,7 +1698,7 @@ public sealed partial class MainWindow : Window
 
     private void CheckAutoPagination(SearchWindowMetrics metrics)
     {
-        if (!_historyStore.HasMore || _historyStore.IsLoadingMore)
+        if (!_historyStore.HasMore || _historyStore.IsLoadingMore || _historyStore.IsAutoLoadMorePaused)
         {
             return;
         }
@@ -1702,7 +1710,7 @@ public sealed partial class MainWindow : Window
         var remainingPx = CardStripScrollViewer.ScrollableWidth - CardStripScrollViewer.HorizontalOffset;
         if (remainingPx <= viewportWidth)
         {
-            _ = _historyStore.LoadMoreAsync();
+            _ = _historyStore.LoadMoreAsync(allowRetryFailedCursor: false);
         }
     }
 

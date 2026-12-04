@@ -145,6 +145,33 @@ public sealed class UpdateCheckStore : IDisposable
         Channel == WindowsUpdateChannel.PortableZip
         && _latestEvaluation is { HasUpdate: true };
 
+    /// <summary>
+    /// Returns true when invoking <see cref="TriggerPrimaryUpdateAction"/> will start or join an
+    /// in-app download/verification flow (as opposed to immediately installing a ready package or
+    /// falling back to the external Releases page), so callers such as the Search Window top-bar
+    /// update button can open <c>MainWindowRoute.ChangeLog</c> to show progress and cancellation.
+    /// </summary>
+    public bool ShouldOpenChangeLogForPrimaryUpdateAction(SettingsSnapshot settings)
+    {
+        if (Channel == WindowsUpdateChannel.Store
+            || HasReadyInstaller
+            || _installPhase == UpdateInstallPhase.Installing)
+        {
+            return false;
+        }
+
+        if (_installPhase is UpdateInstallPhase.Downloading or UpdateInstallPhase.Verifying
+            || Volatile.Read(ref _downloadInFlight) != 0)
+        {
+            return true;
+        }
+
+        return UsesSparkleUpdater
+            && _activeCandidate is not null
+            && _sparkleDriver.CanApplyUpdateWithSettings(settings)
+            && ResolveManualProxy(settings).Status != ManualProxyResolutionStatus.Invalid;
+    }
+
     public void StartPeriodicChecks(
         Func<SettingsSnapshot> settingsProvider,
         LocaleStore localeStore,
