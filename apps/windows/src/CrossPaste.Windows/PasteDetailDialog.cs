@@ -456,10 +456,6 @@ internal static class PasteDetailDialog
                     await tagToggleGate.WaitAsync();
                     try
                     {
-                        if (isClosed)
-                        {
-                            return;
-                        }
                         var updated = await onToggleTagAsync(detail.Id, capturedTag.Id);
                         if (isClosed)
                         {

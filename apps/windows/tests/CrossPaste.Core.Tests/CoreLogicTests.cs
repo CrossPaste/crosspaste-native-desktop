@@ -3390,7 +3390,7 @@ public sealed class CoreLogicTests
     public async Task HistoryStore_TogglePasteTagAsync_SerializesConcurrentTogglesForSamePaste()
     {
         var dispatcher = new ManualUiDispatcher();
-        var host = new FakeAppHost();
+        var host = new FakeHost();
         var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var activeCalls = 0;
