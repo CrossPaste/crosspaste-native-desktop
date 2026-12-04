@@ -31,6 +31,7 @@ use crate::image::{ImageWriter, RgbaImage};
 
 struct DecodedImage {
     image: CFRetained<CGImage>,
+    frame_count: usize,
     was_reoriented: bool,
     dpi: Option<(f64, f64)>,
 }
@@ -242,7 +243,8 @@ fn decode_with_metadata(data: &[u8]) -> Option<DecodedImage> {
     // SAFETY: no options dictionary is passed.
     unsafe {
         let source = CGImageSource::with_data(&data, None)?;
-        if source.count() == 0 {
+        let frame_count = source.count();
+        if frame_count == 0 {
             return None;
         }
         let props = source.properties_at_index(0, None);
@@ -253,17 +255,25 @@ fn decode_with_metadata(data: &[u8]) -> Option<DecodedImage> {
             let dpi = raw_dpi.map(|(w, h)| if orientation >= 5 { (h, w) } else { (w, h) });
             Some(DecodedImage {
                 image: rotated,
+                frame_count,
                 was_reoriented: true,
                 dpi,
             })
         } else {
             Some(DecodedImage {
                 image: raw_image,
+                frame_count,
                 was_reoriented: false,
                 dpi: raw_dpi,
             })
         }
     }
+}
+
+fn should_passthrough_png(data: &[u8], decoded: &DecodedImage) -> bool {
+    data.starts_with(b"\x89PNG\r\n\x1a\n")
+        && (decoded.frame_count > 1
+            || (!decoded.was_reoriented && !needs_srgb_normalization(&decoded.image)))
 }
 
 /// Decodes the first image of `data`, applying any EXIF orientation transform.
@@ -431,10 +441,7 @@ impl ImageWriter for MacosImageWriter {
     fn encode_png(&self, data: &[u8]) -> Option<Vec<u8>> {
         objc2::rc::autoreleasepool(|_| {
             let decoded = decode_with_metadata(data)?;
-            if data.starts_with(b"\x89PNG\r\n\x1a\n")
-                && !decoded.was_reoriented
-                && !needs_srgb_normalization(&decoded.image)
-            {
+            if should_passthrough_png(data, &decoded) {
                 return Some(data.to_vec());
             }
             encode(&decoded.image, "png", decoded.dpi)
@@ -481,11 +488,7 @@ impl ImageWriter for MacosImageWriter {
     fn write_image(&self, data: &[u8], format: &str, path: &Path) -> bool {
         let encoded = objc2::rc::autoreleasepool(|_| {
             let decoded = decode_with_metadata(data)?;
-            if format == "png"
-                && data.starts_with(b"\x89PNG\r\n\x1a\n")
-                && !decoded.was_reoriented
-                && !needs_srgb_normalization(&decoded.image)
-            {
+            if format == "png" && should_passthrough_png(data, &decoded) {
                 return Some(data.to_vec());
             }
             encode(&decoded.image, format, decoded.dpi)
@@ -1105,5 +1108,66 @@ mod tests {
             CGColorSpaceModel::Monochrome
         );
         assert_eq!(CGImage::bits_per_component(Some(&dec16)), 16);
+    }
+
+    #[test]
+    fn preserves_multiframe_display_p3_apng_frames() {
+        // SAFETY: `kCGColorSpaceDisplayP3` is a static CoreGraphics CFString constant.
+        let p3 =
+            CGColorSpace::with_name(Some(unsafe { objc2_core_graphics::kCGColorSpaceDisplayP3 }))
+                .unwrap();
+        let make_frame = |mut raw: [u8; 8]| {
+            // SAFETY: `raw` holds two RGBA pixels and outlives the context.
+            let ctx = unsafe {
+                CGBitmapContextCreate(
+                    raw.as_mut_ptr().cast(),
+                    2,
+                    1,
+                    8,
+                    8,
+                    Some(&p3),
+                    CGImageAlphaInfo::NoneSkipLast.0 | CGImageByteOrderInfo::Order32Big.0,
+                )
+            }
+            .unwrap();
+            CGBitmapContextCreateImage(Some(&ctx)).unwrap()
+        };
+        let frame0 = make_frame([255, 0, 0, 255, 255, 0, 0, 255]);
+        let frame1 = make_frame([0, 255, 0, 255, 0, 255, 0, 255]);
+        assert!(needs_srgb_normalization(&frame0));
+
+        let output = CFMutableData::new(None, 0).unwrap();
+        // SAFETY: destination and frame images are valid CoreFoundation objects.
+        unsafe {
+            let dest = CGImageDestination::with_data(
+                &output,
+                &CFString::from_static_str("public.png"),
+                2,
+                None,
+            )
+            .unwrap();
+            dest.add_image(&frame0, None);
+            dest.add_image(&frame1, None);
+            assert!(dest.finalize());
+        }
+        let apng = output.to_vec();
+
+        let frame_count = |bytes: &[u8]| -> usize {
+            let cf_data = CFData::from_bytes(bytes);
+            // SAFETY: no options dictionary is passed.
+            unsafe { CGImageSource::with_data(&cf_data, None).unwrap().count() }
+        };
+        assert_eq!(frame_count(&apng), 2);
+
+        let encoded = MacosImageWriter.encode_png(&apng).unwrap();
+        assert_eq!(encoded, apng, "multi-frame Display P3 APNG passed through");
+        assert_eq!(frame_count(&encoded), 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anim.png");
+        assert!(MacosImageWriter.write_image(&apng, "png", &path));
+        let written = std::fs::read(&path).unwrap();
+        assert_eq!(written, apng);
+        assert_eq!(frame_count(&written), 2);
     }
 }
