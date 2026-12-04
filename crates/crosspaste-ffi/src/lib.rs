@@ -665,6 +665,7 @@ pub struct SettingsSnapshot {
     pub paste_panel_button_size: PastePanelButtonSize,
     pub enable_pasteboard_listening: bool,
     pub paste_primary_type_only: bool,
+    pub legacy_software_compatibility: bool,
     pub enable_url_preview: bool,
     pub enable_sound_effect: bool,
     pub source_exclusions: Vec<String>,
@@ -676,6 +677,7 @@ pub struct SettingsSnapshot {
     pub port: u16,
     pub enable_discovery: bool,
     pub use_network_interfaces: Vec<String>,
+    pub unresolved_legacy_network_interfaces: Vec<String>,
     pub enable_encrypt_sync: bool,
     pub enable_clipboard_relay: bool,
     pub enable_auto_paste_pull: bool,
@@ -730,6 +732,7 @@ impl From<ui::SettingsSnapshot> for SettingsSnapshot {
             paste_panel_button_size: s.paste_panel_button_size.into(),
             enable_pasteboard_listening: s.enable_pasteboard_listening,
             paste_primary_type_only: s.paste_primary_type_only,
+            legacy_software_compatibility: s.legacy_software_compatibility,
             enable_url_preview: s.enable_url_preview,
             enable_sound_effect: s.enable_sound_effect,
             source_exclusions: s.source_exclusions,
@@ -741,6 +744,7 @@ impl From<ui::SettingsSnapshot> for SettingsSnapshot {
             port: s.port,
             enable_discovery: s.enable_discovery,
             use_network_interfaces: s.use_network_interfaces,
+            unresolved_legacy_network_interfaces: s.unresolved_legacy_network_interfaces,
             enable_encrypt_sync: s.enable_encrypt_sync,
             enable_clipboard_relay: s.enable_clipboard_relay,
             enable_auto_paste_pull: s.enable_auto_paste_pull,
@@ -805,6 +809,8 @@ pub struct SettingsPatch {
     pub enable_pasteboard_listening: Option<bool>,
     #[uniffi(default = None)]
     pub paste_primary_type_only: Option<bool>,
+    #[uniffi(default = None)]
+    pub legacy_software_compatibility: Option<bool>,
     #[uniffi(default = None)]
     pub enable_url_preview: Option<bool>,
     #[uniffi(default = None)]
@@ -902,6 +908,7 @@ impl From<SettingsPatch> for ui::SettingsPatch {
             paste_panel_button_size: p.paste_panel_button_size.map(Into::into),
             enable_pasteboard_listening: p.enable_pasteboard_listening,
             paste_primary_type_only: p.paste_primary_type_only,
+            legacy_software_compatibility: p.legacy_software_compatibility,
             enable_url_preview: p.enable_url_preview,
             enable_sound_effect: p.enable_sound_effect,
             source_exclusions: p.source_exclusions,

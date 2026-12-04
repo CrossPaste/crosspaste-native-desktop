@@ -127,6 +127,7 @@ public final class SettingsStore: ObservableObject {
             pastePanelButtonSize: .normal,
             enablePasteboardListening: true,
             pastePrimaryTypeOnly: true,
+            legacySoftwareCompatibility: false,
             enableUrlPreview: true,
             enableSoundEffect: true,
             sourceExclusions: [],
@@ -138,6 +139,7 @@ public final class SettingsStore: ObservableObject {
             port: 13129,
             enableDiscovery: true,
             useNetworkInterfaces: [],
+            unresolvedLegacyNetworkInterfaces: [],
             enableEncryptSync: false,
             enableClipboardRelay: false,
             enableAutoPastePull: true,
@@ -450,6 +452,7 @@ public final class SettingsStore: ObservableObject {
         if let v = patch.pastePanelButtonSize { next.pastePanelButtonSize = v }
         if let v = patch.enablePasteboardListening { next.enablePasteboardListening = v }
         if let v = patch.pastePrimaryTypeOnly { next.pastePrimaryTypeOnly = v }
+        if let v = patch.legacySoftwareCompatibility { next.legacySoftwareCompatibility = v }
         if let v = patch.enableUrlPreview { next.enableUrlPreview = v }
         if let v = patch.enableSoundEffect { next.enableSoundEffect = v }
         if let v = patch.sourceExclusions {

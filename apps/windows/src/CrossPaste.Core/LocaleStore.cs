@@ -299,6 +299,7 @@ public sealed class LocaleStore : IDisposable
         "update_restart_now" => "Restart and update",
         "update_restarting" => "Restarting…",
         "update_now" => "Update now",
+        "update_to" => "Update to",
         "update_download_failed" => "Download failed. Try again.",
         "update_checksum_mismatch" => "Download verification failed",
         "update_apply_failed" => "Could not apply the update",
@@ -325,6 +326,12 @@ public sealed class LocaleStore : IDisposable
         "sound_effect" => "Sounds",
         "pasting" => "Pasting",
         "paste_primary_type_only" => "Paste only the primary content type",
+        "legacy_app_compatibility" => "Legacy app compatibility",
+        "legacy_network_interface_reselect_title" => "Re-select network interface",
+        "legacy_network_interface_reselect_message" when args.Length > 0 =>
+            $"Your previous network interface selection ({args[0].Value}) could not be matched automatically. Please re-select your network interface in Settings → Sync.",
+        "legacy_network_interface_reselect_message" =>
+            "Your previous network interface selection could not be matched automatically. Please re-select your network interface in Settings → Sync.",
         "add" => "Add",
         "copy_successful" => "Copied",
         "remove_blacklist" => "Unblock",

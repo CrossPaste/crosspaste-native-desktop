@@ -422,10 +422,17 @@ impl MacosPasteboardService {
         self.write_prepared(write, Some(paste_id)).await
     }
 
+    fn legacy_software_compatibility(&self) -> bool {
+        self.config_manager
+            .get()
+            .is_some_and(|m| m.current().legacy_software_compatibility)
+    }
+
     async fn write_prepared(&self, write: PasteboardWrite, paste_id: Option<i64>) -> bool {
         let _guard = self.write_lock.lock().await;
+        let supplement_ansi_text = self.legacy_software_compatibility();
         let written = blocking(&self.pasteboard, move |p| {
-            p.write(&write.contents, write.local_only)
+            p.write_with_options(&write.contents, write.local_only, supplement_ansi_text)
         })
         .await;
         match written {
@@ -2202,5 +2209,116 @@ mod tests {
         let handle = f.service.poll_pasteboard(false).await.unwrap();
         handle.await.unwrap();
         assert!(f.dao.get_latest_loaded_paste_data().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn legacy_software_compatibility_config_forwards_supplement_ansi_text_option() {
+        struct OptionRecordingPasteboard {
+            recorded_options: Arc<StdMutex<Vec<bool>>>,
+            change_count: AtomicI64,
+        }
+
+        impl Pasteboard for OptionRecordingPasteboard {
+            fn change_count(&self) -> i64 {
+                self.change_count.load(Ordering::Relaxed)
+            }
+            fn change(&self, _known: i64) -> PasteboardChange {
+                PasteboardChange {
+                    change_count: self.change_count(),
+                    remote: RemoteSource::Local,
+                    from_crosspaste: false,
+                    concealed: false,
+                    types: Vec::new(),
+                }
+            }
+            fn read(&self) -> Option<PasteboardContents> {
+                None
+            }
+            fn active_app(&self) -> Option<ActiveApp> {
+                None
+            }
+            fn write(&self, _contents: &PasteboardContents, _local_only: bool) -> Option<i64> {
+                Some(self.change_count.fetch_add(1, Ordering::Relaxed) + 1)
+            }
+            fn write_with_options(
+                &self,
+                _contents: &PasteboardContents,
+                _local_only: bool,
+                supplement_ansi_text: bool,
+            ) -> Option<i64> {
+                self.recorded_options
+                    .lock()
+                    .unwrap()
+                    .push(supplement_ansi_text);
+                Some(self.change_count.fetch_add(1, Ordering::Relaxed) + 1)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let recorded = Arc::new(StdMutex::new(Vec::new()));
+        let pb = Arc::new(OptionRecordingPasteboard {
+            recorded_options: recorded.clone(),
+            change_count: AtomicI64::new(0),
+        });
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        let app_info = AppInfo {
+            app_instance_id: "test-instance".into(),
+            app_version: "1.0.0".into(),
+            app_revision: "abc".into(),
+            user_name: "testUser".into(),
+            pairing_version: None,
+        };
+        let dao = Arc::new(SqlPasteDao::new(app_info, database, storage.clone()));
+        let release = Arc::new(PasteReleaseService::new(
+            dao.clone(),
+            storage.clone(),
+            process_plugins(1 << 20, storage.clone()),
+        ));
+        let plugins = type_plugins(FilePluginDependencies {
+            app_instance_id: "test-instance".into(),
+            max_backup_file_size: 32,
+            user_data_path_provider: storage,
+            image_writer: crate::paste::system_image_writer(),
+        });
+        let consumer = Arc::new(TransferableConsumer::new(
+            "test-instance".into(),
+            dao,
+            release,
+            plugins.clone(),
+        ));
+        let producer = Arc::new(TransferableProducer::new(plugins));
+        let service = MacosPasteboardService::new(
+            pb,
+            consumer,
+            producer,
+            DesktopSourceExclusionService::new("[]", "[]"),
+            PasteboardConfig {
+                enable_pasteboard_listening: true,
+                last_pasteboard_change_count: 0,
+                paste_write_scope: PasteWriteScope::PrimaryCategory,
+            },
+        );
+        let cm = Arc::new(crate::config::ConfigManager::for_user_dir(
+            dir.path(),
+            crate::config::AppConfig::default(),
+        ));
+        service.attach_config_manager(&cm);
+
+        let item = PasteItem::Text(crosspaste_core::paste::create::text(
+            vec!["Unicode String".into()],
+            "legacy test".into(),
+            None,
+        ));
+        assert!(service.try_write_pasteboard_item(&item, true).await);
+
+        cm.update_fields(&[(
+            "legacySoftwareCompatibility",
+            crate::config::ConfigValue::Bool(true),
+        )])
+        .unwrap();
+        assert!(service.try_write_pasteboard_item(&item, true).await);
+
+        assert_eq!(*recorded.lock().unwrap(), vec![false, true]);
     }
 }

@@ -359,6 +359,7 @@ mod tests {
                     network_prefix_length: 24,
                     host_address: "192.168.1.42".into(),
                     is_likely_virtual: false,
+                    kind: Default::default(),
                 }]
             }),
         ));

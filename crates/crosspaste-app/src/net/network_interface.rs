@@ -7,16 +7,35 @@
 //! [`NetworkInterfaceService::notify_network_change`]; `MdnsDiscovery` and the UI interface
 //! picker subscribe to those events with a 500 ms debounce while keeping a periodic scan fallback.
 
+#[cfg(not(windows))]
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use crosspaste_core::dto::sync::HostInfo;
+#[cfg(not(windows))]
 use if_addrs::IfAddr;
 use tokio::sync::watch;
 
 use crate::config::{ConfigManager, ConfigValue};
 use crate::pairing::lock;
+
+/// Coarse physical/transport classification of a network interface, derived from OS adapter
+/// metadata (such as Win32 `GetAdaptersAddresses` `IfType`) or interface-name heuristics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetworkInterfaceKind {
+    /// Physical/standard Ethernet (`IF_TYPE_ETHERNET_CSMACD` / `eth*` / `en*` / `em*`).
+    Ethernet,
+    /// Wi-Fi / IEEE 802.11 (`IF_TYPE_IEEE80211` / `wlan*` / `wlp*` / `wlx*`).
+    Wifi,
+    /// Cellular / mobile broadband (`IF_TYPE_WWANPP` / `IF_TYPE_WWANPP2` / `rmnet*` / `wwan*`).
+    Cellular,
+    /// Virtual / tunnel interface (`IF_TYPE_TUNNEL` / `IF_TYPE_PROP_VIRTUAL` / virtual name or MAC).
+    Virtual,
+    /// Unclassified interface type (falls back to name prefixes in ranking).
+    #[default]
+    Unknown,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkInterfaceInfo {
@@ -24,6 +43,7 @@ pub struct NetworkInterfaceInfo {
     pub network_prefix_length: i16,
     pub host_address: String,
     pub is_likely_virtual: bool,
+    pub kind: NetworkInterfaceKind,
 }
 
 impl NetworkInterfaceInfo {
@@ -117,6 +137,86 @@ pub fn is_likely_virtual(name: &str, mac_address: Option<&str>) -> bool {
     is_likely_virtual_by_name(name) || mac_address.is_some_and(is_likely_virtual_by_mac)
 }
 
+/// Standard IANA/NDIS `IF_TYPE_*` constants returned by Win32 `GetAdaptersAddresses`.
+pub const WIN_IF_TYPE_ETHERNET_CSMACD: u32 = 6;
+pub const WIN_IF_TYPE_PPP: u32 = 23;
+pub const WIN_IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+pub const WIN_IF_TYPE_PROP_VIRTUAL: u32 = 53;
+pub const WIN_IF_TYPE_IEEE80211: u32 = 71;
+pub const WIN_IF_TYPE_TUNNEL: u32 = 131;
+pub const WIN_IF_TYPE_WWANPP: u32 = 243;
+pub const WIN_IF_TYPE_WWANPP2: u32 = 244;
+
+/// Known virtual/tunnel adapter description substrings on Windows (`IP_ADAPTER_ADDRESSES_LH.Description`),
+/// matched case-insensitively so virtual adapters with localized friendly names are still classified accurately.
+const VIRTUAL_WINDOWS_DESCRIPTION_SUBSTRINGS: &[&str] = &[
+    "vmware",
+    "virtualbox",
+    "hyper-v",
+    "virtual ethernet",
+    "microsoft wi-fi direct virtual",
+    "tap-windows",
+    "wintun",
+    "wireguard",
+    "tailscale",
+    "zerotier",
+    "nordlynx",
+    "hamachi",
+    "km-test loopback",
+    "loopback adapter",
+    "pangp",
+    "pan-gp",
+    "virtual adapter",
+];
+
+/// Classifies a Windows network adapter from Win32 `GetAdaptersAddresses` metadata (`IfType`,
+/// localized `FriendlyName`, English driver `Description`, and hardware MAC address) so LAN vs
+/// virtual vs cellular ranking is accurate regardless of Windows display language.
+pub fn classify_windows_adapter(
+    friendly_name: &str,
+    description: &str,
+    if_type: u32,
+    mac_address: Option<&str>,
+) -> (NetworkInterfaceKind, bool) {
+    if matches!(if_type, WIN_IF_TYPE_WWANPP | WIN_IF_TYPE_WWANPP2)
+        || has_prefix(friendly_name, CELLULAR_NIC_NAME_PREFIXES)
+    {
+        return (NetworkInterfaceKind::Cellular, false);
+    }
+
+    let desc_lower = description.to_lowercase();
+    let is_virtual = is_likely_virtual(friendly_name, mac_address)
+        || matches!(if_type, WIN_IF_TYPE_TUNNEL | WIN_IF_TYPE_PROP_VIRTUAL)
+        || VIRTUAL_WINDOWS_DESCRIPTION_SUBSTRINGS
+            .iter()
+            .any(|needle| desc_lower.contains(needle));
+    if is_virtual {
+        return (NetworkInterfaceKind::Virtual, true);
+    }
+
+    let kind = match if_type {
+        WIN_IF_TYPE_IEEE80211 => NetworkInterfaceKind::Wifi,
+        WIN_IF_TYPE_ETHERNET_CSMACD => NetworkInterfaceKind::Ethernet,
+        _ => NetworkInterfaceKind::Unknown,
+    };
+    (kind, false)
+}
+
+#[cfg(not(windows))]
+fn infer_kind_from_name(name: &str, is_likely_virtual: bool) -> NetworkInterfaceKind {
+    if has_prefix(name, CELLULAR_NIC_NAME_PREFIXES) {
+        NetworkInterfaceKind::Cellular
+    } else if is_likely_virtual {
+        NetworkInterfaceKind::Virtual
+    } else if has_prefix(name, &["wlan", "wlp", "wlx"]) {
+        NetworkInterfaceKind::Wifi
+    } else if has_prefix(name, &["eth", "en", "em"]) {
+        NetworkInterfaceKind::Ethernet
+    } else {
+        NetworkInterfaceKind::Unknown
+    }
+}
+
 /// The config fields that drive which interfaces discovery binds.
 #[derive(Debug, Clone)]
 pub struct DiscoverySelection {
@@ -133,8 +233,13 @@ pub struct NetworkInterfaceService {
     chosen: Vec<String>,
     config_manager: Option<Arc<ConfigManager>>,
     enumerate: Enumerate,
+    /// Whether unmatched Windows JDK names (`eth0`, `wlan1`, `net0`, `ppp0`) in
+    /// `useNetworkInterfaces` are migrated to Win32 friendly names or flagged for re-selection.
+    windows_legacy_migration: bool,
     /// Monotonic counter incremented whenever the host OS reports a network change or system wake.
     network_changes_tx: watch::Sender<u64>,
+    /// Legacy JDK interface names that could not be mapped unambiguously and require user re-selection.
+    unresolved_legacy_tx: watch::Sender<Vec<String>>,
     /// The last diagnostics logged, so a repeated enumeration logs nothing.
     last_logged: Mutex<Vec<String>>,
 }
@@ -144,17 +249,26 @@ impl NetworkInterfaceService {
         Self::with_enumerate(selection, Box::new(system_interfaces))
     }
 
-    pub(crate) fn with_enumerate(selection: DiscoverySelection, enumerate: Enumerate) -> Self {
+    pub fn with_enumerate(selection: DiscoverySelection, enumerate: Enumerate) -> Self {
         let chosen = parse_interface_names(&selection.use_network_interfaces);
         let (network_changes_tx, _) = watch::channel(0u64);
+        let (unresolved_legacy_tx, _) = watch::channel(Vec::new());
         Self {
             enable_discovery: selection.enable_discovery,
             chosen,
             config_manager: None,
             enumerate,
+            windows_legacy_migration: cfg!(windows),
             network_changes_tx,
+            unresolved_legacy_tx,
             last_logged: Mutex::default(),
         }
+    }
+
+    /// Overrides whether Windows legacy JDK interface-name migration (`eth0`, `wlan1`, …) is active.
+    pub fn with_windows_legacy_migration(mut self, enabled: bool) -> Self {
+        self.windows_legacy_migration = enabled;
+        self
     }
 
     /// Attaches a live [`ConfigManager`] so `enable_discovery` and `use_network_interfaces`
@@ -175,6 +289,43 @@ impl NetworkInterfaceService {
     /// Subscribes to OS network-change notifications.
     pub fn subscribe_network_changes(&self) -> watch::Receiver<u64> {
         self.network_changes_tx.subscribe()
+    }
+
+    /// Returns any migrated Kotlin JDK interface names (`eth0`, `wlan1`, …) that could not be
+    /// unambiguously mapped to Win32 adapters and therefore require user re-selection.
+    pub fn unresolved_legacy_interfaces(&self) -> Vec<String> {
+        self.unresolved_legacy_tx.borrow().clone()
+    }
+
+    /// Subscribes to changes in the unresolved legacy Windows JDK interface list.
+    pub fn subscribe_unresolved_legacy_interfaces(&self) -> watch::Receiver<Vec<String>> {
+        self.unresolved_legacy_tx.subscribe()
+    }
+
+    /// Re-evaluates whether the current `useNetworkInterfaces` selection has unresolved legacy
+    /// Windows JDK interface names without mutating persisted config.
+    pub fn refresh_unresolved_legacy_interfaces(&self) -> Vec<String> {
+        let (enable_discovery, chosen) = self.current_selection();
+        if !enable_discovery {
+            self.update_unresolved_legacy(Vec::new());
+            return Vec::new();
+        }
+        let all = self.get_all_network_interface_info();
+        let outcome = resolve_selection(true, &chosen, all, self.windows_legacy_migration);
+        let unresolved = outcome.unresolved_legacy;
+        self.update_unresolved_legacy(unresolved.clone());
+        unresolved
+    }
+
+    fn update_unresolved_legacy(&self, next: Vec<String>) {
+        self.unresolved_legacy_tx.send_if_modified(|current| {
+            if *current != next {
+                *current = next;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     fn current_selection(&self) -> (bool, Vec<String>) {
@@ -221,35 +372,46 @@ impl NetworkInterfaceService {
     }
 
     /// Read-only resolution of the interfaces discovery binds: nothing when discovery is off;
-    /// the chosen interfaces when any is up; otherwise the preferred one in memory.
+    /// the chosen interfaces when any is up; otherwise the preferred one in memory (except when
+    /// migrated Windows JDK names cannot be unambiguously mapped, in which case unresolved legacy
+    /// entries are flagged for re-selection instead of silently falling back to another adapter).
     pub fn get_current_use_network_interfaces(&self) -> Vec<NetworkInterfaceInfo> {
         let (enable_discovery, chosen) = self.current_selection();
         if !enable_discovery {
+            self.update_unresolved_legacy(Vec::new());
             return Vec::new();
         }
         let all = self.get_all_network_interface_info();
-        select_interfaces(true, &chosen, all)
+        let outcome = resolve_selection(true, &chosen, all, self.windows_legacy_migration);
+        self.update_unresolved_legacy(outcome.unresolved_legacy);
+        outcome.selected
     }
 
     /// Kotlin `DesktopNetworkInterfaceService.resolveNetworkInterfaceInfos`: resolves the
-    /// active discovery interfaces and, when discovery is enabled with an empty persisted
-    /// `useNetworkInterfaces` list (fresh install or enabled while offline), persists the
-    /// auto-selected preferred interface as the bootstrap default.
+    /// active discovery interfaces and:
+    /// - when discovery is enabled with an empty persisted `useNetworkInterfaces` list (fresh
+    ///   install or enabled while offline), persists the auto-selected preferred interface as the
+    ///   bootstrap default;
+    /// - on Windows, when persisted `useNetworkInterfaces` contains legacy Kotlin JDK names
+    ///   (`eth0`, `wlan1`, …), migrates and persists them when unambiguous, or flags them in
+    ///   `unresolved_legacy_interfaces` without silently falling back to an unrelated adapter.
     ///
     /// Re-checks `enableDiscovery` and `useNetworkInterfaces` inside [`ConfigManager`]'s update
     /// lock before persisting so a concurrent user edit (picking another interface or disabling
     /// discovery while interfaces were being enumerated) is never overwritten.
     ///
-    /// When the user has an explicit non-empty preference that is temporarily offline, this
-    /// falls back to the preferred online interface **in memory only** so the preference
+    /// When the user has an explicit non-empty, non-legacy preference that is temporarily offline,
+    /// this falls back to the preferred online interface **in memory only** so the preference
     /// survives the outage and heals back once the chosen interface returns.
     pub fn resolve_network_interfaces(&self) -> Vec<NetworkInterfaceInfo> {
         let (enable_discovery, chosen) = self.current_selection();
         if !enable_discovery {
+            self.update_unresolved_legacy(Vec::new());
             return Vec::new();
         }
         let all = self.get_all_network_interface_info();
         if chosen.is_empty() {
+            self.update_unresolved_legacy(Vec::new());
             let Some(preferred) = sort_addresses(all.clone()).into_iter().next() else {
                 return Vec::new();
             };
@@ -265,11 +427,14 @@ impl NetworkInterfaceService {
                 ) {
                     Ok((true, _)) => return vec![preferred],
                     Ok((false, latest)) => {
-                        return select_interfaces(
+                        let outcome = resolve_selection(
                             latest.enable_discovery,
                             &parse_interface_names(&latest.use_network_interfaces),
                             all,
+                            self.windows_legacy_migration,
                         );
+                        self.update_unresolved_legacy(outcome.unresolved_legacy);
+                        return outcome.selected;
                     }
                     Err(err) => {
                         tracing::warn!(%err, "Failed to persist auto-selected network interface");
@@ -279,7 +444,44 @@ impl NetworkInterfaceService {
             }
             return vec![preferred];
         }
-        select_interfaces(true, &chosen, all)
+
+        let outcome = resolve_selection(true, &chosen, all.clone(), self.windows_legacy_migration);
+        self.update_unresolved_legacy(outcome.unresolved_legacy);
+        if let Some(migrated) = outcome.migrated_names
+            && let Some(config_manager) = &self.config_manager
+            && let Ok(encoded) = serde_json::to_string(&migrated)
+        {
+            match config_manager.update_fields_if(
+                |cfg| {
+                    cfg.enable_discovery
+                        && parse_interface_names(&cfg.use_network_interfaces) == chosen
+                },
+                &[("useNetworkInterfaces", ConfigValue::String(encoded))],
+            ) {
+                Ok((true, _)) => {
+                    tracing::info!(
+                        from = ?chosen,
+                        to = ?migrated,
+                        "Migrated legacy Kotlin network interface names to Win32 adapter names"
+                    );
+                    return outcome.selected;
+                }
+                Ok((false, latest)) => {
+                    let latest_outcome = resolve_selection(
+                        latest.enable_discovery,
+                        &parse_interface_names(&latest.use_network_interfaces),
+                        all,
+                        self.windows_legacy_migration,
+                    );
+                    self.update_unresolved_legacy(latest_outcome.unresolved_legacy);
+                    return latest_outcome.selected;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "Failed to persist migrated network interface names");
+                }
+            }
+        }
+        outcome.selected
     }
 
     /// Kotlin `SyncInfoAdvertiser.subnetMatchedHostInfo` (also `SyncResolver`'s copy): the
@@ -318,23 +520,143 @@ impl NetworkInterfaceService {
     }
 }
 
-fn select_interfaces(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyJdkInterfaceKind {
+    Ethernet,
+    Wifi,
+    Other,
+}
+
+/// Recognizes Windows JDK `java.net.NetworkInterface` synthetic names (`eth0`, `wlan1`, `net0`,
+/// `ppp0`) saved by Kotlin Desktop in `appConfig.json`.
+fn classify_legacy_jdk_name(name: &str) -> Option<LegacyJdkInterfaceKind> {
+    let letters = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    let digits = &name[letters.len()..];
+    if letters.is_empty() || digits.is_empty() {
+        return None;
+    }
+    match letters {
+        "eth" => Some(LegacyJdkInterfaceKind::Ethernet),
+        "wlan" => Some(LegacyJdkInterfaceKind::Wifi),
+        "net" | "ppp" => Some(LegacyJdkInterfaceKind::Other),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectionOutcome {
+    selected: Vec<NetworkInterfaceInfo>,
+    migrated_names: Option<Vec<String>>,
+    unresolved_legacy: Vec<String>,
+}
+
+fn push_unique_string(target: &mut Vec<String>, value: String) {
+    if !target.iter().any(|existing| existing == &value) {
+        target.push(value);
+    }
+}
+
+fn resolve_selection(
     enable_discovery: bool,
     chosen: &[String],
     all: Vec<NetworkInterfaceInfo>,
-) -> Vec<NetworkInterfaceInfo> {
+    windows_legacy_migration: bool,
+) -> SelectionOutcome {
     if !enable_discovery {
-        return Vec::new();
+        return SelectionOutcome {
+            selected: Vec::new(),
+            migrated_names: None,
+            unresolved_legacy: Vec::new(),
+        };
     }
+
+    if all.is_empty() {
+        return SelectionOutcome {
+            selected: Vec::new(),
+            migrated_names: None,
+            unresolved_legacy: Vec::new(),
+        };
+    }
+
+    let has_unmatched_legacy = windows_legacy_migration
+        && chosen.iter().any(|name| {
+            !all.iter().any(|info| info.name == *name) && classify_legacy_jdk_name(name).is_some()
+        });
+
+    if !has_unmatched_legacy {
+        let selected: Vec<_> = all
+            .iter()
+            .filter(|info| chosen.contains(&info.name))
+            .cloned()
+            .collect();
+        let selected = if selected.is_empty() {
+            sort_addresses(all).into_iter().take(1).collect()
+        } else {
+            selected
+        };
+        return SelectionOutcome {
+            selected,
+            migrated_names: None,
+            unresolved_legacy: Vec::new(),
+        };
+    }
+
+    let mut eth_candidates: Vec<&str> = Vec::new();
+    let mut wifi_candidates: Vec<&str> = Vec::new();
+    for info in &all {
+        if info.is_likely_virtual {
+            continue;
+        }
+        match info.kind {
+            NetworkInterfaceKind::Ethernet if !eth_candidates.contains(&info.name.as_str()) => {
+                eth_candidates.push(info.name.as_str());
+            }
+            NetworkInterfaceKind::Wifi if !wifi_candidates.contains(&info.name.as_str()) => {
+                wifi_candidates.push(info.name.as_str());
+            }
+            _ => {}
+        }
+    }
+
+    let mut resolved_names: Vec<String> = Vec::new();
+    let mut unresolved_legacy: Vec<String> = Vec::new();
+    let mut mapped_any = false;
+
+    for entry in chosen {
+        if all.iter().any(|info| info.name == *entry) {
+            push_unique_string(&mut resolved_names, entry.clone());
+            continue;
+        }
+        if let Some(legacy_kind) = classify_legacy_jdk_name(entry) {
+            match legacy_kind {
+                LegacyJdkInterfaceKind::Ethernet if eth_candidates.len() == 1 => {
+                    push_unique_string(&mut resolved_names, eth_candidates[0].to_owned());
+                    mapped_any = true;
+                }
+                LegacyJdkInterfaceKind::Wifi if wifi_candidates.len() == 1 => {
+                    push_unique_string(&mut resolved_names, wifi_candidates[0].to_owned());
+                    mapped_any = true;
+                }
+                _ => {
+                    push_unique_string(&mut unresolved_legacy, entry.clone());
+                }
+            }
+        } else {
+            push_unique_string(&mut resolved_names, entry.clone());
+        }
+    }
+
     let selected: Vec<_> = all
-        .iter()
-        .filter(|info| chosen.contains(&info.name))
-        .cloned()
+        .into_iter()
+        .filter(|info| resolved_names.contains(&info.name))
         .collect();
-    if selected.is_empty() {
-        return sort_addresses(all).into_iter().take(1).collect();
+    let migrated_names = (mapped_any && unresolved_legacy.is_empty()).then_some(resolved_names);
+
+    SelectionOutcome {
+        selected,
+        migrated_names,
+        unresolved_legacy,
     }
-    selected
 }
 
 fn parse_interface_names(raw: &str) -> Vec<String> {
@@ -344,10 +666,11 @@ fn parse_interface_names(raw: &str) -> Vec<String> {
     })
 }
 
-/// Kotlin `getAllNetworkInterfaceInfo` over `if-addrs`: every IPv4 address on an interface
-/// that is running and not loopback. `if-addrs` checks `IFF_RUNNING` where the JDK's `isUp`
-/// checks `IFF_UP`, so an interface that is up without a link (say, a disconnected cable
+/// Kotlin `getAllNetworkInterfaceInfo` over `if-addrs` (macOS/Linux/BSD): every IPv4 address on an
+/// interface that is running and not loopback. `if-addrs` checks `IFF_RUNNING` where the JDK's
+/// `isUp` checks `IFF_UP`, so an interface that is up without a link (say, a disconnected cable
 /// still holding a 169.254 address) is listed by Kotlin and skipped here.
+#[cfg(not(windows))]
 fn system_interfaces() -> Vec<NetworkInterfaceInfo> {
     let interfaces = match if_addrs::get_if_addrs() {
         Ok(interfaces) => interfaces,
@@ -361,18 +684,139 @@ fn system_interfaces() -> Vec<NetworkInterfaceInfo> {
         .into_iter()
         .filter(|interface| interface.is_oper_up() && !interface.is_loopback())
         .filter_map(|interface| match interface.addr {
-            IfAddr::V4(addr) => Some(NetworkInterfaceInfo {
-                is_likely_virtual: is_likely_virtual(
+            IfAddr::V4(addr) => {
+                let is_virtual = is_likely_virtual(
                     &interface.name,
                     macs.get(&interface.name).map(String::as_str),
-                ),
-                name: interface.name,
-                network_prefix_length: i16::from(addr.prefixlen),
-                host_address: addr.ip.to_string(),
-            }),
+                );
+                let kind = infer_kind_from_name(&interface.name, is_virtual);
+                Some(NetworkInterfaceInfo {
+                    is_likely_virtual: is_virtual,
+                    kind,
+                    name: interface.name,
+                    network_prefix_length: i16::from(addr.prefixlen),
+                    host_address: addr.ip.to_string(),
+                })
+            }
             IfAddr::V6(_) => None,
         })
         .collect()
+}
+
+/// Enumerates active non-loopback IPv4 interfaces directly through Win32 `GetAdaptersAddresses`,
+/// using `IfType`, `Description`, `FriendlyName`, and hardware MAC address so LAN vs virtual vs
+/// cellular classification works regardless of Windows display language (`以太网`, `WLAN`, …).
+#[cfg(windows)]
+fn system_interfaces() -> Vec<NetworkInterfaceInfo> {
+    use std::net::Ipv4Addr;
+
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    let mut result = Vec::new();
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 16 * 1024;
+    let mut buffer: Vec<u64> = Vec::new();
+    let mut succeeded = false;
+    for _ in 0..3 {
+        let words = (size as usize).div_ceil(std::mem::size_of::<u64>());
+        buffer.resize(words, 0);
+        // SAFETY: `buffer` is 8-byte aligned and holds at least `size` bytes.
+        let status = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                std::ptr::null(),
+                buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut size,
+            )
+        };
+        if status == NO_ERROR {
+            succeeded = true;
+            break;
+        }
+        if status != ERROR_BUFFER_OVERFLOW {
+            tracing::warn!(status, "GetAdaptersAddresses failed");
+            return result;
+        }
+    }
+    if !succeeded || size == 0 || buffer.is_empty() {
+        return result;
+    }
+
+    let mut cur = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !cur.is_null() {
+        // SAFETY: `cur` points into `buffer` populated by `GetAdaptersAddresses`.
+        let adapter = unsafe { &*cur };
+        if adapter.OperStatus == IfOperStatusUp
+            && adapter.IfType != WIN_IF_TYPE_SOFTWARE_LOOPBACK
+            && !adapter.FriendlyName.is_null()
+        {
+            let friendly_name = unsafe { read_wide_cstr(adapter.FriendlyName) };
+            let description = if adapter.Description.is_null() {
+                String::new()
+            } else {
+                unsafe { read_wide_cstr(adapter.Description) }
+            };
+            let mac = (adapter.PhysicalAddressLength == 6)
+                .then(|| format_mac_6(&adapter.PhysicalAddress[..6]));
+            let (kind, is_likely_virtual) = classify_windows_adapter(
+                &friendly_name,
+                &description,
+                adapter.IfType,
+                mac.as_deref(),
+            );
+
+            let mut unicast_ptr = adapter.FirstUnicastAddress;
+            while !unicast_ptr.is_null() {
+                // SAFETY: `unicast_ptr` is a valid node in the adapter's unicast address list.
+                let unicast = unsafe { &*unicast_ptr };
+                if !unicast.Address.lpSockaddr.is_null() {
+                    // SAFETY: `lpSockaddr` is valid for at least `SOCKADDR`.
+                    let family = unsafe { (*unicast.Address.lpSockaddr).sa_family };
+                    if family == AF_INET {
+                        // SAFETY: `sa_family == AF_INET` guarantees a `SOCKADDR_IN` layout;
+                        // `read_unaligned` avoids assuming stricter alignment than `SOCKADDR`.
+                        let sin = unsafe {
+                            std::ptr::read_unaligned(
+                                unicast.Address.lpSockaddr.cast::<SOCKADDR_IN>(),
+                            )
+                        };
+                        let octets = unsafe { sin.sin_addr.S_un.S_un_b };
+                        let ip = Ipv4Addr::new(octets.s_b1, octets.s_b2, octets.s_b3, octets.s_b4);
+                        if !ip.is_loopback() {
+                            result.push(NetworkInterfaceInfo {
+                                name: friendly_name.clone(),
+                                network_prefix_length: i16::from(unicast.OnLinkPrefixLength),
+                                host_address: ip.to_string(),
+                                is_likely_virtual,
+                                kind,
+                            });
+                        }
+                    }
+                }
+                unicast_ptr = unicast.Next;
+            }
+        }
+        cur = adapter.Next;
+    }
+
+    result
+}
+
+#[cfg(windows)]
+unsafe fn read_wide_cstr(ptr: *const u16) -> String {
+    let mut len = 0usize;
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    let wide = unsafe { std::slice::from_raw_parts(ptr, len) };
+    String::from_utf16_lossy(wide)
 }
 
 fn format_mac_6(bytes: &[u8]) -> String {
@@ -463,63 +907,6 @@ fn interface_mac_addresses() -> HashMap<String, String> {
     result
 }
 
-#[cfg(windows)]
-fn interface_mac_addresses() -> HashMap<String, String> {
-    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
-        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
-    };
-    use windows_sys::Win32::Networking::WinSock::AF_INET;
-
-    let mut result = HashMap::new();
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    let mut size: u32 = 16 * 1024;
-    let mut buffer: Vec<u64> = Vec::new();
-    let mut succeeded = false;
-    for _ in 0..3 {
-        let words = (size as usize).div_ceil(std::mem::size_of::<u64>());
-        buffer.resize(words, 0);
-        // SAFETY: `buffer` is 8-byte aligned and holds at least `size` bytes.
-        let status = unsafe {
-            GetAdaptersAddresses(
-                AF_INET as u32,
-                flags,
-                std::ptr::null(),
-                buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
-                &mut size,
-            )
-        };
-        if status == NO_ERROR {
-            succeeded = true;
-            break;
-        }
-        if status != ERROR_BUFFER_OVERFLOW {
-            return result;
-        }
-    }
-    if !succeeded || size == 0 || buffer.is_empty() {
-        return result;
-    }
-    let mut cur = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-    while !cur.is_null() {
-        // SAFETY: `cur` points into `buffer` populated by `GetAdaptersAddresses`.
-        let adapter = unsafe { &*cur };
-        if adapter.PhysicalAddressLength == 6 && !adapter.FriendlyName.is_null() {
-            // SAFETY: `FriendlyName` is a NUL-terminated UTF-16 string from `GetAdaptersAddresses`.
-            let mut len = 0usize;
-            while unsafe { *adapter.FriendlyName.add(len) } != 0 {
-                len += 1;
-            }
-            let wide = unsafe { std::slice::from_raw_parts(adapter.FriendlyName, len) };
-            let name = String::from_utf16_lossy(wide);
-            result.insert(name, format_mac_6(&adapter.PhysicalAddress[..6]));
-        }
-        cur = adapter.Next;
-    }
-    result
-}
-
 #[cfg(not(any(
     target_os = "macos",
     target_os = "freebsd",
@@ -553,11 +940,17 @@ fn sort_addresses(mut addresses: Vec<NetworkInterfaceInfo>) -> Vec<NetworkInterf
 
 /// Known Wi-Fi/Ethernet first, unknown next, virtual after, cellular last.
 fn interface_type_rank(info: &NetworkInterfaceInfo) -> u8 {
-    if has_prefix(&info.name, CELLULAR_NIC_NAME_PREFIXES) {
+    if info.kind == NetworkInterfaceKind::Cellular
+        || has_prefix(&info.name, CELLULAR_NIC_NAME_PREFIXES)
+    {
         3
-    } else if info.is_likely_virtual {
+    } else if info.is_likely_virtual || info.kind == NetworkInterfaceKind::Virtual {
         2
-    } else if has_prefix(&info.name, KNOWN_LAN_NIC_NAME_PREFIXES) {
+    } else if matches!(
+        info.kind,
+        NetworkInterfaceKind::Ethernet | NetworkInterfaceKind::Wifi
+    ) || has_prefix(&info.name, KNOWN_LAN_NIC_NAME_PREFIXES)
+    {
         0
     } else {
         1
@@ -602,11 +995,13 @@ mod tests {
     use super::*;
 
     fn nic(name: &str, prefix: i16, address: &str) -> NetworkInterfaceInfo {
+        let is_virtual = is_likely_virtual_by_name(name);
         NetworkInterfaceInfo {
             name: name.into(),
             network_prefix_length: prefix,
             host_address: address.into(),
-            is_likely_virtual: is_likely_virtual_by_name(name),
+            is_likely_virtual: is_virtual,
+            kind: NetworkInterfaceKind::Unknown,
         }
     }
 
@@ -1087,13 +1482,210 @@ mod tests {
             network_prefix_length: 24,
             host_address: "192.168.1.10".into(),
             is_likely_virtual: is_likely_virtual("en0", Some("08:00:27:00:00:01")),
+            kind: NetworkInterfaceKind::Virtual,
         };
         let physical_en1 = NetworkInterfaceInfo {
             name: "en1".into(),
             network_prefix_length: 24,
             host_address: "192.168.1.20".into(),
             is_likely_virtual: is_likely_virtual("en1", Some("a4:83:e7:11:22:33")),
+            kind: NetworkInterfaceKind::Ethernet,
         };
         assert_eq!(sorted(vec![virtual_en0, physical_en1]), ["en1", "en0"]);
+    }
+
+    #[test]
+    fn windows_adapter_classification_handles_localized_names_and_virtual_adapters() {
+        // Localized Chinese physical Ethernet and Wi-Fi adapters rank as LAN (rank 0).
+        let (eth_kind, eth_virt) = classify_windows_adapter(
+            "以太网",
+            "Realtek PCIe GbE Family Controller",
+            WIN_IF_TYPE_ETHERNET_CSMACD,
+            Some("a4:83:e7:11:22:33"),
+        );
+        assert_eq!(eth_kind, NetworkInterfaceKind::Ethernet);
+        assert!(!eth_virt);
+
+        let (wifi_kind, wifi_virt) = classify_windows_adapter(
+            "无线网络连接",
+            "Intel(R) Wi-Fi 6E AX211 160MHz",
+            WIN_IF_TYPE_IEEE80211,
+            Some("a4:83:e7:44:55:66"),
+        );
+        assert_eq!(wifi_kind, NetworkInterfaceKind::Wifi);
+        assert!(!wifi_virt);
+
+        // Localized Hyper-V vSwitch is detected via description and MAC OUI despite Ethernet IfType.
+        let (hv_kind, hv_virt) = classify_windows_adapter(
+            "默认开关",
+            "Hyper-V Virtual Ethernet Adapter",
+            WIN_IF_TYPE_ETHERNET_CSMACD,
+            Some("00:15:5d:01:02:03"),
+        );
+        assert_eq!(hv_kind, NetworkInterfaceKind::Virtual);
+        assert!(hv_virt);
+
+        // Tailscale / Wintun VPN tunnel is virtual despite unknown localized name.
+        let (vpn_kind, vpn_virt) = classify_windows_adapter(
+            "Tailscale",
+            "Tailscale Tunnel",
+            WIN_IF_TYPE_PROP_VIRTUAL,
+            None,
+        );
+        assert_eq!(vpn_kind, NetworkInterfaceKind::Virtual);
+        assert!(vpn_virt);
+
+        // Cellular WWAN ranks last.
+        let (cell_kind, cell_virt) = classify_windows_adapter(
+            "手机网络",
+            "Generic Mobile Broadband Adapter",
+            WIN_IF_TYPE_WWANPP,
+            None,
+        );
+        assert_eq!(cell_kind, NetworkInterfaceKind::Cellular);
+        assert!(!cell_virt);
+
+        // Localized Ethernet ranks ahead of unknown, virtual, and cellular even with lower subnet priority.
+        let eth = NetworkInterfaceInfo {
+            name: "以太网".into(),
+            network_prefix_length: 24,
+            host_address: "10.0.0.5".into(),
+            is_likely_virtual: eth_virt,
+            kind: eth_kind,
+        };
+        let unknown = NetworkInterfaceInfo {
+            name: "CustomNet".into(),
+            network_prefix_length: 24,
+            host_address: "192.168.1.99".into(),
+            is_likely_virtual: false,
+            kind: NetworkInterfaceKind::Unknown,
+        };
+        let hv = NetworkInterfaceInfo {
+            name: "默认开关".into(),
+            network_prefix_length: 24,
+            host_address: "192.168.1.200".into(),
+            is_likely_virtual: hv_virt,
+            kind: hv_kind,
+        };
+        let cell = NetworkInterfaceInfo {
+            name: "手机网络".into(),
+            network_prefix_length: 24,
+            host_address: "192.168.1.250".into(),
+            is_likely_virtual: cell_virt,
+            kind: cell_kind,
+        };
+        assert_eq!(
+            sorted(vec![cell, hv, unknown, eth]),
+            ["以太网", "CustomNet", "默认开关", "手机网络"]
+        );
+    }
+
+    #[test]
+    fn windows_legacy_jdk_migration_maps_unambiguous_two_adapter_setup_and_persists() {
+        use crate::config::{AppConfig, ConfigManager};
+
+        // Two-adapter Windows setup: 1 localized Ethernet + 1 Wi-Fi, with migrated Kotlin ["eth0"].
+        // Wi-Fi has a higher last octet so a naive top-ranked fallback would wrongly pick "WLAN".
+        let dir = tempfile::tempdir().unwrap();
+        let initial = AppConfig {
+            enable_discovery: true,
+            use_network_interfaces: r#"["eth0"]"#.into(),
+            ..AppConfig::default()
+        };
+        let cm = Arc::new(ConfigManager::for_user_dir(dir.path(), initial.clone()));
+        let adapters = vec![
+            NetworkInterfaceInfo {
+                name: "以太网".into(),
+                network_prefix_length: 24,
+                host_address: "192.168.1.10".into(),
+                is_likely_virtual: false,
+                kind: NetworkInterfaceKind::Ethernet,
+            },
+            NetworkInterfaceInfo {
+                name: "WLAN".into(),
+                network_prefix_length: 24,
+                host_address: "192.168.1.90".into(),
+                is_likely_virtual: false,
+                kind: NetworkInterfaceKind::Wifi,
+            },
+            NetworkInterfaceInfo {
+                name: "vEthernet (WSL)".into(),
+                network_prefix_length: 20,
+                host_address: "172.25.0.1".into(),
+                is_likely_virtual: true,
+                kind: NetworkInterfaceKind::Virtual,
+            },
+        ];
+        let svc = NetworkInterfaceService::with_enumerate(
+            DiscoverySelection {
+                enable_discovery: true,
+                use_network_interfaces: initial.use_network_interfaces,
+            },
+            Box::new(move || adapters.clone()),
+        )
+        .with_windows_legacy_migration(true)
+        .with_config_manager(cm.clone());
+
+        let selected = svc.resolve_network_interfaces();
+        assert_eq!(names(&selected), ["以太网"]);
+        assert!(svc.unresolved_legacy_interfaces().is_empty());
+        assert_eq!(cm.current().use_network_interfaces, r#"["以太网"]"#);
+    }
+
+    #[test]
+    fn windows_legacy_jdk_migration_flags_ambiguous_two_ethernet_setup_without_silent_fallback() {
+        use crate::config::{AppConfig, ConfigManager, ConfigValue};
+
+        // Two-adapter Windows setup with TWO physical Ethernet adapters + migrated Kotlin ["eth1"].
+        let dir = tempfile::tempdir().unwrap();
+        let initial = AppConfig {
+            enable_discovery: true,
+            use_network_interfaces: r#"["eth1"]"#.into(),
+            ..AppConfig::default()
+        };
+        let cm = Arc::new(ConfigManager::for_user_dir(dir.path(), initial.clone()));
+        let adapters = vec![
+            NetworkInterfaceInfo {
+                name: "以太网".into(),
+                network_prefix_length: 24,
+                host_address: "192.168.1.10".into(),
+                is_likely_virtual: false,
+                kind: NetworkInterfaceKind::Ethernet,
+            },
+            NetworkInterfaceInfo {
+                name: "以太网 2".into(),
+                network_prefix_length: 24,
+                host_address: "10.0.0.50".into(),
+                is_likely_virtual: false,
+                kind: NetworkInterfaceKind::Ethernet,
+            },
+        ];
+        let svc = NetworkInterfaceService::with_enumerate(
+            DiscoverySelection {
+                enable_discovery: true,
+                use_network_interfaces: initial.use_network_interfaces,
+            },
+            Box::new(move || adapters.clone()),
+        )
+        .with_windows_legacy_migration(true)
+        .with_config_manager(cm.clone());
+
+        let selected = svc.resolve_network_interfaces();
+        assert!(
+            selected.is_empty(),
+            "ambiguous legacy JDK name must not silently fall back to top-ranked adapter"
+        );
+        assert_eq!(svc.unresolved_legacy_interfaces(), vec!["eth1"]);
+        // Persisted config remains untouched until user re-selects.
+        assert_eq!(cm.current().use_network_interfaces, r#"["eth1"]"#);
+
+        // Once user re-selects a Win32 adapter name, unresolved state clears immediately.
+        cm.update_fields(&[(
+            "useNetworkInterfaces",
+            ConfigValue::String(r#"["以太网 2"]"#.into()),
+        )])
+        .unwrap();
+        assert_eq!(names(&svc.resolve_network_interfaces()), ["以太网 2"]);
+        assert!(svc.unresolved_legacy_interfaces().is_empty());
     }
 }

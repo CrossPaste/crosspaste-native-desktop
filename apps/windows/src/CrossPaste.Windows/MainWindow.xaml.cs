@@ -34,6 +34,7 @@ public sealed partial class MainWindow : Window
     private const uint MenuCmdCheckUpdates = 1006;
     private const uint MenuCmdFaq = 1007;
     private const uint MenuCmdQuit = 1008;
+    private const uint MenuCmdPortableUpdate = 1009;
 
     private readonly LaunchOptions _launchOptions;
     private readonly IUiDispatcher _dispatcher;
@@ -102,6 +103,7 @@ public sealed partial class MainWindow : Window
     private string _trayTooltip = "CrossPaste";
     private ThemePalette _palette;
     private readonly List<TypeFilterRowVisual> _typeFilterRows = new();
+    private readonly SearchImeCompositionGuard _searchImeGuard = new();
     private bool _isSearchBoxFocused;
     private string? _lastTagBarSignature;
     private Action? _commitActiveInlineTagEdit;
@@ -363,6 +365,7 @@ public sealed partial class MainWindow : Window
             ApplyThemeAndLocaleVisuals();
         }
 
+        _searchImeGuard.Reset();
         _suppressSearchTextChanged = true;
         try
         {
@@ -422,6 +425,7 @@ public sealed partial class MainWindow : Window
 
         FlushPendingInlineEdits();
         CancelActiveTagDrag();
+        _searchImeGuard.Reset();
         _isCardDragActive = false;
         _bubbleWindow?.HideBubble(restoreSearchFocus: false);
         CloseTypeFilterPopup(updateStore: false);
@@ -821,6 +825,11 @@ public sealed partial class MainWindow : Window
 
     private void PortableUpdateButton_Click(object sender, RoutedEventArgs e)
     {
+        TriggerPortableUpdateFlow();
+    }
+
+    private void TriggerPortableUpdateFlow()
+    {
         var settings = _settingsStore.Snapshot;
         var shouldOpenChangeLog = _updateStore.ShouldOpenChangeLogForPrimaryUpdateAction(settings);
         _updateStore.TriggerPrimaryUpdateAction(
@@ -1091,22 +1100,29 @@ public sealed partial class MainWindow : Window
     private void OpenTrayContextMenu()
     {
         DismissFirstLaunchTrayGuide();
-        var entries = new TrayMenuEntry[]
+        var entries = new List<TrayMenuEntry>(11);
+        if (_updateStore.FormatPortableUpdateTrayLabel(_localeStore) is string updateLabel)
         {
-            new(MenuCmdDevices, _localeStore.T("devices")),
-            new(MenuCmdSettings, _localeStore.T("settings")),
-            new(MenuCmdExtension, _localeStore.T("extension")),
-            new(MenuCmdShortcuts, _localeStore.T("shortcut_keys")),
-            new(MenuCmdAbout, _localeStore.T("about")),
-            new(MenuCmdCheckUpdates, _localeStore.T("check_for_updates")),
-            new(MenuCmdFaq, _localeStore.T("faq")),
-            TrayMenuEntry.Separator,
-            new(MenuCmdQuit, _localeStore.T("quit"), IsEnabled: !_storageStore.IsMigrating),
-        };
+            entries.Add(new TrayMenuEntry(MenuCmdPortableUpdate, updateLabel));
+            entries.Add(TrayMenuEntry.Separator);
+        }
+
+        entries.Add(new(MenuCmdDevices, _localeStore.T("devices")));
+        entries.Add(new(MenuCmdSettings, _localeStore.T("settings")));
+        entries.Add(new(MenuCmdExtension, _localeStore.T("extension")));
+        entries.Add(new(MenuCmdShortcuts, _localeStore.T("shortcut_keys")));
+        entries.Add(new(MenuCmdAbout, _localeStore.T("about")));
+        entries.Add(new(MenuCmdCheckUpdates, _localeStore.T("check_for_updates")));
+        entries.Add(new(MenuCmdFaq, _localeStore.T("faq")));
+        entries.Add(TrayMenuEntry.Separator);
+        entries.Add(new(MenuCmdQuit, _localeStore.T("quit"), IsEnabled: !_storageStore.IsMigrating));
 
         var cmd = Win32Interop.ShowTrayContextMenu(_hwnd, entries);
         switch (cmd)
         {
+            case MenuCmdPortableUpdate:
+                TriggerPortableUpdateFlow();
+                break;
             case MenuCmdDevices:
                 OpenManagementWindow(MainWindowRoute.Devices);
                 break;
@@ -1458,6 +1474,7 @@ public sealed partial class MainWindow : Window
 
     private void ClearFiltersButton_Click(object sender, RoutedEventArgs e)
     {
+        _searchImeGuard.Reset();
         _suppressSearchTextChanged = true;
         try
         {
@@ -2936,8 +2953,31 @@ public sealed partial class MainWindow : Window
 
     private void SearchBox_LostFocus(object sender, RoutedEventArgs e)
     {
+        var hadDeferredQuery = _searchImeGuard.OnCompositionEnded();
+        _searchImeGuard.Reset();
         _isSearchBoxFocused = false;
         UpdateSearchBoxIndicator();
+        UpdateSearchCaretState();
+        if (hadDeferredQuery && !_suppressSearchTextChanged)
+        {
+            _historyStore.UpdateSearchText(SearchBox.Text);
+        }
+    }
+
+    private void SearchBox_TextCompositionStarted(TextBox sender, TextCompositionStartedEventArgs args)
+    {
+        _searchImeGuard.OnCompositionStarted();
+        UpdateSearchCaretState();
+    }
+
+    private void SearchBox_TextCompositionEnded(TextBox sender, TextCompositionEndedEventArgs args)
+    {
+        var hadDeferredQuery = _searchImeGuard.OnCompositionEnded();
+        UpdateSearchCaretState();
+        if (hadDeferredQuery && !_suppressSearchTextChanged)
+        {
+            _historyStore.UpdateSearchText(SearchBox.Text);
+        }
     }
 
     private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
@@ -2947,7 +2987,10 @@ public sealed partial class MainWindow : Window
             return;
         }
         UpdateSearchCaretState();
-        _historyStore.UpdateSearchText(SearchBox.Text);
+        if (_searchImeGuard.ShouldSubmitOnTextChanged())
+        {
+            _historyStore.UpdateSearchText(SearchBox.Text);
+        }
     }
 
     private void SearchBox_SelectionChanged(object sender, RoutedEventArgs e)
@@ -2958,8 +3001,9 @@ public sealed partial class MainWindow : Window
     private void UpdateSearchCaretState()
     {
         var text = SearchBox.Text ?? string.Empty;
-        _historyStore.IsSearchCaretAtEnd =
-            SearchBox.SelectionLength == 0 && SearchBox.SelectionStart == text.Length;
+        _historyStore.IsSearchCaretAtEnd = !_searchImeGuard.IsComposing
+            && SearchBox.SelectionLength == 0
+            && SearchBox.SelectionStart == text.Length;
     }
 
     private void CardStripScrollViewer_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
@@ -3032,6 +3076,11 @@ public sealed partial class MainWindow : Window
         }
 
         if (_historyStore.IsEditingTag || _historyStore.EditingCardTitlePasteId.HasValue)
+        {
+            return;
+        }
+
+        if (_searchImeGuard.OnPreviewKeyDown(_isSearchBoxFocused, (int)e.Key, (int)e.OriginalKey))
         {
             return;
         }
@@ -3121,7 +3170,8 @@ public sealed partial class MainWindow : Window
             IsSearchCaretAtEnd: _historyStore.IsSearchCaretAtEnd,
             IsSearchEmpty: string.IsNullOrEmpty(SearchBox.Text),
             IsTypeMenuOpen: _historyStore.IsTypeMenuOpen,
-            IsRightToLeft: _localeStore.IsRightToLeft);
+            IsRightToLeft: _localeStore.IsRightToLeft,
+            IsComposing: _searchImeGuard.IsComposing);
 
         var action = SearchWindowKeyRouter.Resolve(SearchKeyPhase.Preview, keyState, stroke);
         // When the card strip ScrollViewer owns focus, handle list navigation/paste in Preview
@@ -3143,7 +3193,8 @@ public sealed partial class MainWindow : Window
             || _isColorPickerOpen
             || _isDetailDialogOpen
             || _historyStore.IsEditingTag
-            || _historyStore.EditingCardTitlePasteId.HasValue)
+            || _historyStore.EditingCardTitlePasteId.HasValue
+            || _searchImeGuard.ShouldSuppressBubbleKeyDown())
         {
             return;
         }
@@ -3160,7 +3211,8 @@ public sealed partial class MainWindow : Window
             IsSearchCaretAtEnd: _historyStore.IsSearchCaretAtEnd,
             IsSearchEmpty: string.IsNullOrEmpty(SearchBox.Text),
             IsTypeMenuOpen: _historyStore.IsTypeMenuOpen,
-            IsRightToLeft: _localeStore.IsRightToLeft);
+            IsRightToLeft: _localeStore.IsRightToLeft,
+            IsComposing: _searchImeGuard.IsComposing);
 
         var action = SearchWindowKeyRouter.Resolve(SearchKeyPhase.Bubble, keyState, stroke);
         if (action is SearchWindowKeyAction resolved)
@@ -3546,6 +3598,8 @@ public sealed partial class MainWindow : Window
                 {
                     HidePanel(restorePreviousFocus: true);
                 }
+
+                _pastePanelController.HidePanel();
                 break;
 
             case ShortcutAction.TogglePasteboardMonitoring:

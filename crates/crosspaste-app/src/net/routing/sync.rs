@@ -633,6 +633,7 @@ pub(crate) mod test_support {
             network_prefix_length: 8,
             host_address: LOCAL_ADDRESS.into(),
             is_likely_virtual: false,
+            kind: Default::default(),
         }];
         let network_interface_service = NetworkInterfaceService::with_enumerate(
             DiscoverySelection {

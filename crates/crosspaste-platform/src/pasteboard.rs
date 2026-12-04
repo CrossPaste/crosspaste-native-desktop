@@ -130,6 +130,20 @@ pub trait Pasteboard: Send + Sync {
     /// true, marks the content as written by CrossPaste so the capture loop skips it.
     fn write(&self, contents: &PasteboardContents, local_only: bool) -> Option<i64>;
 
+    /// Replaces the clipboard with `contents`, optionally supplementing legacy ANSI `CF_TEXT`
+    /// (and `CF_LOCALE`) alongside `CF_UNICODETEXT` on Windows when `supplement_ansi_text` is
+    /// true (Kotlin `DesktopAppConfig.legacySoftwareCompatibility`).
+    ///
+    /// Non-Windows platforms ignore `supplement_ansi_text` and delegate to [`Self::write`].
+    fn write_with_options(
+        &self,
+        contents: &PasteboardContents,
+        local_only: bool,
+        _supplement_ansi_text: bool,
+    ) -> Option<i64> {
+        self.write(contents, local_only)
+    }
+
     /// Subscribes to real-time OS clipboard change notifications (for example, Windows
     /// `AddClipboardFormatListener` / `WM_CLIPBOARDUPDATE`) when the platform supports push
     /// delivery.

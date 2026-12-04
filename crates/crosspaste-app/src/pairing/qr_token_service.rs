@@ -237,6 +237,7 @@ mod tests {
                     host_address: "192.168.1.42".to_owned(),
                     network_prefix_length: 24,
                     is_likely_virtual: false,
+                    kind: Default::default(),
                 }]
             }),
         ));
