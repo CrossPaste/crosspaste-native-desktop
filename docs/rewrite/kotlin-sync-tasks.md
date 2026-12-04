@@ -29,10 +29,10 @@ Most substantive changes in Kotlin `2.3.2` are sync-engine, transport-stability,
     - Decouple control frames from per-session inbound business message dispatch with a bounded queue (`128 MiB` payload bytes / `256` messages), closing overflowing sessions with `TRY_AGAIN_LATER` (`1013`).
     - Add `reset_backoff_preserving_earlier_deadline()` and `fail_preserving_earlier_deadline()` to `SyncPollingManager` so `fast_reconnect()` preserves any earlier scheduled deadline and falls back to the short retry step when `SyncEvent::ForceResolve` lands in `DISCONNECTED` (instead of waiting the full 60 s default interval).
 
-- [ ] **P1-4: Enforce encrypted `/pull/*` and `/sync/paste` requests when `enable_encrypt_sync` is enabled** *(Kotlin `#5355`)*
+- [ ] **P1-4: Enforce encrypted `/pull/*` requests when `enable_encrypt_sync` is enabled** *(Kotlin `#5355`)*
   - **Kotlin reference**: `PullRouting.kt`, `ServerEncryptPluginFactory.kt`, `ClientDecryptPlugin.kt`, `PullClientApi.kt`.
-  - **Rust targets**: `crates/crosspaste-app/src/net/routing/pull.rs`, `crates/crosspaste-app/src/net/routing/paste.rs`, `crates/crosspaste-app/src/net/client_api/`.
-  - **Scope**: Reject unencrypted `/pull/{file,pasteBatch,pasteBatchById,paste}` (and live sync routes where required) with `DECRYPT_FAIL` when local `enable_encrypt_sync` is enabled rather than allowing plaintext requests carrying only `appInstanceId`. Ensure the pull client retries encrypted on `DECRYPT_FAIL` and caches per-peer encryption capability.
+  - **Rust targets**: `crates/crosspaste-app/src/net/routing/pull.rs`, `crates/crosspaste-app/src/net/client_api/`.
+  - **Scope**: Reject unencrypted `/pull/{file,pasteBatch,pasteBatchById,paste}` requests with `DECRYPT_FAIL` when local `enable_encrypt_sync` is enabled (matching Kotlin `PullRouting.requireSecureIfEnabled`), leaving `/sync/paste` unchanged so Kotlin 2.3.2 senders with encryption disabled keep working over HTTP. Ensure the pull client retries encrypted on `DECRYPT_FAIL` and caches per-peer encryption capability.
 
 - [ ] **P1-5: Attach `SyncInfo` header on Pairing v3 `commit` and register peer immediately**
   - **Kotlin reference**: `PairingV3ClientApi.kt`, `PairingV3Routing.kt`.
@@ -41,8 +41,8 @@ Most substantive changes in Kotlin `2.3.2` are sync-engine, transport-stability,
 
 - [ ] **P1-6: Live file & image clipboard relay (`enableClipboardRelay`)**
   - **Kotlin reference**: `PasteReleaseService.kt`, `PasteSyncService.kt`.
-  - **Rust targets**: `crates/crosspaste-app/src/sync/{file_pull_service,push_session,paste_sync_service}.rs`.
-  - **Scope**: Enqueue `SyncJob::Relay` after a received file or image paste finishes landing when `enable_clipboard_relay` is enabled (currently only non-file `receive_live` triggers relay).
+  - **Rust targets**: `crates/crosspaste-app/src/sync/{file_pull_service,file_push_service,push_session_manager,paste_sync_service}.rs`, `crates/crosspaste-app/src/net/routing/pull.rs`.
+  - **Scope**: When `enable_clipboard_relay` is enabled and a received file or image paste finishes landing, relay its actual payload to eligible downstream peers rather than sending plain `/sync/paste` metadata alone (since `routing/pull.rs` only serves local non-remote pastes). Reuse the existing chunked file-push transport (`FilePushService`) for relayed file/image pastes, define explicit fallback handling and scoped pull authorization if a downstream peer must fall back to `/pull/file`, and verify end-to-end across three devices that downstream receives byte-identical files.
 
 - [ ] **P1-7: Active per-device mDNS lookups, multi-record address merging, and virtual adapter MAC OUI detection**
   - **Kotlin reference**: `DesktopPasteBonjourService.kt`, `AbstractNetworkInterfaceService.kt`.
@@ -80,8 +80,8 @@ Most substantive changes in Kotlin `2.3.2` are sync-engine, transport-stability,
 
 - [ ] **P2-6: Windows network interface compatibility with migrated Kotlin `useNetworkInterfaces` & localized adapter names**
   - **Context**: Recorded in [divergences/network.md](divergences/network.md). `if-addrs` returns localized friendly names (`以太网`, `WLAN`), which miss Kotlin's JDK names (`eth0`, `wlan1`) and English LAN prefix ranking.
-  - **Target**: `crates/crosspaste-app/src/net/network_interface.rs`.
-  - **Scope**: Use Win32 `GetAdaptersAddresses` (`IfType` Ethernet/IEEE80211, physical MAC address, and LUID/friendly name) to classify LAN vs virtual adapters accurately regardless of OS display language.
+  - **Targets**: `crates/crosspaste-app/src/net/network_interface.rs`, `crates/crosspaste-ui-core/src/settings.rs`.
+  - **Scope**: Use Win32 `GetAdaptersAddresses` (`IfType` Ethernet/IEEE80211, physical MAC address, and LUID/friendly name) to classify LAN vs virtual adapters accurately regardless of OS display language, and handle migrated Kotlin `useNetworkInterfaces` entries (`eth0`, `wlan1`, etc.): map legacy JDK names to their corresponding Win32 adapters when unambiguous, or surface a user-facing notice prompting interface re-selection instead of silently falling back to the top-ranked adapter when mapping cannot be resolved reliably. Verify with a two-adapter Windows setup carrying a migrated Kotlin config.
 
 ---
 
