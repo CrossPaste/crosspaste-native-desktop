@@ -236,6 +236,8 @@ public sealed class HistoryStore : IDisposable
     public string SearchText => _searchText;
     public PasteKind? SelectedKind => _selectedKind;
     public long? SelectedTagId => _selectedTagId;
+    public bool HasActiveFilters =>
+        !string.IsNullOrWhiteSpace(_searchText) || _selectedKind is not null || _selectedTagId is not null;
     public ulong CurrentGeneration => _currentGeneration;
     public ulong DisplayedGeneration => _displayedGeneration;
     public bool HasCurrentGenerationResults => _currentGeneration > 0 && _displayedGeneration == _currentGeneration;
@@ -758,6 +760,29 @@ public sealed class HistoryStore : IDisposable
     public void ToggleTagFilter(long tagId)
     {
         _selectedTagId = _selectedTagId == tagId ? null : tagId;
+        SubmitCurrentQuery();
+    }
+
+    /// <summary>
+    /// Clears active search text, type filter, and tag filter in a single query generation
+    /// (matching macOS <c>HistoryStore.clearFilters()</c>).
+    /// </summary>
+    public void ClearFilters()
+    {
+        var changed = !string.IsNullOrEmpty(_searchText)
+            || _selectedKind is not null
+            || _selectedTagId is not null
+            || _isTypeMenuOpen;
+        if (!changed)
+        {
+            return;
+        }
+
+        _searchText = string.Empty;
+        _selectedKind = null;
+        _selectedTagId = null;
+        _highlightedTypeIndex = 0;
+        _isTypeMenuOpen = false;
         SubmitCurrentQuery();
     }
 

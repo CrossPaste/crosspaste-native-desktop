@@ -137,6 +137,14 @@ public sealed class UpdateCheckStore : IDisposable
         && !string.IsNullOrWhiteSpace(_downloadedFilePath)
         && _activeCandidate is not null;
 
+    /// <summary>
+    /// True when running as a Windows portable ZIP and a newer version has been discovered,
+    /// matching Kotlin <c>SideSearchInputView.kt</c>'s <c>update_now</c> top-bar button condition.
+    /// </summary>
+    public bool HasPortableZipUpdateAvailable =>
+        Channel == WindowsUpdateChannel.PortableZip
+        && _latestEvaluation is { HasUpdate: true };
+
     public void StartPeriodicChecks(
         Func<SettingsSnapshot> settingsProvider,
         LocaleStore localeStore,

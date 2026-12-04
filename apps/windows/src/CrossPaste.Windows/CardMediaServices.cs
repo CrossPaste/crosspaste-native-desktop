@@ -33,7 +33,9 @@ internal sealed record DecodedAnimatedSequence(
 
 internal sealed record SvgLoadResult(
     SvgImageSource? Source,
-    long FileSizeBytes);
+    long FileSizeBytes,
+    int? ParsedWidth = null,
+    int? ParsedHeight = null);
 
 /// <summary>
 /// Off-UI-thread media metadata, decoded bitmap, animated WebP frame sequence, SVG, rich-text
@@ -790,6 +792,10 @@ internal static class CardMediaServices
             return new SvgLoadResult(null, fileSize);
         }
 
+        var headerLength = Math.Min(bytes.Length, 4096);
+        var parsedDims = ImageCardDisplayHelper.ParseSvgDimensions(
+            System.Text.Encoding.UTF8.GetString(bytes, 0, headerLength));
+
         var tcs = new TaskCompletionSource<SvgImageSource?>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!dispatcherQueue.TryEnqueue(async () =>
         {
@@ -815,7 +821,7 @@ internal static class CardMediaServices
         }
 
         var source = await tcs.Task;
-        return new SvgLoadResult(source, fileSize);
+        return new SvgLoadResult(source, fileSize, parsedDims?.Width, parsedDims?.Height);
     }
 
     // MARK: - Rich Text Preview Cache (off-UI-thread HTML & RTF -> RichTextDocument)
@@ -1094,7 +1100,9 @@ internal static class CardMediaServices
             var rowOffset = y * widthPx * 4;
             for (var x = 0; x < widthPx; x++)
             {
-                var c = (((x / squarePx) & 1) ^ rowParity) == 0 ? light : gray;
+                // 1:1 with Kotlin TransparentBackground.kt & macOS TransparentBackgroundView:
+                // (row + col) % 2 == 0 -> #E2E2E2 gray, otherwise #FFFFFF white.
+                var c = (((x / squarePx) & 1) ^ rowParity) == 0 ? gray : light;
                 var idx = rowOffset + x * 4;
                 pixels[idx] = c;
                 pixels[idx + 1] = c;

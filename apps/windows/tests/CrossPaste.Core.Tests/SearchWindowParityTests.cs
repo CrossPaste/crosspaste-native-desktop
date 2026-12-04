@@ -532,4 +532,74 @@ public sealed class SearchWindowParityTests
         Assert.Equal(0, AnimatedSegmentedControlMetrics.ClampSelectedIndex(-5, 2));
         Assert.Equal(1, AnimatedSegmentedControlMetrics.ClampSelectedIndex(9, 2));
     }
+
+    [Fact]
+    public void CardStripViewportAnchor_MatchesKotlinPrependAnchoringAndFilterReset()
+    {
+        long[] prev = [10, 9, 8];
+        long[] prependedOne = [11, 10, 9, 8];
+        long[] prependedTwo = [12, 11, 10, 9, 8];
+        long[] appended = [10, 9, 8, 7];
+        long[] deletedFirst = [9, 8];
+
+        // Query/filter change always resets to 0.
+        Assert.Equal(0.0, CardStripViewportAnchor.ComputeAdjustedScrollOffset(
+            prev, deletedFirst, generationChanged: true, currentHorizontalOffset: 800, cardSize: 252));
+
+        // Prepending while pinned at start keeps scroll pinned at 0.
+        Assert.Equal(0.0, CardStripViewportAnchor.ComputeAdjustedScrollOffset(
+            prev, prependedOne, generationChanged: false, currentHorizontalOffset: 0, cardSize: 252));
+
+        // Prepending while scrolled away preserves exact visible card anchor (+N * stride).
+        Assert.Equal(500.0 + 268.0, CardStripViewportAnchor.ComputeAdjustedScrollOffset(
+            prev, prependedOne, generationChanged: false, currentHorizontalOffset: 500, cardSize: 252));
+        Assert.Equal(500.0 + 2 * 268.0, CardStripViewportAnchor.ComputeAdjustedScrollOffset(
+            prev, prependedTwo, generationChanged: false, currentHorizontalOffset: 500, cardSize: 252));
+
+        // Appending older pages or deleting the first item does not trigger prepend shift.
+        Assert.Null(CardStripViewportAnchor.ComputeAdjustedScrollOffset(
+            prev, appended, generationChanged: false, currentHorizontalOffset: 500, cardSize: 252));
+        Assert.Null(CardStripViewportAnchor.ComputeAdjustedScrollOffset(
+            prev, deletedFirst, generationChanged: false, currentHorizontalOffset: 500, cardSize: 252));
+    }
+
+    [Fact]
+    public void ToStartViewMetricsAndTagChipLipDepth_MatchKotlinAndMac()
+    {
+        Assert.Equal(36.0, SearchWindowMetrics.ToStartButtonSize);
+        Assert.Equal(20.0, SearchWindowMetrics.ToStartIconSize);
+        Assert.Equal(32.0, SearchWindowMetrics.ToStartEndMargin);
+        Assert.Equal(48.0, SearchWindowMetrics.ToStartBottomMargin);
+        Assert.Equal(0.5, SearchWindowMetrics.ToStartIdleOpacity);
+        Assert.Equal(1.0, SearchWindowMetrics.ToStartHoverOpacity);
+
+        // 1920px viewport with 268px stride => 7 visible cards => threshold 21 cards (5628px).
+        Assert.False(CardStripViewportAnchor.ShouldShowToStart(horizontalOffset: 20 * 268.0, viewportWidth: 1920, cardSize: 252));
+        Assert.True(CardStripViewportAnchor.ShouldShowToStart(horizontalOffset: 21 * 268.0, viewportWidth: 1920, cardSize: 252));
+
+        Assert.Equal(0.0, TagChipPalette.LipDepth(TagChipEdge.Rest));
+        Assert.Equal(1.0, TagChipPalette.LipDepth(TagChipEdge.Hovered));
+        Assert.Equal(1.0, TagChipPalette.LipDepth(TagChipEdge.Selected));
+    }
+
+    [Fact]
+    public void HistoryStore_ClearFilters_ResetsSearchKindAndTagInSingleGeneration()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var store = new HistoryStore(dispatcher);
+        Assert.False(store.HasActiveFilters);
+
+        store.UpdateSearchText("hello");
+        store.SetSelectedKind(PasteKind.Image);
+        store.ToggleTagFilter(7);
+        Assert.True(store.HasActiveFilters);
+        var genBefore = store.CurrentGeneration;
+
+        store.ClearFilters();
+        Assert.False(store.HasActiveFilters);
+        Assert.Equal(string.Empty, store.SearchText);
+        Assert.Null(store.SelectedKind);
+        Assert.Null(store.SelectedTagId);
+        Assert.Equal(genBefore + 1, store.CurrentGeneration);
+    }
 }

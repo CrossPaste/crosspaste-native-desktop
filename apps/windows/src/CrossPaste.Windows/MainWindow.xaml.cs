@@ -87,9 +87,14 @@ public sealed partial class MainWindow : Window
     private bool _trayIconAdded;
     private bool _isQuitting;
     private bool _suppressSearchTextChanged;
-    private bool _renderedLoadingMore;
+    private bool _renderedHasMoreSlot;
+    private Grid? _loadingMoreSlot;
+    private ProgressRing? _loadingMoreRing;
+    private ulong _renderedGeneration;
     private long? _lastScrolledSelectedPasteId;
     private ulong _lastScrolledGeneration;
+    private bool _isToStartHovered;
+    private string? _syncUnavailableReason;
     private double _appliedWindowHeight = SearchWindowMetrics.DefaultHeight;
     private ThemeMode _appliedThemeMode = ThemeMode.System;
     private bool _appliedIsDark;
@@ -200,6 +205,7 @@ public sealed partial class MainWindow : Window
             OnDelete: pasteId => _ = _historyStore.DeletePasteAsync(pasteId),
             OnEditingTitleChanged: pasteId => _historyStore.EditingCardTitlePasteId = pasteId,
             OnCommitTitleAsync: (pasteId, newTitle) => _historyStore.UpdatePasteTitleAsync(pasteId, newTitle),
+            OnGetCachedPasteTags: pasteId => _historyStore.GetCachedPasteTags(pasteId),
             OnLoadPasteTagsAsync: pasteId => _historyStore.LoadPasteTagsAsync(pasteId),
             OnTogglePasteTagAsync: (pasteId, tagId) => _historyStore.TogglePasteTagAsync(pasteId, tagId),
             OnLoadConnectedDevicesAsync: () => _historyStore.LoadConnectedDevicesAsync(),
@@ -225,6 +231,7 @@ public sealed partial class MainWindow : Window
         _settingsStore.SettingsChanged += OnSharedSettingsChanged;
         _localeStore.LocaleChanged += OnLocaleChanged;
         _systemThemeMonitor.SystemThemeChanged += OnSystemThemeChanged;
+        _updateStore.StateChanged += OnUpdateStateChanged;
 
         _hwnd = WindowNative.GetWindowHandle(this);
         _taskbarCreatedMsg = Win32Interop.RegisterWindowMessage("TaskbarCreated");
@@ -281,6 +288,12 @@ public sealed partial class MainWindow : Window
             handledEventsToo: true);
         CardStripScrollbar.Attach(CardStripScrollViewer, CardStripPanel);
 
+        var toStartShadow = new ThemeShadow();
+        toStartShadow.Receivers.Add(CardStripShadowReceiver);
+        ToStartButton.Shadow = toStartShadow;
+        ToStartButton.Translation = new Vector3(0, 0, 8);
+        ToStartButton.OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(150) };
+
         ConfigureSearchWindow();
         ApplyThemeAndLocaleVisuals();
         Activated += MainWindow_Activated;
@@ -289,9 +302,13 @@ public sealed partial class MainWindow : Window
 
     private void MainWindow_Activated(object sender, Microsoft.UI.Xaml.WindowActivatedEventArgs args)
     {
-        if (args.WindowActivationState == WindowActivationState.Deactivated && _historyStore.IsTypeMenuOpen)
+        if (args.WindowActivationState == WindowActivationState.Deactivated)
         {
-            CloseTypeFilterPopup();
+            _historyStore.ShowTop9Badges = false;
+            if (_historyStore.IsTypeMenuOpen)
+            {
+                CloseTypeFilterPopup();
+            }
         }
     }
 
@@ -357,8 +374,12 @@ public sealed partial class MainWindow : Window
 
         _lastScrolledSelectedPasteId = null;
         _lastScrolledGeneration = 0;
+        _isToStartHovered = false;
+        UpdateToStartVisuals();
+        ToStartButton.Visibility = Visibility.Collapsed;
         UpdateTargetAppBanner();
         UpdateTutorialButtonVisibility();
+        UpdatePortableUpdateButtonVisibility();
         CardStripScrollViewer.ChangeView(0, null, null, disableAnimation: true);
         CardStripScrollbar.ResetVisibility();
 
@@ -476,9 +497,11 @@ public sealed partial class MainWindow : Window
         _historyStore.StateChanged -= OnHistoryStateChanged;
         _historyStore.RelativeTimesChanged -= OnRelativeTimesChanged;
         _historyStore.SettingsChanged -= OnSettingsChanged;
+        _historyStore.SyncProgressChanged -= OnSyncProgressChanged;
         _settingsStore.SettingsChanged -= OnSharedSettingsChanged;
         _localeStore.LocaleChanged -= OnLocaleChanged;
         _systemThemeMonitor.SystemThemeChanged -= OnSystemThemeChanged;
+        _updateStore.StateChanged -= OnUpdateStateChanged;
         _systemThemeMonitor.Dispose();
         _networkMonitor.Dispose();
         _devicesStore.RequestShowMainWindow -= OnDevicesRequestShowMainWindow;
@@ -631,21 +654,68 @@ public sealed partial class MainWindow : Window
         SearchBox.Resources["TextControlPlaceholderForeground"] = placeholderBrush;
         SearchBox.Resources["TextControlPlaceholderForegroundPointerOver"] = placeholderBrush;
         SearchBox.Resources["TextControlPlaceholderForegroundFocused"] = placeholderBrush;
-        TypeFilterButton.Resources["ButtonBackgroundPointerOver"] = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.08);
-        TypeFilterButton.Resources["ButtonBackgroundPressed"] = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.14);
-        SearchLeadingIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
-        TypeFilterIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
-        SettingsIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
-        ToStartIcon.Foreground = onSurfaceBrush;
-        ToStartButton.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SurfaceContainerHigh);
-        CancelCutButton.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
+        var hoverBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.08);
+        var pressedBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.14);
+        var primaryBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
+        var onPrimaryBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnPrimary);
+
+        TypeFilterButton.Resources["ButtonBackgroundPointerOver"] = hoverBrush;
+        TypeFilterButton.Resources["ButtonBackgroundPressed"] = pressedBrush;
+        SettingsButton.Resources["ButtonBackgroundPointerOver"] = hoverBrush;
+        SettingsButton.Resources["ButtonBackgroundPressed"] = pressedBrush;
+        PortableUpdateButton.Resources["ButtonBackgroundPointerOver"] = hoverBrush;
+        PortableUpdateButton.Resources["ButtonBackgroundPressed"] = pressedBrush;
+
+        SearchLeadingIcon.Foreground = primaryBrush;
+        TypeFilterIcon.Foreground = primaryBrush;
+        SettingsIcon.Foreground = primaryBrush;
+        PortableUpdateIcon.Foreground = primaryBrush;
+        PortableUpdateLabel.Foreground = primaryBrush;
+        PortableUpdateLabel.Text = _localeStore.T("update_now");
+
+        // 1:1 Kotlin KeyboardView.kt + macOS QuickPasteKeycapButton styling
+        var keycapBg = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SurfaceContainerHighest);
+        var keycapHoverBg = ThemeBrushHelper.BrushFromArgb(
+            TagChipPalette.CompositeOver(
+                TagChipPalette.WithAlpha(_palette.Scheme.OnSurface, 0.06),
+                _palette.Scheme.SurfaceContainerHighest));
+        var keycapPressedBg = ThemeBrushHelper.BrushFromArgb(
+            TagChipPalette.CompositeOver(
+                TagChipPalette.WithAlpha(_palette.Scheme.OnSurface, 0.12),
+                _palette.Scheme.SurfaceContainerHighest));
+        var keycapBorder = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OutlineVariant);
+        StyleKeycapButton(QuickPasteEnterButton, keycapBg, keycapHoverBg, keycapPressedBg, keycapBorder, onSurfaceBrush);
+        StyleKeycapButton(QuickPasteDoubleClickButton, keycapBg, keycapHoverBg, keycapPressedBg, keycapBorder, onSurfaceBrush);
+        QuickPasteSlashLabel.Foreground = onSurfaceBrush;
+
+        // 1:1 Kotlin SideSearchInputView.kt + macOS cancelCutPill styling
+        CancelCutButton.Background = primaryBrush;
+        CancelCutButton.Foreground = onPrimaryBrush;
+        CancelCutButton.Resources["ButtonBackground"] = primaryBrush;
+        CancelCutButton.Resources["ButtonBackgroundPointerOver"] = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary, 0.90);
+        CancelCutButton.Resources["ButtonBackgroundPressed"] = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary, 0.80);
+        CancelCutButton.Resources["ButtonForeground"] = onPrimaryBrush;
+        CancelCutButton.Resources["ButtonForegroundPointerOver"] = onPrimaryBrush;
+        CancelCutButton.Resources["ButtonForegroundPressed"] = onPrimaryBrush;
+        CancelCutIcon.Foreground = onPrimaryBrush;
+        CancelCutLabel.Foreground = onPrimaryBrush;
+
         PasteToLabel.Foreground = onSurfaceBrush;
-        EmptyStateText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.MutedText);
+        if (_loadingMoreRing is not null)
+        {
+            _loadingMoreRing.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnBackground, 0.50);
+        }
 
         var fontUri = _settingsStore.Snapshot.Font;
         ThemeBrushHelper.ApplyFontFamily(SearchBox, fontUri);
         ThemeBrushHelper.ApplyFontFamily(PasteToLabel, fontUri);
+        ThemeBrushHelper.ApplyFontFamily(QuickPasteSlashLabel, fontUri);
+        ThemeBrushHelper.ApplyFontFamily(QuickPasteDoubleClickButton, fontUri);
+        ThemeBrushHelper.ApplyFontFamily(PortableUpdateLabel, fontUri);
+        ThemeBrushHelper.ApplyFontFamily(SyncUnavailableLabel, fontUri);
+        ThemeBrushHelper.ApplyFontFamily(CancelCutLabel, fontUri);
         ThemeBrushHelper.ApplyFontFamily(EmptyStateText, fontUri);
+        ThemeBrushHelper.ApplyFontFamily(ClearFiltersButton, fontUri);
         _searchToastOverlay.UpdateAppearance(_palette, fontUri);
         CardStripScrollbar.UpdateTheme(_palette);
         _pastePanelController.ApplyAppearance(_palette, fontUri);
@@ -662,8 +732,13 @@ public sealed partial class MainWindow : Window
         SearchBox.PlaceholderText = _localeStore.T("search_clipboard");
         QuickPasteDoubleClickButton.Content = _localeStore.T("double_click");
         CancelCutLabel.Text = _localeStore.T("cancel_cut");
+        ToolTipService.SetToolTip(ToStartButton, _localeStore.T("scroll_to_top"));
         _tutorialButton?.UpdateVisuals(_localeStore.T("getting_started"), _palette, fontUri);
         UpdateTutorialButtonVisibility();
+        UpdatePortableUpdateButtonVisibility();
+        UpdateSyncUnavailableIndicator();
+        UpdateToStartVisuals();
+        UpdateEmptyStateVisuals();
         UpdateTargetAppBanner();
         UpdateSearchBoxIndicator();
         UpdateFocusRingVisuals();
@@ -673,6 +748,86 @@ public sealed partial class MainWindow : Window
         }
         RebuildTagBar(forceRebuild: true);
         RebuildCardStrip(forceRebind: true);
+    }
+
+    private static void StyleKeycapButton(
+        Button button,
+        Brush background,
+        Brush hoverBackground,
+        Brush pressedBackground,
+        Brush borderBrush,
+        Brush foreground)
+    {
+        button.Background = background;
+        button.BorderBrush = borderBrush;
+        button.Foreground = foreground;
+        button.Resources["ButtonBackground"] = background;
+        button.Resources["ButtonBackgroundPointerOver"] = hoverBackground;
+        button.Resources["ButtonBackgroundPressed"] = pressedBackground;
+        button.Resources["ButtonBorderBrush"] = borderBrush;
+        button.Resources["ButtonBorderBrushPointerOver"] = borderBrush;
+        button.Resources["ButtonBorderBrushPressed"] = borderBrush;
+        button.Resources["ButtonForeground"] = foreground;
+        button.Resources["ButtonForegroundPointerOver"] = foreground;
+        button.Resources["ButtonForegroundPressed"] = foreground;
+    }
+
+    private void UpdateToStartVisuals()
+    {
+        var alpha = _isToStartHovered
+            ? SearchWindowMetrics.ToStartHoverOpacity
+            : SearchWindowMetrics.ToStartIdleOpacity;
+        ToStartButton.Background = ThemeBrushHelper.BrushFromArgb(_palette.Ui.AppBackground, alpha);
+        ToStartIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Ui.ImportantColor, alpha);
+    }
+
+    private void UpdateSyncUnavailableIndicator()
+    {
+        if (string.IsNullOrWhiteSpace(_syncUnavailableReason))
+        {
+            SyncUnavailableBadge.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var title = _localeStore.T("sync_status_disconnected");
+        SyncUnavailableBadge.Background = ThemeBrushHelper.BrushFromArgb(_palette.Warning.Container);
+        SyncUnavailableIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Warning.Color);
+        SyncUnavailableLabel.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Warning.OnContainer);
+        SyncUnavailableLabel.Text = title;
+        var rootWidth = RootGrid.ActualWidth > 0 ? RootGrid.ActualWidth : 1280.0;
+        var (sideWidth, _) = SearchWindowMetrics.TopBarColumnWidths(rootWidth);
+        var showLabel = (sideWidth - 32.0) >= 340.0;
+        SyncUnavailableLabel.Visibility = showLabel ? Visibility.Visible : Visibility.Collapsed;
+        SyncUnavailableBadge.Padding = showLabel ? new Thickness(8, 4, 8, 4) : new Thickness(5);
+        ToolTipService.SetToolTip(SyncUnavailableBadge, $"{title}: {_syncUnavailableReason}");
+        SyncUnavailableBadge.Visibility = Visibility.Visible;
+    }
+
+    private void UpdatePortableUpdateButtonVisibility()
+    {
+        PortableUpdateButton.Visibility = _updateStore.HasPortableZipUpdateAvailable
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private void OnUpdateStateChanged()
+    {
+        if (!_isQuitting)
+        {
+            UpdatePortableUpdateButtonVisibility();
+        }
+    }
+
+    private void PortableUpdateButton_Click(object sender, RoutedEventArgs e)
+    {
+        _updateStore.TriggerPrimaryUpdateAction(
+            _settingsStore.Snapshot,
+            _localeStore,
+            _notificationStore);
+        if (_isPanelVisible)
+        {
+            HidePanel(restorePreviousFocus: false);
+        }
     }
 
     private void UpdateTargetAppBanner()
@@ -691,6 +846,7 @@ public sealed partial class MainWindow : Window
     {
         var (_, searchWidth) = SearchWindowMetrics.TopBarColumnWidths(e.NewSize.Width);
         CenterSearchColumn.Width = new GridLength(searchWidth);
+        UpdateSyncUnavailableIndicator();
         if (_bubbleWindow is { IsWindowVisible: true })
         {
             SyncBubbleAnchor();
@@ -980,7 +1136,7 @@ public sealed partial class MainWindow : Window
         switch (state)
         {
             case HostLifecycleState.Starting:
-                EmptyStateText.Text = "Starting CrossPaste...";
+                UpdateEmptyStateVisuals();
                 break;
 
             case HostLifecycleState.Running running:
@@ -1143,16 +1299,16 @@ public sealed partial class MainWindow : Window
         switch (status)
         {
             case SyncStatus.Running running:
-                SyncStatusBanner.IsOpen = false;
+                _syncUnavailableReason = null;
                 _trayTooltip = $"CrossPaste (sync port {running.Port})";
                 break;
 
             case SyncStatus.Unavailable unavailable:
-                SyncStatusBanner.Message = unavailable.Reason;
-                SyncStatusBanner.IsOpen = true;
+                _syncUnavailableReason = unavailable.Reason;
                 _trayTooltip = "CrossPaste (sync unavailable)";
                 break;
         }
+        UpdateSyncUnavailableIndicator();
 
         if (_trayIconAdded)
         {
@@ -1234,17 +1390,69 @@ public sealed partial class MainWindow : Window
         }
 
         var isEmpty = _historyStore.Items.Count == 0;
-        EmptyStatePanel.Visibility = isEmpty ? Visibility.Visible : Visibility.Collapsed;
         if (isEmpty)
         {
             CardStripScrollbar.ResetVisibility();
+            ToStartButton.Visibility = Visibility.Collapsed;
         }
-        if (isEmpty && _lifecycle.ActiveHost is not null)
+        UpdateEmptyStateVisuals();
+    }
+
+    private void UpdateEmptyStateVisuals()
+    {
+        if (_lifecycle.ActiveHost is null)
         {
-            EmptyStateText.Text = string.IsNullOrWhiteSpace(_historyStore.SearchText)
-                ? _localeStore.T("no_pasteboard_activity_detected_yet")
-                : $"No matches for \"{_historyStore.SearchText}\".";
+            EmptyStateIcon.Visibility = Visibility.Collapsed;
+            ClearFiltersButton.Visibility = Visibility.Collapsed;
+            EmptyStateText.Text = "Starting CrossPaste...";
+            EmptyStateText.FontSize = 14;
+            EmptyStateText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.MutedText);
+            EmptyStatePanel.Visibility = Visibility.Visible;
+            return;
         }
+
+        var isEmpty = _historyStore.Items.Count == 0;
+        EmptyStatePanel.Visibility = isEmpty ? Visibility.Visible : Visibility.Collapsed;
+        if (!isEmpty)
+        {
+            return;
+        }
+
+        if (_historyStore.HasActiveFilters)
+        {
+            EmptyStateIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant);
+            EmptyStateIcon.Visibility = Visibility.Visible;
+            EmptyStateText.Text = _localeStore.T("no_pasteboard_activity_detected_yet");
+            EmptyStateText.FontSize = 14;
+            EmptyStateText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant);
+            ClearFiltersButton.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
+            ClearFiltersButton.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            // 1:1 with Kotlin PasteEmptyScreenView.kt: centered titleLarge (22 epx) onSurface text, no icon
+            EmptyStateIcon.Visibility = Visibility.Collapsed;
+            ClearFiltersButton.Visibility = Visibility.Collapsed;
+            EmptyStateText.Text = _localeStore.T("no_pasteboard_activity_detected_yet");
+            EmptyStateText.FontSize = 22;
+            EmptyStateText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
+        }
+    }
+
+    private void ClearFiltersButton_Click(object sender, RoutedEventArgs e)
+    {
+        _suppressSearchTextChanged = true;
+        try
+        {
+            SearchBox.Text = string.Empty;
+        }
+        finally
+        {
+            _suppressSearchTextChanged = false;
+        }
+        UpdateSearchCaretState();
+        _historyStore.ClearFilters();
+        FocusSearchInput();
     }
 
     private void RebuildCardStrip(bool forceRebind)
@@ -1253,10 +1461,29 @@ public sealed partial class MainWindow : Window
         var items = _historyStore.Items;
         var scrollTargetId = _historyStore.PrimaryScrollTargetPasteId;
         var showTop9 = _historyStore.ShowTop9Badges;
+        var fontUri = _settingsStore.Snapshot.Font;
+        var showHasMoreSlot = items.Count > 0 && _historyStore.HasMore;
+
+        var currentGeneration = _historyStore.DisplayedGeneration;
+        var generationChanged = currentGeneration != _renderedGeneration;
+
+        var nextIds = new List<long>(items.Count);
+        for (var i = 0; i < items.Count; i++)
+        {
+            nextIds.Add(items[i].Id);
+        }
+
+        var adjustedScrollOffset = CardStripViewportAnchor.ComputeAdjustedScrollOffset(
+            previousIds: _renderedCardIds,
+            nextIds: nextIds,
+            generationChanged: generationChanged,
+            currentHorizontalOffset: CardStripScrollViewer.HorizontalOffset,
+            cardSize: metrics.CardSize,
+            spacing: SearchWindowMetrics.Padding);
 
         var sameOrder = !forceRebind
             && items.Count == _renderedCardIds.Count
-            && _historyStore.IsLoadingMore == _renderedLoadingMore;
+            && showHasMoreSlot == _renderedHasMoreSlot;
         if (sameOrder)
         {
             for (var i = 0; i < items.Count; i++)
@@ -1289,22 +1516,43 @@ public sealed partial class MainWindow : Window
                         relativeTime: _historyStore.GetRelativeTimeLabel(item.Id),
                         syncProgress: _historyStore.GetSyncProgress(item.Id),
                         isPanelVisible: _isPanelVisible,
+                        fontUri: fontUri,
                         forceRebind: forceRebind);
                 }
             }
         }
         else
         {
-            CardStripPanel.Children.Clear();
-            _renderedCardIds.Clear();
+            // Detach and remove the trailing loading slot temporarily so indices 0..items.Count-1
+            // map 1:1 to PasteCardControl elements during in-place diffing.
+            if (_loadingMoreSlot is not null)
+            {
+                CardStripPanel.Children.Remove(_loadingMoreSlot);
+            }
 
-            var newIds = new HashSet<long>(items.Count);
+            var newIds = new HashSet<long>(nextIds);
+
+            // Remove stale cards that left the list without clearing live cards that remain.
+            for (var i = CardStripPanel.Children.Count - 1; i >= 0; i--)
+            {
+                if (CardStripPanel.Children[i] is PasteCardControl existingCard
+                    && !newIds.Contains(existingCard.PasteId))
+                {
+                    CardStripPanel.Children.RemoveAt(i);
+                }
+            }
+
+            foreach (var staleId in _cardControlsById.Keys.Where(id => !newIds.Contains(id)).ToList())
+            {
+                if (_cardControlsById.Remove(staleId, out var staleControl))
+                {
+                    staleControl.DetachFromStrip();
+                }
+            }
+
             for (var i = 0; i < items.Count; i++)
             {
                 var item = items[i];
-                newIds.Add(item.Id);
-                _renderedCardIds.Add(item.Id);
-
                 if (!_cardControlsById.TryGetValue(item.Id, out var control))
                 {
                     control = new PasteCardControl(
@@ -1315,7 +1563,9 @@ public sealed partial class MainWindow : Window
                         _localeStore,
                         _historyStore.Tags,
                         _historyStore.ConnectedDevices,
-                        _cardCallbacks);
+                        _cardCallbacks,
+                        fontUri: fontUri,
+                        shadowReceiver: CardStripShadowReceiver);
                     _cardControlsById[item.Id] = control;
                 }
 
@@ -1332,46 +1582,73 @@ public sealed partial class MainWindow : Window
                     relativeTime: _historyStore.GetRelativeTimeLabel(item.Id),
                     syncProgress: _historyStore.GetSyncProgress(item.Id),
                     isPanelVisible: _isPanelVisible,
+                    fontUri: fontUri,
                     forceRebind: forceRebind);
 
-                CardStripPanel.Children.Add(control);
-            }
-
-            foreach (var staleId in _cardControlsById.Keys.Where(id => !newIds.Contains(id)).ToList())
-            {
-                if (_cardControlsById.Remove(staleId, out var staleControl))
+                if (i < CardStripPanel.Children.Count && ReferenceEquals(CardStripPanel.Children[i], control))
                 {
-                    staleControl.DetachFromStrip();
+                    continue;
+                }
+
+                var existingIdx = CardStripPanel.Children.IndexOf(control);
+                if (existingIdx >= 0)
+                {
+                    CardStripPanel.Children.Move((uint)existingIdx, (uint)i);
+                }
+                else
+                {
+                    CardStripPanel.Children.Insert(i, control);
                 }
             }
 
-            _renderedLoadingMore = _historyStore.IsLoadingMore;
-            if (_historyStore.IsLoadingMore)
+            // Remove any unexpected trailing elements beyond items.Count.
+            while (CardStripPanel.Children.Count > items.Count)
             {
-                CardStripPanel.Children.Add(new Grid
-                {
-                    Width = metrics.CardSize,
-                    Height = metrics.CardSize,
-                    Children =
-                    {
-                        new ProgressRing
-                        {
-                            IsActive = true,
-                            Width = 32,
-                            Height = 32,
-                            HorizontalAlignment = HorizontalAlignment.Center,
-                            VerticalAlignment = VerticalAlignment.Center,
-                        }
-                    }
-                });
+                CardStripPanel.Children.RemoveAt(CardStripPanel.Children.Count - 1);
+            }
+
+            // 1:1 with Kotlin SidePasteboardContentView.kt: trailing cardSize-wide spinner slot
+            // shown whenever items.isNotEmpty() && !loadAll (i.e. HasMore).
+            if (showHasMoreSlot)
+            {
+                EnsureLoadingMoreSlot(metrics);
+                CardStripPanel.Children.Add(_loadingMoreSlot!);
+            }
+
+            _renderedCardIds.Clear();
+            _renderedCardIds.AddRange(nextIds);
+            _renderedHasMoreSlot = showHasMoreSlot;
+        }
+
+        _renderedGeneration = currentGeneration;
+
+        if (adjustedScrollOffset is double targetOffset)
+        {
+            if (targetOffset > CardStripScrollViewer.ScrollableWidth)
+            {
+                // Flush layout first when prepending while scrolled near the end so ScrollableWidth
+                // includes the newly inserted cards before anchoring HorizontalOffset.
+                CardStripScrollViewer.UpdateLayout();
+            }
+            CardStripScrollViewer.ChangeView(targetOffset, null, null, disableAnimation: true);
+            if (targetOffset <= 0.5)
+            {
+                ToStartButton.Visibility = Visibility.Collapsed;
             }
         }
 
-        if (scrollTargetId != _lastScrolledSelectedPasteId || _historyStore.DisplayedGeneration != _lastScrolledGeneration)
+        var preservedScrolledAnchor = adjustedScrollOffset is double preserved && preserved > 0.5;
+        if (!preservedScrolledAnchor
+            && (scrollTargetId != _lastScrolledSelectedPasteId || currentGeneration != _lastScrolledGeneration))
         {
             _lastScrolledSelectedPasteId = scrollTargetId;
-            _lastScrolledGeneration = _historyStore.DisplayedGeneration;
+            _lastScrolledGeneration = currentGeneration;
             EnsureSelectedCardVisible(metrics);
+        }
+        else if (preservedScrolledAnchor)
+        {
+            _lastScrolledSelectedPasteId = scrollTargetId;
+            _lastScrolledGeneration = currentGeneration;
         }
 
         if (_bubbleWindow is { IsWindowVisible: true })
@@ -1380,6 +1657,53 @@ public sealed partial class MainWindow : Window
         }
 
         CardStripScrollbar.SyncFromScrollViewer(revealIfOffsetChanged: false);
+        CheckAutoPagination(metrics);
+    }
+
+    private void EnsureLoadingMoreSlot(SearchWindowMetrics metrics)
+    {
+        if (_loadingMoreSlot is null || _loadingMoreRing is null)
+        {
+            _loadingMoreRing = new ProgressRing
+            {
+                IsActive = true,
+                Width = 32,
+                Height = 32,
+                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnBackground, 0.50),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            _loadingMoreSlot = new Grid
+            {
+                Width = metrics.CardSize,
+                Height = metrics.CardSize,
+                Children = { _loadingMoreRing },
+            };
+        }
+        else
+        {
+            _loadingMoreSlot.Width = metrics.CardSize;
+            _loadingMoreSlot.Height = metrics.CardSize;
+            _loadingMoreRing.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnBackground, 0.50);
+        }
+    }
+
+    private void CheckAutoPagination(SearchWindowMetrics metrics)
+    {
+        if (!_historyStore.HasMore || _historyStore.IsLoadingMore)
+        {
+            return;
+        }
+        var viewportWidth = CardStripScrollViewer.ViewportWidth;
+        if (viewportWidth <= 0)
+        {
+            return;
+        }
+        var remainingPx = CardStripScrollViewer.ScrollableWidth - CardStripScrollViewer.HorizontalOffset;
+        if (remainingPx <= viewportWidth)
+        {
+            _ = _historyStore.LoadMoreAsync();
+        }
     }
 
     private void EnsureSelectedCardVisible(SearchWindowMetrics metrics)
@@ -1408,10 +1732,12 @@ public sealed partial class MainWindow : Window
         if (cardLeft < viewportLeft)
         {
             CardStripScrollViewer.ChangeView(Math.Max(0, cardLeft - SearchWindowMetrics.Padding), null, null);
+            CardStripScrollbar.NotifyUserScrolled();
         }
         else if (cardRight > viewportLeft + viewportWidth)
         {
             CardStripScrollViewer.ChangeView(cardRight - viewportWidth + SearchWindowMetrics.Padding, null, null);
+            CardStripScrollbar.NotifyUserScrolled();
         }
     }
 
@@ -1509,11 +1835,13 @@ public sealed partial class MainWindow : Window
         bool isKeyboardHighlighted)
     {
         var edge = isSelected ? TagChipEdge.Selected : TagChipEdge.Rest;
+        var fontUri = _settingsStore.Snapshot.Font;
+        var accentBrush = ThemeBrushHelper.BrushFromArgb(chipPalette.AccentArgb);
         var dot = new Ellipse
         {
             Width = 8,
             Height = 8,
-            Fill = ThemeBrushHelper.BrushFromArgb(chipPalette.AccentArgb),
+            Fill = accentBrush,
             VerticalAlignment = VerticalAlignment.Center,
         };
         var label = new TextBlock
@@ -1526,6 +1854,7 @@ public sealed partial class MainWindow : Window
             MaxWidth = 140,
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
+        ThemeBrushHelper.ApplyFontFamily(label, fontUri);
 
         var content = new StackPanel
         {
@@ -1536,18 +1865,54 @@ public sealed partial class MainWindow : Window
         content.Children.Add(dot);
         content.Children.Add(label);
 
+        var lip = new Border
+        {
+            Height = SearchWindowMetrics.TagChipHeight,
+            CornerRadius = new CornerRadius(SearchWindowMetrics.TagChipHeight / 2.0),
+            Background = accentBrush,
+            Margin = new Thickness(0, 1, 0, -1),
+            Opacity = TagChipPalette.LipDepth(edge) > 0 ? 1.0 : 0.0,
+            IsHitTestVisible = false,
+        };
+
         var chip = new Border
         {
             Height = SearchWindowMetrics.TagChipHeight,
             CornerRadius = new CornerRadius(SearchWindowMetrics.TagChipHeight / 2.0),
-            Padding = new Thickness(10, 0, 12, 0),
+            Padding = new Thickness(12, 0, 12, 0),
             Background = ThemeBrushHelper.BrushFromArgb(isSelected ? chipPalette.SelectedContainerArgb : chipPalette.ContainerArgb),
             BorderBrush = ThemeBrushHelper.BrushFromArgb(chipPalette.BorderArgb(edge)),
             BorderThickness = new Thickness(TagChipPalette.BorderWidth(edge)),
             Child = content,
         };
 
+        var pillHost = new Grid
+        {
+            Margin = new Thickness(0, 0, 0, 1),
+            Children = { lip, chip },
+        };
+
         var capturedId = tag.Id;
+        chip.PointerEntered += (_, _) =>
+        {
+            if (isSelected || _tagDragState.IsDragging(capturedId))
+            {
+                return;
+            }
+            chip.BorderBrush = ThemeBrushHelper.BrushFromArgb(chipPalette.BorderArgb(TagChipEdge.Hovered));
+            chip.BorderThickness = new Thickness(TagChipPalette.BorderWidth(TagChipEdge.Hovered));
+            lip.Opacity = TagChipPalette.LipDepth(TagChipEdge.Hovered) > 0 ? 1.0 : 0.0;
+        };
+        chip.PointerExited += (_, _) =>
+        {
+            if (isSelected || _tagDragState.IsDragging(capturedId))
+            {
+                return;
+            }
+            chip.BorderBrush = ThemeBrushHelper.BrushFromArgb(chipPalette.BorderArgb(TagChipEdge.Rest));
+            chip.BorderThickness = new Thickness(TagChipPalette.BorderWidth(TagChipEdge.Rest));
+            lip.Opacity = TagChipPalette.LipDepth(TagChipEdge.Rest) > 0 ? 1.0 : 0.0;
+        };
         chip.Tapped += (_, e) =>
         {
             e.Handled = true;
@@ -1578,7 +1943,7 @@ public sealed partial class MainWindow : Window
             Padding = new Thickness(1),
             RenderTransformOrigin = new global::Windows.Foundation.Point(0.5, 0.5),
             RenderTransform = transform,
-            Child = chip,
+            Child = pillHost,
         };
 
         wrapper.PointerPressed += (sender, e) => OnTagChipPointerPressed(capturedId, wrapper, e);
@@ -1661,6 +2026,10 @@ public sealed partial class MainWindow : Window
         {
             _tagDragSavedChipBackground = innerChip.Background;
             innerChip.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SurfaceContainerHighest);
+        }
+        if (wrapper.Child is Grid dragPillHost && dragPillHost.Children.Count > 0 && dragPillHost.Children[0] is Border dragLip)
+        {
+            dragLip.Opacity = 0.0;
         }
     }
 
@@ -1802,6 +2171,10 @@ public sealed partial class MainWindow : Window
         if (_tagChipInnersById.TryGetValue(tagId, out var innerChip) && _tagDragSavedChipBackground is not null)
         {
             innerChip.Background = _tagDragSavedChipBackground;
+        }
+        if (wrapper.Child is Grid resetPillHost && resetPillHost.Children.Count > 0 && resetPillHost.Children[0] is Border resetLip)
+        {
+            resetLip.Opacity = _historyStore.SelectedTagId == tagId ? 1.0 : 0.0;
         }
         _tagDragSavedChipBackground = null;
     }
@@ -2028,6 +2401,7 @@ public sealed partial class MainWindow : Window
             VerticalAlignment = VerticalAlignment.Center,
         };
 
+        var fontUri = _settingsStore.Snapshot.Font;
         var measureText = new TextBlock
         {
             Text = string.IsNullOrEmpty(initialText) ? " " : initialText,
@@ -2039,6 +2413,7 @@ public sealed partial class MainWindow : Window
             IsHitTestVisible = false,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        ThemeBrushHelper.ApplyFontFamily(measureText, fontUri);
         AutomationProperties.SetAccessibilityView(measureText, AccessibilityView.Raw);
 
         var box = new TextBox
@@ -2056,6 +2431,7 @@ public sealed partial class MainWindow : Window
             AcceptsReturn = false,
             TextWrapping = TextWrapping.NoWrap,
         };
+        ThemeBrushHelper.ApplyFontFamily(box, fontUri);
         box.TextChanged += (_, _) =>
         {
             measureText.Text = string.IsNullOrEmpty(box.Text) ? " " : box.Text;
@@ -2184,23 +2560,32 @@ public sealed partial class MainWindow : Window
 
     private Button BuildAddTagButton()
     {
+        // 1:1 with Kotlin SearchTagsView.kt AddTagChip & macOS AddTagChipButton:
+        // transparent idle capsule, zero border, Primary '+' icon, subtle hover tint.
+        var transparent = new SolidColorBrush(Colors.Transparent);
         var btn = new Button
         {
             Height = SearchWindowMetrics.TagChipHeight,
             MinWidth = SearchWindowMetrics.TagAddChipMinWidth,
             Padding = new Thickness(12, 0, 12, 0),
             CornerRadius = new CornerRadius(SearchWindowMetrics.TagChipHeight / 2.0),
-            Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SurfaceContainerHigh),
-            BorderBrush = ThemeBrushHelper.BrushFromArgb(_palette.Ui.LightBorderColor),
-            BorderThickness = new Thickness(1),
+            Background = transparent,
+            BorderBrush = transparent,
+            BorderThickness = new Thickness(0),
             IsTabStop = false,
             Content = new CrossPasteIconView
             {
                 Icon = CrossPasteIcon.Add,
                 IconSize = 16,
-                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface),
+                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary),
             }
         };
+        btn.Resources["ButtonBackground"] = transparent;
+        btn.Resources["ButtonBackgroundPointerOver"] = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.08);
+        btn.Resources["ButtonBackgroundPressed"] = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.14);
+        btn.Resources["ButtonBorderBrush"] = transparent;
+        btn.Resources["ButtonBorderBrushPointerOver"] = transparent;
+        btn.Resources["ButtonBorderBrushPressed"] = transparent;
         btn.Click += (_, _) => _historyStore.BeginDraftNewTag(_localeStore.T("unnamed"));
         return btn;
     }
@@ -2583,22 +2968,20 @@ public sealed partial class MainWindow : Window
     private void CardStripScrollViewer_ViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
     {
         var metrics = new SearchWindowMetrics(EffectiveSearchWindowHeight);
-        var stride = metrics.CardSize + SearchWindowMetrics.Padding;
-        var viewportWidth = Math.Max(1.0, CardStripScrollViewer.ViewportWidth);
-        var visibleCount = Math.Max(1, (int)Math.Floor(viewportWidth / stride));
-        var firstVisibleIndex = (int)Math.Floor(CardStripScrollViewer.HorizontalOffset / stride);
-
-        // Kotlin ToStartView threshold: firstVisibleItemIndex >= visibleCount * 3
-        ToStartButton.Visibility = firstVisibleIndex >= visibleCount * 3
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-
-        // Auto-pagination when within one viewport of the end
-        var remainingPx = CardStripScrollViewer.ScrollableWidth - CardStripScrollViewer.HorizontalOffset;
-        if (_historyStore.HasMore && !_historyStore.IsLoadingMore && remainingPx <= viewportWidth)
+        var showToStart = _historyStore.Items.Count > 0
+            && CardStripViewportAnchor.ShouldShowToStart(
+                CardStripScrollViewer.HorizontalOffset,
+                CardStripScrollViewer.ViewportWidth,
+                metrics.CardSize,
+                SearchWindowMetrics.Padding);
+        ToStartButton.Visibility = showToStart ? Visibility.Visible : Visibility.Collapsed;
+        if (!showToStart && _isToStartHovered)
         {
-            _ = _historyStore.LoadMoreAsync();
+            _isToStartHovered = false;
+            UpdateToStartVisuals();
         }
+
+        CheckAutoPagination(metrics);
     }
 
     private void RootGrid_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
@@ -4086,6 +4469,18 @@ public sealed partial class MainWindow : Window
             PositionBottomDockedOnActiveMonitor(useWindowMonitor: true);
             RebuildCardStrip(forceRebind: true);
         }
+    }
+
+    private void ToStartButton_PointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        _isToStartHovered = true;
+        UpdateToStartVisuals();
+    }
+
+    private void ToStartButton_PointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        _isToStartHovered = false;
+        UpdateToStartVisuals();
     }
 
     private void ToStartButton_Click(object sender, RoutedEventArgs e)
