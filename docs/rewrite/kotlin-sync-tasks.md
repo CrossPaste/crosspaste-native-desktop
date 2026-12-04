@@ -125,25 +125,25 @@ Most substantive changes in Kotlin `2.3.2` are sync-engine, transport-stability,
 
 ## Priority 4 — Cross-Platform UI Polish & Secondary Features
 
-- [ ] **P4-1: Distinguish `iPhone Duo` (`iPhone19,4`) in device lists** *(Kotlin `#5342`)*
+- [x] **P4-1: Distinguish `iPhone Duo` (`iPhone19,4`) in device lists** *(Kotlin `#5342`)*
   - **Kotlin reference**: `Platform.kt`, `PlatformIcon.kt`, `IphoneDuoIcon.kt`.
   - **Targets**: `crates/crosspaste-core/src/platform.rs`, `crates/crosspaste-ui-core/src/devices.rs`, `assets/icons/manifest.toml`, `apps/macos/`, `apps/windows/`, `apps/linux/`.
   - **Scope**: Detect the `iPhone19,4` hardware model identifier, add a `DevicePlatformKind::IphoneDuo` variant and folded-chassis icon glyph, and render it with existing sync-state tinting across all shells.
 
-- [ ] **P4-2: Upgrade Windows `PasteDetailDialog` & fix macOS `ColorPickerSheetView` contrast**
+- [x] **P4-2: Upgrade Windows `PasteDetailDialog` & fix macOS `ColorPickerSheetView` contrast**
   - **Targets**: `apps/windows/src/CrossPaste.Windows/PasteDetailDialog.cs`, `apps/macos/Sources/CrossPasteCore/ColorPickerSheetView.swift`.
   - **Scope**:
     - Bring Windows `PasteDetailDialog` up to macOS `PasteDetailSheetView` parity: colored header with source icon and relative time, image pixel dimensions, animated GIF/WebP playback, multi-image file list, URL title, interactive tag toggle strip, checkerboard alpha-composited color preview, and footer actions (`Delete`, `Copy`, `Paste Primary Type`, `Paste`, `Cancel`).
     - Update macOS `ColorPickerSheetView` preview hex text color to composite translucent colors over the checkerboard before choosing black/white text contrast (matching Windows `CardColorAccessibility.ResolveColorCardTextArgb`).
 
-- [ ] **P4-3: Wire `InstallCliDialog` first-run prompt (`show_install_cli_prompt`)**
+- [x] **P4-3: Wire `InstallCliDialog` first-run prompt (`show_install_cli_prompt`)**
   - **Spec / Kotlin reference**: [ui-spec/main-window-and-settings.md](ui-spec/main-window-and-settings.md), `InstallCliDialog.kt`.
   - **Targets**: `apps/macos/Sources/CrossPasteCore/`, `apps/windows/src/CrossPaste.Windows/`.
-  - **Scope**: Decide whether to show the first-run CLI install prompt (backing config `show_install_cli_prompt` and i18n key `install_cli_tool_prompt` already exist) or remove the unused prompt plumbing if CLI installation stays manual-only under Extension → Command Line.
+  - **Scope**: Wired the one-time macOS `InstallCliDialog` startup overlay (`InstallCliDialogView.swift`, gated on `showInstallCliPrompt`, `.notInstalled` CLI probe state, and higher-priority modals such as `GrantAccessibilityDialog`, matching Kotlin `MainWindow.kt` `StartupPrompts`).
 
-- [ ] **P4-4: Evaluate Chrome extension `NativeMessagingHostService`**
+- [x] **P4-4: Evaluate Chrome extension `NativeMessagingHostService`**
   - **Kotlin reference**: `NativeMessagingHostService.kt`, Kotlin `#5356`.
-  - **Scope**: Kotlin `#5356` retired LAN sync from the Chrome extension and kept it as a local-only clipboard manager with native-host pause/resume. Decide whether `crosspaste-native-desktop` should port the local Native Messaging manifest/host or omit it until Cloud Clipboard ships.
+  - **Scope**: Decided to omit Chrome extension `NativeMessagingHostService` for now and re-evaluate when Cloud Clipboard ships; recorded in [divergences/sync.md](divergences/sync.md) and [after-migration.md](after-migration.md).
 
 ---
 
@@ -163,7 +163,7 @@ Verified present in `crosspaste-native-desktop` as of `5da43fa`:
 
 Tracked elsewhere and intentionally excluded from the first-release parity backlog:
 
-- Pairing v2 (SAS) fallback and browser-extension LAN sync ([plan.md](plan.md#decisions), [REWRITE.md](../REWRITE.md#first-release-scope))
+- Pairing v2 (SAS) fallback, browser-extension LAN sync, and Chrome extension `NativeMessagingHostService` ([plan.md](plan.md#decisions), [REWRITE.md](../REWRITE.md#first-release-scope), [divergences/sync.md](divergences/sync.md), [after-migration.md](after-migration.md))
 - Persistent SQLite `TaskExecutor` for sync/pull/icon/OpenGraph retries ([divergences/sync.md](divergences/sync.md))
 - Migrating `appConfig.json` to an atomic-update storage format, HEIC/SVG web-image retention, bounded HTML text parsing, and failed-capture partial-file cleanup ([after-migration.md](after-migration.md))
 - CJK/Hangul search tokenization alignment with ICU4J `CjkBreakEngine` ([divergences/capture.md](divergences/capture.md))

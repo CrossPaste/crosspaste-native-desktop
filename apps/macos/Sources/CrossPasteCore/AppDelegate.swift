@@ -672,10 +672,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
             // Do not dismiss Main Window while an OS sheet/modal overlay or IME composition is active.
             if self.mainWindowController.isKeyWindow {
-                if self.mainWindowController.hasAttachedSheet
-                    || self.devicesStore.activeDialog != nil
+                let hasBlockingModal = self.devicesStore.activeDialog != nil
                     || self.devicesStore.snapshot.unverifiedDevice != nil
                     || self.shortcutsStore.showGrantAccessibilityDialog
+                    || self.shortcutsStore.activeEditingAction != nil
+                    || self.storageStore.isMigrating
+                    || self.updateStore.showUpdateDialog
+                if self.mainWindowController.hasAttachedSheet
+                    || hasBlockingModal
+                    || self.settingsStore.isShowingInstallCliPrompt(hasBlockingModal: hasBlockingModal)
                 {
                     return event
                 }

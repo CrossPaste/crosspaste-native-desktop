@@ -78,6 +78,7 @@ internal static class ThemeBrushHelper
         DevicePlatformKind.Macos => CrossPasteIcon.DeviceMacos,
         DevicePlatformKind.Linux => CrossPasteIcon.DeviceLinux,
         DevicePlatformKind.Iphone => CrossPasteIcon.DeviceIphone,
+        DevicePlatformKind.IphoneDuo => CrossPasteIcon.DeviceIphoneDuo,
         DevicePlatformKind.Ipad => CrossPasteIcon.DeviceIpad,
         DevicePlatformKind.Android => CrossPasteIcon.DeviceAndroid,
         DevicePlatformKind.Harmony => CrossPasteIcon.DeviceHarmony,

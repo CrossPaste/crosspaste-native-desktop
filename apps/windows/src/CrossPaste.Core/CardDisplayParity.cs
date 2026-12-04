@@ -138,6 +138,54 @@ public static class CardColorAccessibility
     }
 
     /// <summary>
+    /// Text foreground and optional opaque pill backdrop for a hex label rendered over a
+    /// checkerboard swatch preview.
+    /// </summary>
+    public readonly record struct CheckerboardTextStyle(
+        uint TextArgb,
+        uint? BadgeBackgroundArgb);
+
+    /// <summary>
+    /// Evaluates WCAG contrast independently against both the composited light and dark
+    /// checkerboard tiles over <paramref name="surfaceArgb"/>. When neither black nor white text
+    /// achieves at least 4.5:1 contrast across both tiles (e.g. a transparent color over a dark
+    /// theme checkerboard), returns an opaque pill backdrop matching <paramref name="surfaceArgb"/>
+    /// with guaranteed high-contrast text.
+    /// </summary>
+    public static CheckerboardTextStyle ResolveCheckerboardTextStyle(int colorArgb, uint surfaceArgb)
+    {
+        const double minContrast = 4.5;
+        var opaqueSurface = surfaceArgb | 0xFF00_0000u;
+        var lightTile = TagChipPalette.CompositeOver(0xE6FF_FFFFu, opaqueSurface);
+        var darkTile = TagChipPalette.CompositeOver(0x4780_8080u, opaqueSurface);
+
+        var rawBits = unchecked((uint)colorArgb);
+        var isOpaque = ((rawBits >> 24) & 0xFF) == 0xFF;
+        var overLight = isOpaque ? rawBits : TagChipPalette.CompositeOver(rawBits, lightTile);
+        var overDark = isOpaque ? rawBits : TagChipPalette.CompositeOver(rawBits, darkTile);
+
+        var blackMinContrast = Math.Min(
+            ContrastRatio(overLight, BlackArgb),
+            ContrastRatio(overDark, BlackArgb));
+        var whiteMinContrast = Math.Min(
+            ContrastRatio(overLight, WhiteArgb),
+            ContrastRatio(overDark, WhiteArgb));
+
+        if (Math.Max(blackMinContrast, whiteMinContrast) >= minContrast)
+        {
+            var textArgb = blackMinContrast >= whiteMinContrast ? BlackArgb : WhiteArgb;
+            return new CheckerboardTextStyle(textArgb, BadgeBackgroundArgb: null);
+        }
+
+        if (isOpaque)
+        {
+            return new CheckerboardTextStyle(BestTextColorArgb(rawBits), BadgeBackgroundArgb: null);
+        }
+
+        return new CheckerboardTextStyle(BestTextColorArgb(opaqueSurface), BadgeBackgroundArgb: opaqueSurface);
+    }
+
+    /// <summary>
     /// Preserves Kotlin's exact <c>0x8A8A8A8A</c> character-count ink on standard light/dark cards
     /// while boosting legibility on mid-gray extracted HTML backgrounds (~0.18..0.45 luminance).
     /// </summary>
@@ -149,6 +197,45 @@ public static class CardColorAccessibility
             return TagChipPalette.WithAlpha(BestTextColorArgb(backgroundArgb), 0.72);
         }
         return BottomGradientDefaultTextArgb;
+    }
+}
+
+/// <summary>
+/// Responsive bounds for the Windows on-demand <c>PasteDetailDialog</c> so its fixed header and
+/// footer remain visible inside the compact Search Window (<c>250..420 epx</c>, default <c>332</c>).
+/// </summary>
+public readonly record struct PasteDetailLayoutMetrics(
+    double Width,
+    double MaxHeight,
+    double ImagePreviewMaxWidth,
+    double ImagePreviewMaxHeight,
+    double ColorSwatchHeight)
+{
+    public const double DefaultWidth = 560.0;
+    public const double DefaultMaxHeight = 460.0;
+    public const double MinWidth = 360.0;
+    public const double MinHeight = 200.0;
+    public const double HorizontalMargin = 32.0;
+    public const double VerticalMargin = 24.0;
+    public const double DefaultImagePreviewMaxHeight = 240.0;
+    public const double MinImagePreviewMaxHeight = 88.0;
+    public const double DefaultColorSwatchHeight = 160.0;
+    public const double MinColorSwatchHeight = 64.0;
+    private const double NonBodyChromeReserveHeight = 180.0;
+
+    public static PasteDetailLayoutMetrics Compute(double hostWidth, double hostHeight)
+    {
+        var width = hostWidth > 0
+            ? Math.Clamp(hostWidth - HorizontalMargin, Math.Min(MinWidth, hostWidth), DefaultWidth)
+            : DefaultWidth;
+        var maxHeight = hostHeight > 0
+            ? Math.Clamp(hostHeight - VerticalMargin, Math.Min(MinHeight, hostHeight), DefaultMaxHeight)
+            : DefaultMaxHeight;
+        var imageMaxWidth = Math.Max(120.0, width - 32.0);
+        var availableBodyHeight = Math.Max(0.0, maxHeight - NonBodyChromeReserveHeight);
+        var imageMaxHeight = Math.Clamp(availableBodyHeight, MinImagePreviewMaxHeight, DefaultImagePreviewMaxHeight);
+        var swatchHeight = Math.Clamp(availableBodyHeight, MinColorSwatchHeight, DefaultColorSwatchHeight);
+        return new PasteDetailLayoutMetrics(width, maxHeight, imageMaxWidth, imageMaxHeight, swatchHeight);
     }
 }
 
