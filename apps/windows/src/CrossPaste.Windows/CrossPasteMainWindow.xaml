@@ -199,49 +199,127 @@
                     </Border>
                 </Grid>
 
-                <!-- Dismissible Settings Error Banner -->
-                <Border
-                    x:Name="ErrorBannerBorder"
-                    Grid.Row="1"
-                    Margin="16,0,16,8"
-                    Padding="12,8"
-                    CornerRadius="8"
-                    Visibility="Collapsed">
-                    <Grid ColumnSpacing="8">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-                        <icons:CrossPasteIconView
-                            x:Name="ErrorBannerIcon"
-                            Grid.Column="0"
-                            Icon="WarningFilled"
-                            IconSize="15"
-                            VerticalAlignment="Center" />
-                        <TextBlock
-                            x:Name="ErrorBannerText"
-                            Grid.Column="1"
-                            FontSize="12"
-                            TextWrapping="Wrap"
-                            MaxLines="2"
-                            VerticalAlignment="Center" />
-                        <Button
-                            x:Name="ErrorBannerDismissButton"
-                            Grid.Column="2"
-                            Padding="4"
-                            MinWidth="24"
-                            MinHeight="24"
-                            BorderThickness="0"
-                            Background="Transparent"
-                            Click="ErrorBannerDismissButton_Click">
+                <!-- Content Banners (Settings Error + First-Launch Taskbar Tray Tip) -->
+                <StackPanel Grid.Row="1" Orientation="Vertical">
+                    <!-- Dismissible Settings Error Banner -->
+                    <Border
+                        x:Name="ErrorBannerBorder"
+                        Margin="16,0,16,8"
+                        Padding="12,8"
+                        CornerRadius="8"
+                        Visibility="Collapsed">
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
                             <icons:CrossPasteIconView
-                                x:Name="ErrorBannerCloseIcon"
-                                Icon="Close"
-                                IconSize="14" />
-                        </Button>
-                    </Grid>
-                </Border>
+                                x:Name="ErrorBannerIcon"
+                                Grid.Column="0"
+                                Icon="WarningFilled"
+                                IconSize="15"
+                                VerticalAlignment="Center" />
+                            <TextBlock
+                                x:Name="ErrorBannerText"
+                                Grid.Column="1"
+                                FontSize="12"
+                                TextWrapping="Wrap"
+                                MaxLines="2"
+                                VerticalAlignment="Center" />
+                            <Button
+                                x:Name="ErrorBannerDismissButton"
+                                Grid.Column="2"
+                                Padding="4"
+                                MinWidth="24"
+                                MinHeight="24"
+                                BorderThickness="0"
+                                Background="Transparent"
+                                Click="ErrorBannerDismissButton_Click">
+                                <icons:CrossPasteIconView
+                                    x:Name="ErrorBannerCloseIcon"
+                                    Icon="Close"
+                                    IconSize="14" />
+                            </Button>
+                        </Grid>
+                    </Border>
+
+                    <!-- Dismissible First-Launch Windows Taskbar Tray Icon Tip -->
+                    <Border
+                        x:Name="TrayPinTipBannerBorder"
+                        Margin="16,0,16,8"
+                        Padding="12,10"
+                        CornerRadius="12"
+                        BorderThickness="1"
+                        Visibility="Collapsed">
+                        <Grid ColumnSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Border
+                                x:Name="TrayPinTipIconBadge"
+                                Grid.Column="0"
+                                Width="28"
+                                Height="28"
+                                CornerRadius="8"
+                                VerticalAlignment="Top">
+                                <icons:CrossPasteIconView
+                                    x:Name="TrayPinTipIcon"
+                                    Icon="PushPin"
+                                    IconSize="16"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center" />
+                            </Border>
+                            <StackPanel
+                                Grid.Column="1"
+                                Orientation="Vertical"
+                                Spacing="4"
+                                VerticalAlignment="Center">
+                                <TextBlock
+                                    x:Name="TrayPinTipTitleText"
+                                    FontSize="13"
+                                    FontWeight="SemiBold"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    x:Name="TrayPinTipDescText"
+                                    FontSize="12"
+                                    TextWrapping="Wrap" />
+                                <Button
+                                    x:Name="TrayPinTipActionButton"
+                                    Height="28"
+                                    MinHeight="28"
+                                    Margin="0,4,0,0"
+                                    Padding="12,0,12,0"
+                                    CornerRadius="14"
+                                    BorderThickness="0"
+                                    HorizontalAlignment="Left"
+                                    Click="TrayPinTipActionButton_Click">
+                                    <TextBlock
+                                        x:Name="TrayPinTipActionText"
+                                        FontSize="12"
+                                        FontWeight="Medium" />
+                                </Button>
+                            </StackPanel>
+                            <Button
+                                x:Name="TrayPinTipDismissButton"
+                                Grid.Column="2"
+                                Padding="4"
+                                MinWidth="24"
+                                MinHeight="24"
+                                BorderThickness="0"
+                                Background="Transparent"
+                                VerticalAlignment="Top"
+                                Click="TrayPinTipDismissButton_Click">
+                                <icons:CrossPasteIconView
+                                    x:Name="TrayPinTipCloseIcon"
+                                    Icon="Close"
+                                    IconSize="14" />
+                            </Button>
+                        </Grid>
+                    </Border>
+                </StackPanel>
 
                 <!-- Active Route Content Host -->
                 <ContentPresenter

@@ -74,6 +74,7 @@ public sealed partial class MainWindow : Window
     private bool _isColorPickerOpen;
     private bool _isCardDragActive;
     private bool _firstLaunchCompleted;
+    private readonly FirstLaunchTrayPinTipState _trayPinTipState = new();
     private TutorialButtonControl? _tutorialButton;
     private double? _previewWindowHeight;
     private long _lastTaskbarDeactivateHideTickMs;
@@ -964,6 +965,12 @@ public sealed partial class MainWindow : Window
                 InstallPlatformHooks();
                 ApplyThemeAndLocaleVisuals();
                 var isFirstLaunch = _lifecycle.ActiveHost?.IsFirstLaunch() ?? false;
+                if (isFirstLaunch && _trayPinTipState.ShowForFirstLaunch())
+                {
+                    // Arm the one-time tip even on --minimize startup so it appears when the
+                    // user first opens the main window during this session.
+                    _managementWindow?.RefreshTrayPinTipBanner();
+                }
                 if (!_launchOptions.StartMinimized)
                 {
                     FirstLaunchHandler.HandleFirstLaunch(
@@ -3733,7 +3740,8 @@ public sealed partial class MainWindow : Window
             onOpenTutorial: OpenTutorialAndDismiss,
             onDropPastePayload: HandleMainWindowDroppedPayload,
             firstLaunchCompleted: _firstLaunchCompleted,
-            initialRoute: route ?? MainWindowRoute.Devices);
+            initialRoute: route ?? MainWindowRoute.Devices,
+            trayPinTipState: _trayPinTipState);
 
         _managementWindow.ShowRoute(route, trigger: trigger);
     }
