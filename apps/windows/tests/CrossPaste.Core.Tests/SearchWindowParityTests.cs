@@ -488,4 +488,48 @@ public sealed class SearchWindowParityTests
             browserMainHwnd, browserMainHwnd, browserPid,
             ownPid, "Chrome_WidgetWin_1"));
     }
+
+    [Fact]
+    public void AnimatedSegmentedControlMetrics_MatchesKotlinAndMacTokens()
+    {
+        Assert.Equal(12.0, AnimatedSegmentedControlMetrics.TrackCornerRadius);
+        Assert.Equal(4.0, AnimatedSegmentedControlMetrics.TrackPadding);
+        Assert.Equal(8.0, AnimatedSegmentedControlMetrics.IndicatorCornerRadius);
+        Assert.Equal(16.0, AnimatedSegmentedControlMetrics.ItemHorizontalPadding);
+        Assert.Equal(8.0, AnimatedSegmentedControlMetrics.ItemVerticalPadding);
+        Assert.Equal(12.0, AnimatedSegmentedControlMetrics.LabelFontSize);
+        Assert.Equal(0.08, AnimatedSegmentedControlMetrics.HoverFillOpacity);
+
+        Assert.True(AnimatedSegmentedControlMetrics.UsesGeometricSlide(animationsEnabled: true));
+        Assert.False(AnimatedSegmentedControlMetrics.UsesGeometricSlide(animationsEnabled: false));
+        Assert.Equal(AnimatedSegmentedControlMetrics.SlideDurationMs, AnimatedSegmentedControlMetrics.EffectiveAnimationDurationMs(true));
+        Assert.Equal(0, AnimatedSegmentedControlMetrics.EffectiveAnimationDurationMs(false));
+    }
+
+    [Fact]
+    public void AnimatedSegmentedControlMetrics_ComputesVariableWidthIndicatorGeometry()
+    {
+        // Variable segment widths such as "All" (48) vs "Tagged" (76) or "HTTP" (62) vs "SOCKS" (72).
+        double[] widths = [48.0, 76.0, 64.0];
+
+        var first = AnimatedSegmentedControlMetrics.ComputeIndicatorGeometry(widths, 0, 32.0);
+        Assert.Equal(new SegmentedIndicatorGeometry(OffsetX: 0.0, Width: 48.0, Height: 32.0), first);
+
+        var second = AnimatedSegmentedControlMetrics.ComputeIndicatorGeometry(widths, 1, 32.0);
+        Assert.Equal(new SegmentedIndicatorGeometry(OffsetX: 48.0, Width: 76.0, Height: 32.0), second);
+
+        var third = AnimatedSegmentedControlMetrics.ComputeIndicatorGeometry(widths, 2, 32.0);
+        Assert.Equal(new SegmentedIndicatorGeometry(OffsetX: 124.0, Width: 64.0, Height: 32.0), third);
+
+        // Invalid indices and empty/null lists safely yield null.
+        Assert.Null(AnimatedSegmentedControlMetrics.ComputeIndicatorGeometry(null, 0, 32.0));
+        Assert.Null(AnimatedSegmentedControlMetrics.ComputeIndicatorGeometry([], 0, 32.0));
+        Assert.Null(AnimatedSegmentedControlMetrics.ComputeIndicatorGeometry(widths, -1, 32.0));
+        Assert.Null(AnimatedSegmentedControlMetrics.ComputeIndicatorGeometry(widths, 3, 32.0));
+
+        // Index clamping handles empty and out-of-range inputs cleanly.
+        Assert.Equal(-1, AnimatedSegmentedControlMetrics.ClampSelectedIndex(0, 0));
+        Assert.Equal(0, AnimatedSegmentedControlMetrics.ClampSelectedIndex(-5, 2));
+        Assert.Equal(1, AnimatedSegmentedControlMetrics.ClampSelectedIndex(9, 2));
+    }
 }

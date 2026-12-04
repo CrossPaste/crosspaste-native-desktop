@@ -30,6 +30,7 @@ internal sealed partial class ExtensionHubPageView : Grid
     private string _proxyProtocol;
     private string _proxyHost;
     private string _proxyPort;
+    private AnimatedSegmentedControl? _protocolSegmentedControl;
     private bool _detached;
 
     public ExtensionHubPageView(
@@ -83,6 +84,8 @@ internal sealed partial class ExtensionHubPageView : Grid
         }
 
         _detached = true;
+        _protocolSegmentedControl?.Detach();
+        _protocolSegmentedControl = null;
         _settingsStore.SettingsChanged -= OnSettingsChanged;
     }
 
@@ -104,6 +107,9 @@ internal sealed partial class ExtensionHubPageView : Grid
     {
         var savedScroll = _scrollViewer.VerticalOffset;
         var fontUri = _settingsStore.Snapshot.Font;
+
+        _protocolSegmentedControl?.Detach();
+        _protocolSegmentedControl = null;
 
         var root = new StackPanel
         {
@@ -253,7 +259,7 @@ internal sealed partial class ExtensionHubPageView : Grid
                     Padding = new Thickness(8, 0, 0, 0),
                 };
 
-                manualStack.Children.Add(BuildProtocolSegmentedControl(fontFamily));
+                manualStack.Children.Add(BuildProtocolSegmentedControl(fontUri));
 
                 var fieldsGrid = new Grid
                 {
@@ -372,57 +378,20 @@ internal sealed partial class ExtensionHubPageView : Grid
         return btn;
     }
 
-    private Border BuildProtocolSegmentedControl(FontFamily fontFamily)
+    private AnimatedSegmentedControl BuildProtocolSegmentedControl(string? fontUri)
     {
-        var grid = new Grid { ColumnSpacing = 4 };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-        var protocols = new[] { ProxySettingsHelper.ProtocolHttp, ProxySettingsHelper.ProtocolSocks };
-        for (var i = 0; i < protocols.Length; i++)
-        {
-            var proto = protocols[i];
-            var isSelected = string.Equals(_proxyProtocol, proto, StringComparison.OrdinalIgnoreCase);
-            var btn = new Button
-            {
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                Height = 32,
-                MinHeight = 32,
-                Padding = new Thickness(8, 0, 8, 0),
-                CornerRadius = new CornerRadius(8),
-                BorderThickness = new Thickness(0),
-                Background = isSelected
-                    ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.PrimaryContainer)
-                    : new SolidColorBrush(Colors.Transparent),
-                Content = new TextBlock
-                {
-                    Text = proto,
-                    FontFamily = fontFamily,
-                    FontSize = 13,
-                    FontWeight = isSelected ? FontWeights.SemiBold : FontWeights.Normal,
-                    Foreground = ThemeBrushHelper.BrushFromArgb(
-                        isSelected ? _palette.Scheme.OnPrimaryContainer : _palette.Scheme.OnSurfaceVariant),
-                },
-            };
-            btn.Click += (_, _) =>
-            {
-                if (!string.Equals(_proxyProtocol, proto, StringComparison.OrdinalIgnoreCase))
-                {
-                    _proxyProtocol = proto;
-                    RebuildLayout();
-                }
-            };
-            Grid.SetColumn(btn, i);
-            grid.Children.Add(btn);
-        }
-
-        return new Border
-        {
-            Padding = new Thickness(3),
-            CornerRadius = new CornerRadius(10),
-            Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SurfaceContainerHighest),
-            Child = grid,
-        };
+        var control = new AnimatedSegmentedControl(
+            options:
+            [
+                new AnimatedSegmentedOption(ProxySettingsHelper.ProtocolHttp, ProxySettingsHelper.ProtocolHttp),
+                new AnimatedSegmentedOption(ProxySettingsHelper.ProtocolSocks, ProxySettingsHelper.ProtocolSocks),
+            ],
+            selectedKey: _proxyProtocol,
+            palette: _palette,
+            fontUri: fontUri,
+            onSelected: proto => _proxyProtocol = proto);
+        _protocolSegmentedControl = control;
+        return control;
     }
 
     private void SaveManualProxy()

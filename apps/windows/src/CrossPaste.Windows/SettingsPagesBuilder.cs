@@ -1903,20 +1903,30 @@ internal static class SettingsPagesBuilder
     private static UIElement BuildAboutView(SettingsPageContext ctx)
     {
         var s = ctx.SettingsStore.Snapshot;
-        var root = CreatePageStack();
         var fontFamily = ResolveFont(ctx);
+
+        // Mirror macOS `AboutSettingsView` (`VStack(spacing: 0)`) with compact Windows typography
+        // spacing so all sections (brand, resources, support, footer) fit cleanly within the
+        // 636 epx default content pane without vertical scrolling, while retaining an Auto
+        // ScrollViewer fallback for clamped short screens.
+        var root = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 0,
+            Padding = new Thickness(16, 0, 16, 0),
+        };
 
         // Brand section
         var brandStack = new StackPanel
         {
             Orientation = Orientation.Vertical,
             HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 8, 0, 16),
+            Margin = new Thickness(0, 4, 0, 12),
         };
 
         var logoView = new AnimatedCrossPasteLogoView(
             ctx.Palette.BrandGradient,
-            size: 64,
+            size: 60,
             onDebugToggle: () => ctx.SettingsStore.Update(
                 new SettingsPatch(EnableDebugMode: !ctx.SettingsStore.Snapshot.EnableDebugMode)));
         ctx.RegisterCleanup(logoView.Detach);
@@ -1926,11 +1936,11 @@ internal static class SettingsPagesBuilder
         {
             Text = s.EnableDebugMode ? "CrossPaste [Debug]" : "CrossPaste",
             FontFamily = fontFamily,
-            FontSize = 22,
+            FontSize = 21,
             FontWeight = FontWeights.Bold,
             Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface),
             HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 10, 0, 0),
+            Margin = new Thickness(0, 8, 0, 0),
         });
 
         brandStack.Children.Add(new TextBlock
@@ -1940,7 +1950,7 @@ internal static class SettingsPagesBuilder
             FontSize = 12,
             Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurfaceVariant),
             HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 3, 0, 0),
+            Margin = new Thickness(0, 2, 0, 0),
         });
 
         var socialRow = new StackPanel
@@ -1948,11 +1958,11 @@ internal static class SettingsPagesBuilder
             Orientation = Orientation.Horizontal,
             Spacing = 14,
             HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 14, 0, 0),
+            Margin = new Thickness(0, 10, 0, 0),
         };
-        socialRow.Children.Add(CreateSocialCircleButton(ctx, CrossPasteIcon.BrandGithub, 19, "GitHub", "https://github.com/CrossPaste"));
-        socialRow.Children.Add(CreateSocialCircleButton(ctx, CrossPasteIcon.BrandX, 15, "X", "https://x.com/CrossPaste"));
-        socialRow.Children.Add(CreateSocialCircleButton(ctx, CrossPasteIcon.Language, 19, ctx.LocaleStore.T("official_website"), "https://crosspaste.com"));
+        socialRow.Children.Add(CreateSocialCircleButton(ctx, CrossPasteIcon.BrandGithub, 18, "GitHub", "https://github.com/CrossPaste"));
+        socialRow.Children.Add(CreateSocialCircleButton(ctx, CrossPasteIcon.BrandX, 14, "X", "https://x.com/CrossPaste"));
+        socialRow.Children.Add(CreateSocialCircleButton(ctx, CrossPasteIcon.Language, 18, ctx.LocaleStore.T("official_website"), "https://crosspaste.com"));
         brandStack.Children.Add(socialRow);
 
         root.Children.Add(brandStack);
@@ -1961,7 +1971,7 @@ internal static class SettingsPagesBuilder
         root.Children.Add(CreateSectionHeader(ctx, ctx.LocaleStore.T("resources"), topPadding: 0));
         root.Children.Add(CreateSectionCard(ctx,
         [
-            CreateNavRow(
+            CreateCompactAboutNavRow(
                 ctx,
                 title: ctx.LocaleStore.T("official_website"),
                 subtitle: ctx.LocaleStore.T("official_website_desc"),
@@ -1969,7 +1979,7 @@ internal static class SettingsPagesBuilder
                 iconColor: ctx.Palette.IconColors.Blue,
                 onClick: () => Win32Interop.OpenShellTarget("https://crosspaste.com")),
             CreateRowDivider(ctx),
-            CreateNavRow(
+            CreateCompactAboutNavRow(
                 ctx,
                 title: ctx.LocaleStore.T("getting_started"),
                 subtitle: ctx.LocaleStore.T("getting_started_desc"),
@@ -1977,7 +1987,7 @@ internal static class SettingsPagesBuilder
                 iconColor: ctx.Palette.IconColors.Green,
                 onClick: () => Win32Interop.OpenShellTarget(CrossPasteWebUrlBuilder.TutorialUrl(ctx.LocaleStore.Snapshot.Locale))),
             CreateRowDivider(ctx),
-            CreateNavRow(
+            CreateCompactAboutNavRow(
                 ctx,
                 title: ctx.LocaleStore.T("change_log"),
                 subtitle: ctx.LocaleStore.T("change_log_desc"),
@@ -1987,10 +1997,10 @@ internal static class SettingsPagesBuilder
         ]));
 
         // Support section
-        root.Children.Add(CreateSectionHeader(ctx, ctx.LocaleStore.T("support"), topPadding: 16));
+        root.Children.Add(CreateSectionHeader(ctx, ctx.LocaleStore.T("support"), topPadding: 12));
         root.Children.Add(CreateSectionCard(ctx,
         [
-            CreateNavRow(
+            CreateCompactAboutNavRow(
                 ctx,
                 title: ctx.LocaleStore.T("feedback"),
                 subtitle: ctx.LocaleStore.T("feedback_desc"),
@@ -1998,7 +2008,7 @@ internal static class SettingsPagesBuilder
                 iconColor: ctx.Palette.IconColors.Amber,
                 onClick: () => Win32Interop.OpenShellTarget("https://github.com/CrossPaste/crosspaste-desktop/issues")),
             CreateRowDivider(ctx),
-            CreateNavRow(
+            CreateCompactAboutNavRow(
                 ctx,
                 title: ctx.LocaleStore.T("contact_us"),
                 subtitle: ctx.LocaleStore.T("contact_us_desc"),
@@ -2039,9 +2049,9 @@ internal static class SettingsPagesBuilder
         var footerStack = new StackPanel
         {
             Orientation = Orientation.Vertical,
-            Spacing = 5,
+            Spacing = 4,
             HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 14, 0, 14),
+            Margin = new Thickness(0, 12, 0, 10),
         };
         footerStack.Children.Add(madeWithRow);
         footerStack.Children.Add(new TextBlock
@@ -2055,6 +2065,39 @@ internal static class SettingsPagesBuilder
         root.Children.Add(footerStack);
 
         return WrapInScrollViewer(root);
+    }
+
+    private static Button CreateCompactAboutNavRow(
+        SettingsPageContext ctx,
+        string title,
+        string? subtitle,
+        CrossPasteIcon icon,
+        IconColorPair iconColor,
+        Action onClick)
+    {
+        var chevron = new CrossPasteIconView
+        {
+            Icon = CrossPasteIcon.ChevronRight,
+            IconSize = 20,
+            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurfaceVariant),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        var body = CreateRowBody(
+            ctx,
+            title,
+            subtitle,
+            icon,
+            iconColor,
+            isSmall: false,
+            trailing: chevron,
+            verticalPaddingOverride: 8,
+            minHeightOverride: 50,
+            textSpacingOverride: 2);
+        var btn = CreateInteractiveRowButton(ctx, isSmall: true, body);
+        btn.MinHeight = 50;
+        btn.Click += (_, _) => onClick();
+        return btn;
     }
 
     private static UIElement CreateSocialCircleButton(
@@ -2073,9 +2116,9 @@ internal static class SettingsPagesBuilder
 
         var border = new Border
         {
-            Width = 38,
-            Height = 38,
-            CornerRadius = new CornerRadius(19),
+            Width = 36,
+            Height = 36,
+            CornerRadius = new CornerRadius(18),
             Background = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Ui.SectionCardBackground),
             BorderBrush = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Ui.SectionCardBorder),
             BorderThickness = new Thickness(1),
@@ -2367,14 +2410,18 @@ internal static class SettingsPagesBuilder
         CrossPasteIcon? icon,
         IconColorPair? iconColor,
         bool isSmall,
-        FrameworkElement? trailing)
+        FrameworkElement? trailing,
+        double? verticalPaddingOverride = null,
+        double? minHeightOverride = null,
+        double? textSpacingOverride = null)
     {
         var fontFamily = ResolveFont(ctx);
+        var verticalPadding = verticalPaddingOverride ?? (isSmall ? 8.0 : 12.0);
         var grid = new Grid
         {
             ColumnSpacing = 12,
-            MinHeight = isSmall ? SmallSettingRowMinHeight : SettingRowMinHeight,
-            Padding = new Thickness(16, isSmall ? 8 : 12, 16, isSmall ? 8 : 12),
+            MinHeight = minHeightOverride ?? (isSmall ? SmallSettingRowMinHeight : SettingRowMinHeight),
+            Padding = new Thickness(16, verticalPadding, 16, verticalPadding),
         };
 
         var col = 0;
@@ -2390,7 +2437,7 @@ internal static class SettingsPagesBuilder
         var textStack = new StackPanel
         {
             Orientation = Orientation.Vertical,
-            Spacing = 3,
+            Spacing = textSpacingOverride ?? 3,
             VerticalAlignment = VerticalAlignment.Center,
         };
         textStack.Children.Add(new TextBlock
