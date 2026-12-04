@@ -1608,4 +1608,80 @@ public sealed class NetSparkleUpdateTests
             }
         }
     }
+
+    [Fact]
+    public async Task UpdateCheckStore_PortableZip_ShouldOpenChangeLogForDownloadAndInFlightOnly()
+    {
+        var dispatcher = new ImmediateDispatcher();
+        var downloadedPath = Path.GetTempFileName();
+        var downloadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDownload = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        try
+        {
+            var candidate = new SparkleUpdateCandidate(
+                Version: "3.8.0",
+                Tag: "3.8.0.1",
+                DownloadUrl: "https://oss.crosspaste.com/site/CrossPaste-3.8.0-x64.zip",
+                ReleaseUrl: "https://example.test/releases/tag/3.8.0.1",
+                Signature: "valid-sig");
+
+            var fakeDriver = new FakeSparkleDriver
+            {
+                Channel = WindowsUpdateChannel.PortableZip,
+                NextCheckOutcome = new SparkleCheckOutcome(true, true, candidate),
+                OnDownload = (_, onProgress) =>
+                {
+                    onProgress?.Invoke(35);
+                    downloadStarted.TrySetResult();
+                    releaseDownload.Task.GetAwaiter().GetResult();
+                    onProgress?.Invoke(100);
+                    return new SparkleDownloadOutcome(true, false, false, downloadedPath, null);
+                },
+            };
+
+            using var store = new UpdateCheckStore(
+                dispatcher,
+                _ => { },
+                getEndpoints: () => TestEndpoints(),
+                sparkleDriver: fakeDriver);
+            using var localeStore = new LocaleStore(dispatcher);
+            using var notificationStore = new NotificationStore(dispatcher);
+
+            var settings = SettingsStore.DefaultSnapshot(appVersion: "3.7.0") with
+            {
+                AutoDownloadUpdate = false,
+            };
+
+            await store.CheckForUpdatesAsync(settings, localeStore, notificationStore, userInitiated: false);
+            Assert.True(store.HasPortableZipUpdateAvailable);
+
+            // Available with valid candidate -> opens ChangeLog so user can track download progress & cancel.
+            Assert.True(store.ShouldOpenChangeLogForPrimaryUpdateAction(settings));
+
+            // Invalid manual proxy prevents download -> should not open ChangeLog.
+            var invalidProxySettings = settings with { UseManualProxy = true, ProxyHost = "" };
+            Assert.False(store.ShouldOpenChangeLogForPrimaryUpdateAction(invalidProxySettings));
+
+            // In-flight download -> still opens ChangeLog to show live progress.
+            var downloadTask = store.TriggerPrimaryUpdateActionAsync(settings, localeStore, notificationStore);
+            await downloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(UpdateInstallPhase.Downloading, store.InstallPhase);
+            Assert.True(store.ShouldOpenChangeLogForPrimaryUpdateAction(settings));
+
+            // Once ReadyToInstall -> primary action installs directly, so ChangeLog should not be opened.
+            releaseDownload.TrySetResult();
+            await downloadTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(store.HasReadyInstaller);
+            Assert.False(store.ShouldOpenChangeLogForPrimaryUpdateAction(settings));
+        }
+        finally
+        {
+            releaseDownload.TrySetResult();
+            if (File.Exists(downloadedPath))
+            {
+                File.Delete(downloadedPath);
+            }
+        }
+    }
 }

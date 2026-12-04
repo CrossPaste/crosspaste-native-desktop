@@ -532,4 +532,235 @@ public sealed class SearchWindowParityTests
         Assert.Equal(0, AnimatedSegmentedControlMetrics.ClampSelectedIndex(-5, 2));
         Assert.Equal(1, AnimatedSegmentedControlMetrics.ClampSelectedIndex(9, 2));
     }
+
+    [Fact]
+    public void CardStripViewportAnchor_MatchesKotlinPrependAnchoringAndFilterReset()
+    {
+        long[] prev = [10, 9, 8];
+        long[] prependedOne = [11, 10, 9, 8];
+        long[] prependedTwo = [12, 11, 10, 9, 8];
+        long[] appended = [10, 9, 8, 7];
+        long[] deletedFirst = [9, 8];
+
+        // Query/filter change always resets to 0.
+        Assert.Equal(0.0, CardStripViewportAnchor.ComputeAdjustedScrollOffset(
+            prev, deletedFirst, generationChanged: true, currentHorizontalOffset: 800, cardSize: 252));
+
+        // Prepending while pinned at start keeps scroll pinned at 0.
+        Assert.Equal(0.0, CardStripViewportAnchor.ComputeAdjustedScrollOffset(
+            prev, prependedOne, generationChanged: false, currentHorizontalOffset: 0, cardSize: 252));
+
+        // Prepending while scrolled away preserves exact visible card anchor (+N * stride).
+        Assert.Equal(500.0 + 268.0, CardStripViewportAnchor.ComputeAdjustedScrollOffset(
+            prev, prependedOne, generationChanged: false, currentHorizontalOffset: 500, cardSize: 252));
+        Assert.Equal(500.0 + 2 * 268.0, CardStripViewportAnchor.ComputeAdjustedScrollOffset(
+            prev, prependedTwo, generationChanged: false, currentHorizontalOffset: 500, cardSize: 252));
+
+        // Appending older pages or deleting the first item does not trigger prepend shift.
+        Assert.Null(CardStripViewportAnchor.ComputeAdjustedScrollOffset(
+            prev, appended, generationChanged: false, currentHorizontalOffset: 500, cardSize: 252));
+        Assert.Null(CardStripViewportAnchor.ComputeAdjustedScrollOffset(
+            prev, deletedFirst, generationChanged: false, currentHorizontalOffset: 500, cardSize: 252));
+    }
+
+    [Fact]
+    public void ToStartViewMetricsAndTagChipLipDepth_MatchKotlinAndMac()
+    {
+        Assert.Equal(36.0, SearchWindowMetrics.ToStartButtonSize);
+        Assert.Equal(20.0, SearchWindowMetrics.ToStartIconSize);
+        Assert.Equal(32.0, SearchWindowMetrics.ToStartEndMargin);
+        Assert.Equal(48.0, SearchWindowMetrics.ToStartBottomMargin);
+        Assert.Equal(0.5, SearchWindowMetrics.ToStartIdleOpacity);
+        Assert.Equal(1.0, SearchWindowMetrics.ToStartHoverOpacity);
+
+        // 1920px viewport with 268px stride => 7 visible cards => threshold 21 cards (5628px).
+        Assert.False(CardStripViewportAnchor.ShouldShowToStart(horizontalOffset: 20 * 268.0, viewportWidth: 1920, cardSize: 252));
+        Assert.True(CardStripViewportAnchor.ShouldShowToStart(horizontalOffset: 21 * 268.0, viewportWidth: 1920, cardSize: 252));
+
+        Assert.Equal(0.0, TagChipPalette.LipDepth(TagChipEdge.Rest));
+        Assert.Equal(1.0, TagChipPalette.LipDepth(TagChipEdge.Hovered));
+        Assert.Equal(1.0, TagChipPalette.LipDepth(TagChipEdge.Selected));
+    }
+
+    [Fact]
+    public void HistoryStore_ClearFilters_ResetsSearchKindAndTagInSingleGeneration()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var store = new HistoryStore(dispatcher);
+        Assert.False(store.HasActiveFilters);
+
+        store.UpdateSearchText("hello");
+        store.SetSelectedKind(PasteKind.Image);
+        store.ToggleTagFilter(7);
+        Assert.True(store.HasActiveFilters);
+        var genBefore = store.CurrentGeneration;
+
+        store.ClearFilters();
+        Assert.False(store.HasActiveFilters);
+        Assert.Equal(string.Empty, store.SearchText);
+        Assert.Null(store.SelectedKind);
+        Assert.Null(store.SelectedTagId);
+        Assert.Equal(genBefore + 1, store.CurrentGeneration);
+    }
+
+    private static PasteCardViewModel MakeParityCard(long id, string preview) =>
+        new(
+            Id: id,
+            CreatedAtMs: 1_700_000_000_000 + id,
+            Kind: PasteKind.Text,
+            Preview: preview,
+            Title: null,
+            SourceApp: "Notepad",
+            SourceIconPath: null,
+            ThumbnailPath: null,
+            ColorArgb: null,
+            FileCount: null,
+            CharCount: (uint)preview.Length,
+            UrlTitle: null,
+            UrlRaw: null,
+            PrimaryFileName: null,
+            PrimaryFilePath: null,
+            ExternalFolderName: null,
+            IsRefFiles: false,
+            ImageWidth: null,
+            ImageHeight: null,
+            RichBackgroundArgb: null,
+            RichPreviewHtml: null,
+            RichPreviewRtf: null,
+            SizeBytes: preview.Length,
+            Favorite: false,
+            IsRemote: false,
+            IsLoading: false);
+
+    [Fact]
+    public async Task HistoryStore_LoadMoreError_PausesAutoRetryAndPreservesErrorUntilExplicitRetryOrQueryChange()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var host = new FakeHost();
+        var cursor = new HistoryCursor(CreatedAtMs: 1_700_000_000_002, Id: 2);
+        var queryCalls = 0;
+        var shouldFail = true;
+        host.OnQueryPage = query =>
+        {
+            queryCalls++;
+            if (shouldFail)
+            {
+                throw new InvalidOperationException("simulated history page read failure");
+            }
+            return new HistorySnapshot(
+                Revision: 2,
+                QueryGeneration: query.Generation,
+                Items: [MakeParityCard(1, "older")],
+                NextCursor: null,
+                HasMore: false);
+        };
+
+        using var store = new HistoryStore(dispatcher);
+        store.Attach(host);
+        dispatcher.DrainAll();
+
+        var observedErrors = new List<string>();
+        store.StateChanged += () =>
+        {
+            // Simulate MainWindow.OnHistoryStateChanged running CheckAutoPagination before reading LastError.
+            _ = store.LoadMoreAsync(allowRetryFailedCursor: false);
+            if (!string.IsNullOrEmpty(store.LastError))
+            {
+                observedErrors.Add(store.LastError);
+            }
+        };
+
+        host.LastListener!.OnSnapshot(new HistorySnapshot(
+            Revision: 1,
+            QueryGeneration: store.CurrentGeneration,
+            Items: [MakeParityCard(3, "newest"), MakeParityCard(2, "second")],
+            NextCursor: cursor,
+            HasMore: true));
+        dispatcher.DrainAll();
+
+        // First auto-load was triggered by the snapshot notification above and failed.
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (store.IsLoadingMore && DateTime.UtcNow < deadline)
+        {
+            dispatcher.DrainAll();
+            await Task.Delay(10);
+        }
+        dispatcher.DrainAll();
+
+        Assert.Equal(1, queryCalls);
+        Assert.True(store.IsAutoLoadMorePaused);
+        Assert.Contains("simulated history page read failure", store.LastError);
+        Assert.NotEmpty(observedErrors);
+
+        // Subsequent auto-pagination checks on the same cursor remain paused without retrying.
+        await store.LoadMoreAsync(allowRetryFailedCursor: false);
+        dispatcher.DrainAll();
+        Assert.Equal(1, queryCalls);
+        Assert.True(store.IsAutoLoadMorePaused);
+
+        // An explicit retry clears the pause and loads the next page cleanly.
+        shouldFail = false;
+        await store.LoadMoreAsync(allowRetryFailedCursor: true);
+        deadline = DateTime.UtcNow.AddSeconds(5);
+        while (store.IsLoadingMore && DateTime.UtcNow < deadline)
+        {
+            dispatcher.DrainAll();
+            await Task.Delay(10);
+        }
+        dispatcher.DrainAll();
+
+        Assert.Equal(2, queryCalls);
+        Assert.False(store.IsAutoLoadMorePaused);
+        Assert.Null(store.LastError);
+        Assert.Equal(3, store.Items.Count);
+        Assert.Equal(1, store.Items[2].Id);
+    }
+
+    [Fact]
+    public void HistoryStore_ApplyLiveSnapshot_ResetsSelectionOnGenerationChangeAndPreservesWithinGeneration()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var host = new FakeHost();
+        using var store = new HistoryStore(dispatcher);
+        store.Attach(host);
+        dispatcher.DrainAll();
+
+        host.LastListener!.OnSnapshot(new HistorySnapshot(
+            Revision: 1,
+            QueryGeneration: store.CurrentGeneration,
+            Items: [MakeParityCard(10, "a"), MakeParityCard(9, "b"), MakeParityCard(8, "c")],
+            NextCursor: null,
+            HasMore: false));
+        dispatcher.DrainAll();
+
+        // Select a card further down the strip.
+        store.ClickCard(8, isShiftPressed: false);
+        Assert.Equal(8, store.SelectedPasteId);
+        Assert.Equal(8, store.PrimaryScrollTargetPasteId);
+
+        // Same-generation live refresh preserves the selected ID even when a new card prepends.
+        host.LastListener.OnSnapshot(new HistorySnapshot(
+            Revision: 2,
+            QueryGeneration: store.CurrentGeneration,
+            Items: [MakeParityCard(11, "new"), MakeParityCard(10, "a"), MakeParityCard(9, "b"), MakeParityCard(8, "c")],
+            NextCursor: null,
+            HasMore: false));
+        dispatcher.DrainAll();
+
+        Assert.Equal(8, store.SelectedPasteId);
+        Assert.Equal(8, store.PrimaryScrollTargetPasteId);
+
+        // Query/filter change (new generation) resets selection to the first match even if old selection still matches.
+        store.UpdateSearchText("match");
+        host.LastListener.OnSnapshot(new HistorySnapshot(
+            Revision: 1,
+            QueryGeneration: store.CurrentGeneration,
+            Items: [MakeParityCard(9, "match b"), MakeParityCard(8, "match c")],
+            NextCursor: null,
+            HasMore: false));
+        dispatcher.DrainAll();
+
+        Assert.Equal(9, store.SelectedPasteId);
+        Assert.Equal(9, store.PrimaryScrollTargetPasteId);
+    }
 }

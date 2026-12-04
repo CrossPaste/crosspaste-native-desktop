@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Runtime.InteropServices.WindowsRuntime;
 using CrossPaste.Core;
 using CrossPaste.FFI;
@@ -35,6 +36,7 @@ internal sealed record PasteCardCallbacks(
     Action<long> OnDelete,
     Action<long?> OnEditingTitleChanged,
     Func<long, string, Task<bool>> OnCommitTitleAsync,
+    Func<long, IReadOnlySet<long>?> OnGetCachedPasteTags,
     Func<long, Task<IReadOnlySet<long>>> OnLoadPasteTagsAsync,
     Func<long, long, Task> OnTogglePasteTagAsync,
     Func<Task<IReadOnlyList<ConnectedDeviceViewModel>>> OnLoadConnectedDevicesAsync,
@@ -97,6 +99,8 @@ internal sealed partial class PasteCardControl : UserControl
     private double _appliedCardSize = -1;
     private double _appliedTitleHeight = -1;
     private bool? _appliedThemeIsDark;
+    private string? _appliedFontUri;
+    private bool _hasShadow;
     private uint _appliedHeaderBgArgb;
     private string? _appliedDisplayTitle;
     private string? _appliedRelativeTime;
@@ -135,6 +139,7 @@ internal sealed partial class PasteCardControl : UserControl
         bool IsDark,
         string LocaleCode,
         ulong LocaleRevision,
+        string? FontUri,
         double CardSize);
 
     private readonly record struct BorderVisualState(bool IsSelected, bool IsHovered, bool IsDark);
@@ -147,7 +152,9 @@ internal sealed partial class PasteCardControl : UserControl
         LocaleStore localeStore,
         IReadOnlyList<PasteTagViewModel> allTags,
         IReadOnlyList<ConnectedDeviceViewModel> connectedDevices,
-        PasteCardCallbacks callbacks)
+        PasteCardCallbacks callbacks,
+        string? fontUri = null,
+        UIElement? shadowReceiver = null)
     {
         _card = card;
         _index = index;
@@ -168,13 +175,22 @@ internal sealed partial class PasteCardControl : UserControl
         };
         _titleText.Tapped += TitleText_Tapped;
 
+        // Chromeless inline title editor matching Kotlin SidePasteTitleView BasicTextField
+        // and macOS InlineTitleTextField (transparent fill, zero border, contrast text/selection).
         _titleEditBox = new TextBox
         {
-            FontSize = 14,
-            FontWeight = FontWeights.SemiBold,
-            Padding = new Thickness(4, 2, 4, 2),
-            MinHeight = 26,
-            MaxHeight = 28,
+            Style = Application.Current.Resources["CrossPasteInlineTagTextBoxStyle"] as Style,
+            FontSize = 15,
+            FontWeight = FontWeights.Medium,
+            Padding = new Thickness(0),
+            Margin = new Thickness(0),
+            BorderThickness = new Thickness(0),
+            Background = new SolidColorBrush(Colors.Transparent),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            AcceptsReturn = false,
+            TextWrapping = TextWrapping.NoWrap,
             Visibility = Visibility.Collapsed,
         };
         _titleEditBox.KeyDown += TitleEditBox_KeyDown;
@@ -184,9 +200,9 @@ internal sealed partial class PasteCardControl : UserControl
         {
             FontSize = 12,
             FontWeight = FontWeights.Light,
-            Opacity = 0.85,
             TextTrimming = TextTrimming.CharacterEllipsis,
             MaxLines = 1,
+            Visibility = Visibility.Collapsed,
         };
 
         var titleColumn = new StackPanel
@@ -251,6 +267,14 @@ internal sealed partial class PasteCardControl : UserControl
             BorderThickness = new Thickness(0),
             Child = _cardSurfaceHost,
         };
+        if (shadowReceiver is not null)
+        {
+            var shadow = new ThemeShadow();
+            shadow.Receivers.Add(shadowReceiver);
+            _cardContainer.Shadow = shadow;
+            _cardContainer.Translation = new Vector3(0, 0, 4);
+            _hasShadow = true;
+        }
 
         // Overlay stroke sharing the exact outer CardSize bounds and CardCornerRadius with
         // _cardContainer (matching macOS strokeBorder and Kotlin Modifier.clip + Modifier.border),
@@ -318,7 +342,7 @@ internal sealed partial class PasteCardControl : UserControl
         flyout.Opening += ContextFlyout_Opening;
         _rootGrid.ContextFlyout = flyout;
 
-        BindData(card, index, metrics, palette, localeStore, allTags, connectedDevices, isSelected: false, showTop9: false, relativeTime: string.Empty, syncProgress: null, isPanelVisible: true, forceRebind: true);
+        BindData(card, index, metrics, palette, localeStore, allTags, connectedDevices, isSelected: false, showTop9: false, relativeTime: string.Empty, syncProgress: null, isPanelVisible: true, fontUri: fontUri, forceRebind: true);
     }
 
     public long PasteId => _card.Id;
@@ -336,6 +360,7 @@ internal sealed partial class PasteCardControl : UserControl
         string relativeTime,
         PasteSyncProgressItem? syncProgress = null,
         bool isPanelVisible = true,
+        string? fontUri = null,
         bool forceRebind = false)
     {
         _card = card;
@@ -350,6 +375,17 @@ internal sealed partial class PasteCardControl : UserControl
         _syncProgress = syncProgress;
         _isPanelVisible = isPanelVisible;
         UpdateCanDrag();
+
+        if (forceRebind || !string.Equals(_appliedFontUri, fontUri, StringComparison.Ordinal))
+        {
+            _appliedFontUri = fontUri;
+            var resolvedFont = ThemeBrushHelper.ResolveFontFamily(fontUri);
+            FontFamily = resolvedFont;
+            _titleText.FontFamily = resolvedFont;
+            _titleEditBox.FontFamily = resolvedFont;
+            _relativeTimeText.FontFamily = resolvedFont;
+            _top9Text.FontFamily = resolvedFont;
+        }
 
         if (forceRebind || Math.Abs(_appliedCardSize - metrics.CardSize) > 0.01)
         {
@@ -418,6 +454,9 @@ internal sealed partial class PasteCardControl : UserControl
             {
                 _appliedRelativeTime = relativeTime;
                 _relativeTimeText.Text = relativeTime;
+                _relativeTimeText.Visibility = string.IsNullOrEmpty(relativeTime)
+                    ? Visibility.Collapsed
+                    : Visibility.Visible;
             }
 
             var headerIconSig = new HeaderIconSignature(
@@ -460,6 +499,7 @@ internal sealed partial class PasteCardControl : UserControl
                 palette.IsDark,
                 localeSnap.Locale,
                 localeSnap.Revision,
+                fontUri,
                 metrics.CardSize);
 
             if (forceRebind || _appliedBodySig != bodySig)
@@ -578,6 +618,9 @@ internal sealed partial class PasteCardControl : UserControl
         {
             _appliedRelativeTime = relativeTime;
             _relativeTimeText.Text = relativeTime;
+            _relativeTimeText.Visibility = string.IsNullOrEmpty(relativeTime)
+                ? Visibility.Collapsed
+                : Visibility.Visible;
         }
     }
 
@@ -628,6 +671,8 @@ internal sealed partial class PasteCardControl : UserControl
         _headerBorder.Background = ThemeBrushHelper.BrushFromArgb(headerBgArgb);
         var fgBrush = ThemeBrushHelper.BrushFromArgb(headerFgArgb);
         _titleText.Foreground = fgBrush;
+        _titleEditBox.Foreground = fgBrush;
+        _titleEditBox.SelectionHighlightColor = ThemeBrushHelper.BrushFromArgb(headerFgArgb, 0.30);
         _relativeTimeText.Foreground = fgBrush;
     }
 
@@ -640,6 +685,10 @@ internal sealed partial class PasteCardControl : UserControl
         }
 
         _appliedBorderState = nextState;
+        if (_hasShadow)
+        {
+            _cardContainer.Translation = new Vector3(0, 0, _isHovered ? 12 : 4);
+        }
         if (_isSelected)
         {
             _selectionOverlay.BorderThickness = new Thickness(SearchWindowMetrics.SelectionBorderWidth);
@@ -649,7 +698,7 @@ internal sealed partial class PasteCardControl : UserControl
         {
             _selectionOverlay.BorderThickness = new Thickness(0.5);
             _selectionOverlay.BorderBrush = _isHovered
-                ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Outline, 0.55)
+                ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Outline, 0.24)
                 : ThemeBrushHelper.BrushFromArgb(_palette.Ui.LightBorderColor);
         }
     }
@@ -967,6 +1016,7 @@ internal sealed partial class PasteCardControl : UserControl
         _callbacks.OnEditingTitleChanged(_card.Id);
         _titleCommitter.Reset();
         _titleEditBox.Text = GetDisplayTitle();
+        ToolTipService.SetToolTip(_titleText, null);
         _titleText.Visibility = Visibility.Collapsed;
         _titleEditBox.Visibility = Visibility.Visible;
         _titleEditBox.Focus(FocusState.Programmatic);
@@ -1030,6 +1080,7 @@ internal sealed partial class PasteCardControl : UserControl
         _callbacks.OnEditingTitleChanged(null);
         _titleEditBox.Visibility = Visibility.Collapsed;
         _titleText.Visibility = Visibility.Visible;
+        ToolTipService.SetToolTip(_titleText, _titleText.Text);
     }
 
     private async void ContextFlyout_Opening(object? sender, object e)
@@ -1043,7 +1094,14 @@ internal sealed partial class PasteCardControl : UserControl
         {
             _callbacks.OnSelect(_card.Id, false);
         }
+
         var cardId = _card.Id;
+        var initialTags = _callbacks.OnGetCachedPasteTags(cardId) ?? new HashSet<long>();
+        var initialDevices = _connectedDevices;
+        // Populate synchronously before WinUI measures and opens the flyout so the very first
+        // right-click never opens empty, then update in place if fresh async results differ.
+        RebuildContextMenu(flyout, initialTags, initialDevices, batchImagePaths: null);
+
         var tagsTask = _callbacks.OnLoadPasteTagsAsync(cardId);
         var devicesTask = _callbacks.OnLoadConnectedDevicesAsync();
         Task<PasteDetailViewModel?>? detailTask = !_card.IsLoading
@@ -1061,13 +1119,26 @@ internal sealed partial class PasteCardControl : UserControl
             await Task.WhenAll(tagsTask, devicesTask);
         }
 
-        if (_card.Id != cardId)
+        if (_card.Id != cardId || !flyout.IsOpen)
         {
             return;
         }
 
-        _connectedDevices = devicesTask.Result;
-        RebuildContextMenu(flyout, tagsTask.Result, _connectedDevices, detailTask?.Result?.FilePaths);
+        var freshTags = tagsTask.Result;
+        var freshDevices = devicesTask.Result;
+        var batchPaths = detailTask?.Result?.FilePaths;
+        _connectedDevices = freshDevices;
+
+        var tagsChanged = freshTags.Count != initialTags.Count || !freshTags.SetEquals(initialTags);
+        var devicesChanged = freshDevices.Count != initialDevices.Count
+            || !freshDevices.Select(d => d.AppInstanceId).SequenceEqual(initialDevices.Select(d => d.AppInstanceId));
+        var ocrChanged = batchPaths is not null
+            && WindowsOcrEligibility.CanExtractText(_card, batchPaths) != WindowsOcrEligibility.CanExtractText(_card, null);
+
+        if (tagsChanged || devicesChanged || ocrChanged)
+        {
+            RebuildContextMenu(flyout, freshTags, freshDevices, batchPaths);
+        }
     }
 
     private void RebuildContextMenu(
@@ -1344,8 +1415,8 @@ internal sealed partial class PasteCardControl : UserControl
             PasteKind.Url => BuildUrlPreview(card, palette, metrics, generation),
             PasteKind.Image => BuildImagePreview(card, palette, localeStore, metrics, generation),
             PasteKind.File => BuildFilePreview(card, palette, localeStore, metrics, generation),
-            PasteKind.Html or PasteKind.Rtf => BuildRichTextPreview(card, palette, localeStore, generation),
-            _ => BuildTextPreview(card, palette, localeStore),
+            PasteKind.Html or PasteKind.Rtf => BuildRichTextPreview(card, palette, localeStore, metrics, generation),
+            _ => BuildTextPreview(card, palette, localeStore, metrics),
         };
     }
 
@@ -1353,25 +1424,30 @@ internal sealed partial class PasteCardControl : UserControl
         XamlRoot?.RasterizationScale is double scale and > 0 ? scale : 1.0;
 
     /// <summary>
-    /// 1:1 with Kotlin <c>TextSidePreviewView.kt</c>: 12 epx padding, 16 epx / 20 epx line height,
+    /// 1:1 with Kotlin <c>TextSidePreviewView.kt</c>: 12 epx padding, 15..16 epx / 1.25x line height,
     /// max 9 lines, and 36 epx <c>BottomGradient</c> character count.
     /// </summary>
     private UIElement BuildTextPreview(
         PasteCardViewModel card,
         ThemePalette palette,
-        LocaleStore localeStore)
+        LocaleStore localeStore,
+        SearchWindowMetrics metrics)
     {
+        var fontSize = ImageCardDisplayHelper.ResolveTextCardFontSize(metrics.CardContentHeight);
         var container = new Grid
         {
+            Width = metrics.CardSize,
+            Height = metrics.CardContentHeight,
             Background = ThemeBrushHelper.BrushFromArgb(palette.Ui.PasteBackground),
+            Clip = new RectangleGeometry { Rect = new Rect(0, 0, metrics.CardSize, metrics.CardContentHeight) },
         };
 
         var previewText = new TextBlock
         {
             Text = card.Preview ?? string.Empty,
             Margin = new Thickness(12),
-            FontSize = CardVisualBuilders.TextCardFontSize,
-            LineHeight = CardVisualBuilders.TextCardLineHeight,
+            FontSize = fontSize,
+            LineHeight = fontSize * 1.25,
             LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
             TextWrapping = TextWrapping.Wrap,
             TextTrimming = TextTrimming.CharacterEllipsis,
@@ -1389,7 +1465,8 @@ internal sealed partial class PasteCardControl : UserControl
         {
             container.Children.Add(CardVisualBuilders.BuildBottomGradient(
                 localeStore.T("character_count", ("count", charCount.ToString())),
-                palette.Ui.PasteBackground));
+                palette.Ui.PasteBackground,
+                FontFamily));
         }
 
         return container;
@@ -1405,12 +1482,16 @@ internal sealed partial class PasteCardControl : UserControl
         PasteCardViewModel card,
         ThemePalette palette,
         LocaleStore localeStore,
+        SearchWindowMetrics metrics,
         int generation)
     {
         var (bgArgb, textArgb) = CardColorAccessibility.ResolveRichTextColors(card.RichBackgroundArgb, palette);
         var container = new Grid
         {
+            Width = metrics.CardSize,
+            Height = metrics.CardContentHeight,
             Background = ThemeBrushHelper.BrushFromArgb(bgArgb),
+            Clip = new RectangleGeometry { Rect = new Rect(0, 0, metrics.CardSize, metrics.CardContentHeight) },
         };
 
         var textHost = new ContentPresenter
@@ -1462,7 +1543,8 @@ internal sealed partial class PasteCardControl : UserControl
         {
             container.Children.Add(CardVisualBuilders.BuildBottomGradient(
                 localeStore.T("character_count", ("count", charCount.ToString())),
-                bgArgb));
+                bgArgb,
+                FontFamily));
         }
 
         return container;
@@ -1682,7 +1764,7 @@ internal sealed partial class PasteCardControl : UserControl
 
         if (card.FileCount is uint count && count > 1)
         {
-            grid.Children.Add(CardVisualBuilders.BuildCountBadge(count, palette));
+            grid.Children.Add(CardVisualBuilders.BuildCountBadge(count, palette, FontFamily));
         }
 
         var formatSource = card.ThumbnailPath ?? card.PrimaryFilePath ?? card.PrimaryFileName;
@@ -1696,15 +1778,18 @@ internal sealed partial class PasteCardControl : UserControl
         var initialHeight = cachedMeta?.PixelHeight ?? (card.ImageHeight is uint ih && ih > 0 ? (int)ih : (int?)null);
         var initialSize = cachedMeta is { FileSizeBytes: > 0 } ? cachedMeta.FileSizeBytes : card.SizeBytes;
 
-        var initialLabels = ImageCardDisplayHelper.BuildImageInfoLabels(
-            externalFolderLabel,
+        var initialChips = ImageCardDisplayHelper.BuildImageMetadataChips(
             fileFormat,
             initialWidth,
             initialHeight,
             initialSize);
-        if (initialLabels.Count > 0)
+        if (!string.IsNullOrWhiteSpace(externalFolderLabel) || initialChips.Count > 0)
         {
-            infoLayer.Content = CardVisualBuilders.BuildImageInfoLabels(initialLabels, contentWidth);
+            infoLayer.Content = CardVisualBuilders.BuildImageInfoLabels(
+                externalFolderLabel,
+                initialChips,
+                contentWidth,
+                FontFamily);
         }
 
         if (string.IsNullOrWhiteSpace(card.ThumbnailPath))
@@ -1783,17 +1868,16 @@ internal sealed partial class PasteCardControl : UserControl
                 return;
             }
 
-            var svgWidth = card.ImageWidth is uint sw && sw > 0 ? (int)sw : (int?)null;
-            var svgHeight = card.ImageHeight is uint sh && sh > 0 ? (int)sh : (int?)null;
+            var svgWidth = (card.ImageWidth is uint sw && sw > 0 ? (int)sw : (int?)null) ?? svgResult.ParsedWidth;
+            var svgHeight = (card.ImageHeight is uint sh && sh > 0 ? (int)sh : (int?)null) ?? svgResult.ParsedHeight;
             var svgSize = svgResult.FileSizeBytes > 0 ? svgResult.FileSizeBytes : card.SizeBytes;
-            var svgLabels = ImageCardDisplayHelper.BuildImageInfoLabels(
-                externalFolderLabel,
+            var svgChips = ImageCardDisplayHelper.BuildImageMetadataChips(
                 fileFormat ?? ".svg",
                 svgWidth,
                 svgHeight,
                 svgSize);
-            infoLayer.Content = svgLabels.Count > 0
-                ? CardVisualBuilders.BuildImageInfoLabels(svgLabels, contentWidth)
+            infoLayer.Content = (!string.IsNullOrWhiteSpace(externalFolderLabel) || svgChips.Count > 0)
+                ? CardVisualBuilders.BuildImageInfoLabels(externalFolderLabel, svgChips, contentWidth, FontFamily)
                 : null;
 
             if (svgResult.Source is not null)
@@ -1822,14 +1906,13 @@ internal sealed partial class PasteCardControl : UserControl
             : (card.ImageHeight is uint ih && ih > 0 ? (int)ih : (int?)null);
         var effSize = meta is { FileSizeBytes: > 0 } ? meta.FileSizeBytes : card.SizeBytes;
 
-        var labels = ImageCardDisplayHelper.BuildImageInfoLabels(
-            externalFolderLabel,
+        var chips = ImageCardDisplayHelper.BuildImageMetadataChips(
             fileFormat,
             effWidth,
             effHeight,
             effSize);
-        infoLayer.Content = labels.Count > 0
-            ? CardVisualBuilders.BuildImageInfoLabels(labels, contentWidth)
+        infoLayer.Content = (!string.IsNullOrWhiteSpace(externalFolderLabel) || chips.Count > 0)
+            ? CardVisualBuilders.BuildImageInfoLabels(externalFolderLabel, chips, contentWidth, FontFamily)
             : null;
 
         if (meta is { IsAnimated: true })
@@ -2045,7 +2128,7 @@ internal sealed partial class PasteCardControl : UserControl
 
         if (fileCount > 1)
         {
-            root.Children.Add(CardVisualBuilders.BuildCountBadge((uint)fileCount, palette));
+            root.Children.Add(CardVisualBuilders.BuildCountBadge((uint)fileCount, palette, FontFamily));
         }
 
         if (DispatcherQueue is not null)

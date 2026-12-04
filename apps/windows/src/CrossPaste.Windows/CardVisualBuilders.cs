@@ -306,7 +306,7 @@ internal static class CardVisualBuilders
     /// 1:1 port of Kotlin <c>BottomGradient.kt</c>: 36 epx height, 6-stop vertical fade
     /// (<c>0.2, 0.8, 0.9, 1, 1, 1</c>), 12 epx Medium <c>#8A8A8A8A</c> text with mid-gray contrast guard.
     /// </summary>
-    public static Border BuildBottomGradient(string text, uint backgroundArgb)
+    public static Border BuildBottomGradient(string text, uint backgroundArgb, FontFamily? fontFamily = null)
     {
         var gradient = new LinearGradientBrush
         {
@@ -321,6 +321,22 @@ internal static class CardVisualBuilders
         gradient.GradientStops.Add(new GradientStop { Color = ThemeBrushHelper.ColorFromArgb(backgroundArgb, 1.0), Offset = 1.0 });
 
         var inkArgb = CardColorAccessibility.ResolveBottomGradientTextArgb(backgroundArgb);
+        var label = new TextBlock
+        {
+            Text = text,
+            FontSize = 12,
+            FontWeight = FontWeights.Medium,
+            Foreground = ThemeBrushHelper.BrushFromArgb(inkArgb),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextAlignment = TextAlignment.Center,
+            MaxLines = 1,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        if (fontFamily is not null)
+        {
+            label.FontFamily = fontFamily;
+        }
         return new Border
         {
             Height = BottomGradientHeight,
@@ -329,18 +345,7 @@ internal static class CardVisualBuilders
             Background = gradient,
             Padding = new Thickness(16, 0, 16, 0),
             IsHitTestVisible = false,
-            Child = new TextBlock
-            {
-                Text = text,
-                FontSize = 12,
-                FontWeight = FontWeights.Medium,
-                Foreground = ThemeBrushHelper.BrushFromArgb(inkArgb),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                TextAlignment = TextAlignment.Center,
-                MaxLines = 1,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-            },
+            Child = label,
         };
     }
 
@@ -824,10 +829,24 @@ internal static class CardVisualBuilders
     /// <summary>
     /// Material 3 <c>Error</c>/<c>OnError</c> count badge (<c>2..99+</c>) placed top-right with 16 epx inset.
     /// </summary>
-    public static Border BuildCountBadge(uint count, ThemePalette palette) =>
-        new()
+    public static Border BuildCountBadge(uint count, ThemePalette palette, FontFamily? fontFamily = null)
+    {
+        var label = new TextBlock
         {
-            MinWidth = 20,
+            Text = ImageCardDisplayHelper.CountBadgeLabel(count),
+            FontSize = 11,
+            FontWeight = FontWeights.Medium,
+            Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnError),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        if (fontFamily is not null)
+        {
+            label.FontFamily = fontFamily;
+        }
+        return new Border
+        {
+            MinWidth = 18,
             Height = 18,
             Padding = new Thickness(6, 0, 6, 0),
             CornerRadius = new CornerRadius(9),
@@ -836,80 +855,112 @@ internal static class CardVisualBuilders
             VerticalAlignment = VerticalAlignment.Top,
             Margin = new Thickness(0, 16, 16, 0),
             IsHitTestVisible = false,
-            Child = new TextBlock
-            {
-                Text = ImageCardDisplayHelper.CountBadgeLabel(count),
-                FontSize = 11,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnError),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-            },
+            Child = label,
         };
+    }
 
     /// <summary>
-    /// Centered wrapping pill strip at the bottom of Image cards, matching Kotlin
-    /// <c>ImageSidePreviewView.kt</c> <c>FlowRow</c> labels (<c>in_folder</c>, format, resolution, size).
+    /// 1:1 port of Kotlin <c>ImageSidePreviewView.kt</c> (<c>ImageInfoLabels</c> + <c>ImageInfoLabel.kt</c>)
+    /// and macOS <c>ImageInfoLabelsView</c>: optional dedicated <c>in_folder</c> pill row above a
+    /// centered wrapping <c>FlowRow</c> of format, resolution, and file size pills
+    /// (<c>12 epx Medium</c>, <c>white @ 0.90</c>, <c>black @ 0.50</c>, <c>6 epx</c> radius,
+    /// <c>8×4</c> padding, <c>12 epx</c> bottom margin).
     /// </summary>
-    public static StackPanel BuildImageInfoLabels(IReadOnlyList<string> labels, double maxWidth)
+    public static StackPanel BuildImageInfoLabels(
+        string? externalFolderLabel,
+        IReadOnlyList<string> metadataChips,
+        double maxWidth,
+        FontFamily? fontFamily = null)
     {
+        var spacing = ImageCardDisplayHelper.ImageInfoLabelChipSpacing;
         var outer = new StackPanel
         {
             Orientation = Orientation.Vertical,
-            Spacing = 4,
+            Spacing = spacing,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(8, 0, 8, 8),
+            Margin = new Thickness(8, 0, 8, ImageCardDisplayHelper.ImageInfoLabelBottomMargin),
             IsHitTestVisible = false,
         };
 
         var available = Math.Max(40.0, maxWidth - 16.0);
-        var currentRow = CreateCenteredRow();
-        var currentRowWidth = 0.0;
-
-        foreach (var label in labels)
+        if (!string.IsNullOrWhiteSpace(externalFolderLabel))
         {
-            var pill = new Border
-            {
-                Padding = new Thickness(6, 2, 6, 2),
-                CornerRadius = new CornerRadius(4),
-                Background = ThemeBrushHelper.BrushFromArgb(0x9900_0000u),
-                Child = new TextBlock
-                {
-                    Text = label,
-                    FontSize = 10,
-                    FontWeight = FontWeights.Medium,
-                    Foreground = new SolidColorBrush(Colors.White),
-                    MaxLines = 1,
-                    TextTrimming = TextTrimming.CharacterEllipsis,
-                },
-            };
-            pill.Measure(new Size(available, double.PositiveInfinity));
-            var pillWidth = pill.DesiredSize.Width;
-
-            if (currentRow.Children.Count > 0 && currentRowWidth + 4.0 + pillWidth > available)
-            {
-                outer.Children.Add(currentRow);
-                currentRow = CreateCenteredRow();
-                currentRowWidth = 0.0;
-            }
-
-            currentRow.Children.Add(pill);
-            currentRowWidth += (currentRow.Children.Count > 1 ? 4.0 : 0.0) + pillWidth;
+            var folderPill = CreateImageInfoPill(externalFolderLabel.Trim(), available, fontFamily);
+            folderPill.HorizontalAlignment = HorizontalAlignment.Center;
+            outer.Children.Add(folderPill);
         }
 
-        if (currentRow.Children.Count > 0)
+        if (metadataChips.Count > 0)
         {
-            outer.Children.Add(currentRow);
+            var currentRow = CreateCenteredRow(spacing);
+            var currentRowWidth = 0.0;
+
+            foreach (var chip in metadataChips)
+            {
+                if (string.IsNullOrWhiteSpace(chip))
+                {
+                    continue;
+                }
+
+                var pill = CreateImageInfoPill(chip, available, fontFamily);
+                pill.Measure(new Size(available, double.PositiveInfinity));
+                var pillWidth = pill.DesiredSize.Width;
+
+                if (currentRow.Children.Count > 0 && currentRowWidth + spacing + pillWidth > available)
+                {
+                    outer.Children.Add(currentRow);
+                    currentRow = CreateCenteredRow(spacing);
+                    currentRowWidth = 0.0;
+                }
+
+                currentRow.Children.Add(pill);
+                currentRowWidth += (currentRow.Children.Count > 1 ? spacing : 0.0) + pillWidth;
+            }
+
+            if (currentRow.Children.Count > 0)
+            {
+                outer.Children.Add(currentRow);
+            }
         }
 
         return outer;
 
-        static StackPanel CreateCenteredRow() =>
+        static Border CreateImageInfoPill(string text, double maxPillWidth, FontFamily? family)
+        {
+            var tb = new TextBlock
+            {
+                Text = text,
+                FontSize = ImageCardDisplayHelper.ImageInfoLabelFontSize,
+                FontWeight = FontWeights.Medium,
+                CharacterSpacing = ImageCardDisplayHelper.ImageInfoLabelCharacterSpacing,
+                Foreground = ThemeBrushHelper.BrushFromArgb(0xFFFF_FFFFu, ImageCardDisplayHelper.ImageInfoLabelTextAlpha),
+                MaxLines = 1,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            };
+            if (family is not null)
+            {
+                tb.FontFamily = family;
+            }
+            return new Border
+            {
+                MaxWidth = maxPillWidth,
+                Padding = new Thickness(
+                    ImageCardDisplayHelper.ImageInfoLabelHorizontalPadding,
+                    ImageCardDisplayHelper.ImageInfoLabelVerticalPadding,
+                    ImageCardDisplayHelper.ImageInfoLabelHorizontalPadding,
+                    ImageCardDisplayHelper.ImageInfoLabelVerticalPadding),
+                CornerRadius = new CornerRadius(ImageCardDisplayHelper.ImageInfoLabelCornerRadius),
+                Background = ThemeBrushHelper.BrushFromArgb(ImageCardDisplayHelper.ImageInfoLabelBackgroundArgb),
+                Child = tb,
+            };
+        }
+
+        static StackPanel CreateCenteredRow(double chipSpacing) =>
             new()
             {
                 Orientation = Orientation.Horizontal,
-                Spacing = 4,
+                Spacing = chipSpacing,
                 HorizontalAlignment = HorizontalAlignment.Center,
             };
     }

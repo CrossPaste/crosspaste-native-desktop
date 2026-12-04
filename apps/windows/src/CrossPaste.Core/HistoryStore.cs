@@ -188,6 +188,7 @@ public sealed class HistoryStore : IDisposable
     private Dictionary<long, HashSet<long>> _pasteTagsByPasteId = new();
 
     private HistoryCursor? _nextCursor;
+    private HistoryCursor? _failedLoadMoreCursor;
     private bool _hasMore;
     private bool _isLoadingMore;
     private List<long> _selectedPasteIds = new();
@@ -236,6 +237,8 @@ public sealed class HistoryStore : IDisposable
     public string SearchText => _searchText;
     public PasteKind? SelectedKind => _selectedKind;
     public long? SelectedTagId => _selectedTagId;
+    public bool HasActiveFilters =>
+        !string.IsNullOrWhiteSpace(_searchText) || _selectedKind is not null || _selectedTagId is not null;
     public ulong CurrentGeneration => _currentGeneration;
     public ulong DisplayedGeneration => _displayedGeneration;
     public bool HasCurrentGenerationResults => _currentGeneration > 0 && _displayedGeneration == _currentGeneration;
@@ -243,6 +246,8 @@ public sealed class HistoryStore : IDisposable
     public HistoryCursor? NextCursor => _nextCursor;
     public bool HasMore => HasCurrentGenerationResults && _hasMore;
     public bool IsLoadingMore => _isLoadingMore;
+    public bool IsAutoLoadMorePaused =>
+        _failedLoadMoreCursor is not null && Equals(_failedLoadMoreCursor, _nextCursor);
 
     /// <summary>
     /// Ordered IDs of currently selected cards (matching Kotlin <c>PasteSelectionViewModel</c>
@@ -473,6 +478,7 @@ public sealed class HistoryStore : IDisposable
         var epoch = _subscriptionEpoch;
         _currentGeneration++;
         _latestRevision = 0;
+        _failedLoadMoreCursor = null;
         _lastError = null;
 
         try
@@ -613,6 +619,7 @@ public sealed class HistoryStore : IDisposable
 
         _host = null;
         _isLoadingMore = false;
+        _failedLoadMoreCursor = null;
         _showTop9Badges = false;
         _isTypeMenuOpen = false;
         _editingCardTitlePasteId = null;
@@ -680,6 +687,8 @@ public sealed class HistoryStore : IDisposable
         _searchText = string.Empty;
         _selectedKind = null;
         _selectedTagId = null;
+        _failedLoadMoreCursor = null;
+        _lastError = null;
         _highlightedTypeIndex = 0;
         _highlightedTagIndex = 0;
         _isTypeMenuOpen = false;
@@ -758,6 +767,31 @@ public sealed class HistoryStore : IDisposable
     public void ToggleTagFilter(long tagId)
     {
         _selectedTagId = _selectedTagId == tagId ? null : tagId;
+        SubmitCurrentQuery();
+    }
+
+    /// <summary>
+    /// Clears active search text, type filter, and tag filter in a single query generation
+    /// (matching macOS <c>HistoryStore.clearFilters()</c>).
+    /// </summary>
+    public void ClearFilters()
+    {
+        var changed = !string.IsNullOrEmpty(_searchText)
+            || _selectedKind is not null
+            || _selectedTagId is not null
+            || _isTypeMenuOpen;
+        if (!changed)
+        {
+            return;
+        }
+
+        _searchText = string.Empty;
+        _selectedKind = null;
+        _selectedTagId = null;
+        _failedLoadMoreCursor = null;
+        _lastError = null;
+        _highlightedTypeIndex = 0;
+        _isTypeMenuOpen = false;
         SubmitCurrentQuery();
     }
 
@@ -1512,9 +1546,14 @@ public sealed class HistoryStore : IDisposable
         }
     }
 
-    public Task LoadMoreAsync()
+    public Task LoadMoreAsync(bool allowRetryFailedCursor = true)
     {
         if (!HasCurrentGenerationResults || _isLoadingMore || !_hasMore || _nextCursor is null || _host is null)
+        {
+            return Task.CompletedTask;
+        }
+
+        if (!allowRetryFailedCursor && IsAutoLoadMorePaused)
         {
             return Task.CompletedTask;
         }
@@ -1531,6 +1570,7 @@ public sealed class HistoryStore : IDisposable
         var cts = new CancellationTokenSource();
         _loadMoreCts = cts;
         _isLoadingMore = true;
+        _failedLoadMoreCursor = null;
         _lastError = null;
         NotifyChanged();
 
@@ -1556,11 +1596,11 @@ public sealed class HistoryStore : IDisposable
             catch (CrossPasteException error)
             {
                 var message = FfiErrorFormatter.Describe(error);
-                _dispatcher.TryEnqueue(() => ApplyLoadMoreError(epoch, generation, cts, message));
+                _dispatcher.TryEnqueue(() => ApplyLoadMoreError(epoch, generation, cts, cursor, message));
             }
             catch (Exception ex)
             {
-                _dispatcher.TryEnqueue(() => ApplyLoadMoreError(epoch, generation, cts, ex.Message));
+                _dispatcher.TryEnqueue(() => ApplyLoadMoreError(epoch, generation, cts, cursor, ex.Message));
             }
         });
     }
@@ -1570,8 +1610,11 @@ public sealed class HistoryStore : IDisposable
         _currentGeneration++;
         _latestRevision = 0;
         _nextCursor = null;
+        _failedLoadMoreCursor = null;
         _hasMore = false;
         _lastError = null;
+        _selectedPasteIds.Clear();
+        _lastInteractedPasteId = null;
         CancelLoadMore();
 
         if (_subscription is not null)
@@ -1666,15 +1709,17 @@ public sealed class HistoryStore : IDisposable
             return;
         }
 
+        var generationChanged = snapshot.QueryGeneration != _displayedGeneration;
         _displayedGeneration = snapshot.QueryGeneration;
         _latestRevision = snapshot.Revision;
+        _failedLoadMoreCursor = null;
         _lastError = null;
         CancelLoadMore();
 
         _items = snapshot.Items.ToList();
         _nextCursor = snapshot.NextCursor;
         _hasMore = snapshot.HasMore;
-        ReconcileSelection();
+        ReconcileSelection(resetToFirst: generationChanged);
         NotifyChanged();
         RefreshRelativeTimes();
     }
@@ -1692,6 +1737,7 @@ public sealed class HistoryStore : IDisposable
 
         _isLoadingMore = false;
         _loadMoreCts = null;
+        _failedLoadMoreCursor = null;
 
         var seenIds = new HashSet<long>(_items.Select(item => item.Id));
         foreach (var item in page.Items)
@@ -1713,6 +1759,7 @@ public sealed class HistoryStore : IDisposable
         ulong epoch,
         ulong generation,
         CancellationTokenSource cts,
+        HistoryCursor cursor,
         string message)
     {
         if (epoch != _subscriptionEpoch || generation != _currentGeneration || !ReferenceEquals(_loadMoreCts, cts))
@@ -1722,16 +1769,25 @@ public sealed class HistoryStore : IDisposable
 
         _isLoadingMore = false;
         _loadMoreCts = null;
+        _failedLoadMoreCursor = cursor;
         _lastError = message;
         NotifyChanged();
     }
 
-    private void ReconcileSelection()
+    private void ReconcileSelection(bool resetToFirst = false)
     {
         if (_items.Count == 0)
         {
             _selectedPasteIds.Clear();
             _lastInteractedPasteId = null;
+            return;
+        }
+
+        if (resetToFirst)
+        {
+            var firstId = _items[0].Id;
+            _selectedPasteIds = [firstId];
+            _lastInteractedPasteId = firstId;
             return;
         }
 

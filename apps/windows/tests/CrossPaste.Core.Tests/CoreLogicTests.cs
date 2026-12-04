@@ -1466,7 +1466,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
-    public void HistoryStore_DropsLateOlderGenerationSnapshotsAndPreservesStableSelection()
+    public void HistoryStore_DropsLateOlderGenerationSnapshotsAndResetsSelectionOnNewQuery()
     {
         var host = new FakeHost();
         using var store = new HistoryStore(ImmediateUiDispatcher.Instance);
@@ -1483,6 +1483,15 @@ public sealed class CoreLogicTests
         store.MoveSelection(+1);
         Assert.Equal(20L, store.SelectedPasteId);
 
+        // Same-generation live refresh preserves the selected paste ID even when new items prepend.
+        host.LastListener!.OnSnapshot(new HistorySnapshot(
+            Revision: 2,
+            QueryGeneration: 1,
+            Items: [MakeCard(15, 350, "live"), MakeCard(10, 300, "first"), MakeCard(20, 200, "second")],
+            NextCursor: null,
+            HasMore: false));
+        Assert.Equal(20L, store.SelectedPasteId);
+
         store.UpdateSearchText("hello");
         Assert.Equal(2UL, store.CurrentGeneration);
         Assert.False(store.HasCurrentGenerationResults);
@@ -1496,7 +1505,7 @@ public sealed class CoreLogicTests
             NextCursor: new HistoryCursor(CreatedAtMs: 999, Id: 999),
             HasMore: true));
 
-        Assert.Equal(2, store.Items.Count);
+        Assert.Equal(3, store.Items.Count);
         Assert.False(store.HasCurrentGenerationResults);
         Assert.Null(store.SelectedPasteId);
 
@@ -1508,7 +1517,8 @@ public sealed class CoreLogicTests
             HasMore: false));
 
         Assert.True(store.HasCurrentGenerationResults);
-        Assert.Equal(20L, store.SelectedPasteId);
+        // Switching query generation resets selection to the first match (1:1 with Kotlin and macOS).
+        Assert.Equal(30L, store.SelectedPasteId);
     }
 
     [Fact]
