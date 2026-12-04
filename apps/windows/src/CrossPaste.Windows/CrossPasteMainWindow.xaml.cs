@@ -6,6 +6,7 @@ using Microsoft.UI.Input;
 using Microsoft.UI.Text;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
@@ -81,6 +82,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private bool _allowClose;
     private bool _isBackHeaderHovered;
     private bool _firstLaunchCompleted;
+    private readonly FirstLaunchTrayPinTipState _trayPinTipState;
     private readonly Action _onOpenTutorial;
 
     internal CrossPasteMainWindow(
@@ -100,7 +102,8 @@ public sealed partial class CrossPasteMainWindow : Window
         Action onOpenTutorial,
         Action<DroppedPastePayload> onDropPastePayload,
         bool firstLaunchCompleted = false,
-        MainWindowRoute initialRoute = MainWindowRoute.Devices)
+        MainWindowRoute initialRoute = MainWindowRoute.Devices,
+        FirstLaunchTrayPinTipState? trayPinTipState = null)
     {
         _localeStore = localeStore;
         _settingsStore = settingsStore;
@@ -119,6 +122,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _onOpenTutorial = onOpenTutorial;
         _onDropPastePayload = onDropPastePayload;
         _firstLaunchCompleted = firstLaunchCompleted;
+        _trayPinTipState = trayPinTipState ?? new FirstLaunchTrayPinTipState();
 
         InitializeComponent();
 
@@ -229,6 +233,11 @@ public sealed partial class CrossPasteMainWindow : Window
         }
         _firstLaunchCompleted = completed;
         RebuildSidebar();
+    }
+
+    public void RefreshTrayPinTipBanner()
+    {
+        UpdateTrayPinTipBanner();
     }
     public bool HasActiveModal =>
         _devicesModalOverlay.IsModalOpen
@@ -494,6 +503,7 @@ public sealed partial class CrossPasteMainWindow : Window
         }
 
         UpdateTopDecorationBar();
+        UpdateTrayPinTipBanner();
         RebuildSidebar();
         RebuildRouteContent();
         SyncPairingLifecycle();
@@ -1097,6 +1107,7 @@ public sealed partial class CrossPasteMainWindow : Window
         RebuildSidebar();
         UpdateTopDecorationBar();
         UpdateErrorBanner();
+        UpdateTrayPinTipBanner();
         RebuildRouteContent();
     }
 
@@ -1134,6 +1145,9 @@ public sealed partial class CrossPasteMainWindow : Window
 
         ThemeBrushHelper.ApplyFontFamily(HeaderTitleText, fontUri);
         ThemeBrushHelper.ApplyFontFamily(ErrorBannerText, fontUri);
+        ThemeBrushHelper.ApplyFontFamily(TrayPinTipTitleText, fontUri);
+        ThemeBrushHelper.ApplyFontFamily(TrayPinTipDescText, fontUri);
+        ThemeBrushHelper.ApplyFontFamily(TrayPinTipActionText, fontUri);
         _toastOverlay.UpdateAppearance(_palette, fontUri);
         _devicesModalOverlay.UpdateAppearance(_palette, fontUri);
         _shortcutsModalOverlay.UpdateAppearance(_palette, fontUri);
@@ -1179,6 +1193,32 @@ public sealed partial class CrossPasteMainWindow : Window
         ErrorBannerText.Text = message;
         ErrorBannerText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnErrorContainer);
         ErrorBannerCloseIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnErrorContainer);
+    }
+
+    private void UpdateTrayPinTipBanner()
+    {
+        if (!_trayPinTipState.ShouldShowOnRoute(_router.CurrentRoute))
+        {
+            TrayPinTipBannerBorder.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        TrayPinTipBannerBorder.Visibility = Visibility.Visible;
+        TrayPinTipBannerBorder.Background = ThemeBrushHelper.BrushFromArgb(_palette.Ui.SectionCardBackground);
+        TrayPinTipBannerBorder.BorderBrush = ThemeBrushHelper.BrushFromArgb(_palette.Ui.SectionCardBorder);
+        TrayPinTipIconBadge.Background = ThemeBrushHelper.BrushFromArgb(_palette.IconColors.Blue.BgColor);
+        TrayPinTipIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.IconColors.Blue.Color);
+        TrayPinTipTitleText.Text = _localeStore.T("windows_taskbar_tray_icon");
+        TrayPinTipTitleText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
+        TrayPinTipDescText.Text = _localeStore.T("windows_taskbar_tray_icon_desc");
+        TrayPinTipDescText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant);
+        TrayPinTipActionText.Text = _localeStore.T("open_taskbar_settings");
+        TrayPinTipActionText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSecondaryContainer);
+        TrayPinTipActionButton.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SecondaryContainer);
+        var dismissLabel = _localeStore.T("windows_taskbar_tray_icon_dismiss");
+        AutomationProperties.SetName(TrayPinTipDismissButton, dismissLabel);
+        ToolTipService.SetToolTip(TrayPinTipDismissButton, dismissLabel);
+        TrayPinTipCloseIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant);
     }
 
     private void RebuildSidebar()
@@ -1955,6 +1995,19 @@ public sealed partial class CrossPasteMainWindow : Window
     private void ErrorBannerDismissButton_Click(object sender, RoutedEventArgs e)
     {
         _settingsStore.LastErrorMessage = null;
+    }
+
+    private void TrayPinTipActionButton_Click(object sender, RoutedEventArgs e)
+    {
+        _ = WindowsTaskbarSettings.OpenTaskbarSettings(Win32Interop.TryOpenShellTarget);
+    }
+
+    private void TrayPinTipDismissButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_trayPinTipState.Dismiss())
+        {
+            UpdateTrayPinTipBanner();
+        }
     }
 
     private void SidebarScrollViewer_SizeChanged(object sender, SizeChangedEventArgs e)
