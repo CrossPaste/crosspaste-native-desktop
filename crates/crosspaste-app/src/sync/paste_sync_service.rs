@@ -23,6 +23,7 @@ use crate::net::ws::WsSessionManager;
 use crate::pairing::lock;
 use crate::striped_mutex::StripedMutex;
 
+use super::file_push_service::FilePushService;
 use super::paste_pull_service::PastePullService;
 use super::paste_receive::{non_file_limit_bytes, store_live};
 use super::sync_manager::SyncManager;
@@ -51,6 +52,7 @@ pub struct PasteSyncService {
     recent: Arc<Mutex<RecentReceipts>>,
     sync_manager: OnceLock<Weak<SyncManager>>,
     paste_pull: OnceLock<Weak<PastePullService>>,
+    file_push: OnceLock<Arc<FilePushService>>,
     open_graph: OnceLock<Weak<crate::rendering::OpenGraphScheduler>>,
     config_manager: OnceLock<Arc<crate::config::ConfigManager>>,
     pasteboard: Option<Arc<crate::paste::macos_pasteboard_service::MacosPasteboardService>>,
@@ -138,6 +140,7 @@ impl PasteSyncService {
                 recent: Arc::default(),
                 sync_manager: OnceLock::new(),
                 paste_pull: OnceLock::new(),
+                file_push: OnceLock::new(),
                 open_graph: OnceLock::new(),
                 config_manager: OnceLock::new(),
                 pasteboard: None,
@@ -167,6 +170,10 @@ impl PasteSyncService {
 
     pub fn attach_paste_pull(&self, pull: &Arc<PastePullService>) {
         let _ = self.paste_pull.set(Arc::downgrade(pull));
+    }
+
+    pub fn attach_file_push(&self, file_push: Arc<FilePushService>) {
+        let _ = self.file_push.set(file_push);
     }
 
     pub fn attach_open_graph(&self, open_graph: &Arc<crate::rendering::OpenGraphScheduler>) {
@@ -230,6 +237,28 @@ impl PasteSyncService {
             tracing::warn!(
                 paste_id,
                 "Local paste released without auto-sync because the worker has stopped"
+            );
+        }
+    }
+
+    /// Queues a landed remote paste (including file/image pastes after chunk receive or pull
+    /// completes) for relay to eligible downstream peers when `enable_clipboard_relay` is enabled.
+    pub fn enqueue_relay(&self, local_paste_id: i64, source: String, seen: BTreeSet<String>) {
+        if !self.live_enable_relay() {
+            return;
+        }
+        if self
+            .sync_jobs
+            .send(SyncJob::Relay(Relay {
+                local_paste_id,
+                source,
+                seen,
+            }))
+            .is_err()
+        {
+            tracing::warn!(
+                local_paste_id,
+                "Landed remote paste was not relayed because the worker has stopped"
             );
         }
     }
@@ -514,6 +543,7 @@ impl PasteSyncService {
                     && !relay.seen.contains(&peer.app_instance_id)
                     && peer.allow_send
                     && peer.connect_state == sync_state::CONNECTED
+                    && !(paste.is_file_type() && peer.platform.is_extension())
                     && manager
                         .get_sync_handler(&peer.app_instance_id)
                         .is_some_and(|handler| {
@@ -593,6 +623,21 @@ impl PasteSyncService {
         }
         let id = &peer.app_instance_id;
         let is_extension = peer.platform.is_extension();
+        if paste.remote && paste.is_file_type() {
+            if is_extension {
+                return Err(fail(Code::SYNC_PASTE_NOT_FOUND_RESOURCE));
+            }
+            let Some(address) = http_address(peer) else {
+                return Err(fail(Code::CANT_GET_SYNC_ADDRESS));
+            };
+            let Some(file_push) = self.file_push.get() else {
+                return Err(fail(Code::SYNC_PASTE_NOT_FOUND_RESOURCE));
+            };
+            file_push
+                .push_files_with_seen(paste.clone(), id, &address, seen)
+                .await?;
+            return Ok(());
+        }
         if !is_extension && let Some(address) = http_address(peer) {
             let mut headers = HeaderMap::new();
             if let Ok(value) = HeaderValue::from_str(&seen.join(",")) {

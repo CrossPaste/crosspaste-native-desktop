@@ -61,6 +61,7 @@ pub(super) struct Session {
 #[derive(Default)]
 struct State {
     stopped: bool,
+    paused: bool,
     next_id: u64,
     connections: HashMap<u64, Option<oneshot::Sender<()>>>,
     outbound: HashMap<String, u64>,
@@ -68,6 +69,18 @@ struct State {
 }
 
 impl WsSessionManager {
+    /// Whether new handshakes and session registrations are currently accepted.
+    pub fn is_accepting_sessions(&self) -> bool {
+        let state = lock(&self.state);
+        !state.stopped && !state.paused
+    }
+
+    /// Whether the session manager is currently paused (as opposed to permanently stopped).
+    pub fn is_paused(&self) -> bool {
+        let state = lock(&self.state);
+        state.paused && !state.stopped
+    }
+
     pub(super) fn reserve(
         self: &Arc<Self>,
         peer: String,
@@ -75,6 +88,7 @@ impl WsSessionManager {
     ) -> Option<(Connection, oneshot::Receiver<()>)> {
         let mut state = lock(&self.state);
         if state.stopped
+            || state.paused
             || (outbound
                 && (state.outbound.contains_key(&peer) || state.current.contains_key(&peer)))
         {
@@ -95,6 +109,33 @@ impl WsSessionManager {
             },
             stopped,
         ))
+    }
+
+    /// Stops accepting new sessions or handshakes, cancels all in-flight dials/handshakes,
+    /// and closes all active sessions until [`Self::resume`] is called (Kotlin `#5346`).
+    pub async fn pause(&self) {
+        {
+            let mut state = lock(&self.state);
+            state.paused = true;
+            for stop in state.connections.values_mut().filter_map(Option::take) {
+                let _ = stop.send(());
+            }
+        }
+        loop {
+            let finished = self.finished.notified();
+            if lock(&self.state).connections.is_empty() {
+                return;
+            }
+            finished.await;
+        }
+    }
+
+    /// Re-enables accepting WebSocket handshakes and session registrations after [`Self::pause`].
+    pub fn resume(&self) {
+        let mut state = lock(&self.state);
+        if !state.stopped {
+            state.paused = false;
+        }
     }
 
     pub async fn stop(&self) {
@@ -186,6 +227,7 @@ impl Connection {
     ) -> bool {
         let mut state = lock(&self.sessions.state);
         if state.stopped
+            || state.paused
             || !state.connections.get(&self.id).is_some_and(Option::is_some)
             || (!replace_existing && state.current.contains_key(&self.peer))
         {

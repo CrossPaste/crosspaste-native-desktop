@@ -15,7 +15,7 @@ pub use session_manager::{PeerNotice, SessionChange, WsSessionManager};
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use axum::Router;
@@ -58,6 +58,103 @@ const PATH: &str = "/ws/sync";
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Per-session inbound business message payload budget (Kotlin `WS_MAX_PENDING_PAYLOAD_BYTES`).
+pub const WS_MAX_PENDING_PAYLOAD_BYTES: usize =
+    crosspaste_core::net::ws::WS_MAX_PAYLOAD_SIZE as usize;
+/// Per-session inbound business message count cap (Kotlin `WS_MAX_PENDING_MESSAGES`).
+pub const WS_MAX_PENDING_MESSAGES: usize = 256;
+/// RFC 6455 close code 1013 (`TRY_AGAIN_LATER`).
+pub const CLOSE_CODE_TRY_AGAIN_LATER: u16 = 1013;
+
+#[derive(Debug, Clone, Copy)]
+struct InboundQueueLimits {
+    max_bytes: usize,
+    max_messages: usize,
+}
+
+impl Default for InboundQueueLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: WS_MAX_PENDING_PAYLOAD_BYTES,
+            max_messages: WS_MAX_PENDING_MESSAGES,
+        }
+    }
+}
+
+struct InboundQueueBudgetState {
+    pending_bytes: usize,
+    pending_messages: usize,
+    max_bytes: usize,
+    max_messages: usize,
+}
+
+struct InboundQueueBudget {
+    state: Mutex<InboundQueueBudgetState>,
+}
+
+impl InboundQueueBudget {
+    fn new(limits: InboundQueueLimits) -> Self {
+        Self {
+            state: Mutex::new(InboundQueueBudgetState {
+                pending_bytes: 0,
+                pending_messages: 0,
+                max_bytes: limits.max_bytes,
+                max_messages: limits.max_messages,
+            }),
+        }
+    }
+
+    fn try_reserve(&self, payload_bytes: usize) -> bool {
+        let mut state = crate::pairing::lock(&self.state);
+        if state.pending_messages >= state.max_messages
+            || state.pending_bytes.saturating_add(payload_bytes) > state.max_bytes
+        {
+            false
+        } else {
+            state.pending_bytes += payload_bytes;
+            state.pending_messages += 1;
+            true
+        }
+    }
+
+    fn release(&self, payload_bytes: usize) {
+        let mut state = crate::pairing::lock(&self.state);
+        state.pending_bytes = state.pending_bytes.saturating_sub(payload_bytes);
+        state.pending_messages = state.pending_messages.saturating_sub(1);
+    }
+}
+
+struct BudgetReleaseGuard {
+    budget: Arc<InboundQueueBudget>,
+    payload_bytes: usize,
+}
+
+impl Drop for BudgetReleaseGuard {
+    fn drop(&mut self) {
+        self.budget.release(self.payload_bytes);
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn is_control_or_response(kind: &str) -> bool {
+    matches!(
+        kind,
+        message_type::HEARTBEAT
+            | message_type::HEARTBEAT_ACK
+            | message_type::NOTIFY_EXIT
+            | message_type::NOTIFY_REMOVE
+            | message_type::PASTE_PUSH_ACK
+            | message_type::FILE_PULL_RESPONSE
+            | message_type::ERROR
+    )
+}
 
 type Result<T> = std::result::Result<T, WsError>;
 
@@ -67,6 +164,7 @@ enum WsError {
     Json(serde_json::Error),
     Malformed(&'static str),
     Policy(&'static str),
+    TryAgainLater(&'static str),
     TooLarge,
     Timeout,
     KeepAliveTimeout,
@@ -104,7 +202,9 @@ impl fmt::Display for WsError {
         match self {
             Self::Transport(error) => error.fmt(f),
             Self::Json(error) => error.fmt(f),
-            Self::Malformed(reason) | Self::Policy(reason) => f.write_str(reason),
+            Self::Malformed(reason) | Self::Policy(reason) | Self::TryAgainLater(reason) => {
+                f.write_str(reason)
+            }
             Self::TooLarge => f.write_str("WebSocket size limit exceeded"),
             Self::Timeout => f.write_str("WebSocket handshake or heartbeat timed out"),
             Self::KeepAliveTimeout => f.write_str("WebSocket transport keepalive timed out"),
@@ -121,6 +221,7 @@ pub struct WsClientConnector {
     /// Set once the pull service exists, which is built after the connector. Weak, as the
     /// pull service reaches the connector through the sync manager.
     file_pull: Arc<OnceLock<Weak<PastePullService>>>,
+    inbound_queue_limits: InboundQueueLimits,
 }
 
 impl WsClientConnector {
@@ -135,7 +236,21 @@ impl WsClientConnector {
             sessions,
             paste_sync: None,
             file_pull: Arc::default(),
+            inbound_queue_limits: InboundQueueLimits::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_inbound_queue_limits(
+        mut self,
+        max_bytes: usize,
+        max_messages: usize,
+    ) -> Self {
+        self.inbound_queue_limits = InboundQueueLimits {
+            max_bytes,
+            max_messages,
+        };
+        self
     }
 
     /// Lets the sessions take file pastes from extensions, pulling the files back over them.
@@ -159,7 +274,7 @@ impl WsClientConnector {
                 .map(|name| (*name).into())
                 .collect()
         } else {
-            Vec::new()
+            vec![capability::HEARTBEAT_ACK.into()]
         }
     }
 
@@ -428,21 +543,69 @@ impl WsClientConnector {
             return Ok(());
         }
         let mut socket = KeepAlive::new(socket);
-        for (header, payload) in start.buffered {
-            if let Some((header, payload)) = self
-                .dispatch_verified(auth, peer, &mut pending, header, payload)
-                .await
-            {
-                send_envelope(&mut socket, auth, header, payload, false).await?;
-            }
-        }
+
+        // Decouple lightweight control/response frames from slower business messages (Kotlin
+        // `dispatchWsSessionMessages`, #5345/#5346). Control and response frames run inline on
+        // the receive loop; business messages run serially in FIFO order on a per-session worker
+        // bounded by byte and message budgets so overflowing peers are closed with 1013.
+        let budget = Arc::new(InboundQueueBudget::new(self.inbound_queue_limits));
+        let (work_tx, mut work_rx) = mpsc::unbounded_channel::<(WsEnvelopeHeader, Vec<u8>)>();
+        let (worker_reply_tx, mut worker_reply_rx) =
+            mpsc::unbounded_channel::<(WsEnvelopeHeader, Vec<u8>)>();
+        let _worker = {
+            let connector = self.clone();
+            let processor = auth.shared_processor();
+            let peer_owned = peer.to_owned();
+            let worker_budget = budget.clone();
+            AbortOnDrop(tokio::spawn(async move {
+                while let Some((header, payload)) = work_rx.recv().await {
+                    let _release = BudgetReleaseGuard {
+                        budget: worker_budget.clone(),
+                        payload_bytes: payload.len(),
+                    };
+                    if let Some(reply) = connector
+                        .handle_business_message(&processor, &peer_owned, header, payload)
+                        .await
+                    {
+                        let _ = worker_reply_tx.send(reply);
+                    }
+                }
+            }))
+        };
+
         let mut reader = EnvelopeReader::default();
         let mut sending = None::<delivery::SendingPaste>;
         let mut responses = VecDeque::new();
         let mut probe_open = true;
+
+        for (header, payload) in start.buffered {
+            if is_control_or_response(&header.kind) {
+                if let Some(reply) =
+                    self.dispatch_control_or_response(peer, &mut pending, header, payload)
+                {
+                    send_envelope(&mut socket, auth, reply.0, reply.1, false).await?;
+                }
+            } else {
+                queue_business_message(
+                    peer,
+                    &budget,
+                    &self.inbound_queue_limits,
+                    &work_tx,
+                    header,
+                    payload,
+                )?;
+            }
+        }
+
+        enum LoopEvent {
+            KeepAlive(KeepAliveEvent),
+            WorkerReply((WsEnvelopeHeader, Vec<u8>)),
+            SendNextChunk,
+        }
+
         loop {
-            let next = tokio::select! {
-                event = socket.next() => Some(event?),
+            let event = tokio::select! {
+                event = socket.next() => LoopEvent::KeepAlive(event?),
                 changed = probe_rx.changed(), if probe_open => {
                     if changed.is_ok() {
                         probe_rx.borrow_and_update();
@@ -452,37 +615,55 @@ impl WsClientConnector {
                     }
                     continue;
                 }
+                Some(reply) = worker_reply_rx.recv() => LoopEvent::WorkerReply(reply),
                 // Drain the wire between frames even when both peers are sending
                 // a large paste. Only this task writes and assigns MAC sequences.
-                _ = tokio::task::yield_now(), if sending.is_some() => None,
+                _ = tokio::task::yield_now(), if sending.is_some() => LoopEvent::SendNextChunk,
                 command = commands.recv(), if sending.is_none() => {
                     let Some(command) = command else { return Ok(()); };
                     sending = pending.prepare(auth, command).await?;
                     continue;
                 }
             };
-            match next {
-                Some(KeepAliveEvent::Tick) => socket.probe().await?,
-                Some(KeepAliveEvent::Message(None | Some(Message::Close(_)))) => {
+            match event {
+                LoopEvent::KeepAlive(KeepAliveEvent::Tick) => socket.probe().await?,
+                LoopEvent::KeepAlive(KeepAliveEvent::Message(None | Some(Message::Close(_)))) => {
                     return reader.finish();
                 }
-                Some(KeepAliveEvent::Message(Some(frame))) => {
+                LoopEvent::KeepAlive(KeepAliveEvent::Message(Some(frame))) => {
                     if let Some((header, payload)) =
                         reader.push(frame, WS_MAX_PAYLOAD_CHUNK_COUNT)?
-                        && let Some(response) = self
-                            .dispatch(auth, peer, &mut pending, header, payload)
-                            .await?
                     {
-                        if responses.len() >= OUTGOING_CAPACITY {
-                            // The sender can retry after a missing reply. Keep the session
-                            // and its in-flight paste intact.
-                            responses.pop_front();
-                            tracing::debug!(peer, "Dropped oldest queued WebSocket response");
+                        if !auth.verify(&header, &payload) {
+                            return Err(WsError::Policy(
+                                "invalid WebSocket message authentication",
+                            ));
                         }
-                        responses.push_back(response);
+                        if is_control_or_response(&header.kind) {
+                            if let Some(response) = self.dispatch_control_or_response(
+                                peer,
+                                &mut pending,
+                                header,
+                                payload,
+                            ) {
+                                enqueue_response(&mut responses, peer, response);
+                            }
+                        } else {
+                            queue_business_message(
+                                peer,
+                                &budget,
+                                &self.inbound_queue_limits,
+                                &work_tx,
+                                header,
+                                payload,
+                            )?;
+                        }
                     }
                 }
-                None => {
+                LoopEvent::WorkerReply(reply) => {
+                    enqueue_response(&mut responses, peer, reply);
+                }
+                LoopEvent::SendNextChunk => {
                     if let Some(batch) = &mut sending
                         && batch.send_next(&mut socket).await?
                     {
@@ -538,12 +719,26 @@ impl WsClientConnector {
         header: WsEnvelopeHeader,
         payload: Vec<u8>,
     ) -> Option<(WsEnvelopeHeader, Vec<u8>)> {
+        if is_control_or_response(&header.kind) {
+            self.dispatch_control_or_response(peer, pending, header, payload)
+        } else {
+            self.handle_business_message(&auth.shared_processor(), peer, header, payload)
+                .await
+        }
+    }
+
+    fn dispatch_control_or_response(
+        &self,
+        peer: &str,
+        pending: &mut PendingRequests,
+        header: WsEnvelopeHeader,
+        payload: Vec<u8>,
+    ) -> Option<(WsEnvelopeHeader, Vec<u8>)> {
         match header.kind.as_str() {
             message_type::HEARTBEAT => {
-                return Some((
-                    WsEnvelopeHeader::new(message_type::HEARTBEAT_ACK),
-                    Vec::new(),
-                ));
+                let mut ack = WsEnvelopeHeader::new(message_type::HEARTBEAT_ACK);
+                ack.request_id = header.request_id;
+                return Some((ack, Vec::new()));
             }
             message_type::HEARTBEAT_ACK => {}
             message_type::NOTIFY_EXIT => {
@@ -557,6 +752,19 @@ impl WsClientConnector {
             message_type::PASTE_PUSH_ACK
             | message_type::FILE_PULL_RESPONSE
             | message_type::ERROR => pending.complete(header, payload),
+            _ => {}
+        }
+        None
+    }
+
+    async fn handle_business_message(
+        &self,
+        processor: &Arc<SecureMessageProcessor>,
+        peer: &str,
+        header: WsEnvelopeHeader,
+        payload: Vec<u8>,
+    ) -> Option<(WsEnvelopeHeader, Vec<u8>)> {
+        match header.kind.as_str() {
             message_type::FILE_PULL_REQUEST => {
                 // Kotlin serves these to an extension it pushed files to; Rust does not
                 // push files to extensions yet. Answer, so the requester need not time out.
@@ -567,7 +775,7 @@ impl WsClientConnector {
                 return Some((reply, b"File pull is not supported".to_vec()));
             }
             message_type::PASTE_PUSH => {
-                let result = self.receive_paste(auth, peer, &header, payload).await;
+                let result = self.receive_paste(processor, peer, &header, payload).await;
                 if let Some(request_id) = header.request_id {
                     let (kind, payload) = match result {
                         Ok(()) => (message_type::PASTE_PUSH_ACK, Vec::new()),
@@ -591,7 +799,7 @@ impl WsClientConnector {
 
     async fn receive_paste(
         &self,
-        auth: &WsAuthenticationContext,
+        processor: &Arc<SecureMessageProcessor>,
         peer: &str,
         header: &WsEnvelopeHeader,
         payload: Vec<u8>,
@@ -601,7 +809,7 @@ impl WsClientConnector {
         }
         let mut paste = tokio::task::spawn_blocking({
             let encrypted = header.encrypted;
-            let processor = auth.shared_processor();
+            let processor = processor.clone();
             move || {
                 let payload = if encrypted {
                     processor
@@ -624,7 +832,16 @@ impl WsClientConnector {
                 .get()
                 .and_then(Weak::upgrade)
                 .ok_or(Code::SYNC_PASTE_NOT_FOUND_RESOURCE)?;
-            return file_pull.receive_live_file(paste).await;
+            let seen = header
+                .relay_seen
+                .iter()
+                .flatten()
+                .map(|id| id.trim())
+                .filter(|id| !id.is_empty())
+                .take(256)
+                .map(str::to_owned)
+                .collect();
+            return file_pull.receive_live_file_with_seen(paste, seen).await;
         }
         let sync = self.paste_sync.as_ref().ok_or(Code::NOT_FOUND_API)?;
         sync.receive_live(
@@ -735,6 +952,14 @@ async fn upgrade(
         .max_frame_size(FRAME_LIMIT)
         .max_message_size(FRAME_LIMIT)
         .on_upgrade(move |mut socket| async move {
+            if connector.sessions.is_paused() {
+                tracing::info!(
+                    peer = query.app_instance_id.as_deref().unwrap_or("<unknown>"),
+                    "WS connection rejected while session manager paused"
+                );
+                close(&mut socket, close_code::AWAY, "Session manager paused").await;
+                return;
+            }
             let accepted = query.app_instance_id.and_then(|peer| {
                 if query.target_app_instance_id.as_deref() != Some(&connector.app.app_instance_id)
                     || peer == connector.app.app_instance_id
@@ -747,12 +972,12 @@ async fn upgrade(
                 Some((peer, processor, connection, stopped))
             });
             let Some((peer, processor, connection, stopped)) = accepted else {
-                close(
-                    &mut socket,
-                    close_code::POLICY,
-                    "Paired peer authentication required",
-                )
-                .await;
+                let (code, reason) = if connector.sessions.is_paused() {
+                    (close_code::AWAY, "Session manager paused")
+                } else {
+                    (close_code::POLICY, "Paired peer authentication required")
+                };
+                close(&mut socket, code, reason).await;
                 return;
             };
             connector
@@ -843,6 +1068,7 @@ async fn finish_connection(socket: &mut impl Socket, peer: &str, result: Result<
                 WsError::Policy(_) | WsError::Timeout => {
                     (close_code::POLICY, "Authentication or heartbeat failed")
                 }
+                WsError::TryAgainLater(reason) => (CLOSE_CODE_TRY_AGAIN_LATER, reason),
                 WsError::TooLarge => (close_code::SIZE, "Size limit exceeded"),
                 WsError::KeepAliveTimeout => (close_code::AWAY, "Transport keepalive timed out"),
                 _ => (close_code::PROTOCOL, "Invalid WebSocket message"),
@@ -850,4 +1076,46 @@ async fn finish_connection(socket: &mut impl Socket, peer: &str, result: Result<
         }
     };
     close(socket, code, reason).await;
+}
+
+fn enqueue_response(
+    responses: &mut VecDeque<(WsEnvelopeHeader, Vec<u8>)>,
+    peer: &str,
+    response: (WsEnvelopeHeader, Vec<u8>),
+) {
+    if responses.len() >= OUTGOING_CAPACITY {
+        // The sender can retry after a missing reply. Keep the session
+        // and its in-flight paste intact.
+        responses.pop_front();
+        tracing::debug!(peer, "Dropped oldest queued WebSocket response");
+    }
+    responses.push_back(response);
+}
+
+fn queue_business_message(
+    peer: &str,
+    budget: &Arc<InboundQueueBudget>,
+    limits: &InboundQueueLimits,
+    work_tx: &mpsc::UnboundedSender<(WsEnvelopeHeader, Vec<u8>)>,
+    header: WsEnvelopeHeader,
+    payload: Vec<u8>,
+) -> Result<()> {
+    let payload_bytes = payload.len();
+    if !budget.try_reserve(payload_bytes) {
+        tracing::warn!(
+            peer,
+            incoming_bytes = payload_bytes,
+            max_bytes = limits.max_bytes,
+            max_messages = limits.max_messages,
+            "WS inbound business queue budget exceeded; closing session"
+        );
+        return Err(WsError::TryAgainLater(
+            "Inbound business queue budget exceeded",
+        ));
+    }
+    if work_tx.send((header, payload)).is_err() {
+        budget.release(payload_bytes);
+        return Err(WsError::Policy("WebSocket business worker closed"));
+    }
+    Ok(())
 }

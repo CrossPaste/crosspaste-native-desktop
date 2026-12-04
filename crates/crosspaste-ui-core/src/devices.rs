@@ -995,11 +995,12 @@ impl DevicesService {
     /// - New peers are inserted and immediately queued for Pairing v3 verification.
     /// - Existing `UNVERIFIED` (not-yet-paired) peers have their stale endpoint replaced
     ///   with the newly fetched `SyncInfo` so a port change before first pairing recovers cleanly.
-    /// - Existing paired peers are never overwritten with unauthenticated endpoints; they
-    ///   are routed through the authenticated discovery refresh path instead.
+    /// - Existing paired peers merge the newly reachable endpoint via
+    ///   `update_sync_info_and_reconnect` (without forcing `CONNECTED`) and immediately trigger
+    ///   `fast_reconnect()` if currently `DISCONNECTED` (matching Kotlin `#5350`).
     pub fn add_device_manually(&self, ip: &str, port: u16) -> Result<AddDeviceOutcome, UiError> {
         let trimmed_ip = ip.trim();
-        let Ok(parsed_ip) = trimmed_ip.parse::<Ipv4Addr>() else {
+        let Ok(_parsed_ip) = trimmed_ip.parse::<Ipv4Addr>() else {
             return Err(UiError::InvalidInput(
                 "invalid IP address or port".to_owned(),
             ));
@@ -1030,8 +1031,7 @@ impl DevicesService {
                         self.sync_manager.to_verify(&peer_id);
                     }
                     UpsertUnpairedOutcome::AlreadyPaired => {
-                        self.sync_manager
-                            .refresh_from_discovery(sync_info, &[std::net::IpAddr::V4(parsed_ip)]);
+                        self.sync_manager.update_sync_info_and_reconnect(&sync_info);
                     }
                     UpsertUnpairedOutcome::Skipped => {}
                 }

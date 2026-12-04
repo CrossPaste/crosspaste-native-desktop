@@ -1,5 +1,6 @@
 //! Kotlin `PushRouting`'s file chunk upload and completion routes.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::Router;
@@ -30,8 +31,12 @@ pub(super) fn push_routes() -> Router<Arc<PasteRouting>> {
         .route(ICON_PUSH_PATH, post(upload_icon))
 }
 
-pub(super) async fn prepare(sessions: Arc<PushSessionManager>, paste: PasteData) -> Response {
-    match tokio::task::spawn_blocking(move || sessions.prepare(paste)).await {
+pub(super) async fn prepare(
+    sessions: Arc<PushSessionManager>,
+    paste: PasteData,
+    seen: BTreeSet<String>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || sessions.prepare_with_seen(paste, seen)).await {
         Ok(Ok(response)) => success_json(response),
         Ok(Err(code)) => fail_response(code),
         Err(error) => {

@@ -15,6 +15,7 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use super::{ClientApiError, ClientApiResult, request_json, request_unit};
 use crate::net::HostAndPort;
 use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, Target};
+use crate::sync::paste_sync_service::RELAY_SEEN_HEADER;
 
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(50);
 const COMPLETE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -61,11 +62,26 @@ impl PushClientApi {
         peer: &str,
         address: &HostAndPort,
     ) -> ClientApiResult<PushPrepareResponse> {
+        self.prepare_push_with_seen(paste, peer, address, &[]).await
+    }
+
+    pub async fn prepare_push_with_seen(
+        &self,
+        paste: &PasteData,
+        peer: &str,
+        address: &HostAndPort,
+        seen: &[String],
+    ) -> ClientApiResult<PushPrepareResponse> {
         let mut request_headers = HeaderMap::new();
         request_headers.insert(
             headers::SYNC_MODE,
             HeaderValue::from_static(headers::SYNC_MODE_PUSH),
         );
+        if !seen.is_empty()
+            && let Ok(value) = HeaderValue::from_str(&seen.join(","))
+        {
+            request_headers.insert(RELAY_SEEN_HEADER, value);
+        }
         request_json(
             self.paste_client
                 .post_push_json(
@@ -109,6 +125,23 @@ impl PushClientApi {
         peer: &str,
         address: &HostAndPort,
     ) -> ClientApiResult<()> {
+        self.notify_file_pull_with_seen(paste, peer, address, &[])
+            .await
+    }
+
+    pub async fn notify_file_pull_with_seen(
+        &self,
+        paste: &PasteData,
+        peer: &str,
+        address: &HostAndPort,
+        seen: &[String],
+    ) -> ClientApiResult<()> {
+        let mut request_headers = HeaderMap::new();
+        if !seen.is_empty()
+            && let Ok(value) = HeaderValue::from_str(&seen.join(","))
+        {
+            request_headers.insert(RELAY_SEEN_HEADER, value);
+        }
         request_unit(
             self.paste_client
                 .post_push_json(
@@ -116,7 +149,7 @@ impl PushClientApi {
                     self.target(peer),
                     &address.url(PUSH_PREPARE_PATH.trim_start_matches('/')),
                     NOTIFY_TIMEOUT,
-                    HeaderMap::new(),
+                    request_headers,
                 )
                 .await,
         )

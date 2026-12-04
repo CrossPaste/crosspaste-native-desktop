@@ -3402,7 +3402,7 @@ mod tests {
                     port: 13129,
                 },
             };
-            sync_manager.trust_sync_info(&apple_info, None);
+            sync_manager.trust_sync_info(&apple_info, None, None);
         }
         // Wait briefly for SyncManager to materialize the handler for the trusted iPhone peer.
         let handler_deadline = std::time::Instant::now() + Duration::from_secs(2);
