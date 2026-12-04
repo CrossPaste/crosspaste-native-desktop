@@ -4,6 +4,7 @@ using Microsoft.UI;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
@@ -32,7 +33,8 @@ internal sealed partial class AnimatedSegmentedControl : Grid
     private readonly Border _indicator;
     private readonly TranslateTransform _indicatorTransform;
     private readonly StackPanel _itemsPanel;
-    private readonly List<Button> _itemButtons = new();
+    private readonly string _groupName = $"CrossPasteSegmented_{Guid.NewGuid():N}";
+    private readonly List<RadioButton> _itemButtons = new();
     private readonly List<TextBlock> _itemLabels = new();
     private readonly List<TextBlock> _itemWidthReservedLabels = new();
 
@@ -41,6 +43,7 @@ internal sealed partial class AnimatedSegmentedControl : Grid
     private int _selectedIndex;
     private int _hoveredIndex = -1;
     private bool _hasPositionedIndicator;
+    private bool _suppressCheckedEvents;
     private double _activeTargetX;
     private double _activeTargetWidth;
     private Storyboard? _activeStoryboard;
@@ -189,95 +192,107 @@ internal sealed partial class AnimatedSegmentedControl : Grid
 
     private void BuildOptionButtons()
     {
-        var plainButtonStyle = Application.Current.Resources["CrossPastePlainButtonStyle"] as Style;
+        var plainRadioButtonStyle = Application.Current.Resources["CrossPastePlainRadioButtonStyle"] as Style;
         var fontFamily = ThemeBrushHelper.ResolveFontFamily(_fontUri);
 
-        for (var i = 0; i < _options.Count; i++)
+        _suppressCheckedEvents = true;
+        try
         {
-            var index = i;
-            var option = _options[i];
-            // Reserve Bold width with an invisible sibling so toggling Bold/Normal on selection
-            // never shifts sibling segments or triggers a mid-animation SizeChanged pass.
-            var reservedBoldLabel = new TextBlock
+            for (var i = 0; i < _options.Count; i++)
             {
-                Text = option.Label,
-                FontFamily = fontFamily,
-                FontSize = AnimatedSegmentedControlMetrics.LabelFontSize,
-                FontWeight = FontWeights.Bold,
-                MaxLines = 1,
-                Opacity = 0,
-                IsHitTestVisible = false,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            var label = new TextBlock
-            {
-                Text = option.Label,
-                FontFamily = fontFamily,
-                FontSize = AnimatedSegmentedControlMetrics.LabelFontSize,
-                MaxLines = 1,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            var labelHost = new Grid();
-            labelHost.Children.Add(reservedBoldLabel);
-            labelHost.Children.Add(label);
-
-            var button = new Button
-            {
-                Style = plainButtonStyle,
-                Padding = new Thickness(
-                    _itemHorizontalPadding,
-                    _itemVerticalPadding,
-                    _itemHorizontalPadding,
-                    _itemVerticalPadding),
-                CornerRadius = new CornerRadius(AnimatedSegmentedControlMetrics.IndicatorCornerRadius),
-                Background = new SolidColorBrush(Colors.Transparent),
-                Content = labelHost,
-            };
-            AutomationProperties.SetName(button, option.Label);
-
-            button.SizeChanged += OnLayoutMetricsChanged;
-            button.PointerEntered += (_, _) =>
-            {
-                if (_detached)
+                var index = i;
+                var option = _options[i];
+                // Reserve Bold width with an invisible sibling so toggling Bold/Normal on selection
+                // never shifts sibling segments or triggers a mid-animation SizeChanged pass.
+                var reservedBoldLabel = new TextBlock
                 {
-                    return;
-                }
+                    Text = option.Label,
+                    FontFamily = fontFamily,
+                    FontSize = AnimatedSegmentedControlMetrics.LabelFontSize,
+                    FontWeight = FontWeights.Bold,
+                    MaxLines = 1,
+                    Opacity = 0,
+                    IsHitTestVisible = false,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                AutomationProperties.SetAccessibilityView(reservedBoldLabel, AccessibilityView.Raw);
 
-                _hoveredIndex = index;
-                ApplyItemVisuals();
-            };
-            button.PointerExited += (_, _) =>
-            {
-                if (_detached)
+                var label = new TextBlock
                 {
-                    return;
-                }
+                    Text = option.Label,
+                    FontFamily = fontFamily,
+                    FontSize = AnimatedSegmentedControlMetrics.LabelFontSize,
+                    MaxLines = 1,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                var labelHost = new Grid();
+                labelHost.Children.Add(reservedBoldLabel);
+                labelHost.Children.Add(label);
 
-                if (_hoveredIndex == index)
+                var button = new RadioButton
                 {
-                    _hoveredIndex = -1;
+                    Style = plainRadioButtonStyle,
+                    GroupName = _groupName,
+                    IsChecked = index == _selectedIndex,
+                    Padding = new Thickness(
+                        _itemHorizontalPadding,
+                        _itemVerticalPadding,
+                        _itemHorizontalPadding,
+                        _itemVerticalPadding),
+                    CornerRadius = new CornerRadius(AnimatedSegmentedControlMetrics.IndicatorCornerRadius),
+                    Background = new SolidColorBrush(Colors.Transparent),
+                    Content = labelHost,
+                };
+                AutomationProperties.SetName(button, option.Label);
+
+                button.SizeChanged += OnLayoutMetricsChanged;
+                button.PointerEntered += (_, _) =>
+                {
+                    if (_detached)
+                    {
+                        return;
+                    }
+
+                    _hoveredIndex = index;
                     ApplyItemVisuals();
-                }
-            };
-            button.Click += (_, _) =>
-            {
-                if (_detached || index == _selectedIndex)
+                };
+                button.PointerExited += (_, _) =>
                 {
-                    return;
-                }
+                    if (_detached)
+                    {
+                        return;
+                    }
 
-                _selectedIndex = index;
-                ApplyItemVisuals();
-                UpdateIndicatorPosition(animate: true);
-                _onSelected(_options[index].Key);
-            };
+                    if (_hoveredIndex == index)
+                    {
+                        _hoveredIndex = -1;
+                        ApplyItemVisuals();
+                    }
+                };
+                button.Checked += (_, _) =>
+                {
+                    if (_detached || _suppressCheckedEvents || index == _selectedIndex)
+                    {
+                        return;
+                    }
 
-            _itemButtons.Add(button);
-            _itemLabels.Add(label);
-            _itemWidthReservedLabels.Add(reservedBoldLabel);
-            _itemsPanel.Children.Add(button);
+                    _selectedIndex = index;
+                    ApplyItemVisuals();
+                    UpdateIndicatorPosition(animate: true);
+                    _onSelected(_options[index].Key);
+                };
+
+                _itemButtons.Add(button);
+                _itemLabels.Add(label);
+                _itemWidthReservedLabels.Add(reservedBoldLabel);
+                _itemsPanel.Children.Add(button);
+            }
+        }
+        finally
+        {
+            _suppressCheckedEvents = false;
         }
     }
 
@@ -311,14 +326,26 @@ internal sealed partial class AnimatedSegmentedControl : Grid
             AnimatedSegmentedControlMetrics.HoverFillOpacity);
         var transparent = new SolidColorBrush(Colors.Transparent);
 
-        for (var i = 0; i < _itemButtons.Count; i++)
+        _suppressCheckedEvents = true;
+        try
         {
-            var isSelected = i == _selectedIndex;
-            var isHovered = i == _hoveredIndex && !isSelected;
+            for (var i = 0; i < _itemButtons.Count; i++)
+            {
+                var isSelected = i == _selectedIndex;
+                var isHovered = i == _hoveredIndex && !isSelected;
 
-            _itemLabels[i].FontWeight = isSelected ? FontWeights.Bold : FontWeights.Normal;
-            _itemLabels[i].Foreground = isSelected ? activeFg : inactiveFg;
-            _itemButtons[i].Background = isHovered ? hoverBg : transparent;
+                if (_itemButtons[i].IsChecked != isSelected)
+                {
+                    _itemButtons[i].IsChecked = isSelected;
+                }
+                _itemLabels[i].FontWeight = isSelected ? FontWeights.Bold : FontWeights.Normal;
+                _itemLabels[i].Foreground = isSelected ? activeFg : inactiveFg;
+                _itemButtons[i].Background = isHovered ? hoverBg : transparent;
+            }
+        }
+        finally
+        {
+            _suppressCheckedEvents = false;
         }
     }
 

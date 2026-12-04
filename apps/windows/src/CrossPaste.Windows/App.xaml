@@ -65,6 +65,34 @@
                 </Setter>
             </Style>
 
+            <!-- Zero-chrome RadioButton style without default radio glyph or MinWidth (used for animated segmented controls with native SelectionItem accessibility semantics). -->
+            <Style x:Key="CrossPastePlainRadioButtonStyle" TargetType="RadioButton">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="BorderBrush" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="Padding" Value="0" />
+                <Setter Property="MinWidth" Value="0" />
+                <Setter Property="MinHeight" Value="0" />
+                <Setter Property="HorizontalContentAlignment" Value="Center" />
+                <Setter Property="VerticalContentAlignment" Value="Center" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="RadioButton">
+                            <Border
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="{TemplateBinding CornerRadius}"
+                                Padding="{TemplateBinding Padding}">
+                                <ContentPresenter
+                                    HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                    VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                            </Border>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
             <!-- Compact vertically-centered TextBox style for numeric counter inputs (removes default 32px min-height, top-aligned ScrollViewer, and inline DeleteButton). -->
             <Style x:Key="CrossPasteCounterTextBoxStyle" TargetType="TextBox">
                 <Setter Property="Background" Value="Transparent" />
