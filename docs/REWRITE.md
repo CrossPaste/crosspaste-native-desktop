@@ -58,4 +58,5 @@ Older clients that only implement pairing v1/v2 must update to a v3 build before
 | [Known, intentional divergences](rewrite/divergences/README.md) | Every deliberate behavior difference from Kotlin, split by area. |
 | [Steps](rewrite/plan.md) | The phases, their gates and status, the decisions behind the order, and the development database. |
 | [Verification](rewrite/verification.md) | Dated interop checks against real Kotlin builds. |
+| [Kotlin parity & sync tasks](rewrite/kotlin-sync-tasks.md) | Prioritized checklist of remaining core, macOS, and Windows parity tasks against Kotlin desktop. |
 | [After the migration](rewrite/after-migration.md) | Improvements over Kotlin deferred until the Rust desktop replaces it. |
