@@ -40,7 +40,8 @@ use crate::network_profile::{
 };
 use crate::notification_center::{
     NotificationCenterListener, NotificationCenterService, NotificationCenterSnapshot,
-    NotificationCenterSubscriptionHandle, handle_universal_clipboard_hint,
+    NotificationCenterSubscriptionHandle, handle_legacy_network_interface_reselect,
+    handle_universal_clipboard_hint,
 };
 use crate::notifications::{
     DEFAULT_NOTIFICATION_DURATION_MS, NotificationListener, NotificationMessageType,
@@ -126,6 +127,7 @@ pub struct AppHost {
     pending_cut_tasks: Arc<Mutex<HashMap<i64, Vec<tokio::task::AbortHandle>>>>,
     universal_clipboard_task: Mutex<Option<tokio::task::AbortHandle>>,
     oversized_paste_task: Mutex<Option<tokio::task::AbortHandle>>,
+    legacy_network_interface_task: Mutex<Option<tokio::task::AbortHandle>>,
     service_host: RwLock<Option<ServiceHost>>,
 }
 
@@ -183,7 +185,8 @@ impl AppHost {
                 apply_launch_at_login,
                 runtime.clone(),
             )
-            .with_server_port(app.server_port_receiver()),
+            .with_server_port(app.server_port_receiver())
+            .with_network_interfaces(app.network_interface_service().clone()),
         );
         let network_interfaces = Arc::new(NetworkInterfacesService::new(
             app.network_interface_service().clone(),
@@ -325,6 +328,39 @@ impl AppHost {
             )
         };
 
+        let legacy_network_interface_task = {
+            let ni = app.network_interface_service().clone();
+            let center = notification_center.clone();
+            let toasts = notifications.clone();
+            let i18n = localization.clone();
+            Some(
+                runtime
+                    .spawn(async move {
+                        let mut rx = ni.subscribe_unresolved_legacy_interfaces();
+                        let _ = tokio::task::spawn_blocking({
+                            let ni = ni.clone();
+                            move || ni.resolve_network_interfaces()
+                        })
+                        .await;
+                        let current = rx.borrow_and_update().clone();
+                        if !current.is_empty() {
+                            handle_legacy_network_interface_reselect(
+                                &center, &toasts, &i18n, &current,
+                            );
+                        }
+                        while rx.changed().await.is_ok() {
+                            let next = rx.borrow_and_update().clone();
+                            if !next.is_empty() {
+                                handle_legacy_network_interface_reselect(
+                                    &center, &toasts, &i18n, &next,
+                                );
+                            }
+                        }
+                    })
+                    .abort_handle(),
+            )
+        };
+
         Ok(Self {
             sync_status,
             app_instance_id,
@@ -347,6 +383,7 @@ impl AppHost {
             pending_cut_tasks,
             universal_clipboard_task: Mutex::new(universal_clipboard_task),
             oversized_paste_task: Mutex::new(oversized_paste_task),
+            legacy_network_interface_task: Mutex::new(legacy_network_interface_task),
             service_host: RwLock::new(Some(service_host)),
         })
     }
@@ -2029,6 +2066,14 @@ impl AppHost {
     }
 
     fn stop_presentation_services(&self) {
+        if let Some(handle) = self
+            .legacy_network_interface_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
         if let Some(handle) = self
             .oversized_paste_task
             .lock()

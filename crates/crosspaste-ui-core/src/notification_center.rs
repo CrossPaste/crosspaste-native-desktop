@@ -21,7 +21,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::error::UiError;
-use crate::i18n::{I18nCatalog, LocalizationService};
+use crate::i18n::{I18nCatalog, LocalizationService, TextArg};
 use crate::notifications::{
     DEFAULT_NOTIFICATION_DURATION_MS, NotificationMessageType, NotificationService,
 };
@@ -33,6 +33,69 @@ const MAX_ENTRIES: usize = 100;
 pub const UNIVERSAL_CLIPBOARD_HINT_TITLE_KEY: &str = "universal_clipboard_hint_title";
 pub const UNIVERSAL_CLIPBOARD_HINT_MESSAGE_KEY: &str = "universal_clipboard_hint_message";
 pub const UNIVERSAL_CLIPBOARD_HINT_ONCE_KEY: &str = "universal_clipboard_hint";
+
+/// Windows migrated Kotlin `useNetworkInterfaces` re-selection notice keys.
+pub const LEGACY_NETWORK_INTERFACE_RESELECT_TITLE_KEY: &str =
+    "legacy_network_interface_reselect_title";
+pub const LEGACY_NETWORK_INTERFACE_RESELECT_MESSAGE_KEY: &str =
+    "legacy_network_interface_reselect_message";
+pub const LEGACY_NETWORK_INTERFACE_RESELECT_ONCE_PREFIX: &str =
+    "legacy_network_interface_reselect:";
+
+/// Persists a one-time notice in the Notification Center and emits a localized Warning toast
+/// when migrated Kotlin JDK network interface names (`eth0`, `wlan1`, …) on Windows could not be
+/// mapped unambiguously to Win32 adapters.
+pub fn handle_legacy_network_interface_reselect(
+    notification_center: &NotificationCenterService,
+    notifications: &NotificationService,
+    localization: &LocalizationService,
+    unresolved_interfaces: &[String],
+) -> bool {
+    if unresolved_interfaces.is_empty() {
+        return false;
+    }
+    let joined = unresolved_interfaces.join(", ");
+    let mut sorted = unresolved_interfaces.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    let once_key = format!(
+        "{LEGACY_NETWORK_INTERFACE_RESELECT_ONCE_PREFIX}{}",
+        sorted.join(",")
+    );
+    let args = vec![joined.clone()];
+    let saved = match notification_center.save(
+        LEGACY_NETWORK_INTERFACE_RESELECT_TITLE_KEY,
+        Some(LEGACY_NETWORK_INTERFACE_RESELECT_MESSAGE_KEY.to_owned()),
+        NotificationMessageType::Warning,
+        Some(once_key),
+        args,
+    ) {
+        Ok(saved) => saved,
+        Err(err) => {
+            tracing::warn!(%err, "Failed to persist legacy network interface re-selection notice");
+            return false;
+        }
+    };
+    if !saved {
+        return false;
+    }
+
+    let title = localization.translate(LEGACY_NETWORK_INTERFACE_RESELECT_TITLE_KEY, &[]);
+    let message = localization.translate(
+        LEGACY_NETWORK_INTERFACE_RESELECT_MESSAGE_KEY,
+        &[TextArg {
+            name: "interfaces".to_owned(),
+            value: joined,
+        }],
+    );
+    notifications.send(
+        title,
+        Some(message),
+        NotificationMessageType::Warning,
+        Some(DEFAULT_NOTIFICATION_DURATION_MS),
+    );
+    true
+}
 
 /// Handles a macOS Universal Clipboard event matching Kotlin `UniversalClipboardHint`:
 /// when at least one paired Apple device exists, persists the one-time notice in the
@@ -703,5 +766,54 @@ mod tests {
         let zh_center = make_center(dir.path(), rt.handle(), "zh");
         let zh_snap = zh_center.load().unwrap();
         assert_eq!(zh_snap.entries[0].message.as_deref(), Some("5 分钟前"));
+    }
+
+    #[test]
+    fn legacy_network_interface_reselect_persists_once_per_signature_and_localizes() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let localization = Arc::new(LocalizationService::new(Some("en"), rt.handle().clone()));
+        let center = NotificationCenterService::for_user_dir(
+            dir.path(),
+            localization.clone(),
+            rt.handle().clone(),
+        );
+        let toasts = NotificationService::new(rt.handle().clone());
+
+        assert!(!handle_legacy_network_interface_reselect(
+            &center,
+            &toasts,
+            &localization,
+            &[],
+        ));
+
+        let unresolved = vec!["eth1".to_owned()];
+        assert!(handle_legacy_network_interface_reselect(
+            &center,
+            &toasts,
+            &localization,
+            &unresolved,
+        ));
+        // Second call with the same unresolved signature is deduplicated.
+        assert!(!handle_legacy_network_interface_reselect(
+            &center,
+            &toasts,
+            &localization,
+            &unresolved,
+        ));
+
+        let snap = center.load().unwrap();
+        assert_eq!(snap.entries.len(), 1);
+        assert_eq!(
+            snap.entries[0].title_key,
+            LEGACY_NETWORK_INTERFACE_RESELECT_TITLE_KEY
+        );
+        assert!(
+            snap.entries[0]
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("eth1")
+        );
     }
 }

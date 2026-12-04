@@ -133,6 +133,11 @@ pub struct AppConfig {
     /// non-file content); when false, every item is offered.
     #[serde(default = "default_true")]
     pub paste_primary_type_only: bool,
+    /// Windows only: supplement ANSI `CF_TEXT` (and `CF_LOCALE`) alongside `CF_UNICODETEXT`
+    /// when writing text to the clipboard for legacy non-Unicode applications
+    /// (Kotlin `DesktopAppConfig.legacySoftwareCompatibility`, default `false`).
+    #[serde(default)]
+    pub legacy_software_compatibility: bool,
     /// The macOS change count when capture last stopped (Kotlin writes it; -1 before that).
     #[serde(default = "default_last_pasteboard_change_count")]
     pub last_pasteboard_change_count: i64,
@@ -284,6 +289,7 @@ impl Default for AppConfig {
             enable_remote_show_pairing_code: true,
             enable_pasteboard_listening: true,
             paste_primary_type_only: true,
+            legacy_software_compatibility: false,
             last_pasteboard_change_count: default_last_pasteboard_change_count(),
             source_exclusions: default_empty_json_list(),
             source_exclusion_patterns: default_empty_json_list(),

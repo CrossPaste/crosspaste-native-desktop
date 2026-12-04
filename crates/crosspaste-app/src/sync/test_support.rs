@@ -39,6 +39,7 @@ pub fn loopback_interface() -> NetworkInterfaceInfo {
         network_prefix_length: 8,
         host_address: LOOPBACK.into(),
         is_likely_virtual: false,
+        kind: Default::default(),
     }
 }
 

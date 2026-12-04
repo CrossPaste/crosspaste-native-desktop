@@ -120,6 +120,7 @@ public sealed class SettingsStore : IDisposable
         PastePanelButtonSize: PastePanelButtonSize.Normal,
         EnablePasteboardListening: true,
         PastePrimaryTypeOnly: true,
+        LegacySoftwareCompatibility: false,
         EnableUrlPreview: true,
         EnableSoundEffect: true,
         SourceExclusions: Array.Empty<string>(),
@@ -131,6 +132,7 @@ public sealed class SettingsStore : IDisposable
         Port: 13129,
         EnableDiscovery: true,
         UseNetworkInterfaces: Array.Empty<string>(),
+        UnresolvedLegacyNetworkInterfaces: Array.Empty<string>(),
         EnableEncryptSync: false,
         EnableClipboardRelay: false,
         EnableAutoPastePull: true,
@@ -593,6 +595,12 @@ public sealed class SettingsStore : IDisposable
     public bool ToggleNetworkInterface(string name, bool isChecked)
     {
         var list = new List<string>(_snapshot.UseNetworkInterfaces);
+        if (_snapshot.UnresolvedLegacyNetworkInterfaces.Length > 0)
+        {
+            var unresolved = new HashSet<string>(_snapshot.UnresolvedLegacyNetworkInterfaces, StringComparer.Ordinal);
+            list.RemoveAll(existing => unresolved.Contains(existing));
+        }
+
         if (isChecked)
         {
             if (!list.Contains(name, StringComparer.Ordinal))
@@ -696,6 +704,7 @@ public sealed class SettingsStore : IDisposable
             PastePanelButtonSize = patch.PastePanelButtonSize ?? _snapshot.PastePanelButtonSize,
             EnablePasteboardListening = patch.EnablePasteboardListening ?? _snapshot.EnablePasteboardListening,
             PastePrimaryTypeOnly = patch.PastePrimaryTypeOnly ?? _snapshot.PastePrimaryTypeOnly,
+            LegacySoftwareCompatibility = patch.LegacySoftwareCompatibility ?? _snapshot.LegacySoftwareCompatibility,
             EnableUrlPreview = patch.EnableUrlPreview ?? _snapshot.EnableUrlPreview,
             EnableSoundEffect = patch.EnableSoundEffect ?? _snapshot.EnableSoundEffect,
             SourceExclusions = patch.SourceExclusions ?? _snapshot.SourceExclusions,
@@ -708,6 +717,13 @@ public sealed class SettingsStore : IDisposable
             UseNetworkInterfaces = patch.UseNetworkInterfaces is not null
                 ? DedupePreservingOrder(patch.UseNetworkInterfaces)
                 : _snapshot.UseNetworkInterfaces,
+            UnresolvedLegacyNetworkInterfaces = patch.EnableDiscovery == false
+                ? Array.Empty<string>()
+                : patch.UseNetworkInterfaces is not null
+                    ? _snapshot.UnresolvedLegacyNetworkInterfaces
+                        .Where(legacy => patch.UseNetworkInterfaces.Contains(legacy, StringComparer.Ordinal))
+                        .ToArray()
+                    : _snapshot.UnresolvedLegacyNetworkInterfaces,
             EnableEncryptSync = patch.EnableEncryptSync ?? _snapshot.EnableEncryptSync,
             EnableClipboardRelay = patch.EnableClipboardRelay ?? _snapshot.EnableClipboardRelay,
             EnableAutoPastePull = patch.EnableAutoPastePull ?? _snapshot.EnableAutoPastePull,
@@ -768,6 +784,7 @@ public sealed class SettingsStore : IDisposable
             && a.PastePanelButtonSize == b.PastePanelButtonSize
             && a.EnablePasteboardListening == b.EnablePasteboardListening
             && a.PastePrimaryTypeOnly == b.PastePrimaryTypeOnly
+            && a.LegacySoftwareCompatibility == b.LegacySoftwareCompatibility
             && a.EnableUrlPreview == b.EnableUrlPreview
             && a.EnableSoundEffect == b.EnableSoundEffect
             && a.SourceExclusions.SequenceEqual(b.SourceExclusions, StringComparer.Ordinal)
@@ -779,6 +796,7 @@ public sealed class SettingsStore : IDisposable
             && a.Port == b.Port
             && a.EnableDiscovery == b.EnableDiscovery
             && a.UseNetworkInterfaces.SequenceEqual(b.UseNetworkInterfaces, StringComparer.Ordinal)
+            && a.UnresolvedLegacyNetworkInterfaces.SequenceEqual(b.UnresolvedLegacyNetworkInterfaces, StringComparer.Ordinal)
             && a.EnableEncryptSync == b.EnableEncryptSync
             && a.EnableClipboardRelay == b.EnableClipboardRelay
             && a.EnableAutoPastePull == b.EnableAutoPastePull

@@ -472,6 +472,7 @@ internal sealed class FakeHost : ICrossPasteHost
             PastePanelButtonSize = patch.PastePanelButtonSize ?? current.PastePanelButtonSize,
             EnablePasteboardListening = patch.EnablePasteboardListening ?? current.EnablePasteboardListening,
             PastePrimaryTypeOnly = patch.PastePrimaryTypeOnly ?? current.PastePrimaryTypeOnly,
+            LegacySoftwareCompatibility = patch.LegacySoftwareCompatibility ?? current.LegacySoftwareCompatibility,
             EnableUrlPreview = patch.EnableUrlPreview ?? current.EnableUrlPreview,
             EnableSoundEffect = patch.EnableSoundEffect ?? current.EnableSoundEffect,
             SourceExclusions = patch.SourceExclusions ?? current.SourceExclusions,
@@ -3301,6 +3302,81 @@ public sealed class CoreLogicTests
         Assert.True(CliToolPresentation.IsActionable(CliSymlinkState.NotInstalled));
         Assert.True(CliToolPresentation.IsActionable(CliSymlinkState.NeedsRepair));
         Assert.False(CliToolPresentation.IsActionable(CliSymlinkState.Installed));
+    }
+
+    [Fact]
+    public void SearchImeCompositionGuard_BlocksNavigationShortcutsAndDefersQueryUntilCommit()
+    {
+        var guard = new SearchImeCompositionGuard();
+
+        // Not composing: queries submit immediately and shortcuts pass through.
+        Assert.False(guard.IsComposing);
+        Assert.True(guard.ShouldSubmitOnTextChanged());
+        Assert.False(guard.OnPreviewKeyDown(isSearchBoxFocused: true, virtualKey: 0x0D, originalVirtualKey: 0x0D));
+        Assert.False(guard.ShouldSuppressBubbleKeyDown());
+
+        // VK_PROCESSKEY while SearchBox focused guards even before TextCompositionStarted fires.
+        Assert.True(guard.OnPreviewKeyDown(
+            isSearchBoxFocused: true,
+            virtualKey: SearchImeCompositionGuard.VkProcessKey,
+            originalVirtualKey: 0x41));
+        Assert.True(guard.ShouldSuppressBubbleKeyDown());
+
+        // During composition: SearchWindowKeyRouter returns null and TextChanged defers submission.
+        guard.OnCompositionStarted();
+        Assert.True(guard.IsComposing);
+        Assert.False(guard.ShouldSubmitOnTextChanged());
+        Assert.True(guard.HasDeferredQuery);
+
+        var composingState = new SearchKeyState(
+            Zone: SearchFocusZone.SearchInput,
+            IsSearchCaretAtEnd: true,
+            IsSearchEmpty: false,
+            IsComposing: true);
+        Assert.Null(SearchWindowKeyRouter.Resolve(SearchKeyPhase.Preview, composingState, new SearchKeyStroke(SearchKeyCode.Tab)));
+        Assert.Null(SearchWindowKeyRouter.Resolve(SearchKeyPhase.Preview, composingState, new SearchKeyStroke(SearchKeyCode.Down)));
+        Assert.Null(SearchWindowKeyRouter.Resolve(SearchKeyPhase.Preview, composingState, new SearchKeyStroke(SearchKeyCode.Right)));
+        Assert.Null(SearchWindowKeyRouter.Resolve(SearchKeyPhase.Bubble, composingState, new SearchKeyStroke(SearchKeyCode.Enter)));
+
+        // Commit Enter: Preview guards, TextCompositionEnded flushes deferred query, Bubble stays suppressed.
+        Assert.True(guard.OnPreviewKeyDown(isSearchBoxFocused: true, virtualKey: 0x0D, originalVirtualKey: 0x0D));
+        Assert.True(guard.OnCompositionEnded());
+        Assert.False(guard.IsComposing);
+        Assert.False(guard.HasDeferredQuery);
+        Assert.True(guard.ShouldSuppressBubbleKeyDown());
+
+        // Subsequent Enter after commit is not suppressed.
+        Assert.False(guard.OnPreviewKeyDown(isSearchBoxFocused: true, virtualKey: 0x0D, originalVirtualKey: 0x0D));
+        Assert.False(guard.ShouldSuppressBubbleKeyDown());
+        Assert.Equal(
+            SearchWindowKeyAction.Paste,
+            SearchWindowKeyRouter.Resolve(
+                SearchKeyPhase.Bubble,
+                composingState with { IsComposing = false },
+                new SearchKeyStroke(SearchKeyCode.Enter)));
+    }
+
+    [Fact]
+    public void SettingsStore_UpdatesLegacySoftwareCompatibilityAndStripsUnresolvedLegacyInterfaces()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var initial = SettingsStore.DefaultSnapshot() with
+        {
+            EnableDiscovery = true,
+            UseNetworkInterfaces = new[] { "eth1" },
+            UnresolvedLegacyNetworkInterfaces = new[] { "eth1" },
+            LegacySoftwareCompatibility = false,
+        };
+        using var store = new SettingsStore(dispatcher, initial, allowOfflineMutations: true);
+
+        Assert.True(store.Update(new SettingsPatch(LegacySoftwareCompatibility: true)));
+        Assert.True(store.Snapshot.LegacySoftwareCompatibility);
+
+        // Re-selecting a Win32 adapter removes the unresolved legacy JDK entry cleanly.
+        Assert.True(store.ToggleNetworkInterface("以太网 2", isChecked: true));
+        Assert.Equal(new[] { "以太网 2" }, store.Snapshot.UseNetworkInterfaces);
+        Assert.Empty(store.Snapshot.UnresolvedLegacyNetworkInterfaces);
+        Assert.True(store.Snapshot.EnableDiscovery);
     }
 
     private static async Task WaitUntilAsync(ManualUiDispatcher dispatcher, Func<bool> condition, int timeoutMs = 3000)

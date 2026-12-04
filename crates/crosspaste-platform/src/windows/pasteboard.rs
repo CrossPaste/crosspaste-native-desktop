@@ -24,7 +24,9 @@ use tracing::{debug, warn};
 use windows::Win32::Foundation::{
     GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
-use windows::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
+use windows::Win32::Globalization::{
+    CP_ACP, GetUserDefaultLCID, MultiByteToWideChar, WideCharToMultiByte,
+};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, CountClipboardFormats, EmptyClipboard,
     GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
@@ -33,7 +35,9 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_TEXT, CF_TIFF, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{
+    CF_DIB, CF_DIBV5, CF_HDROP, CF_LOCALE, CF_TEXT, CF_TIFF, CF_UNICODETEXT,
+};
 use windows::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
@@ -41,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_NCCREATE, WM_NCDESTROY, WNDCLASSW,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{PCSTR, PCWSTR, w};
 
 use crate::image::ImageWriter;
 use crate::pasteboard::{
@@ -308,6 +312,38 @@ impl Pasteboard for WindowsPasteboard {
     }
 
     fn write(&self, contents: &PasteboardContents, local_only: bool) -> Option<i64> {
+        self.write_internal(contents, local_only, false)
+    }
+
+    fn write_with_options(
+        &self,
+        contents: &PasteboardContents,
+        local_only: bool,
+        supplement_ansi_text: bool,
+    ) -> Option<i64> {
+        self.write_internal(contents, local_only, supplement_ansi_text)
+    }
+
+    fn subscribe_changes(
+        &self,
+        on_change: Box<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn Send + Sync>> {
+        let watcher = WindowsClipboardWatcher::start(
+            on_change,
+            self.app_name_cache.clone(),
+            self.last_event_source.clone(),
+        )?;
+        Some(Box::new(watcher))
+    }
+}
+
+impl WindowsPasteboard {
+    fn write_internal(
+        &self,
+        contents: &PasteboardContents,
+        local_only: bool,
+        supplement_ansi_text: bool,
+    ) -> Option<i64> {
         let mut text: Option<&str> = None;
         let mut html: Option<&str> = None;
         let mut rtf: Option<&str> = None;
@@ -343,6 +379,11 @@ impl Pasteboard for WindowsPasteboard {
         let html_payload = html.map(encode_cf_html);
         let rtf_payload = rtf.map(to_nul_bytes);
         let text_payload = text.map(to_utf16le_nul_bytes);
+        let ansi_text_payload = if supplement_ansi_text {
+            text.and_then(to_ansi_nul_bytes)
+        } else {
+            None
+        };
         let url_w_payload = url.map(to_utf16le_nul_bytes);
         let url_a_payload = url.map(to_nul_bytes);
         let (png_payload, dibv5_payload) = match image {
@@ -360,6 +401,7 @@ impl Pasteboard for WindowsPasteboard {
             && html_payload.is_none()
             && rtf_payload.is_none()
             && text_payload.is_none()
+            && ansi_text_payload.is_none()
             && url_w_payload.is_none()
             && png_payload.is_none()
             && dibv5_payload.is_none()
@@ -393,6 +435,15 @@ impl Pasteboard for WindowsPasteboard {
         }
         if let Some(ref payload) = text_payload {
             wrote_any |= set_clipboard_bytes(u32::from(CF_UNICODETEXT.0), payload);
+        }
+        if let Some(ref payload) = ansi_text_payload {
+            let wrote_ansi = set_clipboard_bytes(u32::from(CF_TEXT.0), payload);
+            wrote_any |= wrote_ansi;
+            if wrote_ansi && !is_format_available(u32::from(CF_LOCALE.0)) {
+                // SAFETY: `GetUserDefaultLCID` takes no parameters and returns the user's LCID.
+                let lcid = unsafe { GetUserDefaultLCID() };
+                let _ = set_clipboard_bytes(u32::from(CF_LOCALE.0), &lcid.to_le_bytes());
+            }
         }
         if let Some(ref payload) = url_w_payload
             && formats.url_w != 0
@@ -442,18 +493,6 @@ impl Pasteboard for WindowsPasteboard {
             pre_close_seq
         };
         Some(seq)
-    }
-
-    fn subscribe_changes(
-        &self,
-        on_change: Box<dyn Fn() + Send + Sync>,
-    ) -> Option<Box<dyn Send + Sync>> {
-        let watcher = WindowsClipboardWatcher::start(
-            on_change,
-            self.app_name_cache.clone(),
-            self.last_event_source.clone(),
-        )?;
-        Some(Box::new(watcher))
     }
 }
 
@@ -693,6 +732,38 @@ fn to_utf16le_nul_bytes(s: &str) -> Vec<u8> {
     }
     bytes.extend_from_slice(&0u16.to_le_bytes());
     bytes
+}
+
+/// Encodes `s` into a NUL-terminated byte string using the system ANSI code page (`CP_ACP`) for
+/// `CF_TEXT` supplementation (Kotlin `WindowClipboard.supplementCFText`).
+fn to_ansi_nul_bytes(s: &str) -> Option<Vec<u8>> {
+    if s.is_empty() {
+        return Some(vec![0u8]);
+    }
+    let wide: Vec<u16> = s.encode_utf16().collect();
+    // SAFETY: `WideCharToMultiByte` with `None` output queries the required ANSI byte count.
+    let needed = unsafe { WideCharToMultiByte(CP_ACP, 0, &wide, None, PCSTR::null(), None) };
+    if needed <= 0 {
+        return None;
+    }
+    let mut out = vec![0u8; needed as usize + 1];
+    // SAFETY: `out` has capacity for `needed` ANSI bytes followed by a trailing NUL byte.
+    let written = unsafe {
+        WideCharToMultiByte(
+            CP_ACP,
+            0,
+            &wide,
+            Some(&mut out[..needed as usize]),
+            PCSTR::null(),
+            None,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    out.truncate(written as usize);
+    out.push(0);
+    Some(out)
 }
 
 fn decode_nul_utf8(bytes: &[u8]) -> String {
@@ -1281,5 +1352,27 @@ mod tests {
             .expect("DIB-only clipboard should yield an Image representation");
         let decoded = WindowsImageWriter.decode_rgba(img).unwrap();
         assert_eq!(decoded, rgba);
+    }
+
+    #[test]
+    fn write_with_options_supplements_cf_text_and_cf_locale_when_enabled() {
+        let _lock = CLIPBOARD_TEST_LOCK.lock().unwrap();
+        let pb = WindowsPasteboard::system();
+        let contents = PasteboardContents {
+            representations: vec![Representation::Text("Hello Legacy App".into())],
+        };
+
+        assert!(pb.write_with_options(&contents, true, true).is_some());
+        assert!(is_format_available(u32::from(CF_UNICODETEXT.0)));
+        assert!(is_format_available(u32::from(CF_TEXT.0)));
+        assert!(is_format_available(u32::from(CF_LOCALE.0)));
+
+        let ansi_roundtrip = {
+            let _guard = ClipboardGuard::open(None).expect("open clipboard");
+            read_clipboard_ansi(u32::from(CF_TEXT.0))
+        };
+        assert_eq!(ansi_roundtrip.as_deref(), Some("Hello Legacy App"));
+        assert_eq!(to_ansi_nul_bytes(""), Some(vec![0u8]));
+        assert_eq!(to_ansi_nul_bytes("abc"), Some(b"abc\0".to_vec()));
     }
 }

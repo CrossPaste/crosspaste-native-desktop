@@ -48,7 +48,8 @@ public readonly record struct SearchKeyState(
     bool IsSearchCaretAtEnd = true,
     bool IsSearchEmpty = true,
     bool IsTypeMenuOpen = false,
-    bool IsRightToLeft = false);
+    bool IsRightToLeft = false,
+    bool IsComposing = false);
 
 public enum SearchWindowKeyAction
 {
@@ -91,6 +92,11 @@ public static class SearchWindowKeyRouter
         SearchKeyState state,
         SearchKeyStroke stroke)
     {
+        if (state.IsComposing)
+        {
+            return null;
+        }
+
         return phase switch
         {
             SearchKeyPhase.Preview => ResolveTabKey(state.Zone, stroke) ?? ResolvePreviewKey(state, stroke),
@@ -224,6 +230,89 @@ public static class SearchWindowKeyRouter
                 : null,
             _ => null,
         };
+    }
+}
+
+/// <summary>
+/// Tracks active IME composition inside the Search Window input so shortcut/navigation key
+/// handlers never intercept Escape, Tab, arrows, Enter, or HideWindow while composing, and
+/// live search query submission waits until composition commits.
+/// </summary>
+public sealed class SearchImeCompositionGuard
+{
+    /// <summary>Win32 <c>VK_PROCESSKEY</c> (0xE5), sent when the IME consumes a keystroke.</summary>
+    public const int VkProcessKey = 0xE5;
+
+    private bool _isComposing;
+    private bool _hasDeferredQuery;
+    private bool _suppressCurrentBubbleKey;
+
+    public bool IsComposing => _isComposing;
+    public bool HasDeferredQuery => _hasDeferredQuery;
+
+    public void OnCompositionStarted()
+    {
+        _isComposing = true;
+        _hasDeferredQuery = false;
+    }
+
+    /// <summary>
+    /// Returns <c>true</c> when a live search query should be submitted immediately, or
+    /// <c>false</c> while IME composition is active (deferring submission until commit).
+    /// </summary>
+    public bool ShouldSubmitOnTextChanged()
+    {
+        if (_isComposing)
+        {
+            _hasDeferredQuery = true;
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Ends IME composition and returns <c>true</c> if text changed during composition and a
+    /// deferred search query should now be submitted.
+    /// </summary>
+    public bool OnCompositionEnded()
+    {
+        _isComposing = false;
+        var shouldSubmit = _hasDeferredQuery;
+        _hasDeferredQuery = false;
+        return shouldSubmit;
+    }
+
+    /// <summary>
+    /// Evaluates a preview key-down event in the Search Window. Returns <c>true</c> when the key
+    /// belongs to active IME composition and must bypass Search Window shortcuts/navigation.
+    /// Records the result so if the same keystroke commits composition and bubbles to KeyDown,
+    /// the bubble phase also skips shortcut handling.
+    /// </summary>
+    public bool OnPreviewKeyDown(bool isSearchBoxFocused, int virtualKey, int originalVirtualKey)
+    {
+        var isProcessKey = virtualKey == VkProcessKey || originalVirtualKey == VkProcessKey;
+        var shouldGuard = _isComposing || (isSearchBoxFocused && isProcessKey);
+        _suppressCurrentBubbleKey = shouldGuard;
+        return shouldGuard;
+    }
+
+    /// <summary>
+    /// Evaluates the matching bubble KeyDown phase and returns <c>true</c> when shortcut routing
+    /// must be skipped because IME composition is active or the preview phase belonged to IME.
+    /// </summary>
+    public bool ShouldSuppressBubbleKeyDown()
+    {
+        var suppressed = _suppressCurrentBubbleKey;
+        _suppressCurrentBubbleKey = false;
+        return suppressed || _isComposing;
+    }
+
+    public void Reset()
+    {
+        _isComposing = false;
+        _hasDeferredQuery = false;
+        _suppressCurrentBubbleKey = false;
     }
 }
 

@@ -188,6 +188,8 @@
                         VerticalContentAlignment="Center"
                         PlaceholderText="Search clipboard..."
                         TextChanged="SearchBox_TextChanged"
+                        TextCompositionStarted="SearchBox_TextCompositionStarted"
+                        TextCompositionEnded="SearchBox_TextCompositionEnded"
                         SelectionChanged="SearchBox_SelectionChanged"
                         GotFocus="SearchBox_GotFocus"
                         LostFocus="SearchBox_LostFocus">

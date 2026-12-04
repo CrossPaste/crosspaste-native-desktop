@@ -1830,6 +1830,7 @@ mod tests {
             network_prefix_length: 24,
             host_address: "192.168.50.10".into(),
             is_likely_virtual: false,
+            kind: Default::default(),
         }];
         desktop.port.send_replace(13129);
         let served = phone.serve().await;

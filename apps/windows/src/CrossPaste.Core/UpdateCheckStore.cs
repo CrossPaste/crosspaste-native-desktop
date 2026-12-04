@@ -146,6 +146,27 @@ public sealed class UpdateCheckStore : IDisposable
         && _latestEvaluation is { HasUpdate: true };
 
     /// <summary>
+    /// Formats the portable ZIP tray menu label (<c>Update to vX.Y.Z</c>, matching Kotlin
+    /// <c>TrayView.kt</c>), or returns <c>null</c> when no portable ZIP update is available.
+    /// </summary>
+    public string? FormatPortableUpdateTrayLabel(LocaleStore localeStore)
+    {
+        if (!HasPortableZipUpdateAvailable)
+        {
+            return null;
+        }
+
+        var rawVersion = (_latestEvaluation?.LatestVersion ?? string.Empty).Trim();
+        var normalizedVersion = rawVersion.StartsWith('v') || rawVersion.StartsWith('V')
+            ? rawVersion[1..]
+            : rawVersion;
+        var prefix = localeStore.T("update_to");
+        return string.IsNullOrEmpty(normalizedVersion)
+            ? prefix
+            : $"{prefix} v{normalizedVersion}";
+    }
+
+    /// <summary>
     /// Returns true when invoking <see cref="TriggerPrimaryUpdateAction"/> will start or join an
     /// in-app download/verification flow (as opposed to immediately installing a ready package or
     /// falling back to the external Releases page), so callers such as the Search Window top-bar

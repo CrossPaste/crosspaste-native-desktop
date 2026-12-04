@@ -941,6 +941,7 @@ mod tests {
                         network_prefix_length: 8,
                         host_address: LOOPBACK.into(),
                         is_likely_virtual: false,
+                        kind: Default::default(),
                     }]
                 }),
             )
@@ -1044,6 +1045,7 @@ mod tests {
             network_prefix_length: 8,
             host_address: LOOPBACK.into(),
             is_likely_virtual: false,
+            kind: Default::default(),
         }];
         interfaces.notify_network_change();
         tokio::time::timeout(Duration::from_secs(2), async {
