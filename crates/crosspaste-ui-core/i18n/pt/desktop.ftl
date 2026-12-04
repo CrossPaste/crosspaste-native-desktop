@@ -181,3 +181,7 @@ update_restart_now = Reiniciar e atualizar
 update_restarting = Reiniciando…
 update_to = Atualizar para
 update_verifying = Verificando download…
+windows_tray_guide_desc = Clique em "^" abaixo para encontrar o CrossPaste nos ícones ocultos ou arraste-o para a barra de tarefas para mantê-lo visível.
+windows_tray_guide_dismiss = Fechar guia da bandeja
+windows_tray_guide_got_it = Entendi
+windows_tray_guide_title = O CrossPaste está na bandeja do sistema

@@ -181,3 +181,7 @@ update_restart_now = 再起動してアップデート
 update_restarting = 再起動中…
 update_to = アップデート
 update_verifying = ダウンロードを検証中…
+windows_tray_guide_desc = 下の「^」をクリックして隠れたアイコンから CrossPaste を開けます。タスクバーにドラッグすると常に表示できます。
+windows_tray_guide_dismiss = トレイガイドを閉じる
+windows_tray_guide_got_it = わかりました
+windows_tray_guide_title = CrossPaste はシステムトレイにあります

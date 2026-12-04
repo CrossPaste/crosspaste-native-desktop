@@ -1,0 +1,367 @@
+namespace CrossPaste.Core;
+
+public enum TrayGuideTailEdge
+{
+    Bottom,
+    Top,
+}
+
+public enum TrayAnchorSource
+{
+    OverflowChevron,
+    TrayIcon,
+    TrayNotifyArea,
+    WorkAreaFallback,
+}
+
+/// <summary>
+/// Physical-pixel geometry snapshot of the primary Windows taskbar and notification area used to
+/// anchor the first-launch tray guide bubble.
+/// </summary>
+public readonly record struct TrayAnchorProbe(
+    PixelRect MonitorBounds,
+    PixelRect WorkArea,
+    double DpiScale,
+    bool IsTaskbarRightToLeft = false,
+    PixelRect? TaskbarRect = null,
+    PixelRect? TrayNotifyRect = null,
+    PixelRect? OverflowChevronRect = null,
+    PixelRect? TrayIconRect = null);
+
+public readonly record struct TrayGuideAnchor(
+    double AnchorX,
+    double AnchorY,
+    TrayGuideTailEdge TailEdge,
+    TrayAnchorSource Source);
+
+public readonly record struct TrayGuideBubblePlacement(
+    PixelRect WindowRect,
+    double TailCenterFraction,
+    TrayGuideTailEdge TailEdge,
+    TrayAnchorSource AnchorSource);
+
+public readonly record struct TrayGuideAnimationSample(
+    double OffsetYDip,
+    double ContentOpacity,
+    double ArrowOffsetYDip,
+    double AccentBorderOpacity,
+    bool IsAnimating);
+
+/// <summary>
+/// Pure geometry, taskbar/chevron anchor resolution, and animation-curve math for the Windows
+/// first-launch animated tray guide speech bubble.
+/// </summary>
+public static class TrayGuideBubbleMetrics
+{
+    public const string WindowTitle = "CrossPaste Tray Guide";
+
+    public const double BodyWidth = 316.0;
+    public const double DefaultBodyHeight = 148.0;
+    public const double MinBodyHeight = 128.0;
+    public const double MaxBodyHeight = 224.0;
+    public const double CornerRadius = 14.0;
+    public const double TailWidth = 22.0;
+    public const double TailHeight = 11.0;
+
+    /// <summary>Clearance between the bubble tail tip and the top/bottom edge of the taskbar.</summary>
+    public const double GapFromTaskbar = 6.0;
+
+    /// <summary>Minimum horizontal/vertical inset from the work-area edge.</summary>
+    public const double ScreenEdgeMargin = 12.0;
+
+    /// <summary>Delay after first-launch startup before presenting the guide bubble.</summary>
+    public const int ShowDelayMs = 450;
+
+    /// <summary>Duration of the initial slide-in and fade-in entrance phase.</summary>
+    public const double EntranceDurationMs = 340.0;
+
+    /// <summary>Duration of the content fade-in within the entrance phase.</summary>
+    public const double EntranceFadeDurationMs = 220.0;
+
+    /// <summary>Initial vertical offset (DIP) before gliding toward the tray chevron.</summary>
+    public const double EntranceDropDip = 14.0;
+
+    /// <summary>Duration of a single smooth pointing bob cycle.</summary>
+    public const double BobCycleDurationMs = 1200.0;
+
+    /// <summary>Vertical travel amplitude (DIP) for each pointing bob cycle.</summary>
+    public const double BobAmplitudeDip = 7.0;
+
+    /// <summary>Number of pointing bob cycles before the bubble settles to rest.</summary>
+    public const int BobCycleCount = 5;
+
+    /// <summary>Maximum downward nudge (DIP) for the inner pointing arrow cue.</summary>
+    public const double InnerArrowAmplitudeDip = 3.5;
+
+    /// <summary>Auto-dismiss timeout (ms) when the user neither hovers nor interacts.</summary>
+    public const int AutoDismissMs = 18_000;
+
+    /// <summary>Minimum remaining auto-dismiss window (ms) after the pointer leaves the bubble.</summary>
+    public const int MinResumeDismissMs = 4_000;
+
+    /// <summary>Fallback distance from the trailing work-area edge to the approximate chevron slot.</summary>
+    public const double FallbackTrailingInsetDip = 180.0;
+
+    /// <summary>Distance from the leading edge of <c>TrayNotifyWnd</c> to the hidden-icons chevron center.</summary>
+    public const double TrayNotifyChevronInsetDip = 16.0;
+
+    /// <summary>Maximum plausible width (DIP) of a single taskbar chevron or tray icon button.</summary>
+    public const double MaxIconTargetWidthDip = 96.0;
+
+    public const double MinTailFraction = 0.08;
+    public const double MaxTailFraction = 0.92;
+
+    public static double TotalAnimationDurationMs =>
+        EntranceDurationMs + (BobCycleCount * BobCycleDurationMs);
+
+    public static TrayGuideAnchor ResolveAnchor(TrayAnchorProbe probe)
+    {
+        var scale = probe.DpiScale > 0 ? probe.DpiScale : 1.0;
+        var monitor = probe.MonitorBounds;
+        var work = probe.WorkArea.Width > 0 && probe.WorkArea.Height > 0
+            ? probe.WorkArea
+            : monitor;
+
+        var tailEdge = DetectTailEdge(monitor, probe.TaskbarRect);
+        var maxIconWidthPx = Math.Max(16.0, MaxIconTargetWidthDip * scale);
+
+        if (probe.OverflowChevronRect is PixelRect chevron
+            && IsValidIconCandidate(chevron, monitor, probe.TaskbarRect, maxIconWidthPx))
+        {
+            var anchorX = chevron.X + (chevron.Width / 2.0);
+            var anchorY = ResolveAnchorEdgeY(chevron, probe.TaskbarRect, work, tailEdge);
+            return new TrayGuideAnchor(anchorX, anchorY, tailEdge, TrayAnchorSource.OverflowChevron);
+        }
+
+        if (probe.TrayIconRect is PixelRect icon
+            && IsValidIconCandidate(icon, monitor, probe.TaskbarRect, maxIconWidthPx))
+        {
+            var anchorX = icon.X + (icon.Width / 2.0);
+            var anchorY = ResolveAnchorEdgeY(icon, probe.TaskbarRect, work, tailEdge);
+            return new TrayGuideAnchor(anchorX, anchorY, tailEdge, TrayAnchorSource.TrayIcon);
+        }
+
+        if (probe.TrayNotifyRect is PixelRect trayNotify
+            && IsValidAreaCandidate(trayNotify, monitor))
+        {
+            var chevronInsetPx = Math.Min(trayNotify.Width / 2.0, TrayNotifyChevronInsetDip * scale);
+            var anchorX = probe.IsTaskbarRightToLeft
+                ? (trayNotify.X + trayNotify.Width) - chevronInsetPx
+                : trayNotify.X + chevronInsetPx;
+            var anchorY = ResolveAnchorEdgeY(trayNotify, probe.TaskbarRect, work, tailEdge);
+            return new TrayGuideAnchor(anchorX, anchorY, tailEdge, TrayAnchorSource.TrayNotifyArea);
+        }
+
+        var fallbackInsetPx = Math.Min(work.Width / 3.0, FallbackTrailingInsetDip * scale);
+        var fallbackX = probe.IsTaskbarRightToLeft
+            ? work.X + fallbackInsetPx
+            : (work.X + work.Width) - fallbackInsetPx;
+        var fallbackY = tailEdge == TrayGuideTailEdge.Top
+            ? work.Y
+            : work.Y + work.Height;
+
+        return new TrayGuideAnchor(fallbackX, fallbackY, tailEdge, TrayAnchorSource.WorkAreaFallback);
+    }
+
+    public static TrayGuideBubblePlacement ComputePlacement(
+        TrayAnchorProbe probe,
+        double? measuredBodyHeightDip = null)
+    {
+        var scale = probe.DpiScale > 0 ? probe.DpiScale : 1.0;
+        var work = probe.WorkArea.Width > 0 && probe.WorkArea.Height > 0
+            ? probe.WorkArea
+            : probe.MonitorBounds;
+
+        var anchor = ResolveAnchor(probe);
+
+        var bodyHeightDip = measuredBodyHeightDip is double measured && !double.IsNaN(measured) && !double.IsInfinity(measured)
+            ? Math.Clamp(measured, MinBodyHeight, MaxBodyHeight)
+            : DefaultBodyHeight;
+        var windowHeightDip = bodyHeightDip + TailHeight;
+
+        var widthPx = Math.Max(1, (int)Math.Round(BodyWidth * scale));
+        var heightPx = Math.Max(1, (int)Math.Round(windowHeightDip * scale));
+        var marginPx = (int)Math.Round(ScreenEdgeMargin * scale);
+        var gapPx = (int)Math.Round(GapFromTaskbar * scale);
+        var bobReservePx = (int)Math.Ceiling(Math.Max(BobAmplitudeDip, EntranceDropDip) * scale);
+
+        var minX = work.X + marginPx;
+        var maxX = Math.Max(minX, work.X + work.Width - marginPx - widthPx);
+        var idealX = anchor.AnchorX - (widthPx / 2.0);
+        var x = (int)Math.Round(Math.Clamp(idealX, minX, maxX));
+
+        int y;
+        if (anchor.TailEdge == TrayGuideTailEdge.Top)
+        {
+            var idealY = (int)Math.Round(anchor.AnchorY) + gapPx;
+            var minY = work.Y + gapPx;
+            var maxY = Math.Max(minY, work.Y + work.Height - marginPx - bobReservePx - heightPx);
+            y = Math.Clamp(idealY, minY, maxY);
+        }
+        else
+        {
+            var idealY = (int)Math.Round(anchor.AnchorY) - gapPx - heightPx;
+            var minY = work.Y + marginPx + bobReservePx;
+            var maxY = Math.Max(minY, work.Y + work.Height - gapPx - heightPx);
+            y = Math.Clamp(idealY, minY, maxY);
+        }
+
+        var rawFraction = widthPx > 0 ? (anchor.AnchorX - x) / widthPx : 0.5;
+        var tailFraction = Math.Clamp(rawFraction, MinTailFraction, MaxTailFraction);
+
+        return new TrayGuideBubblePlacement(
+            WindowRect: new PixelRect(x, y, widthPx, heightPx),
+            TailCenterFraction: tailFraction,
+            TailEdge: anchor.TailEdge,
+            AnchorSource: anchor.Source);
+    }
+
+    public static TrayGuideAnimationSample EvaluateAnimationFrame(
+        double elapsedMs,
+        bool animationsEnabled,
+        TrayGuideTailEdge tailEdge = TrayGuideTailEdge.Bottom)
+    {
+        if (!animationsEnabled)
+        {
+            return new TrayGuideAnimationSample(
+                OffsetYDip: 0.0,
+                ContentOpacity: 1.0,
+                ArrowOffsetYDip: 0.0,
+                AccentBorderOpacity: 0.45,
+                IsAnimating: false);
+        }
+
+        // Direction sign: +1 for bottom-tail (pointing down), -1 for top-tail (pointing up).
+        var sign = tailEdge == TrayGuideTailEdge.Top ? -1.0 : 1.0;
+        var clampedElapsed = Math.Max(0.0, elapsedMs);
+
+        if (clampedElapsed < EntranceDurationMs)
+        {
+            var t = clampedElapsed / EntranceDurationMs;
+            var eased = 1.0 - Math.Pow(1.0 - t, 3.0);
+            var offsetY = -EntranceDropDip * (1.0 - eased) * sign;
+            var opacity = Math.Clamp(clampedElapsed / EntranceFadeDurationMs, 0.0, 1.0);
+            var accentOpacity = 0.25 + (0.55 * eased);
+            return new TrayGuideAnimationSample(
+                OffsetYDip: offsetY,
+                ContentOpacity: opacity,
+                ArrowOffsetYDip: 0.0,
+                AccentBorderOpacity: accentOpacity,
+                IsAnimating: true);
+        }
+
+        var bobTotalMs = BobCycleCount * BobCycleDurationMs;
+        var bobElapsed = clampedElapsed - EntranceDurationMs;
+        if (bobElapsed < bobTotalMs)
+        {
+            var phase = (bobElapsed % BobCycleDurationMs) / BobCycleDurationMs;
+            // Smooth raised cosine wave: 0 -> 1 -> 0 with zero derivative at both endpoints.
+            var lift = 0.5 * (1.0 - Math.Cos(2.0 * Math.PI * phase));
+            var offsetY = -BobAmplitudeDip * lift * sign;
+            var arrowOffsetY = InnerArrowAmplitudeDip * (1.0 - lift) * sign;
+            var accentOpacity = 0.35 + (0.50 * (1.0 - lift));
+            return new TrayGuideAnimationSample(
+                OffsetYDip: offsetY,
+                ContentOpacity: 1.0,
+                ArrowOffsetYDip: arrowOffsetY,
+                AccentBorderOpacity: accentOpacity,
+                IsAnimating: true);
+        }
+
+        return new TrayGuideAnimationSample(
+            OffsetYDip: 0.0,
+            ContentOpacity: 1.0,
+            ArrowOffsetYDip: 0.0,
+            AccentBorderOpacity: 0.40,
+            IsAnimating: false);
+    }
+
+    private static TrayGuideTailEdge DetectTailEdge(PixelRect monitor, PixelRect? taskbarRect)
+    {
+        if (taskbarRect is PixelRect tb
+            && tb.Width > 0
+            && tb.Height > 0
+            && tb.Width > tb.Height
+            && monitor.Height > 0
+            && tb.Y + tb.Height <= monitor.Y + (monitor.Height / 4))
+        {
+            return TrayGuideTailEdge.Top;
+        }
+
+        return TrayGuideTailEdge.Bottom;
+    }
+
+    private static bool IsValidIconCandidate(
+        PixelRect candidate,
+        PixelRect monitor,
+        PixelRect? taskbarRect,
+        double maxIconWidthPx)
+    {
+        if (candidate.Width <= 2 || candidate.Height <= 2 || candidate.Width > maxIconWidthPx)
+        {
+            return false;
+        }
+
+        if (!IsWithinMonitor(candidate, monitor))
+        {
+            return false;
+        }
+
+        // Ignore collapsed/auto-hidden off-edge rects when a taskbar rect is present and visible.
+        if (taskbarRect is PixelRect tb && tb.Width > 4 && tb.Height > 4)
+        {
+            var intersectsTaskbar = candidate.X < tb.X + tb.Width
+                && candidate.X + candidate.Width > tb.X
+                && candidate.Y < tb.Y + tb.Height
+                && candidate.Y + candidate.Height > tb.Y;
+            if (!intersectsTaskbar)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsValidAreaCandidate(PixelRect candidate, PixelRect monitor) =>
+        candidate.Width > 4 && candidate.Height > 4 && IsWithinMonitor(candidate, monitor);
+
+    private static bool IsWithinMonitor(PixelRect candidate, PixelRect monitor)
+    {
+        if (monitor.Width <= 0 || monitor.Height <= 0)
+        {
+            return true;
+        }
+
+        var centerX = candidate.X + (candidate.Width / 2.0);
+        var centerY = candidate.Y + (candidate.Height / 2.0);
+        return centerX >= monitor.X
+            && centerX <= monitor.X + monitor.Width
+            && centerY >= monitor.Y
+            && centerY <= monitor.Y + monitor.Height;
+    }
+
+    private static double ResolveAnchorEdgeY(
+        PixelRect target,
+        PixelRect? taskbarRect,
+        PixelRect workArea,
+        TrayGuideTailEdge tailEdge)
+    {
+        if (tailEdge == TrayGuideTailEdge.Top)
+        {
+            var bottom = target.Y + target.Height;
+            if (taskbarRect is PixelRect tb && tb.Height > 4)
+            {
+                bottom = Math.Max(bottom, tb.Y + tb.Height);
+            }
+            return Math.Max(bottom, workArea.Y);
+        }
+
+        var top = target.Y;
+        if (taskbarRect is PixelRect bottomTb && bottomTb.Height > 4)
+        {
+            top = Math.Min(top, bottomTb.Y);
+        }
+        return Math.Min(top, workArea.Y + workArea.Height);
+    }
+}

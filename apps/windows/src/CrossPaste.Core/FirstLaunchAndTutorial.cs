@@ -25,6 +25,50 @@ public static class FirstLaunchHandler
 }
 
 /// <summary>
+/// Pure one-time lifecycle state machine for the Windows first-launch animated tray guide bubble.
+/// Ensures the bubble is scheduled only on a non-minimized first launch and never re-shown after
+/// dismissal (including when cancelled before the initial presentation delay elapses).
+/// </summary>
+public sealed class FirstLaunchTrayGuideState
+{
+    public bool IsScheduled { get; private set; }
+    public bool IsVisible { get; private set; }
+    public bool IsDismissed { get; private set; }
+
+    public bool TryScheduleForFirstLaunch(bool isFirstLaunch, bool startMinimized)
+    {
+        if (!isFirstLaunch || startMinimized || IsDismissed || IsScheduled || IsVisible)
+        {
+            return false;
+        }
+
+        IsScheduled = true;
+        return true;
+    }
+
+    public bool TryBeginDisplay()
+    {
+        if (!IsScheduled || IsDismissed || IsVisible)
+        {
+            return false;
+        }
+
+        IsScheduled = false;
+        IsVisible = true;
+        return true;
+    }
+
+    public bool Dismiss()
+    {
+        var hadActiveOrPending = IsScheduled || IsVisible;
+        IsScheduled = false;
+        IsVisible = false;
+        IsDismissed = true;
+        return hadActiveOrPending;
+    }
+}
+
+/// <summary>
 /// Builds locale-aware CrossPaste website URLs matching Kotlin <c>CrossPasteWebService.kt</c>
 /// and macOS <c>CrossPasteWebURLBuilder</c>.
 /// </summary>

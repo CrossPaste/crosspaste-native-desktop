@@ -181,3 +181,7 @@ update_restart_now = Redémarrer et mettre à jour
 update_restarting = Redémarrage…
 update_to = Mettre à jour vers
 update_verifying = Vérification du téléchargement…
+windows_tray_guide_desc = Cliquez sur « ^ » ci-dessous pour trouver CrossPaste parmi les icônes cachées, ou glissez-le dans la barre des tâches pour le garder visible.
+windows_tray_guide_dismiss = Fermer le guide de la zone de notification
+windows_tray_guide_got_it = Compris
+windows_tray_guide_title = CrossPaste est dans la zone de notification

@@ -181,3 +181,7 @@ update_restart_now = 다시 시작하고 업데이트
 update_restarting = 다시 시작하는 중…
 update_to = 업데이트
 update_verifying = 다운로드 검증 중…
+windows_tray_guide_desc = 아래의 "^"를 클릭해 숨겨진 아이콘에서 CrossPaste를 찾거나, 작업 표시줄로 끌어와 항상 표시할 수 있습니다.
+windows_tray_guide_dismiss = 트레이 안내 닫기
+windows_tray_guide_got_it = 확인
+windows_tray_guide_title = CrossPaste가 시스템 트레이에 있습니다
