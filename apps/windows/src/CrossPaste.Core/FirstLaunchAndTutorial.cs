@@ -25,60 +25,6 @@ public static class FirstLaunchHandler
 }
 
 /// <summary>
-/// Compliant Windows taskbar guidance helpers for helping users pin CrossPaste's system tray
-/// icon via Windows Settings (<c>ms-settings:taskbar</c>) or drag-out from the overflow flyout.
-/// Works identically across Windows 10/11 and all distribution channels (Installer, Portable ZIP, MSIX).
-/// </summary>
-public static class WindowsTaskbarSettings
-{
-    public const string TaskbarSettingsUri = "ms-settings:taskbar";
-
-    public static bool OpenTaskbarSettings(Func<string, bool> openShellTarget)
-    {
-        ArgumentNullException.ThrowIfNull(openShellTarget);
-        return openShellTarget(TaskbarSettingsUri);
-    }
-}
-
-/// <summary>
-/// Session-scoped visibility controller for the dismissible first-launch taskbar tray-icon tip
-/// shown in the Windows main window.
-/// </summary>
-public sealed class FirstLaunchTrayPinTipState
-{
-    private bool _shown;
-    private bool _dismissed;
-
-    public bool IsVisible => _shown && !_dismissed;
-
-    public bool ShouldShowOnRoute(MainWindowRoute route) =>
-        IsVisible && route != MainWindowRoute.AppearanceSettings;
-
-    public bool ShowForFirstLaunch()
-    {
-        if (_dismissed || _shown)
-        {
-            return false;
-        }
-
-        _shown = true;
-        return true;
-    }
-
-    public bool Dismiss()
-    {
-        if (_dismissed)
-        {
-            return false;
-        }
-
-        var wasVisible = IsVisible;
-        _dismissed = true;
-        return wasVisible;
-    }
-}
-
-/// <summary>
 /// Builds locale-aware CrossPaste website URLs matching Kotlin <c>CrossPasteWebService.kt</c>
 /// and macOS <c>CrossPasteWebURLBuilder</c>.
 /// </summary>

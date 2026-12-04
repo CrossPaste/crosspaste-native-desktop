@@ -430,7 +430,7 @@ internal static class SettingsPagesBuilder
                 onChange: cover => ctx.SettingsStore.Update(new SettingsPatch(SearchWindowCoverTaskbar: cover))),
         ]));
 
-        // Section 3: Paste Panel
+        // Section 3: Paste Panel (no macOS Dock section on Windows, matching Kotlin `if (platform.isMacos())`)
         root.Children.Add(CreateSectionHeader(ctx, ctx.LocaleStore.T("paste_panel"), topPadding: 16));
 
         var buttonSizeControl = BuildSegmentedControl(
@@ -463,21 +463,6 @@ internal static class SettingsPagesBuilder
                 iconColor: ctx.Palette.IconColors.Amber,
                 isSmall: false,
                 trailing: buttonSizeControl),
-        ]));
-
-        // Section 4: Windows Taskbar (platform counterpart to macOS's Dock section)
-        root.Children.Add(CreateSectionHeader(ctx, ctx.LocaleStore.T("taskbar"), topPadding: 16));
-
-        root.Children.Add(CreateSectionCard(ctx,
-        [
-            CreateNavRow(
-                ctx,
-                title: ctx.LocaleStore.T("windows_taskbar_tray_icon"),
-                subtitle: ctx.LocaleStore.T("windows_taskbar_tray_icon_desc"),
-                icon: CrossPasteIcon.PushPin,
-                iconColor: ctx.Palette.IconColors.Blue,
-                onClick: () => _ = WindowsTaskbarSettings.OpenTaskbarSettings(Win32Interop.TryOpenShellTarget),
-                subtitleMaxLines: 3),
         ]));
 
         return WrapInScrollViewer(root);
@@ -2382,8 +2367,7 @@ internal static class SettingsPagesBuilder
         CrossPasteIcon? icon,
         IconColorPair? iconColor,
         bool isSmall,
-        FrameworkElement? trailing,
-        int subtitleMaxLines = 2)
+        FrameworkElement? trailing)
     {
         var fontFamily = ResolveFont(ctx);
         var grid = new Grid
@@ -2427,7 +2411,7 @@ internal static class SettingsPagesBuilder
                 FontSize = 12,
                 Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurfaceVariant),
                 TextWrapping = TextWrapping.Wrap,
-                MaxLines = subtitleMaxLines,
+                MaxLines = 2,
                 TextTrimming = TextTrimming.CharacterEllipsis,
             });
         }
@@ -2485,8 +2469,7 @@ internal static class SettingsPagesBuilder
         CrossPasteIcon? icon,
         IconColorPair? iconColor,
         Action? onClick,
-        bool isSmall = false,
-        int subtitleMaxLines = 2)
+        bool isSmall = false)
     {
         var chevron = new CrossPasteIconView
         {
@@ -2496,7 +2479,7 @@ internal static class SettingsPagesBuilder
             VerticalAlignment = VerticalAlignment.Center,
         };
 
-        var body = CreateRowBody(ctx, title, subtitle, icon, iconColor, isSmall, chevron, subtitleMaxLines);
+        var body = CreateRowBody(ctx, title, subtitle, icon, iconColor, isSmall, chevron);
         var btn = CreateInteractiveRowButton(ctx, isSmall, body);
         if (onClick is not null)
         {
