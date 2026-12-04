@@ -1367,15 +1367,18 @@ public final class HistoryStore: ObservableObject {
     /// `ExtractTextMenuContributor.extractText`), joining non-empty results with `\n` and
     /// recording + copying the combined text once.
     public func extractTextFromPaste(_ card: PasteCardViewModel) {
-        let fallbackPaths = [card.thumbnailPath ?? card.primaryFilePath].compactMap { $0 }
+        let fallbackPaths = [card.thumbnailPath ?? card.primaryFilePath]
+            .compactMap { $0 }
+            .filter { MacOSOCREligibility.isSupportedRasterExtension($0) }
         let needsDetailLookup = (card.fileCount ?? 1) > 1 || fallbackPaths.isEmpty
         if needsDetailLookup, let activeHost = host {
             let pasteId = card.id
             actionQueue.async { [weak self] in
                 let detailPaths: [String]
                 if let detail = try? activeHost.getPasteDetail(pasteId: pasteId) {
-                    let existing = detail.filePaths.filter { FileManager.default.fileExists(atPath: $0) }
-                    detailPaths = existing.isEmpty ? detail.filePaths : existing
+                    let raster = detail.filePaths.filter { MacOSOCREligibility.isSupportedRasterExtension($0) }
+                    let existing = raster.filter { MacOSOCREligibility.regularFileExists(atPath: $0) }
+                    detailPaths = existing.isEmpty ? raster : existing
                 } else {
                     detailPaths = []
                 }

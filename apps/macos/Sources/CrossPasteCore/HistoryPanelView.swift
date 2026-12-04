@@ -1661,26 +1661,31 @@ public struct HistoryPanelView: View {
         .onHover { hovering in
             isToStartHovered = hovering
         }
-        .help("Scroll to start")
+        .help(localeStore.t("scroll_to_top"))
     }
 
     private func emptyState(theme: CrossPasteTheme) -> some View {
-        VStack(spacing: 8) {
-            CrossPasteIconView(.contentPaste, size: 28)
-                .foregroundStyle(theme.onSurfaceVariant)
-            Text(
-                store.searchText.isEmpty && store.selectedKind == nil && store.selectedTagId == nil
-                    ? "No clipboard history yet"
-                    : "No matching items"
-            )
-            .font(theme.font(size: 13, weight: .medium))
-            .foregroundStyle(theme.onSurfaceVariant)
-            if !store.searchText.isEmpty || store.selectedKind != nil || store.selectedTagId != nil {
-                Button("Clear filters") {
+        let hasFilters = !store.searchText.isEmpty || store.selectedKind != nil || store.selectedTagId != nil
+        return VStack(spacing: 8) {
+            if hasFilters {
+                CrossPasteIconView(.contentPaste, size: 28)
+                    .foregroundStyle(theme.onSurfaceVariant)
+                Text(localeStore.t("no_matching_items"))
+                    .font(theme.font(size: 13, weight: .medium))
+                    .foregroundStyle(theme.onSurfaceVariant)
+                Button(localeStore.t("clear_filters")) {
                     store.clearFilters()
                 }
                 .buttonStyle(.link)
                 .font(theme.font(size: 12))
+            } else {
+                // 1:1 with Kotlin `PasteEmptyScreenView.kt`: centered `titleLarge` (22 pt)
+                // `onSurface` text, no icon.
+                Text(localeStore.t("no_pasteboard_activity_detected_yet"))
+                    .font(theme.font(size: 22))
+                    .foregroundStyle(theme.onSurface)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

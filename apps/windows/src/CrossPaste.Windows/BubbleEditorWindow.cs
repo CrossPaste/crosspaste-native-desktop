@@ -919,10 +919,10 @@ internal sealed class BubbleEditorWindow : Window
 
     private MenuFlyout BuildPlainTextContextFlyout(TextBox textBox)
     {
-        var undoItem = new MenuFlyoutItem { Text = "Undo" };
+        var undoItem = new MenuFlyoutItem { Text = _localeStore.T("undo") };
         undoItem.Click += (_, _) => PerformPlainUndo();
 
-        var redoItem = new MenuFlyoutItem { Text = "Redo" };
+        var redoItem = new MenuFlyoutItem { Text = _localeStore.T("redo") };
         redoItem.Click += (_, _) => PerformPlainRedo();
 
         var cutItem = new MenuFlyoutItem { Text = _localeStore.T("cut") };
@@ -934,7 +934,7 @@ internal sealed class BubbleEditorWindow : Window
         var pasteItem = new MenuFlyoutItem { Text = _localeStore.T("paste") };
         pasteItem.Click += (_, _) => _ = PastePlainIntoSelectionAsync(textBox);
 
-        var selectAllItem = new MenuFlyoutItem { Text = "Select All" };
+        var selectAllItem = new MenuFlyoutItem { Text = _localeStore.T("select_all") };
         selectAllItem.Click += (_, _) => textBox.SelectAll();
 
         var flyout = new MenuFlyout();
@@ -957,9 +957,12 @@ internal sealed class BubbleEditorWindow : Window
             copyItem.IsEnabled = hasSelection;
             pasteItem.IsEnabled = canEdit;
             selectAllItem.IsEnabled = (textBox.Text?.Length ?? 0) > 0;
+            undoItem.Text = _localeStore.T("undo");
+            redoItem.Text = _localeStore.T("redo");
             cutItem.Text = _localeStore.T("cut");
             copyItem.Text = _localeStore.T("copy");
             pasteItem.Text = _localeStore.T("paste");
+            selectAllItem.Text = _localeStore.T("select_all");
         };
 
         return flyout;
@@ -1738,19 +1741,19 @@ internal sealed class BubbleEditorWindow : Window
         {
             _boldButton = CreateToolbarIconButton(
                 CrossPasteIcon.FormatBold,
-                "Bold (Ctrl+B)",
+                $"{_localeStore.T("format_bold")} (Ctrl+B)",
                 () => ToggleRichFormat(RichTextFormatToggle.Bold));
             _italicButton = CreateToolbarIconButton(
                 CrossPasteIcon.FormatItalic,
-                "Italic (Ctrl+I)",
+                $"{_localeStore.T("format_italic")} (Ctrl+I)",
                 () => ToggleRichFormat(RichTextFormatToggle.Italic));
             _underlineButton = CreateToolbarIconButton(
                 CrossPasteIcon.FormatUnderlined,
-                "Underline (Ctrl+U)",
+                $"{_localeStore.T("format_underline")} (Ctrl+U)",
                 () => ToggleRichFormat(RichTextFormatToggle.Underline));
             _strikeButton = CreateToolbarIconButton(
                 CrossPasteIcon.FormatStrikethrough,
-                "Strikethrough",
+                _localeStore.T("format_strikethrough"),
                 () => ToggleRichFormat(RichTextFormatToggle.Strikethrough));
 
             toolbarRow.Children.Add(_boldButton);
@@ -1761,7 +1764,7 @@ internal sealed class BubbleEditorWindow : Window
 
         (_undoButton, _undoIcon) = CreateToolbarIconButtonWithIcon(
             CrossPasteIcon.Undo,
-            "Undo (Ctrl+Z)",
+            $"{_localeStore.T("undo")} (Ctrl+Z)",
             () =>
             {
                 if (isRichText) PerformRichUndo();
@@ -1769,7 +1772,7 @@ internal sealed class BubbleEditorWindow : Window
             });
         (_redoButton, _redoIcon) = CreateToolbarIconButtonWithIcon(
             CrossPasteIcon.Redo,
-            "Redo (Ctrl+Shift+Z)",
+            $"{_localeStore.T("redo")} (Ctrl+Shift+Z)",
             () =>
             {
                 if (isRichText) PerformRichRedo();

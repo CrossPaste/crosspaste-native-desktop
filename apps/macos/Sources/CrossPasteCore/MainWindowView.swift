@@ -242,8 +242,10 @@ public struct MainWindowView: View {
                             icon: .exitToApp,
                             selected: false,
                             compact: true,
-                            tintColor: theme.error
+                            tintColor: theme.error,
+                            isDisabled: storageStore.isMigrating
                         ) {
+                            guard !storageStore.isMigrating else { return }
                             onQuit()
                         }
                     }
@@ -868,6 +870,7 @@ private struct SidebarActionRow: View {
     let compact: Bool
     let tintColor: Color?
     var showBadge: Bool = false
+    var isDisabled: Bool = false
     let action: () -> Void
 
     @Environment(\.crossPasteTheme) private var theme
@@ -886,7 +889,7 @@ private struct SidebarActionRow: View {
         if selected {
             return theme.primaryContainer
         }
-        if isHovered {
+        if isHovered && !isDisabled {
             return theme.onSurface.opacity(0.06)
         }
         return Color.clear
@@ -924,6 +927,8 @@ private struct SidebarActionRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.45 : 1.0)
         .onHover { isHovered = $0 }
     }
 }

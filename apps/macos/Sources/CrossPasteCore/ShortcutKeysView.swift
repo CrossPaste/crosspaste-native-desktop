@@ -10,24 +10,29 @@ import SwiftUI
 /// `10 pt` horizontal / `6 pt` vertical padding, `14 pt` bold monospaced text.
 public struct ShortcutKeyCapView: View {
     public let label: String
+    public var isError: Bool
 
     @Environment(\.crossPasteTheme) private var theme
 
-    public init(label: String) {
+    public init(label: String, isError: Bool = false) {
         self.label = label
+        self.isError = isError
     }
 
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: CrossPasteUISize.tiny, style: .continuous)
         Text(label)
             .font(.system(size: 14, weight: .bold, design: .monospaced))
-            .foregroundStyle(theme.onSurface)
+            .foregroundStyle(isError ? theme.error : theme.onSurface)
             .padding(.horizontal, CrossPasteUISize.small3X)
             .padding(.vertical, CrossPasteUISize.tiny2X)
             .background(theme.surfaceContainerHighest)
             .clipShape(shape)
             .overlay(
-                shape.stroke(theme.outlineVariant, lineWidth: CrossPasteUISize.tiny5X)
+                shape.stroke(
+                    isError ? theme.error : theme.outlineVariant,
+                    lineWidth: CrossPasteUISize.tiny5X
+                )
             )
     }
 }
@@ -35,15 +40,17 @@ public struct ShortcutKeyCapView: View {
 /// Renders an ordered list of keycaps separated by `8 pt` spacing (`ShortcutKeyItemView`).
 public struct ShortcutKeyCapsView: View {
     public let keys: [ShortcutKeyViewModel]
+    public var isError: Bool
 
-    public init(keys: [ShortcutKeyViewModel]) {
+    public init(keys: [ShortcutKeyViewModel], isError: Bool = false) {
         self.keys = keys
+        self.isError = isError
     }
 
     public var body: some View {
         HStack(spacing: CrossPasteUISize.tiny) {
             ForEach(Array(keys.enumerated()), id: \.offset) { _, key in
-                ShortcutKeyCapView(label: key.label)
+                ShortcutKeyCapView(label: key.label, isError: isError)
             }
         }
     }
@@ -84,10 +91,12 @@ public struct ShortcutKeysView: View {
                         if index > 0 {
                             SettingRowDivider(leadingInset: CrossPasteUISize.medium)
                         }
+                        let keys = shortcutsStore.keys(for: action)
                         ShortcutKeyRowView(
                             localeStore: localeStore,
                             action: action,
-                            keys: shortcutsStore.keys(for: action)
+                            keys: keys,
+                            isError: !keys.isEmpty && shortcutsStore.isRegistrationFailed(action)
                         ) {
                             shortcutsStore.beginEditing(action)
                         }
@@ -103,10 +112,12 @@ public struct ShortcutKeysView: View {
                         if index > 0 {
                             SettingRowDivider(leadingInset: CrossPasteUISize.medium)
                         }
+                        let keys = shortcutsStore.keys(for: action)
                         ShortcutKeyRowView(
                             localeStore: localeStore,
                             action: action,
-                            keys: shortcutsStore.keys(for: action)
+                            keys: keys,
+                            isError: !keys.isEmpty && shortcutsStore.isRegistrationFailed(action)
                         ) {
                             shortcutsStore.beginEditing(action)
                         }
@@ -122,10 +133,12 @@ public struct ShortcutKeysView: View {
                         if index > 0 {
                             SettingRowDivider(leadingInset: CrossPasteUISize.medium)
                         }
+                        let keys = shortcutsStore.keys(for: action)
                         ShortcutKeyRowView(
                             localeStore: localeStore,
                             action: action,
-                            keys: shortcutsStore.keys(for: action)
+                            keys: keys,
+                            isError: !keys.isEmpty && shortcutsStore.isRegistrationFailed(action)
                         ) {
                             shortcutsStore.beginEditing(action)
                         }
@@ -187,6 +200,7 @@ private struct ShortcutKeyRowView: View {
     @ObservedObject var localeStore: LocaleStore
     let action: ShortcutAction
     let keys: [ShortcutKeyViewModel]
+    let isError: Bool
     let onTap: () -> Void
 
     @Environment(\.crossPasteTheme) private var theme
@@ -205,7 +219,7 @@ private struct ShortcutKeyRowView: View {
                         .font(theme.font(size: 12, weight: .medium))
                         .foregroundStyle(theme.onSurfaceVariant)
                 } else {
-                    ShortcutKeyCapsView(keys: keys)
+                    ShortcutKeyCapsView(keys: keys, isError: isError)
                 }
             }
             .padding(.horizontal, CrossPasteUISize.medium)

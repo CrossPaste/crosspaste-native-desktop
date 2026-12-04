@@ -219,7 +219,7 @@ public struct PasteDetailSheetView: View {
                 case .text, .html, .rtf, .unknown:
                     let bodyText = detail.fullText ?? detail.html ?? detail.rtf ?? ""
                     if bodyText.isEmpty {
-                        Text("No text preview available.")
+                        Text(localeStore.t("no_text_preview_available"))
                             .font(.system(size: 13))
                             .foregroundStyle(.secondary)
                     } else {
@@ -236,7 +236,7 @@ public struct PasteDetailSheetView: View {
 
     private func fileListView(_ paths: [String]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("\(paths.count) file\(paths.count == 1 ? "" : "s")")
+            Text(localeStore.t("file_count", ["count": "\(paths.count)"]))
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.secondary)
             ForEach(paths, id: \.self) { path in

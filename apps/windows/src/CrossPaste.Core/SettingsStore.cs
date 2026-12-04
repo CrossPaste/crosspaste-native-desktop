@@ -58,6 +58,7 @@ public sealed class SettingsStore : IDisposable
 {
     private readonly IUiDispatcher _dispatcher;
     private readonly bool _allowOfflineMutations;
+    private readonly LocaleStore? _localeStore;
 
     private ICrossPasteHost? _host;
     private ISettingsSubscriptionHandle? _subscription;
@@ -74,12 +75,17 @@ public sealed class SettingsStore : IDisposable
     public SettingsStore(
         IUiDispatcher dispatcher,
         SettingsSnapshot? initialSnapshot = null,
-        bool allowOfflineMutations = false)
+        bool allowOfflineMutations = false,
+        LocaleStore? localeStore = null)
     {
         _dispatcher = dispatcher;
         _snapshot = initialSnapshot ?? DefaultSnapshot();
         _allowOfflineMutations = allowOfflineMutations;
+        _localeStore = localeStore;
     }
+
+    private string StillStartingMessage =>
+        _localeStore?.T("crosspaste_still_starting") ?? "CrossPaste is still starting…";
 
     public event Action<SettingsSnapshot>? SettingsChanged;
     public event Action? NetworkInterfacesChanged;
@@ -276,7 +282,7 @@ public sealed class SettingsStore : IDisposable
                 return true;
             }
 
-            LastErrorMessage = "CrossPaste is still starting...";
+            LastErrorMessage = StillStartingMessage;
             return false;
         }
 
@@ -315,7 +321,7 @@ public sealed class SettingsStore : IDisposable
                 return Task.FromResult(true);
             }
 
-            LastErrorMessage = "CrossPaste is still starting...";
+            LastErrorMessage = StillStartingMessage;
             completion?.Invoke(false);
             return Task.FromResult(false);
         }

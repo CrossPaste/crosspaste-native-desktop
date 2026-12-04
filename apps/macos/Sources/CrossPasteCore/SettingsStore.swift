@@ -94,6 +94,7 @@ public final class SettingsStore: ObservableObject {
     /// Invoked on the main actor whenever a new settings snapshot arrives.
     public var onSettingsChanged: ((SettingsSnapshot) -> Void)?
 
+    private weak var localeStore: LocaleStore?
     private var host: AppHostProtocol?
     private var subscription: SettingsSubscriptionHandle?
     private var listenerBridge: SettingsListenerBridge?
@@ -104,10 +105,17 @@ public final class SettingsStore: ObservableObject {
 
     public init(
         initialSnapshot: SettingsSnapshot = SettingsStore.defaultSnapshot(),
-        allowOfflineMutations: Bool = false
+        allowOfflineMutations: Bool = false,
+        localeStore: LocaleStore? = nil
     ) {
         self.snapshot = initialSnapshot
         self.allowOfflineMutations = allowOfflineMutations
+        self.localeStore = localeStore
+    }
+
+    private var stillStartingMessage: String {
+        localeStore?.t("crosspaste_still_starting")
+            ?? translateForLocale(locale: "en", key: "crosspaste_still_starting", args: [])
     }
 
     public nonisolated static func defaultSnapshot() -> SettingsSnapshot {
@@ -233,7 +241,7 @@ public final class SettingsStore: ObservableObject {
                 applyOfflinePatch(patch)
                 return true
             }
-            lastErrorMessage = "CrossPaste is still starting…"
+            lastErrorMessage = stillStartingMessage
             return false
         }
         do {
@@ -262,7 +270,7 @@ public final class SettingsStore: ObservableObject {
                 completion(true)
                 return
             }
-            lastErrorMessage = "CrossPaste is still starting…"
+            lastErrorMessage = stillStartingMessage
             completion(false)
             return
         }

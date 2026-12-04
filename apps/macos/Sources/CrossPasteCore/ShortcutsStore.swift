@@ -84,6 +84,7 @@ public final class ShortcutsStore: ObservableObject {
     @Published public private(set) var snapshot: ShortcutsSnapshot
     @Published public private(set) var keyCatalog: [ShortcutKeyViewModel]
     @Published public private(set) var isAttached: Bool = false
+    @Published public private(set) var registrationFailedActions: Set<ShortcutAction> = []
     @Published public var lastErrorMessage: String?
 
     /// Non-nil while `SetShortcutKeysDialog` is open for editing a specific action.
@@ -110,6 +111,7 @@ public final class ShortcutsStore: ObservableObject {
     /// temporarily suspended while capturing a new combination.
     public var onEditingModeChanged: ((Bool) -> Void)?
 
+    private weak var localeStore: LocaleStore?
     private var host: AppHostProtocol?
     private var subscription: ShortcutsSubscriptionHandle?
     private var listenerBridge: ShortcutsListenerBridge?
@@ -118,11 +120,13 @@ public final class ShortcutsStore: ObservableObject {
     public init(
         initialSnapshot: ShortcutsSnapshot = CrossPasteFFI.defaultShortcutsSnapshot(),
         keyCatalog: [ShortcutKeyViewModel] = CrossPasteFFI.shortcutKeyCatalog(),
-        allowOfflineMutations: Bool = false
+        allowOfflineMutations: Bool = false,
+        localeStore: LocaleStore? = nil
     ) {
         self.snapshot = initialSnapshot
         self.keyCatalog = keyCatalog
         self.allowOfflineMutations = allowOfflineMutations
+        self.localeStore = localeStore
     }
 
     public func binding(for action: ShortcutAction) -> ShortcutBindingViewModel? {
@@ -131,6 +135,15 @@ public final class ShortcutsStore: ObservableObject {
 
     public func keys(for action: ShortcutAction) -> [ShortcutKeyViewModel] {
         binding(for: action)?.keys ?? []
+    }
+
+    public func isRegistrationFailed(_ action: ShortcutAction) -> Bool {
+        registrationFailedActions.contains(action)
+    }
+
+    public func setRegistrationFailedActions(_ actions: Set<ShortcutAction>) {
+        guard registrationFailedActions != actions else { return }
+        registrationFailedActions = actions
     }
 
     /// Human-readable representation of the configured system paste shortcut (default `"⌘V"`).
@@ -190,7 +203,8 @@ public final class ShortcutsStore: ObservableObject {
             if allowOfflineMutations {
                 return applyOfflineUpdate(action: action, keyCodes: keyCodes)
             }
-            lastErrorMessage = "CrossPaste is still starting…"
+            lastErrorMessage = localeStore?.t("crosspaste_still_starting")
+                ?? translateForLocale(locale: "en", key: "crosspaste_still_starting", args: [])
             return nil
         }
 

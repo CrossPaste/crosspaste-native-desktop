@@ -99,7 +99,7 @@ public enum TrayIconLoader {
 }
 
 @MainActor
-public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
     private let launchOptions: LaunchOptions
     private let lifecycle: AppLifecycleController
     private let localeStore: LocaleStore
@@ -135,9 +135,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     public init(launchOptions: LaunchOptions) {
         self.launchOptions = launchOptions
         self.lifecycle = AppLifecycleController()
-        self.localeStore = LocaleStore()
-        self.settingsStore = SettingsStore()
-        self.shortcutsStore = ShortcutsStore()
+        let localeStore = LocaleStore()
+        self.localeStore = localeStore
+        self.settingsStore = SettingsStore(localeStore: localeStore)
+        self.shortcutsStore = ShortcutsStore(localeStore: localeStore)
         self.devicesStore = DevicesStore()
         self.storageStore = StorageStore()
         self.notificationStore = NotificationStore()
@@ -239,8 +240,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 || self.panelController.isVisible
                 || self.pastePanelController.isPanelVisible
         }
-        self.mainWindowController.onQuitApplication = {
-            NSApp.terminate(nil)
+        self.mainWindowController.onQuitApplication = { [weak self] in
+            self?.quitApplication()
         }
         self.storageStore.onRequestRelaunchAfterMigration = { [weak self] in
             self?.relaunchApplicationAfterMigration()
@@ -263,8 +264,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.pastePanelController.onHideButtonRequested = { [weak self] in
             self?.settingsStore.update(SettingsPatch(showPastePanelButton: false))
         }
-        self.pastePanelController.onQuitApplication = {
-            NSApp.terminate(nil)
+        self.pastePanelController.isQuitEnabled = { [weak self] in
+            !(self?.storageStore.isMigrating ?? false)
+        }
+        self.pastePanelController.onQuitApplication = { [weak self] in
+            self?.quitApplication()
         }
         self.shortcutsStore.onShortcutsChanged = { [weak self] next in
             guard let self else { return }
@@ -311,6 +315,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         lifecycle.start { [weak self] state in
             self?.handleStartupState(state)
         }
+    }
+
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        storageStore.isMigrating ? .terminateCancel : .terminateNow
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
@@ -593,6 +601,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
+    public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(quitApplication) {
+            return !storageStore.isMigrating
+        }
+        return true
+    }
+
     @objc private func handleStatusItemClick(_ sender: Any?) {
         let event = NSApp.currentEvent
         let action = StatusBarClickRouter.action(
@@ -621,6 +636,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             Task { @MainActor [weak self] in
                 self?.handleGlobalShortcutAction(action)
             }
+        }
+        manager.onFailedActionsChanged = { [weak self] failed in
+            self?.shortcutsStore.setRegistrationFailedActions(failed)
         }
         manager.apply(snapshot: shortcutsStore.snapshot, catalog: shortcutsStore.keyCatalog)
         self.hotKeyManager = manager
@@ -756,11 +774,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
 
         case .togglePasteboardMonitoring:
-            settingsStore.update(
-                SettingsPatch(
-                    enablePasteboardListening: !settingsStore.snapshot.enablePasteboardListening
-                )
-            )
+            let nextEnabled = !settingsStore.snapshot.enablePasteboardListening
+            if settingsStore.update(SettingsPatch(enablePasteboardListening: nextEnabled)),
+               settingsStore.snapshot.enableSoundEffect
+            {
+                PasteboardSoundPlayer.playToggleListening(enabled: nextEnabled)
+            }
 
         case .toggleEncrypt:
             settingsStore.update(
@@ -942,6 +961,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     @objc private func quitApplication() {
+        guard !storageStore.isMigrating else { return }
         NSApp.terminate(nil)
     }
 
