@@ -62,6 +62,7 @@ pub enum DevicePlatformKind {
     Macos,
     Linux,
     Iphone,
+    IphoneDuo,
     Ipad,
     Android,
     Harmony,
@@ -77,6 +78,8 @@ impl DevicePlatformKind {
             Self::Macos
         } else if platform.is_linux() {
             Self::Linux
+        } else if platform.is_iphone_duo() {
+            Self::IphoneDuo
         } else if platform.is_iphone() {
             Self::Iphone
         } else if platform.is_ipad() {
@@ -1538,5 +1541,47 @@ mod tests {
         assert!(!is_valid_port("0"));
         assert!(!is_valid_port("65536"));
         assert!(!is_valid_port("abc"));
+    }
+
+    #[test]
+    fn platform_kind_distinguishes_iphone_duo() {
+        let duo = Platform {
+            name: Platform::IPHONE.into(),
+            arch: Platform::IPHONE_DUO_MODEL.into(),
+            bit_mode: 64,
+            version: "27.2".into(),
+        };
+        assert!(duo.is_iphone());
+        assert!(duo.is_iphone_duo());
+        assert!(duo.is_apple());
+        assert_eq!(
+            DevicePlatformKind::from_platform(&duo),
+            DevicePlatformKind::IphoneDuo
+        );
+
+        let regular_iphone = Platform {
+            name: Platform::IPHONE.into(),
+            arch: "iPhone19,3".into(),
+            bit_mode: 64,
+            version: "27.2".into(),
+        };
+        assert!(regular_iphone.is_iphone());
+        assert!(!regular_iphone.is_iphone_duo());
+        assert_eq!(
+            DevicePlatformKind::from_platform(&regular_iphone),
+            DevicePlatformKind::Iphone
+        );
+
+        let non_iphone = Platform {
+            name: Platform::IPAD.into(),
+            arch: Platform::IPHONE_DUO_MODEL.into(),
+            bit_mode: 64,
+            version: "27.2".into(),
+        };
+        assert!(!non_iphone.is_iphone_duo());
+        assert_eq!(
+            DevicePlatformKind::from_platform(&non_iphone),
+            DevicePlatformKind::Ipad
+        );
     }
 }

@@ -33,7 +33,7 @@ class IconGeneratorTests(unittest.TestCase):
         )
         icon = gen.normalize_monochrome_svg("box", svg, "material/box.svg")
         self.assertEqual(icon.mode, "monochrome_fill")
-        self.assertEqual(icon.fill_layers, (("nonzero", "M6 18 H18 V6 H6 V18 Z"),))
+        self.assertEqual(icon.fill_layers, (("nonzero", 1.0, "M6 18 H18 V6 H6 V18 Z"),))
 
     def test_non_square_viewbox_centers_preserving_aspect_ratio(self) -> None:
         svg = (
@@ -42,7 +42,7 @@ class IconGeneratorTests(unittest.TestCase):
             "</svg>"
         )
         icon = gen.normalize_monochrome_svg("tall", svg, "custom/tall.svg")
-        self.assertEqual(icon.fill_layers, (("nonzero", "M6 0 H18 V24 H6 Z"),))
+        self.assertEqual(icon.fill_layers, (("nonzero", 1.0, "M6 0 H18 V24 H6 Z"),))
 
     def test_compact_arc_flags_without_spaces(self) -> None:
         svg = (
@@ -86,24 +86,42 @@ class IconGeneratorTests(unittest.TestCase):
             "</svg>"
         )
         mixed = gen.normalize_monochrome_svg("mixed", mixed_svg, "custom/mixed.svg")
-        self.assertEqual([rule for rule, _ in mixed.fill_layers], ["evenodd", "nonzero"])
+        self.assertEqual([rule for rule, _, _ in mixed.fill_layers], ["evenodd", "nonzero"])
+
+    def test_fill_opacity_preservation_and_layer_splitting(self) -> None:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+            '<path fill-opacity="0.55" d="M2 2h8v8H2Z"/>'
+            '<path fill-rule="evenodd" d="M12 12h8v8h-8Z"/>'
+            "</svg>"
+        )
+        icon = gen.normalize_monochrome_svg("duo", svg, "custom/duo.svg")
+        self.assertEqual(
+            [(rule, opacity) for rule, opacity, _ in icon.fill_layers],
+            [("nonzero", 0.55), ("evenodd", 1.0)],
+        )
 
     def test_generated_platform_fill_rules_match_source(self) -> None:
         swift_text = gen.MACOS_OUT.read_text(encoding="utf-8")
         self.assertRegex(swift_text, r"case \.deviceIpad:.*evenOdd: true")
         self.assertRegex(swift_text, r"case \.deviceIphone:.*evenOdd: true")
+        self.assertRegex(swift_text, r"case \.deviceIphoneDuo:.*evenOdd: false, opacity: 0\.55.*evenOdd: true")
         self.assertRegex(swift_text, r"case \.deviceHarmony:.*evenOdd: true.*evenOdd: false")
         self.assertRegex(swift_text, r"case \.linkOff:.*evenOdd: false")
         self.assertRegex(swift_text, r"case \.power:.*evenOdd: false")
 
         cs_text = gen.WINDOWS_OUT.read_text(encoding="utf-8")
         self.assertRegex(cs_text, r'CrossPasteIcon\.DeviceIpad => new\("device_ipad", CrossPasteIconMode\.MonochromeFill, new\[\] \{ "F0 ')
+        self.assertRegex(cs_text, r'CrossPasteIcon\.DeviceIphoneDuo => new\("device_iphone_duo", CrossPasteIconMode\.MonochromeFill, new\[\] \{ "F1 .*", "F0 .*" \}, null, 0\.0, null, new double\[\] \{ 0\.55, 1 \}\)')
         self.assertRegex(cs_text, r'CrossPasteIcon\.DeviceHarmony => new\("device_harmony", CrossPasteIconMode\.MonochromeFill, new\[\] \{ "F0 .*", "F1 ')
         self.assertRegex(cs_text, r'CrossPasteIcon\.LinkOff => new\("link_off", CrossPasteIconMode\.MonochromeFill, new\[\] \{ "F1 ')
         self.assertRegex(cs_text, r'CrossPasteIcon\.Power => new\("power", CrossPasteIconMode\.MonochromeFill, new\[\] \{ "F1 ')
 
         ipad_linux = (gen.LINUX_ICONS_DIR / "cp-device-ipad-symbolic.svg").read_text(encoding="utf-8")
         self.assertIn('fill-rule="evenodd"', ipad_linux)
+        duo_linux = (gen.LINUX_ICONS_DIR / "cp-device-iphone-duo-symbolic.svg").read_text(encoding="utf-8")
+        self.assertIn('fill-opacity="0.55"', duo_linux)
+        self.assertIn('fill-rule="evenodd"', duo_linux)
         harmony_linux = (gen.LINUX_ICONS_DIR / "cp-device-harmony-symbolic.svg").read_text(encoding="utf-8")
         self.assertIn('fill-rule="evenodd"', harmony_linux)
         self.assertIn('fill-rule="nonzero"', harmony_linux)

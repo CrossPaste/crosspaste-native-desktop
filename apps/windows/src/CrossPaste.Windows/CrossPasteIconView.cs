@@ -82,12 +82,16 @@ public sealed partial class CrossPasteIconView : ContentControl
                     Height = 24.0,
                 };
 
-                foreach (var pathMarkup in spec.FillPaths)
+                for (var i = 0; i < spec.FillPaths.Length; i++)
                 {
+                    var pathMarkup = spec.FillPaths[i];
                     var geometry = (Geometry)XamlBindingHelper.ConvertValue(typeof(Geometry), pathMarkup);
                     var shape = new XamlPath
                     {
                         Data = geometry,
+                        Opacity = spec.FillOpacities is not null && i < spec.FillOpacities.Length
+                            ? spec.FillOpacities[i]
+                            : 1.0,
                     };
                     shape.SetBinding(
                         Microsoft.UI.Xaml.Shapes.Shape.FillProperty,

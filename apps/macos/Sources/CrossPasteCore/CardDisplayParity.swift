@@ -73,6 +73,31 @@ public enum CardColorAccessibility {
         NSColor(argb: bestTextColorArgb(forBackgroundArgb: UInt32(bitPattern: argb)))
     }
 
+    /// Composites translucent swatch colors over `backdropArgb` before computing
+    /// WCAG contrast text color (matching Windows `CardColorAccessibility.ResolveColorCardTextArgb`).
+    public static func resolveColorCardTextArgb(colorArgb: Int32, backdropArgb: UInt32) -> UInt32 {
+        let rawBits = UInt32(bitPattern: colorArgb)
+        let composited = ((rawBits >> 24) & 0xFF) == 0xFF
+            ? rawBits
+            : TagChipPalette.compositeOver(foregroundArgb: rawBits, backgroundArgb: backdropArgb)
+        return bestTextColorArgb(forBackgroundArgb: composited)
+    }
+
+    public static func resolveColorCardTextColor(colorArgb: Int32, backdropArgb: UInt32) -> Color {
+        Color(argb: resolveColorCardTextArgb(colorArgb: colorArgb, backdropArgb: backdropArgb))
+    }
+
+    /// Computes the effective opaque backdrop ARGB of the checkerboard pattern
+    /// (`white @ 0.90` and `gray @ 0.28`) composited over `surfaceArgb`.
+    public static func checkerboardBackdropArgb(over surfaceArgb: UInt32) -> UInt32 {
+        let lightTile = TagChipPalette.compositeOver(foregroundArgb: 0xE6FF_FFFF, backgroundArgb: surfaceArgb)
+        let darkTile = TagChipPalette.compositeOver(foregroundArgb: 0x4780_8080, backgroundArgb: surfaceArgb)
+        let r = (((lightTile >> 16) & 0xFF) + ((darkTile >> 16) & 0xFF)) / 2
+        let g = (((lightTile >> 8) & 0xFF) + ((darkTile >> 8) & 0xFF)) / 2
+        let b = ((lightTile & 0xFF) + (darkTile & 0xFF)) / 2
+        return 0xFF00_0000 | (r << 16) | (g << 8) | b
+    }
+
     /// Exact 1:1 port of Kotlin `RichTextSidePreviewView.kt` lines 52-66:
     /// composites translucent extracted background over `theme.palette.scheme.background` and picks
     /// `onBackground` when dark-mode polarity matches the active theme, or `background` when inverted.

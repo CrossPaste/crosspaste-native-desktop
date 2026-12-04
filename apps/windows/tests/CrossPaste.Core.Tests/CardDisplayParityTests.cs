@@ -67,6 +67,16 @@ public sealed class CardDisplayParityTests
             CardColorAccessibility.ResolveBottomGradientTextArgb(0xFF1C_1B1Fu));
         Assert.NotEqual(CardColorAccessibility.BottomGradientDefaultTextArgb,
             CardColorAccessibility.ResolveBottomGradientTextArgb(0xFF80_8080u));
+
+        // Translucent dark colors over light checkerboard resolve to dark text.
+        var lightCheckerboard = CardColorAccessibility.CheckerboardBackdropArgb(0xFFFF_FFFFu);
+        Assert.Equal(0xFFu, (lightCheckerboard >> 24) & 0xFF);
+        Assert.Equal(CardColorAccessibility.BlackArgb,
+            CardColorAccessibility.ResolveColorCardTextArgb(0x0000_0000, lightCheckerboard));
+        Assert.Equal(CardColorAccessibility.BlackArgb,
+            CardColorAccessibility.ResolveColorCardTextArgb(0x1A00_0000, lightCheckerboard));
+        Assert.Equal(CardColorAccessibility.WhiteArgb,
+            CardColorAccessibility.ResolveColorCardTextArgb(unchecked((int)0xFF00_0000), lightCheckerboard));
     }
 
     [Fact]

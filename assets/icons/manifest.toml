@@ -827,6 +827,11 @@ source = "custom"
 file = "custom/iphone.svg"
 mode = "monochrome"
 
+[icons.device_iphone_duo]
+source = "custom"
+file = "custom/iphone-duo.svg"
+mode = "monochrome"
+
 [icons.device_linux]
 source = "custom"
 file = "custom/linux.svg"

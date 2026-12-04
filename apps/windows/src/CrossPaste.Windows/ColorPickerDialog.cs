@@ -36,6 +36,8 @@ internal static class ColorPickerDialog
         {
             Background = new SolidColorBrush(initialUiColor),
         };
+        var checkerboardBackdrop = CardColorAccessibility.CheckerboardBackdropArgb(
+            palette.Scheme.SurfaceContainer);
         var hexOverlayLabel = new TextBlock
         {
             Text = ColorFormatting.ToKotlinRgbaHexString(initialArgb),
@@ -47,7 +49,7 @@ internal static class ColorPickerDialog
             Foreground = ThemeBrushHelper.BrushFromArgb(
                 CardColorAccessibility.ResolveColorCardTextArgb(
                     initialArgb,
-                    palette.Ui.PasteBackground)),
+                    checkerboardBackdrop)),
         };
 
         var previewGrid = new Grid { Height = 76 };
@@ -119,7 +121,7 @@ internal static class ColorPickerDialog
             hexOverlayLabel.Foreground = ThemeBrushHelper.BrushFromArgb(
                 CardColorAccessibility.ResolveColorCardTextArgb(
                     argb,
-                    palette.Ui.PasteBackground));
+                    checkerboardBackdrop));
         }
 
         picker.ColorChanged += (_, args) =>
@@ -193,7 +195,7 @@ internal static class ColorPickerDialog
         return null;
     }
 
-    private static void RenderCheckerboard(Canvas canvas, double width, double height)
+    internal static void RenderCheckerboard(Canvas canvas, double width, double height)
     {
         canvas.Children.Clear();
         if (width <= 0 || height <= 0)

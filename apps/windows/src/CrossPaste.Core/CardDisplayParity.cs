@@ -138,6 +138,20 @@ public static class CardColorAccessibility
     }
 
     /// <summary>
+    /// Computes the effective opaque backdrop ARGB of the checkerboard pattern
+    /// (<c>white @ 0.90</c> and <c>gray @ 0.28</c>) composited over <paramref name="surfaceArgb"/>.
+    /// </summary>
+    public static uint CheckerboardBackdropArgb(uint surfaceArgb)
+    {
+        var lightTile = TagChipPalette.CompositeOver(0xE6FF_FFFFu, surfaceArgb);
+        var darkTile = TagChipPalette.CompositeOver(0x4780_8080u, surfaceArgb);
+        var r = (((lightTile >> 16) & 0xFF) + ((darkTile >> 16) & 0xFF)) / 2;
+        var g = (((lightTile >> 8) & 0xFF) + ((darkTile >> 8) & 0xFF)) / 2;
+        var b = ((lightTile & 0xFF) + (darkTile & 0xFF)) / 2;
+        return 0xFF00_0000u | (r << 16) | (g << 8) | b;
+    }
+
+    /// <summary>
     /// Preserves Kotlin's exact <c>0x8A8A8A8A</c> character-count ink on standard light/dark cards
     /// while boosting legibility on mid-gray extracted HTML backgrounds (~0.18..0.45 luminance).
     /// </summary>

@@ -134,6 +134,16 @@ public struct MainWindowView: View {
                 updateStore: updateStore
             )
 
+            InstallCliModalOverlay(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                shortcutsStore: shortcutsStore,
+                devicesStore: devicesStore,
+                storageStore: storageStore,
+                updateStore: updateStore,
+                notificationStore: notificationStore
+            )
+
             NotificationToastOverlay(notificationStore: notificationStore)
 
             TokenPopupOverlay(
@@ -161,6 +171,21 @@ public struct MainWindowView: View {
             isTargeted: $isDropTargeted
         ) { providers in
             handleDroppedProviders(providers)
+        }
+        .onAppear {
+            if isWindowVisible {
+                settingsStore.probeCliToolStatusIfNeeded()
+            }
+        }
+        .onChange(of: settingsStore.isAttached) { _, attached in
+            if attached && isWindowVisible {
+                settingsStore.probeCliToolStatusIfNeeded()
+            }
+        }
+        .onChange(of: isWindowVisible) { _, visible in
+            if visible {
+                settingsStore.probeCliToolStatusIfNeeded()
+            }
         }
         .onChange(of: router.currentRoute) { oldRoute, nextRoute in
             if isWindowVisible && !allowLocalPairingAcceptance && oldRoute != nextRoute {

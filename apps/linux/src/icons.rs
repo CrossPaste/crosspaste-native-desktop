@@ -48,6 +48,7 @@ pub enum CrossPasteIcon {
     DeviceHub,
     DeviceIpad,
     DeviceIphone,
+    DeviceIphoneDuo,
     DeviceLinux,
     DeviceMacos,
     DeviceWindows,
@@ -182,6 +183,7 @@ impl CrossPasteIcon {
         Self::DeviceHub,
         Self::DeviceIpad,
         Self::DeviceIphone,
+        Self::DeviceIphoneDuo,
         Self::DeviceLinux,
         Self::DeviceMacos,
         Self::DeviceWindows,
@@ -315,6 +317,7 @@ impl CrossPasteIcon {
             Self::DeviceHub => "device_hub",
             Self::DeviceIpad => "device_ipad",
             Self::DeviceIphone => "device_iphone",
+            Self::DeviceIphoneDuo => "device_iphone_duo",
             Self::DeviceLinux => "device_linux",
             Self::DeviceMacos => "device_macos",
             Self::DeviceWindows => "device_windows",
@@ -449,6 +452,7 @@ impl CrossPasteIcon {
             Self::DeviceHub => "cp-device-hub-symbolic",
             Self::DeviceIpad => "cp-device-ipad-symbolic",
             Self::DeviceIphone => "cp-device-iphone-symbolic",
+            Self::DeviceIphoneDuo => "cp-device-iphone-duo-symbolic",
             Self::DeviceLinux => "cp-device-linux-symbolic",
             Self::DeviceMacos => "cp-device-macos-symbolic",
             Self::DeviceWindows => "cp-device-windows-symbolic",
@@ -583,6 +587,7 @@ impl CrossPasteIcon {
             Self::DeviceHub => true,
             Self::DeviceIpad => true,
             Self::DeviceIphone => true,
+            Self::DeviceIphoneDuo => true,
             Self::DeviceLinux => true,
             Self::DeviceMacos => true,
             Self::DeviceWindows => true,
@@ -802,6 +807,9 @@ impl CrossPasteIcon {
             }
             Self::DeviceIphone => include_bytes!(
                 "../data/icons/hicolor/scalable/actions/cp-device-iphone-symbolic.svg"
+            ),
+            Self::DeviceIphoneDuo => include_bytes!(
+                "../data/icons/hicolor/scalable/actions/cp-device-iphone-duo-symbolic.svg"
             ),
             Self::DeviceLinux => include_bytes!(
                 "../data/icons/hicolor/scalable/actions/cp-device-linux-symbolic.svg"

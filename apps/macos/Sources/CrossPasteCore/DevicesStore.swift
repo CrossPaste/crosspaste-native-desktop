@@ -618,6 +618,7 @@ public extension DevicePlatformKind {
         case .macos: return .deviceMacos
         case .linux: return .deviceLinux
         case .iphone: return .deviceIphone
+        case .iphoneDuo: return .deviceIphoneDuo
         case .ipad: return .deviceIpad
         case .android: return .deviceAndroid
         case .harmony: return .deviceHarmony

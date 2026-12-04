@@ -33,7 +33,13 @@ public struct ColorPickerSheetView: View {
     }
 
     public var body: some View {
-        let previewFg = SearchWindowMetrics.bestTextColor(forBackgroundArgb: selectedArgb)
+        let checkerboardBackdrop = CardColorAccessibility.checkerboardBackdropArgb(
+            over: theme.palette.scheme.surfaceContainer
+        )
+        let previewFg = CardColorAccessibility.resolveColorCardTextColor(
+            colorArgb: selectedArgb,
+            backdropArgb: checkerboardBackdrop
+        )
 
         VStack(alignment: .leading, spacing: 16) {
             Text(localeStore.t("color_picker"))
@@ -130,7 +136,7 @@ public struct ColorPickerSheetView: View {
     }
 }
 
-private struct CheckerboardPatternView: View {
+struct CheckerboardPatternView: View {
     var body: some View {
         Canvas { context, size in
             let tile: CGFloat = 8
