@@ -88,6 +88,7 @@ public sealed partial class MainWindow : Window
     private bool _isQuitting;
     private bool _suppressSearchTextChanged;
     private bool _renderedHasMoreSlot;
+    private bool _isShowingLoadMoreErrorNotice;
     private Grid? _loadingMoreSlot;
     private ProgressRing? _loadingMoreRing;
     private ulong _renderedGeneration;
@@ -1392,7 +1393,17 @@ public sealed partial class MainWindow : Window
 
         if (!string.IsNullOrEmpty(_historyStore.LastError))
         {
-            ShowNotice(_historyStore.LastError, InfoBarSeverity.Error);
+            var canRetryLoadMore = _historyStore.IsAutoLoadMorePaused;
+            ShowNotice(
+                _historyStore.LastError,
+                InfoBarSeverity.Error,
+                actionLabel: canRetryLoadMore ? _localeStore.T("retry") : null,
+                onAction: canRetryLoadMore ? RetryLoadMore : null);
+            _isShowingLoadMoreErrorNotice = canRetryLoadMore;
+        }
+        else if (_isShowingLoadMoreErrorNotice)
+        {
+            CloseNoticeBanner();
         }
 
         var isEmpty = _historyStore.Items.Count == 0;
@@ -3417,7 +3428,7 @@ public sealed partial class MainWindow : Window
         switch (result)
         {
             case PasteDispatchResult.PastedAutomatically:
-                NoticeBanner.IsOpen = false;
+                CloseNoticeBanner();
                 break;
 
             case PasteDispatchResult.CopiedManualPasteRequired:
@@ -4108,11 +4119,39 @@ public sealed partial class MainWindow : Window
         return Win32Interop.SetForegroundWindow(targetHwnd);
     }
 
-    private void ShowNotice(string message, InfoBarSeverity severity)
+    private void ShowNotice(
+        string message,
+        InfoBarSeverity severity,
+        string? actionLabel = null,
+        Action? onAction = null)
     {
+        _isShowingLoadMoreErrorNotice = false;
         NoticeBanner.Severity = severity;
         NoticeBanner.Message = message;
+        if (!string.IsNullOrEmpty(actionLabel) && onAction is not null)
+        {
+            var actionButton = new Button { Content = actionLabel };
+            actionButton.Click += (_, _) => onAction();
+            NoticeBanner.ActionButton = actionButton;
+        }
+        else
+        {
+            NoticeBanner.ActionButton = null;
+        }
         NoticeBanner.IsOpen = true;
+    }
+
+    private void CloseNoticeBanner()
+    {
+        _isShowingLoadMoreErrorNotice = false;
+        NoticeBanner.ActionButton = null;
+        NoticeBanner.IsOpen = false;
+    }
+
+    private void RetryLoadMore()
+    {
+        CloseNoticeBanner();
+        _ = _historyStore.LoadMoreAsync(allowRetryFailedCursor: true);
     }
 
     private void QuickPasteKeycap_Click(object sender, RoutedEventArgs e)
