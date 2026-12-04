@@ -1519,6 +1519,7 @@ public sealed partial class MainWindow : Window
         {
             Text = tag.Name,
             FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
             Foreground = ThemeBrushHelper.BrushFromArgb(chipPalette.ContentArgb),
             VerticalAlignment = VerticalAlignment.Center,
             MaxWidth = 140,
@@ -2013,20 +2014,59 @@ public sealed partial class MainWindow : Window
         Action onCancel)
     {
         var committed = false;
+        var inlineTagTextBoxStyle = Application.Current.Resources["CrossPasteInlineTagTextBoxStyle"] as Style;
+        var plainButtonStyle = Application.Current.Resources["CrossPastePlainButtonStyle"] as Style;
+        var contentBrush = ThemeBrushHelper.BrushFromArgb(chipPalette.ContentArgb);
+        var accentBrush = ThemeBrushHelper.BrushFromArgb(chipPalette.AccentArgb);
+
+        var dot = new Ellipse
+        {
+            Width = 8,
+            Height = 8,
+            Fill = accentBrush,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        var measureText = new TextBlock
+        {
+            Text = string.IsNullOrEmpty(initialText) ? " " : initialText,
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            MaxLines = 1,
+            Padding = new Thickness(0, 0, 6, 0),
+            Opacity = 0,
+            IsHitTestVisible = false,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
         var box = new TextBox
         {
+            Style = inlineTagTextBoxStyle,
             Text = initialText,
             FontSize = 12,
-            MinWidth = 76,
-            MaxWidth = 150,
-            Height = SearchWindowMetrics.TagChipHeight,
-            Padding = new Thickness(8, 4, 8, 4),
-            CornerRadius = new CornerRadius(SearchWindowMetrics.TagChipHeight / 2.0),
-            Background = ThemeBrushHelper.BrushFromArgb(chipPalette.ContainerArgb),
-            Foreground = ThemeBrushHelper.BrushFromArgb(chipPalette.ContentArgb),
-            BorderBrush = ThemeBrushHelper.BrushFromArgb(chipPalette.AccentArgb),
-            BorderThickness = new Thickness(1.5),
+            FontWeight = FontWeights.SemiBold,
+            Foreground = contentBrush,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Padding = new Thickness(0),
+            Margin = new Thickness(0),
+            AcceptsReturn = false,
+            TextWrapping = TextWrapping.NoWrap,
         };
+        box.TextChanged += (_, _) =>
+        {
+            measureText.Text = string.IsNullOrEmpty(box.Text) ? " " : box.Text;
+        };
+
+        var inputHost = new Grid
+        {
+            MinWidth = 24,
+            MaxWidth = 150,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        inputHost.Children.Add(measureText);
+        inputHost.Children.Add(box);
 
         Action? commitAction = null;
         void Finish(bool save)
@@ -2052,6 +2092,71 @@ public sealed partial class MainWindow : Window
         commitAction = () => Finish(save: true);
         _commitActiveInlineTagEdit = commitAction;
 
+        var closeBtn = new Button
+        {
+            Style = plainButtonStyle,
+            Width = 16,
+            Height = 16,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            IsTabStop = false,
+            AllowFocusOnInteraction = false,
+            Content = new CrossPasteIconView
+            {
+                Icon = CrossPasteIcon.Close,
+                IconSize = 14,
+                Foreground = ThemeBrushHelper.BrushFromArgb(chipPalette.CloseIconArgb),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
+        AutomationProperties.SetName(closeBtn, "Done");
+        ToolTipService.SetToolTip(closeBtn, "Done");
+        closeBtn.Click += (_, _) => Finish(save: true);
+
+        var contentGrid = new Grid
+        {
+            ColumnSpacing = 6,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        contentGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        contentGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        contentGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(dot, 0);
+        Grid.SetColumn(inputHost, 1);
+        Grid.SetColumn(closeBtn, 2);
+        contentGrid.Children.Add(dot);
+        contentGrid.Children.Add(inputHost);
+        contentGrid.Children.Add(closeBtn);
+
+        var lip = new Border
+        {
+            Height = SearchWindowMetrics.TagChipHeight,
+            CornerRadius = new CornerRadius(SearchWindowMetrics.TagChipHeight / 2.0),
+            Background = accentBrush,
+            Margin = new Thickness(0, 1, 0, -1),
+            IsHitTestVisible = false,
+        };
+
+        var pill = new Border
+        {
+            Height = SearchWindowMetrics.TagChipHeight,
+            CornerRadius = new CornerRadius(SearchWindowMetrics.TagChipHeight / 2.0),
+            Padding = new Thickness(12, 0, 8, 0),
+            Background = ThemeBrushHelper.BrushFromArgb(chipPalette.ContainerArgb),
+            BorderBrush = accentBrush,
+            BorderThickness = new Thickness(TagChipPalette.BorderWidth(TagChipEdge.Selected)),
+            Child = contentGrid,
+        };
+
+        var container = new Grid
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 0, 1),
+        };
+        container.Children.Add(lip);
+        container.Children.Add(pill);
+
         box.KeyDown += (_, e) =>
         {
             if (e.Key == VirtualKey.Enter)
@@ -2068,10 +2173,11 @@ public sealed partial class MainWindow : Window
         box.LostFocus += (_, _) => Finish(save: true);
         box.Loaded += (_, _) =>
         {
+            container.StartBringIntoView();
             box.Focus(FocusState.Programmatic);
             box.SelectAll();
         };
-        return box;
+        return container;
     }
 
     private Button BuildAddTagButton()
