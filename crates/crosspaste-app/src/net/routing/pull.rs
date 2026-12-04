@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::{FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use crosspaste_core::dto::pull::{FILE_PULL_PATH, ICON_PULL_PATH, PullFileRequest};
@@ -14,7 +14,7 @@ use crosspaste_core::paste::PasteData;
 use crosspaste_storage::paste::{SourceIcon, SqlPasteDao};
 
 use crate::config::PasteSyncConfig;
-use crate::net::paste_client::HEADER_TARGET_APP_INSTANCE_ID;
+use crate::net::paste_client::{HEADER_SECURE, HEADER_TARGET_APP_INSTANCE_ID};
 use crate::net::plugin::encrypted_http_body::MAX_JSON_RESPONSE_PLAINTEXT_SIZE;
 use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
 use crate::net::response::{
@@ -32,6 +32,7 @@ pub struct PullRouting {
     paste_dao: Arc<SqlPasteDao>,
     sync_manager: Arc<SyncManager>,
     config: PasteSyncConfig,
+    enable_encrypt_sync: bool,
     config_manager: Option<Arc<crate::config::ConfigManager>>,
     batch_byte_budget: usize,
 }
@@ -63,6 +64,15 @@ impl FromRequestParts<Arc<PullRouting>> for AuthorizedPull {
             .and_then(|value| value.to_str().ok());
         if target != Some(routing.app_instance_id.as_str()) {
             return Err(fail_response(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID));
+        }
+        if routing.require_encrypt_sync()
+            && parts.headers.get(HEADER_SECURE).map(HeaderValue::as_bytes) != Some(b"1")
+        {
+            tracing::warn!(
+                caller,
+                "Rejected unencrypted pull request while enableEncryptSync is enabled"
+            );
+            return Err(fail_response(StandardErrorCode::DECRYPT_FAIL));
         }
         routing.check_sender(&caller).map_err(fail_response)?;
         Ok(Self(caller))
@@ -228,14 +238,28 @@ impl PullRouting {
             paste_dao,
             sync_manager,
             config,
+            enable_encrypt_sync: false,
             config_manager: None,
             batch_byte_budget: MAX_JSON_RESPONSE_PLAINTEXT_SIZE as usize,
         }
     }
 
+    pub fn with_encrypt_sync(mut self, enabled: bool) -> Self {
+        self.enable_encrypt_sync = enabled;
+        self
+    }
+
     pub fn with_config_manager(mut self, manager: Arc<crate::config::ConfigManager>) -> Self {
         self.config_manager = Some(manager);
         self
+    }
+
+    fn require_encrypt_sync(&self) -> bool {
+        self.config_manager
+            .as_ref()
+            .map_or(self.enable_encrypt_sync, |m| {
+                m.current().enable_encrypt_sync
+            })
     }
 
     fn live_paste_sync_config(&self) -> PasteSyncConfig {
@@ -271,15 +295,21 @@ impl PullRouting {
                 Code::UNKNOWN_ERROR
             })?
             .filter(|paste| {
-                !paste.remote
-                    && paste.app_instance_id == self.app_instance_id
-                    && paste.is_file_type()
-                    && (paste.source.as_deref() != Some("MCP")
-                        || is_explicit_file_pull_granted(
-                            self.paste_dao.user_data_path_provider(),
-                            caller,
-                            paste.id,
-                        ))
+                paste.is_file_type()
+                    && ((!paste.remote
+                        && paste.app_instance_id == self.app_instance_id
+                        && (paste.source.as_deref() != Some("MCP")
+                            || is_explicit_file_pull_granted(
+                                self.paste_dao.user_data_path_provider(),
+                                caller,
+                                paste.id,
+                            )))
+                        || (paste.remote
+                            && is_explicit_file_pull_granted(
+                                self.paste_dao.user_data_path_provider(),
+                                caller,
+                                paste.id,
+                            )))
             })
             .ok_or(Code::NOT_FOUND_FILES_INDEX)?;
         if !self.live_paste_sync_config().allows_paste(&paste) {
@@ -423,6 +453,7 @@ mod tests {
                 )),
                 sync_manager: manager,
                 config,
+                enable_encrypt_sync: false,
                 config_manager: None,
                 batch_byte_budget,
             });
@@ -1223,5 +1254,157 @@ mod tests {
             f.batch("/pull/pasteBatchById?afterId=0").await,
             [regular_id]
         );
+    }
+
+    #[tokio::test]
+    async fn encrypted_pull_enforcement_rejects_plaintext_and_client_retries_and_caches() {
+        use crate::net::HostAndPort;
+        use crate::net::client_api::pull::PullClientApi;
+        use crate::net::paste_client::PasteClient;
+        use crate::net::server::PasteServer;
+        use crosspaste_core::paste::create;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server_dev = Device::new(LOCAL);
+        let client_dev = Device::new(CALLER);
+        server_dev.pair(&client_dev);
+        server_dev.know_as(CALLER, 1, Vec::new(), sync_state::CONNECTED, None);
+        let manager = server_dev.sync_manager();
+        manager.start();
+        wait_until(|| manager.get_sync_handler(CALLER).is_some()).await;
+
+        let storage = tempfile::tempdir().unwrap();
+        let dao = Arc::new(SqlPasteDao::new(
+            server_dev.app_info.clone(),
+            Arc::new(Database::open_in_memory().unwrap()),
+            Arc::new(UserDataPathProvider::new(storage.path().into())),
+        ));
+        let text_id = dao
+            .create_paste_data(&paste("secret text"), Some(paste_state::LOADED))
+            .unwrap();
+        let file_bytes = b"encrypted-pull-file-payload".to_vec();
+        std::fs::write(storage.path().join("secret.bin"), &file_bytes).unwrap();
+        let file_item = create::files(
+            Vec::new(),
+            Some(storage.path().to_str().unwrap().into()),
+            vec!["secret.bin".into()],
+            [(
+                "secret.bin".into(),
+                crosspaste_core::paste::FileInfoTree::File {
+                    size: file_bytes.len() as i64,
+                    hash: "secret-hash".into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            None,
+        );
+        let file_id = dao
+            .create_paste_data(
+                &PasteData {
+                    paste_type: crosspaste_core::paste::PasteType::FILE.code,
+                    size: file_item.size,
+                    hash: file_item.hash.clone(),
+                    paste_appear_item: Some(PasteItem::Files(file_item)),
+                    ..paste("secret file")
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+
+        let plaintext_hits = Arc::new(AtomicUsize::new(0));
+        let plaintext_hits_counter = plaintext_hits.clone();
+        let routing = Arc::new(
+            PullRouting::new(
+                LOCAL.into(),
+                dao,
+                manager.clone(),
+                PasteSyncConfig::default(),
+            )
+            .with_encrypt_sync(true),
+        );
+        let router = pull_routing(routing)
+            .layer(middleware::from_fn_with_state(
+                server_dev.secure_store.clone(),
+                server_encryption,
+            ))
+            .layer(middleware::from_fn(
+                move |req: Request, next: axum::middleware::Next| {
+                    let hits = plaintext_hits_counter.clone();
+                    async move {
+                        if req.headers().get(HEADER_SECURE).is_none() {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                        }
+                        next.run(req).await
+                    }
+                },
+            ));
+        let server = PasteServer::new(0, router, tokio::sync::watch::channel(0).0);
+        let port = server.start().await.unwrap();
+        let addr = HostAndPort::new("127.0.0.1", port);
+
+        // Unencrypted direct requests to all 4 routes are rejected with DECRYPT_FAIL.
+        let plain_http = reqwest::Client::builder().no_proxy().build().unwrap();
+        for path in [
+            "pull/pasteBatch?limit=10",
+            "pull/pasteBatchById?afterId=0&limit=10",
+            "pull/paste",
+        ] {
+            let resp = plain_http
+                .get(addr.url(path))
+                .header(HEADER_APP_INSTANCE_ID, CALLER)
+                .header(HEADER_TARGET_APP_INSTANCE_ID, LOCAL)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
+            let fail: crosspaste_core::net::fail::FailResponse = resp.json().await.unwrap();
+            assert_eq!(fail.error_code, StandardErrorCode::DECRYPT_FAIL.code());
+        }
+
+        // PullClientApi with local encrypt_sync = false transparently retries with encryption on
+        // DECRYPT_FAIL, caches the peer, and skips plaintext on subsequent pulls/file chunks.
+        plaintext_hits.store(0, Ordering::SeqCst);
+        let paste_client = Arc::new(PasteClient::new(
+            CALLER.into(),
+            client_dev.secure_store.clone(),
+        ));
+        let pull_client = PullClientApi::new(paste_client, false);
+
+        let batch = pull_client
+            .pull_paste_batch(LOCAL, &addr, Some(0), 10)
+            .await
+            .unwrap();
+        assert_eq!(batch.len(), 2);
+        assert!(batch.iter().any(|p| p.id == text_id));
+        assert!(batch.iter().any(|p| p.id == file_id));
+        assert_eq!(
+            plaintext_hits.load(Ordering::SeqCst),
+            1,
+            "first pull tries plaintext once then retries encrypted"
+        );
+
+        // Subsequent file chunk pull goes straight to encrypted (no extra plaintext round-trip).
+        let chunk = pull_client
+            .pull_file_chunk(
+                &PullFileRequest {
+                    id: file_id,
+                    chunk_index: 0,
+                },
+                LOCAL,
+                &addr,
+                file_bytes.len(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(chunk, file_bytes);
+        assert_eq!(
+            plaintext_hits.load(Ordering::SeqCst),
+            1,
+            "cached encrypted peer must skip plaintext round-trip on subsequent pulls"
+        );
+
+        server.stop().await;
+        manager.stop();
     }
 }

@@ -35,6 +35,26 @@ impl EndpointInfoFactory {
             .await
             .map(|port| *port);
         let port = waited.unwrap_or_else(|_| *server_port.borrow());
+        self.build_endpoint_info(host_info_list, port)
+    }
+
+    /// Non-blocking variant of [`Self::create_endpoint_info`]. Returns `None` when the local
+    /// server has not bound a listening port yet (`port == 0`), preventing callers holding
+    /// per-device locks (such as outbound heartbeats) from stalling.
+    ///
+    /// Port of Kotlin `EndpointInfoFactory.createEndpointInfoIfReady` (#5353).
+    pub fn create_endpoint_info_if_ready(
+        &self,
+        host_info_list: Vec<HostInfo>,
+    ) -> Option<EndpointInfo> {
+        let port = *self.server_port.borrow();
+        if port == 0 {
+            return None;
+        }
+        Some(self.build_endpoint_info(host_info_list, port))
+    }
+
+    fn build_endpoint_info(&self, host_info_list: Vec<HostInfo>, port: u16) -> EndpointInfo {
         EndpointInfo {
             device_id: self.device_id.get_or_init(device::device_id).clone(),
             device_name: self.device_name.get_or_init(device::device_name).clone(),

@@ -9,25 +9,30 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
-use axum::http::HeaderMap;
+use axum::http::{Extensions, HeaderMap};
 use axum::response::Response;
 use axum::routing::post;
 use crosspaste_core::dto::pairing_v3::{
     PairingCancelV3, PairingCommitV3, PairingIntentV3, PairingProofV3, PairingV3ErrorCode,
 };
+use crosspaste_core::net::sync_info_header;
 use serde::Serialize;
 
 use crate::net::response::{
     AppInstanceId, fail_response, receive_json, success_json, success_response,
 };
+use crate::net::routing::sync::SyncRouting;
 use crate::pairing::error_mapping::to_standard_error_code;
 use crate::pairing::protocol_service::PairingProtocolV3Service;
 use crate::pairing::version_coordinator::PairingVersionCoordinator;
+
+const MAX_SYNC_INFO_HEADER_BYTES: usize = 8192;
 
 #[derive(Clone)]
 struct RoutingState {
     service: Arc<PairingProtocolV3Service>,
     version_coordinator: Arc<PairingVersionCoordinator>,
+    sync_routing: Option<Arc<SyncRouting>>,
 }
 
 type Peer = ConnectInfo<SocketAddr>;
@@ -36,9 +41,18 @@ pub fn pairing_v3_routing(
     service: Arc<PairingProtocolV3Service>,
     version_coordinator: Arc<PairingVersionCoordinator>,
 ) -> Router {
+    pairing_v3_routing_with_sync(service, version_coordinator, None)
+}
+
+pub fn pairing_v3_routing_with_sync(
+    service: Arc<PairingProtocolV3Service>,
+    version_coordinator: Arc<PairingVersionCoordinator>,
+    sync_routing: Option<Arc<SyncRouting>>,
+) -> Router {
     let state = RoutingState {
         service,
         version_coordinator,
+        sync_routing,
     };
     Router::new()
         .route("/sync/pairing/v3/intent", post(intent))
@@ -91,6 +105,7 @@ async fn proof(
 async fn commit(
     State(state): State<RoutingState>,
     AppInstanceId(caller): AppInstanceId,
+    extensions: Extensions,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -100,6 +115,31 @@ async fn commit(
     let result = state.service.handle_commit(&commit, &caller).await;
     if result.is_ok() {
         tracing::info!("pairing v3 commit accepted, trusting {caller}");
+        if let Some(sync_routing) = &state.sync_routing {
+            let remote_address = extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|peer| peer.0.ip().to_string());
+            let client_sync_info = headers
+                .get(sync_info_header::HEADER)
+                .and_then(|value| value.to_str().ok())
+                .filter(|encoded| encoded.len() <= MAX_SYNC_INFO_HEADER_BYTES)
+                .and_then(|encoded| match sync_info_header::decode(encoded) {
+                    Ok(info) => Some(info),
+                    Err(e) => {
+                        tracing::warn!(
+                            "Failed to parse {} header: {e:?}",
+                            sync_info_header::HEADER
+                        );
+                        None
+                    }
+                });
+            sync_routing.trust_peer_from_pairing(
+                &caller,
+                remote_address.as_deref(),
+                client_sync_info,
+                remote_address.as_deref(),
+            );
+        }
     }
     respond(result)
 }

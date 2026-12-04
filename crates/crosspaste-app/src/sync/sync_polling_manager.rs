@@ -26,14 +26,18 @@ struct PollState {
 }
 
 impl PollState {
-    fn update_next_execution_time(&mut self) {
+    fn update_next_execution_time(&mut self, preserve_earlier_deadline: bool) {
         let delay = if self.fail_count > 0 {
             let power = self.fail_count.min(MAX_RETRY_POWER);
             RETRY_BASE_DELAY + (RETRY_BASE_DELAY * (1 << power)).min(DEFAULT_POLL_INTERVAL)
         } else {
             DEFAULT_POLL_INTERVAL
         };
-        self.next_execution = Some(Instant::now() + delay);
+        let new_time = Instant::now() + delay;
+        self.next_execution = match (preserve_earlier_deadline, self.next_execution) {
+            (true, Some(existing)) => Some(existing.min(new_time)),
+            _ => Some(new_time),
+        };
     }
 }
 
@@ -55,14 +59,31 @@ impl SyncPollingManager {
     pub fn reset(&self) {
         let mut state = self.state();
         state.fail_count = 0;
-        state.update_next_execution_time();
+        state.update_next_execution_time(false);
+    }
+
+    /// Clears the failure count for a fast-reconnect attempt without pushing an
+    /// already-scheduled earlier poll further into the future (Kotlin `#5369`).
+    pub fn reset_backoff_preserving_earlier_deadline(&self) {
+        let mut state = self.state();
+        state.fail_count = 0;
+        state.update_next_execution_time(true);
     }
 
     /// One more failed poll: the next run moves to the next backoff step, counted from now.
     pub fn fail(&self) {
         let mut state = self.state();
         state.fail_count += 1;
-        state.update_next_execution_time();
+        state.update_next_execution_time(false);
+    }
+
+    /// Advances to the next backoff step after a failed fast-reconnect attempt, keeping
+    /// whichever is earlier between the newly computed backoff deadline and any
+    /// already-scheduled poll (Kotlin `#5369`).
+    pub fn fail_preserving_earlier_deadline(&self) {
+        let mut state = self.state();
+        state.fail_count += 1;
+        state.update_next_execution_time(true);
     }
 
     #[cfg(test)]
@@ -92,7 +113,7 @@ impl SyncPollingManager {
                 .next_execution
                 .is_none_or(|next| next <= Instant::now())
             {
-                state.update_next_execution_time();
+                state.update_next_execution_time(false);
             }
         }
         loop {
@@ -225,5 +246,38 @@ mod tests {
         task.abort();
         advance(Duration::from_millis(120_000)).await;
         assert_eq!(h.count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preserving_earlier_deadline_keeps_sooner_poll_and_retries_promptly() {
+        // 1. reset_backoff_preserving_earlier_deadline keeps an already-sooner poll deadline.
+        let h = Harness::new();
+        h.manager.fail(); // schedules 1_500ms from t=0
+        let task = h.start();
+        advance(Duration::from_millis(500)).await; // remaining 1_000ms
+        h.manager.reset_backoff_preserving_earlier_deadline();
+        assert_eq!(h.manager.current_fail_count(), 0);
+        // Must still fire at the earlier deadline (1_000ms remaining), not 60_000ms.
+        h.assert_fires_at(1_000).await;
+        task.abort();
+
+        // 2. fail_preserving_earlier_deadline shortens a 60s deadline to 1_500ms.
+        let h = Harness::new();
+        let task = h.start();
+        advance(Duration::from_millis(1_000)).await; // 59_000ms remaining
+        h.manager.fail_preserving_earlier_deadline();
+        assert_eq!(h.manager.current_fail_count(), 1);
+        h.assert_fires_at(1_500).await;
+        task.abort();
+
+        // 3. fail_preserving_earlier_deadline keeps an even earlier remaining deadline.
+        let h = Harness::new();
+        h.manager.fail(); // schedules 1_500ms from t=0
+        let task = h.start();
+        advance(Duration::from_millis(1_000)).await; // 500ms remaining
+        h.manager.fail_preserving_earlier_deadline(); // fail_count=2 -> new would be 2_500ms
+        assert_eq!(h.manager.current_fail_count(), 2);
+        h.assert_fires_at(500).await;
+        task.abort();
     }
 }

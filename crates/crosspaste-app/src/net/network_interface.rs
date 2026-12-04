@@ -7,6 +7,7 @@
 //! [`NetworkInterfaceService::notify_network_change`]; `MdnsDiscovery` and the UI interface
 //! picker subscribe to those events with a 500 ms debounce while keeping a periodic scan fallback.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -69,6 +70,17 @@ const VIRTUAL_NIC_NAME_PREFIXES: &[&str] = &[
     "anpi",   // Apple Network Privacy Interface
 ];
 
+/// Known virtual NIC MAC address prefixes (OUI), matched case-insensitively.
+/// Port of Kotlin `AbstractNetworkInterfaceService.VIRTUAL_MAC_PREFIXES`.
+const VIRTUAL_MAC_PREFIXES: &[&str] = &[
+    "00:50:56", "00:0c:29", "00:05:69", // VMware
+    "08:00:27", // VirtualBox
+    "00:15:5d", // Hyper-V
+    "02:42:",   // Docker
+    "52:54:00", // QEMU/KVM
+    "00:16:3e", // Xen
+];
+
 /// Wi-Fi and Ethernet name prefixes, legacy (eth0, wlan0) and systemd (enp0s3, wlp2s0).
 /// `en`/`em` may collide with other names; ranking checks for virtual first.
 const KNOWN_LAN_NIC_NAME_PREFIXES: &[&str] = &["eth", "en", "em", "wlan", "wlp", "wlx"];
@@ -89,9 +101,20 @@ fn has_prefix(name: &str, prefixes: &[&str]) -> bool {
     prefixes.iter().any(|prefix| name.starts_with(prefix))
 }
 
-/// Kotlin `isLikelyVirtual`, by name only: the interface list carries no MAC address.
+/// Kotlin `isLikelyVirtualByName`.
 pub fn is_likely_virtual_by_name(name: &str) -> bool {
     has_prefix(name, VIRTUAL_NIC_NAME_PREFIXES)
+}
+
+/// Kotlin `isLikelyVirtualByMac`: matches known virtual-adapter MAC OUIs
+/// (VMware, VirtualBox, Hyper-V, Docker, QEMU/KVM, Xen).
+pub fn is_likely_virtual_by_mac(mac_address: &str) -> bool {
+    has_prefix(mac_address, VIRTUAL_MAC_PREFIXES)
+}
+
+/// Kotlin `isLikelyVirtual`: virtual by either interface name prefix or MAC OUI.
+pub fn is_likely_virtual(name: &str, mac_address: Option<&str>) -> bool {
+    is_likely_virtual_by_name(name) || mac_address.is_some_and(is_likely_virtual_by_mac)
 }
 
 /// The config fields that drive which interfaces discovery binds.
@@ -333,12 +356,16 @@ fn system_interfaces() -> Vec<NetworkInterfaceInfo> {
             return Vec::new();
         }
     };
+    let macs = interface_mac_addresses();
     interfaces
         .into_iter()
         .filter(|interface| interface.is_oper_up() && !interface.is_loopback())
         .filter_map(|interface| match interface.addr {
             IfAddr::V4(addr) => Some(NetworkInterfaceInfo {
-                is_likely_virtual: is_likely_virtual_by_name(&interface.name),
+                is_likely_virtual: is_likely_virtual(
+                    &interface.name,
+                    macs.get(&interface.name).map(String::as_str),
+                ),
                 name: interface.name,
                 network_prefix_length: i16::from(addr.prefixlen),
                 host_address: addr.ip.to_string(),
@@ -346,6 +373,164 @@ fn system_interfaces() -> Vec<NetworkInterfaceInfo> {
             IfAddr::V6(_) => None,
         })
         .collect()
+}
+
+fn format_mac_6(bytes: &[u8]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
+    )
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "ios"
+))]
+fn interface_mac_addresses() -> HashMap<String, String> {
+    use std::ffi::CStr;
+
+    let mut result = HashMap::new();
+    let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` initializes `addrs` on success and we always pair it with `freeifaddrs`.
+    if unsafe { libc::getifaddrs(&mut addrs) } != 0 || addrs.is_null() {
+        return result;
+    }
+    let mut cur = addrs;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a valid non-null node in the linked list returned by `getifaddrs`.
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+            // SAFETY: `ifa_addr` is non-null and valid for at least `sockaddr`.
+            let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
+            if family == libc::AF_LINK {
+                // SAFETY: `AF_LINK` addresses are `sockaddr_dl` structs.
+                let sdl = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_dl) };
+                if sdl.sdl_alen == 6 {
+                    let nlen = usize::from(sdl.sdl_nlen);
+                    // SAFETY: `sdl_data` contains `sdl_nlen` bytes of name followed by `sdl_alen`
+                    // bytes of link-layer address in the kernel-allocated `ifaddrs` buffer.
+                    let mac_ptr = unsafe { (sdl.sdl_data.as_ptr() as *const u8).add(nlen) };
+                    let mac_bytes = unsafe { std::slice::from_raw_parts(mac_ptr, 6) };
+                    let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
+                        .to_string_lossy()
+                        .into_owned();
+                    result.insert(name, format_mac_6(mac_bytes));
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    // SAFETY: `addrs` was allocated by `getifaddrs`.
+    unsafe { libc::freeifaddrs(addrs) };
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn interface_mac_addresses() -> HashMap<String, String> {
+    use std::ffi::CStr;
+
+    let mut result = HashMap::new();
+    let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` initializes `addrs` on success and we always pair it with `freeifaddrs`.
+    if unsafe { libc::getifaddrs(&mut addrs) } != 0 || addrs.is_null() {
+        return result;
+    }
+    let mut cur = addrs;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a valid non-null node in the linked list returned by `getifaddrs`.
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+            // SAFETY: `ifa_addr` is non-null and valid for at least `sockaddr`.
+            let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
+            if family == libc::AF_PACKET {
+                // SAFETY: `AF_PACKET` addresses are `sockaddr_ll` structs.
+                let sll = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_ll) };
+                if sll.sll_halen == 6 {
+                    let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
+                        .to_string_lossy()
+                        .into_owned();
+                    result.insert(name, format_mac_6(&sll.sll_addr[..6]));
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    // SAFETY: `addrs` was allocated by `getifaddrs`.
+    unsafe { libc::freeifaddrs(addrs) };
+    result
+}
+
+#[cfg(windows)]
+fn interface_mac_addresses() -> HashMap<String, String> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    let mut result = HashMap::new();
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 16 * 1024;
+    let mut buffer: Vec<u64> = Vec::new();
+    let mut succeeded = false;
+    for _ in 0..3 {
+        let words = (size as usize).div_ceil(std::mem::size_of::<u64>());
+        buffer.resize(words, 0);
+        // SAFETY: `buffer` is 8-byte aligned and holds at least `size` bytes.
+        let status = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                std::ptr::null(),
+                buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut size,
+            )
+        };
+        if status == NO_ERROR {
+            succeeded = true;
+            break;
+        }
+        if status != ERROR_BUFFER_OVERFLOW {
+            return result;
+        }
+    }
+    if !succeeded || size == 0 || buffer.is_empty() {
+        return result;
+    }
+    let mut cur = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !cur.is_null() {
+        // SAFETY: `cur` points into `buffer` populated by `GetAdaptersAddresses`.
+        let adapter = unsafe { &*cur };
+        if adapter.PhysicalAddressLength == 6 && !adapter.FriendlyName.is_null() {
+            // SAFETY: `FriendlyName` is a NUL-terminated UTF-16 string from `GetAdaptersAddresses`.
+            let mut len = 0usize;
+            while unsafe { *adapter.FriendlyName.add(len) } != 0 {
+                len += 1;
+            }
+            let wide = unsafe { std::slice::from_raw_parts(adapter.FriendlyName, len) };
+            let name = String::from_utf16_lossy(wide);
+            result.insert(name, format_mac_6(&adapter.PhysicalAddress[..6]));
+        }
+        cur = adapter.Next;
+    }
+    result
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "ios",
+    target_os = "linux",
+    windows
+)))]
+fn interface_mac_addresses() -> HashMap<String, String> {
+    HashMap::new()
 }
 
 /// Kotlin `sortAddresses`, a stable sort for a LAN sync app: interface type, then the
@@ -877,5 +1062,38 @@ mod tests {
             );
             assert!(!info.host_address.starts_with("127."), "{info}");
         }
+    }
+
+    #[test]
+    fn virtual_mac_oui_detection_covers_all_hypervisors_and_ranks_below_physical() {
+        for mac in [
+            "00:50:56:aa:bb:cc",
+            "00:0C:29:11:22:33",
+            "00:05:69:01:02:03",
+            "08:00:27:ab:cd:ef",
+            "00:15:5D:00:01:02",
+            "02:42:ac:11:00:02",
+            "52:54:00:12:34:56",
+            "00:16:3e:77:88:99",
+        ] {
+            assert!(is_likely_virtual_by_mac(mac), "{mac} must be virtual");
+            assert!(is_likely_virtual("en0", Some(mac)), "{mac} overrides en0");
+        }
+        assert!(!is_likely_virtual_by_mac("a4:83:e7:11:22:33"));
+        assert!(!is_likely_virtual("en0", Some("a4:83:e7:11:22:33")));
+
+        let virtual_en0 = NetworkInterfaceInfo {
+            name: "en0".into(),
+            network_prefix_length: 24,
+            host_address: "192.168.1.10".into(),
+            is_likely_virtual: is_likely_virtual("en0", Some("08:00:27:00:00:01")),
+        };
+        let physical_en1 = NetworkInterfaceInfo {
+            name: "en1".into(),
+            network_prefix_length: 24,
+            host_address: "192.168.1.20".into(),
+            is_likely_virtual: is_likely_virtual("en1", Some("a4:83:e7:11:22:33")),
+        };
+        assert_eq!(sorted(vec![virtual_en0, physical_en1]), ["en1", "en0"]);
     }
 }

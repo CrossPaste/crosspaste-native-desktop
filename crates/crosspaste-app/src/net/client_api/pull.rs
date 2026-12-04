@@ -1,6 +1,7 @@
 //! Paste-record and file chunk requests from Kotlin `PullClientApi`.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crosspaste_core::dto::pull::{FILE_PULL_PATH, ICON_PULL_PREFIX, PullFileRequest};
@@ -23,6 +24,10 @@ pub struct PullClientApi {
     paste_client: Arc<PasteClient>,
     encrypt_sync: bool,
     config_manager: Option<Arc<crate::config::ConfigManager>>,
+    /// Peers that rejected an unencrypted pull with `DECRYPT_FAIL` because their local
+    /// `enableEncryptSync` requires encrypted transport (Kotlin `#5355`). Cached per peer so
+    /// subsequent pulls/file chunks skip the plaintext round-trip.
+    encrypted_peers: Mutex<HashSet<String>>,
 }
 
 impl PullClientApi {
@@ -31,6 +36,7 @@ impl PullClientApi {
             paste_client,
             encrypt_sync,
             config_manager: None,
+            encrypted_peers: Mutex::default(),
         }
     }
 
@@ -45,18 +51,30 @@ impl PullClientApi {
             .map_or(self.encrypt_sync, |m| m.current().enable_encrypt_sync)
     }
 
-    pub async fn pull_file_chunk(
+    fn should_encrypt(&self, peer: &str) -> bool {
+        self.encrypt_sync() || crate::pairing::lock(&self.encrypted_peers).contains(peer)
+    }
+
+    fn remember_encrypted_peer(&self, peer: &str) {
+        crate::pairing::lock(&self.encrypted_peers).insert(peer.to_owned());
+    }
+
+    fn is_decrypt_fail(error: &ClientApiError) -> bool {
+        error.error_code() == Some(Code::DECRYPT_FAIL.code())
+    }
+
+    async fn send_file_chunk(
         &self,
         request: &PullFileRequest,
         peer: &str,
         address: &HostAndPort,
-        expected_size: usize,
-    ) -> ClientApiResult<Vec<u8>> {
+        secure: bool,
+    ) -> ClientApiResult<crate::net::paste_client::PasteResponse> {
         let target = Target {
             app_instance_id: peer,
-            secure: self.encrypt_sync(),
+            secure,
         };
-        let response = check_response(
+        check_response(
             self.paste_client
                 .post_json(
                     request,
@@ -71,7 +89,28 @@ impl PullClientApi {
                     }),
                 )
                 .await,
-        )?;
+        )
+    }
+
+    pub async fn pull_file_chunk(
+        &self,
+        request: &PullFileRequest,
+        peer: &str,
+        address: &HostAndPort,
+        expected_size: usize,
+    ) -> ClientApiResult<Vec<u8>> {
+        let encrypted = self.should_encrypt(peer);
+        let response = match self
+            .send_file_chunk(request, peer, address, encrypted)
+            .await
+        {
+            Ok(response) => response,
+            Err(err) if !encrypted && Self::is_decrypt_fail(&err) => {
+                self.remember_encrypted_peer(peer);
+                self.send_file_chunk(request, peer, address, true).await?
+            }
+            Err(err) => return Err(err),
+        };
         if !has_content_type(&response.headers, "application/octet-stream") {
             return Err(ClientApiError::with_code(
                 Code::PULL_FILE_CHUNK_TASK_FAIL,
@@ -105,7 +144,7 @@ impl PullClientApi {
             .push(source);
         let target = Target {
             app_instance_id: peer,
-            secure: self.encrypt_sync(),
+            secure: self.should_encrypt(peer),
         };
         let limit = MAX_ICON_SIZE as usize;
         // Allow framing overhead from short Kotlin records, as on the file pull route.
@@ -139,14 +178,37 @@ impl PullClientApi {
             Some(id) => format!("pull/pasteBatchById?afterId={id}&limit={limit}"),
             None => format!("pull/pasteBatch?limit={limit}"),
         };
-        let target = Target {
-            app_instance_id: peer,
-            secure: self.encrypt_sync(),
-        };
-        request_json(
+        let url = address.url(&path);
+        let encrypted = self.should_encrypt(peer);
+        let first = request_json(
             self.paste_client
-                .get(Some(target), &address.url(&path), DEFAULT_TIMEOUT)
+                .get(
+                    Some(Target {
+                        app_instance_id: peer,
+                        secure: encrypted,
+                    }),
+                    &url,
+                    DEFAULT_TIMEOUT,
+                )
                 .await,
-        )
+        );
+        match first {
+            Err(err) if !encrypted && Self::is_decrypt_fail(&err) => {
+                self.remember_encrypted_peer(peer);
+                request_json(
+                    self.paste_client
+                        .get(
+                            Some(Target {
+                                app_instance_id: peer,
+                                secure: true,
+                            }),
+                            &url,
+                            DEFAULT_TIMEOUT,
+                        )
+                        .await,
+                )
+            }
+            other => other,
+        }
     }
 }

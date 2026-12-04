@@ -84,6 +84,41 @@ impl SyncRouting {
                 m.current().enable_remote_show_pairing_code
             })
     }
+
+    /// Registers a freshly paired peer's `SyncInfo` from nearby mDNS records or a verified
+    /// client-supplied header (`crosspaste-sync-info`), forwarding the observed TCP source IP.
+    /// Port of Kotlin `DefaultServerModule.trustSyncInfo`.
+    pub fn trust_peer_from_pairing(
+        &self,
+        app_instance_id: &str,
+        host: Option<&str>,
+        pre_registered: Option<SyncInfo>,
+        observed_remote_address: Option<&str>,
+    ) {
+        let verified_pre_registered = pre_registered.filter(|info| {
+            if info.app_info.app_instance_id != app_instance_id {
+                tracing::warn!(
+                    "Ignoring mismatched preRegistered SyncInfo from {app_instance_id} (claimed {})",
+                    info.app_info.app_instance_id
+                );
+                false
+            } else {
+                true
+            }
+        });
+        let nearby_info = self
+            .nearby_devices
+            .as_ref()
+            .and_then(|rx| rx.borrow().get(app_instance_id).cloned());
+        if let Some(sync_info) = nearby_info.or(verified_pre_registered) {
+            self.sync_manager
+                .trust_sync_info(&sync_info, host, observed_remote_address);
+        } else {
+            tracing::info!(
+                "trustSyncInfo: {app_instance_id} not yet in nearby devices or preRegistered; awaiting first encrypted heartbeat"
+            );
+        }
+    }
 }
 
 type Routing = State<Arc<SyncRouting>>;
@@ -192,6 +227,10 @@ async fn heartbeat_sync_info(
     request: Request,
 ) -> Response {
     let headers = request.headers().clone();
+    let remote_address = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|peer| peer.0.ip().to_string());
     if let Err(code) = routing.validate_heartbeat(&app_instance_id, &headers) {
         return fail_response(code);
     }
@@ -220,9 +259,11 @@ async fn heartbeat_sync_info(
         );
         sync_info.app_info.app_instance_id = app_instance_id.clone();
     }
-    routing
-        .sync_manager
-        .trust_sync_info(&sync_info, request_host(&headers).as_deref());
+    routing.sync_manager.trust_sync_info(
+        &sync_info,
+        request_host(&headers).as_deref(),
+        remote_address.as_deref(),
+    );
     tracing::info!(
         "{app_instance_id} heartbeat to {} success",
         routing.app_info.app_instance_id
@@ -366,16 +407,16 @@ async fn trust(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let remote_address = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|peer| peer.0.ip().to_string());
     if let Some(limiter) = &routing.qr_rate_limiter {
-        let remote_address = extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|peer| peer.0.ip().to_string());
         // Rate-limit unauthenticated QR requests only by connection IP and global quota so a
         // spoofed `appInstanceId` header cannot exhaust another device's pairing budget.
         let source = PairingAttemptSource {
             peer_key_fingerprint: None,
             peer_app_instance_id: None,
-            remote_address,
+            remote_address: remote_address.clone(),
         };
         if !limiter.try_acquire(&source) {
             tracing::warn!("QR trust rate-limited for {app_instance_id}");
@@ -461,19 +502,13 @@ async fn trust(
         .get(sync_info_header::HEADER)
         .and_then(|value| value.to_str().ok())
         .filter(|encoded| encoded.len() <= MAX_DISCOVERY_HEADER_BYTES)
-        .and_then(|encoded| sync_info_header::decode(encoded).ok())
-        .filter(|info| info.app_info.app_instance_id == app_instance_id);
-    let nearby_info = routing
-        .nearby_devices
-        .as_ref()
-        .and_then(|rx| rx.borrow().get(&app_instance_id).cloned());
-    if let Some(sync_info) = nearby_info.or(pre_registered) {
-        routing.sync_manager.trust_sync_info(&sync_info, host);
-    } else {
-        tracing::info!(
-            "trustSyncInfo: {app_instance_id} not yet in nearby devices; awaiting first encrypted heartbeat"
-        );
-    }
+        .and_then(|encoded| sync_info_header::decode(encoded).ok());
+    routing.trust_peer_from_pairing(
+        &app_instance_id,
+        host,
+        pre_registered,
+        remote_address.as_deref(),
+    );
 
     success_json(trust_response)
 }

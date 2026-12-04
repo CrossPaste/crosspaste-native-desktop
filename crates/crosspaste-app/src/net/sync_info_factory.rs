@@ -27,4 +27,17 @@ impl SyncInfoFactory {
                 .await,
         }
     }
+
+    /// Non-blocking variant of [`Self::create_sync_info`]. Returns `None` when the local
+    /// inbound server has not yet bound a listening port (`port == 0`).
+    ///
+    /// Port of Kotlin `SyncInfoFactory.createSyncInfoIfReady` (#5353).
+    pub fn create_sync_info_if_ready(&self, host_info_list: Vec<HostInfo>) -> Option<SyncInfo> {
+        self.endpoint_info_factory
+            .create_endpoint_info_if_ready(host_info_list)
+            .map(|endpoint_info| SyncInfo {
+                app_info: self.app_info.clone(),
+                endpoint_info,
+            })
+    }
 }

@@ -59,7 +59,7 @@ pub struct Device {
     pub interfaces: Arc<Mutex<Vec<NetworkInterfaceInfo>>>,
     pub network_interface_service: Arc<NetworkInterfaceService>,
     pub sync_info_factory: Arc<SyncInfoFactory>,
-    port: watch::Sender<u16>,
+    pub port: watch::Sender<u16>,
 }
 
 impl Device {

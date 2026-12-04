@@ -210,6 +210,10 @@ pub async fn receive_body(request: Request) -> Result<Bytes, ReceiveError> {
 async fn encrypt_response(response: Response, processor: Arc<SecureMessageProcessor>) -> Response {
     let (mut parts, body) = response.into_parts();
     parts.headers.remove(header::CONTENT_LENGTH);
+    parts
+        .headers
+        .entry(HEADER_SECURE)
+        .or_insert_with(|| HeaderValue::from_static("1"));
     if has_content_type(&parts.headers, "application/octet-stream") {
         let records = body
             .into_data_stream()

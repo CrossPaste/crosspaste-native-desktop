@@ -35,6 +35,7 @@ use crate::net::routing::paste::PasteRouting;
 use crate::net::routing::pull::PullRouting;
 use crate::net::routing::sync::SyncRouting;
 use crate::net::server::{PasteServer, server_module};
+use crate::net::sync_info_advertiser::SyncInfoAdvertiser;
 use crate::net::sync_info_factory::SyncInfoFactory;
 use crate::net::telnet_helper::TelnetHelper;
 use crate::net::ws::{WsClientConnector, WsSessionManager};
@@ -147,7 +148,7 @@ pub struct AppModule {
     effective_storage_root: std::path::PathBuf,
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     paste_sync_config: PasteSyncConfig,
-    file_push_service: FilePushService,
+    file_push_service: Arc<FilePushService>,
     network_interface_service: Arc<NetworkInterfaceService>,
     discovery: Option<Arc<MdnsDiscovery>>,
     paste_pull_trigger: PastePullTrigger,
@@ -326,7 +327,14 @@ impl AppModule {
             app_info.app_instance_id.clone(),
             secure_store.clone(),
         ));
-        let pairing_v3_client_api = Arc::new(PairingV3ClientApi::new(paste_client.clone()));
+        let sync_info_advertiser = Arc::new(SyncInfoAdvertiser::new(
+            network_interface_service.clone(),
+            sync_info_factory.clone(),
+        ));
+        let pairing_v3_client_api = Arc::new(
+            PairingV3ClientApi::new(paste_client.clone())
+                .with_sync_info_advertiser(sync_info_advertiser),
+        );
         let sync_client_api = Arc::new(SyncClientApi::new(paste_client.clone()));
         let pull_client_api =
             PullClientApi::new(paste_client.clone(), bootstrap.config.enable_encrypt_sync)
@@ -377,6 +385,9 @@ impl AppModule {
             telnet_helper,
             ws_connector.clone(),
         ));
+        if let Some(discovery) = &discovery {
+            sync_resolver.attach_mdns(discovery);
+        }
         let sync_manager = Arc::new(SyncManager::new(
             sync_resolver,
             sync_runtime_info_dao.clone(),
@@ -387,9 +398,11 @@ impl AppModule {
             pasteboard.attach_config_manager(&config_manager);
         }
         let sync_progress = Arc::new(PasteSyncProgressManager::new());
-        let file_push_service =
+        let file_push_service = Arc::new(
             FilePushService::new(push_client_api, user_data_path_provider.clone())
-                .with_progress_manager(sync_progress.clone());
+                .with_progress_manager(sync_progress.clone()),
+        );
+        paste_sync.attach_file_push(file_push_service.clone());
         let mut paste_pull_service = PastePullService::new(
             paste_dao.clone(),
             pull_client_api,
@@ -404,6 +417,7 @@ impl AppModule {
         paste_pull_service.attach_config_manager(&config_manager);
         paste_pull_service.attach_open_graph(&open_graph_scheduler);
         paste_pull_service.attach_progress_manager(&sync_progress);
+        paste_pull_service.attach_paste_sync(&paste_sync);
         paste_sync.attach_paste_pull(&paste_pull_service);
         ws_connector.attach_file_pull(&paste_pull_service);
         let paste_pull_trigger = PastePullTrigger::new(
@@ -459,6 +473,7 @@ impl AppModule {
             push_sessions = push_sessions.with_pasteboard(pasteboard.clone());
         }
         let push_sessions = Arc::new(push_sessions);
+        push_sessions.attach_paste_sync(&paste_sync);
         let paste_routing = Arc::new(
             PasteRouting::new(
                 app_info.app_instance_id.clone(),

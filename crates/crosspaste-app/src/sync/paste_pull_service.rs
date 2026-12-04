@@ -1,7 +1,7 @@
 //! Pulls one recent window for a connected peer and commits its receipts to local history.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::paste::PasteData;
@@ -23,6 +23,7 @@ use crate::sync::file_pull_service::{FilePullService, FileSource, whole_files};
 use crate::sync::file_receive_destination::FileReceiveDestination;
 use crate::sync::files_index::validate_file_transfer_metadata;
 use crate::sync::paste_receive::{PasteDisposition, classify, non_file_limit_bytes};
+use crate::sync::paste_sync_service::PasteSyncService;
 use crate::sync::source_icon_pull::{IconEndpoint, SourceIconPull};
 use crate::sync::sync_manager::SyncManager;
 
@@ -47,7 +48,8 @@ pub struct PastePullService {
     live_downloads: Mutex<Option<JoinSet<()>>>,
     /// Retry the ID route when a legacy peer changes version or endpoint.
     legacy_peers: Mutex<HashMap<String, (String, HostAndPort)>>,
-    open_graph: std::sync::OnceLock<std::sync::Weak<crate::rendering::OpenGraphScheduler>>,
+    open_graph: OnceLock<Weak<crate::rendering::OpenGraphScheduler>>,
+    paste_sync: OnceLock<Weak<PasteSyncService>>,
 }
 
 impl PastePullService {
@@ -76,7 +78,8 @@ impl PastePullService {
             ws_sessions: None,
             live_downloads: Mutex::new(Some(JoinSet::new())),
             legacy_peers: Mutex::default(),
-            open_graph: std::sync::OnceLock::new(),
+            open_graph: OnceLock::new(),
+            paste_sync: OnceLock::new(),
         }
     }
 
@@ -97,6 +100,10 @@ impl PastePullService {
 
     pub fn attach_open_graph(&self, open_graph: &Arc<crate::rendering::OpenGraphScheduler>) {
         let _ = self.open_graph.set(Arc::downgrade(open_graph));
+    }
+
+    pub fn attach_paste_sync(&self, paste_sync: &Arc<PasteSyncService>) {
+        let _ = self.paste_sync.set(Arc::downgrade(paste_sync));
     }
 
     pub fn attach_progress_manager(
@@ -123,6 +130,15 @@ impl PastePullService {
     }
 
     pub async fn receive_live_file(&self, paste: PasteData) -> Result<(), StandardErrorCode> {
+        self.receive_live_file_with_seen(paste, BTreeSet::new())
+            .await
+    }
+
+    pub async fn receive_live_file_with_seen(
+        &self,
+        paste: PasteData,
+        seen: BTreeSet<String>,
+    ) -> Result<(), StandardErrorCode> {
         use StandardErrorCode as Code;
         let peer = paste.app_instance_id.clone();
         let remote_id = paste.id;
@@ -200,10 +216,12 @@ impl PastePullService {
         let service = self.file_pull.clone();
         let icons = self.icon_pull.clone();
         let pasteboard = self.pasteboard.clone();
+        let paste_sync = self.paste_sync.get().cloned();
         tasks.spawn(async move {
             let _slot = slot;
             match service.download_claimed(&source, claimed).await {
                 Ok(Some(paste)) => {
+                    let landed_id = paste.id;
                     // An extension serves no icons.
                     if let Some(icon) = paste.source.clone()
                         && let FileSource::Http { address, .. } = source
@@ -212,6 +230,9 @@ impl PastePullService {
                     }
                     if let Some(pasteboard) = pasteboard {
                         pasteboard.enqueue_remote_paste(paste);
+                    }
+                    if let Some(paste_sync) = paste_sync.and_then(|weak| weak.upgrade()) {
+                        paste_sync.enqueue_relay(landed_id, peer.clone(), seen);
                     }
                 }
                 Ok(None) => {}

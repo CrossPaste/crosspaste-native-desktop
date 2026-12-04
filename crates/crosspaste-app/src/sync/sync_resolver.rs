@@ -8,7 +8,7 @@
 //! events go to the [`SyncDeviceManager`].
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use crosspaste_core::dto::sync::{HostInfo, SyncInfo};
@@ -18,7 +18,8 @@ use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, SyncRuntimeInfo, sync_stat
 use crate::net::HostAndPort;
 use crate::net::client_api::ClientApiError;
 use crate::net::client_api::sync::SyncClientApi;
-use crate::net::network_interface::NetworkInterfaceService;
+use crate::net::mdns::MdnsDiscovery;
+use crate::net::network_interface::{NetworkInterfaceInfo, NetworkInterfaceService};
 use crate::net::sync_api::VersionRelation;
 use crate::net::sync_info_factory::SyncInfoFactory;
 use crate::net::telnet_helper::{FAST_TIMEOUT, SLOW_TIMEOUT, TelnetHelper};
@@ -34,6 +35,13 @@ const MAX_DISCOVERY_ATTEMPTS: usize = 1024;
 
 type Result<T> = std::result::Result<T, crosspaste_storage::Error>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeartbeatAdvertiseKey {
+    peer_host: String,
+    advertised_hosts: Vec<HostInfo>,
+    local_addresses: Vec<String>,
+}
+
 pub struct SyncResolver {
     network_interface_service: Arc<NetworkInterfaceService>,
     secure_store: Arc<SecureStore>,
@@ -45,15 +53,26 @@ pub struct SyncResolver {
     ws_connector: WsClientConnector,
     device_mutex: StripedMutex,
     discovery_in_flight: Mutex<HashSet<String>>,
-    /// The address set last advertised to each peer on a heartbeat, so a steady connection
-    /// tells each peer its return address once (each advertisement reruns the peer's
-    /// `trustSyncInfo`, a database write). A changed address computes a different set and is
-    /// advertised again; any failed heartbeat forgets the entry so a reconnect re-advertises.
-    last_heartbeat_advertised: Mutex<HashMap<String, Vec<HostInfo>>>,
+    /// The advertisement snapshot last delivered to each peer on a heartbeat, so a steady
+    /// connection tells each peer its return address once (each advertisement reruns the peer's
+    /// `trustSyncInfo`, a database write). For cross-subnet/VPN peers where `advertised_hosts`
+    /// is empty, `local_addresses` tracks all local interface IPs so VPN/route changes or
+    /// `ForceResolve` re-advertise once; any failed heartbeat forgets the entry so a reconnect
+    /// re-advertises too.
+    last_heartbeat_advertised: Mutex<HashMap<String, HeartbeatAdvertiseKey>>,
+    /// Peers whose heartbeat `SyncInfo` advertisement was deferred because the local inbound
+    /// server had not bound a listening port yet (`port == 0`), flushed once `port > 0` even on
+    /// healthy WebSocket paths (Kotlin `#5353`).
+    pending_heartbeat_advertise: Mutex<HashSet<String>>,
     discovery_attempts: Mutex<HashMap<(String, HostAndPort), tokio::time::Instant>>,
+    mdns: OnceLock<Weak<MdnsDiscovery>>,
 }
 
 impl SyncResolver {
+    pub fn attach_mdns(&self, mdns: &Arc<MdnsDiscovery>) {
+        let _ = self.mdns.set(Arc::downgrade(mdns));
+    }
+
     pub fn ws_sessions(&self) -> &Arc<WsSessionManager> {
         self.ws_connector.sessions()
     }
@@ -93,7 +112,9 @@ impl SyncResolver {
             device_mutex: StripedMutex::default(),
             discovery_in_flight: Mutex::default(),
             last_heartbeat_advertised: Mutex::default(),
+            pending_heartbeat_advertise: Mutex::default(),
             discovery_attempts: Mutex::default(),
+            mdns: OnceLock::new(),
         }
     }
 
@@ -291,8 +312,23 @@ impl SyncResolver {
             }
             SyncEvent::ForceResolve { callback, .. } => {
                 tracing::info!("Force resolve {}", info.app_instance_id);
+                // Invalidate heartbeat advertisement cache so explicit refreshes, fast reconnects,
+                // and WS drop recoveries re-send one authenticated SyncInfo heartbeat (allowing
+                // cross-subnet/VPN peers to learn a changed source IP even when subnet-matched
+                // hosts stay empty).
+                self.forget_last_advertised(&info.app_instance_id);
+                self.refresh_sync_info(&info.app_instance_id, &info.host_info_list);
                 let final_state = self.resolve(&info, callback).await?;
+                if final_state == sync_state::DISCONNECTED {
+                    callback.mark_reconnect_failure();
+                }
                 callback.complete(final_state);
+            }
+            SyncEvent::RefreshSyncInfo {
+                app_instance_id,
+                host_info_list,
+            } => {
+                self.refresh_sync_info(app_instance_id, host_info_list);
             }
             SyncEvent::UpdateAllowSend { allow_send, .. } => {
                 self.sync_device_manager
@@ -536,6 +572,12 @@ impl SyncResolver {
                 .secure_store
                 .exist_crypt_public_key(&info.app_instance_id)?
             {
+                if self.is_pending_heartbeat_advertise(&info.app_instance_id)
+                    && let Some(host) = &info.connect_host_address
+                {
+                    self.flush_pending_heartbeat_advertise(host, port(info), &info.app_instance_id)
+                        .await;
+                }
                 return Ok(info.connect_state);
             }
             self.ws_sessions().close_peer(&info.app_instance_id);
@@ -640,19 +682,31 @@ impl SyncResolver {
         callback: &ResolveCallback,
     ) -> i32 {
         let to = HostAndPort::new(host, port);
-        // Carry this device's return address (on the peer's subnet) when it differs from
-        // what the peer was last told; otherwise a plain GET.
-        let advertise_host_info = self
+        // Carry this device's return address (on the peer's subnet) — and on first contact /
+        // reconnect with a cross-subnet or VPN peer (where subnet-matched hosts are empty),
+        // still send one authenticated `POST /sync/heartbeat/syncInfo` so the peer can observe
+        // our real TCP source IP. Non-blocking: if the local inbound server port is not bound
+        // yet (`port == 0`), fall back to plain `GET` and defer advertisement until ready.
+        let current_interfaces = self
             .network_interface_service
-            .subnet_matched_host_info(host);
-        let advertise = !advertise_host_info.is_empty()
-            && self.last_advertised(target_app_instance_id).as_ref() != Some(&advertise_host_info);
-        let advertise_sync_info: Option<SyncInfo> = if advertise {
-            Some(
-                self.sync_info_factory
-                    .create_sync_info(advertise_host_info.clone())
-                    .await,
-            )
+            .get_current_use_network_interfaces();
+        let has_local_interface = !current_interfaces.is_empty();
+        let advertise_host_info = subnet_matched_host_info(host, &current_interfaces);
+        let advertise_key =
+            self.build_heartbeat_advertise_key(host, &current_interfaces, &advertise_host_info);
+        let advertise_sync_info: Option<SyncInfo> = if has_local_interface
+            && self.last_advertised(target_app_instance_id).as_ref() != Some(&advertise_key)
+        {
+            let ready = self
+                .sync_info_factory
+                .create_sync_info_if_ready(advertise_host_info);
+            if ready.is_none() {
+                self.pending_heartbeat_advertise
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(target_app_instance_id.to_owned());
+            }
+            ready
         } else {
             None
         };
@@ -669,7 +723,11 @@ impl SyncResolver {
                 .unwrap_or_else(|e| e.into_inner());
             if result.is_ok() {
                 if advertise_sync_info.is_some() {
-                    advertised.insert(target_app_instance_id.to_owned(), advertise_host_info);
+                    advertised.insert(target_app_instance_id.to_owned(), advertise_key);
+                    self.pending_heartbeat_advertise
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(target_app_instance_id);
                 }
             } else {
                 advertised.remove(target_app_instance_id);
@@ -714,14 +772,111 @@ impl SyncResolver {
         }
     }
 
-    fn forget_advertised(&self, app_instance_id: &str) {
+    fn build_heartbeat_advertise_key(
+        &self,
+        peer_host: &str,
+        current_interfaces: &[NetworkInterfaceInfo],
+        advertised_hosts: &[HostInfo],
+    ) -> HeartbeatAdvertiseKey {
+        let local_addresses = if advertised_hosts.is_empty() {
+            let all = self
+                .network_interface_service
+                .get_all_network_interface_info();
+            let mut addrs: Vec<String> = if all.is_empty() {
+                current_interfaces
+                    .iter()
+                    .map(|i| i.host_address.clone())
+                    .collect()
+            } else {
+                all.into_iter().map(|i| i.host_address).collect()
+            };
+            addrs.sort();
+            addrs
+        } else {
+            Vec::new()
+        };
+        HeartbeatAdvertiseKey {
+            peer_host: peer_host.to_owned(),
+            advertised_hosts: advertised_hosts.to_vec(),
+            local_addresses,
+        }
+    }
+
+    async fn flush_pending_heartbeat_advertise(
+        &self,
+        host: &str,
+        port: u16,
+        target_app_instance_id: &str,
+    ) {
+        let current_interfaces = self
+            .network_interface_service
+            .get_current_use_network_interfaces();
+        if current_interfaces.is_empty() {
+            return;
+        }
+        let advertise_host_info = subnet_matched_host_info(host, &current_interfaces);
+        let advertise_key =
+            self.build_heartbeat_advertise_key(host, &current_interfaces, &advertise_host_info);
+        if self.last_advertised(target_app_instance_id).as_ref() == Some(&advertise_key) {
+            self.pending_heartbeat_advertise
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(target_app_instance_id);
+            return;
+        }
+        let Some(advertise_sync_info) = self
+            .sync_info_factory
+            .create_sync_info_if_ready(advertise_host_info)
+        else {
+            return;
+        };
+        let to = HostAndPort::new(host, port);
+        if self
+            .sync_client_api
+            .heartbeat(Some(&advertise_sync_info), target_app_instance_id, &to)
+            .await
+            .is_ok()
+        {
+            self.last_heartbeat_advertised
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(target_app_instance_id.to_owned(), advertise_key);
+            self.pending_heartbeat_advertise
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(target_app_instance_id);
+        }
+    }
+
+    fn is_pending_heartbeat_advertise(&self, app_instance_id: &str) -> bool {
+        self.pending_heartbeat_advertise
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(app_instance_id)
+    }
+
+    fn refresh_sync_info(&self, app_instance_id: &str, host_info_list: &[HostInfo]) {
+        if let Some(mdns) = self.mdns.get().and_then(Weak::upgrade) {
+            mdns.refresh_target(app_instance_id, host_info_list);
+        }
+    }
+
+    fn forget_last_advertised(&self, app_instance_id: &str) {
         self.last_heartbeat_advertised
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(app_instance_id);
     }
 
-    fn last_advertised(&self, app_instance_id: &str) -> Option<Vec<HostInfo>> {
+    fn forget_advertised(&self, app_instance_id: &str) {
+        self.forget_last_advertised(app_instance_id);
+        self.pending_heartbeat_advertise
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(app_instance_id);
+    }
+
+    fn last_advertised(&self, app_instance_id: &str) -> Option<HeartbeatAdvertiseKey> {
         self.last_heartbeat_advertised
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -782,6 +937,14 @@ impl Drop for DiscoveryProbe<'_> {
 /// The device's server port. A stored port out of range can only fail to connect.
 fn port(info: &SyncRuntimeInfo) -> u16 {
     u16::try_from(info.port).unwrap_or(0)
+}
+
+fn subnet_matched_host_info(host: &str, interfaces: &[NetworkInterfaceInfo]) -> Vec<HostInfo> {
+    interfaces
+        .iter()
+        .map(NetworkInterfaceInfo::to_host_info)
+        .filter(|host_info| host_info.filter(host))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1608,7 +1771,7 @@ mod tests {
         assert_eq!(pass(&resolver).await, sync_state::CONNECTED);
         assert_eq!(phone.state_of("desktop"), sync_state::CONNECTED);
         let advertised = resolver.last_advertised("phone").unwrap();
-        assert_eq!(advertised[0].host_address, LOOPBACK);
+        assert_eq!(advertised.advertised_hosts[0].host_address, LOOPBACK);
 
         // The same address: a plain heartbeat, the peer's record is not rewritten
         let mut peer_changes = phone.dao.subscribe();
@@ -1620,7 +1783,7 @@ mod tests {
         desktop.interfaces.lock().unwrap()[0].network_prefix_length = 16;
         pass(&resolver).await;
         assert_eq!(
-            resolver.last_advertised("phone").unwrap()[0].network_prefix_length,
+            resolver.last_advertised("phone").unwrap().advertised_hosts[0].network_prefix_length,
             16
         );
 
@@ -1653,5 +1816,168 @@ mod tests {
         desktop.dao.delete_sync_runtime_info("phone").unwrap();
         resolver.emit_event(event).await;
         assert!(completed.await.is_err(), "completion is the dropped sender");
+    }
+
+    #[tokio::test]
+    async fn cross_subnet_heartbeat_advertises_once_then_uses_get_until_force_resolve() {
+        let desktop = Device::new("desktop");
+        let phone = Device::new("phone");
+        desktop.pair(&phone);
+        // Put desktop on a different subnet from LOOPBACK (127.0.0.1) so subnet_matched_host_info
+        // is empty (simulating a cross-subnet / VPN peer).
+        *desktop.interfaces.lock().unwrap() = vec![NetworkInterfaceInfo {
+            name: "en0".into(),
+            network_prefix_length: 24,
+            host_address: "192.168.50.10".into(),
+            is_likely_virtual: false,
+        }];
+        desktop.port.send_replace(13129);
+        let served = phone.serve().await;
+        desktop.know(
+            &phone,
+            served.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::DISCONNECTED,
+            None,
+        );
+        let resolver = desktop.resolver();
+
+        // First contact sends one authenticated POST /sync/heartbeat/syncInfo even though
+        // subnet_matched_host_info is empty, recording the peer on phone.
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::CONNECTED
+        );
+        assert!(resolver.last_advertised("phone").is_some());
+        assert!(
+            resolver
+                .last_advertised("phone")
+                .unwrap()
+                .advertised_hosts
+                .is_empty()
+        );
+        assert!(
+            phone
+                .dao
+                .get_sync_runtime_info("desktop")
+                .unwrap()
+                .is_some()
+        );
+
+        // Steady-state second heartbeat drops back to plain GET (peer DB not rewritten).
+        let mut peer_changes = phone.dao.subscribe();
+        peer_changes.mark_unchanged();
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::CONNECTED
+        );
+        assert!(!peer_changes.has_changed().unwrap());
+
+        // ForceResolve invalidates the heartbeat advertisement cache and re-advertises once.
+        let callback = Callback::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        resolver
+            .emit_event(SyncEvent::ForceResolve {
+                sync_runtime_info: desktop.stored("phone"),
+                callback: ResolveCallback::new(callback.version_relation, None, Some(tx)),
+            })
+            .await;
+        assert_eq!(rx.await.unwrap(), sync_state::CONNECTED);
+        assert!(resolver.last_advertised("phone").is_some());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_does_not_block_when_port_unready_and_flushes_over_ws_when_ready() {
+        let desktop = Device::new("desktop");
+        let phone = Device::new("phone");
+        desktop.pair(&phone);
+        // Local inbound server port is NOT ready yet (0).
+        desktop.port.send_replace(0);
+        let phone_ws = WsClientConnector::new(
+            phone.app_info.clone(),
+            phone.secure_store.clone(),
+            Arc::default(),
+        );
+        let served = phone
+            .serve_routes(
+                phone.sync_manager(),
+                crate::net::ws::ws_routing(phone_ws.clone()),
+            )
+            .await;
+        desktop.know(
+            &phone,
+            served.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::DISCONNECTED,
+            None,
+        );
+        let resolver = desktop.resolver();
+
+        // Must NOT stall waiting on desktop.port > 0; falls back to plain GET and marks pending.
+        let info = desktop.stored("phone");
+        let state = tokio::time::timeout(
+            Duration::from_secs(2),
+            resolver.resolve(&info, &Callback::new().manual()),
+        )
+        .await
+        .expect("heartbeat must not block while local port == 0")
+        .unwrap();
+        assert_eq!(state, sync_state::CONNECTED);
+        assert!(resolver.is_pending_heartbeat_advertise("phone"));
+        assert!(resolver.last_advertised("phone").is_none());
+        assert!(
+            phone
+                .dao
+                .get_sync_runtime_info("desktop")
+                .unwrap()
+                .is_none()
+        );
+
+        // Even if WebSocket upgrades while port == 0, verify_connection keeps pending until port > 0
+        // and then flushes the deferred POST /sync/heartbeat/syncInfo without closing WS.
+        crate::sync::test_support::wait_until(|| resolver.ws_sessions().is_connected("phone"))
+            .await;
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::CONNECTED
+        );
+        assert!(resolver.is_pending_heartbeat_advertise("phone"));
+
+        desktop.port.send_replace(14567);
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::CONNECTED
+        );
+        assert!(!resolver.is_pending_heartbeat_advertise("phone"));
+        assert!(resolver.last_advertised("phone").is_some());
+        assert!(resolver.ws_sessions().is_connected("phone"));
+        assert_eq!(
+            phone
+                .dao
+                .get_sync_runtime_info("desktop")
+                .unwrap()
+                .unwrap()
+                .port,
+            14567
+        );
+
+        resolver.ws_sessions().stop().await;
+        phone_ws.sessions().stop().await;
     }
 }
