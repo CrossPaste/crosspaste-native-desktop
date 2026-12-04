@@ -599,6 +599,7 @@ public sealed class ShortcutsStore : IDisposable
 {
     private readonly IUiDispatcher _dispatcher;
     private readonly bool _allowOfflineMutations;
+    private readonly LocaleStore? _localeStore;
 
     private ICrossPasteHost? _host;
     private IShortcutsSubscriptionHandle? _subscription;
@@ -614,12 +615,14 @@ public sealed class ShortcutsStore : IDisposable
         IUiDispatcher dispatcher,
         ShortcutsSnapshot? initialSnapshot = null,
         ShortcutKeyViewModel[]? keyCatalog = null,
-        bool allowOfflineMutations = false)
+        bool allowOfflineMutations = false,
+        LocaleStore? localeStore = null)
     {
         _dispatcher = dispatcher;
         _keyCatalog = keyCatalog ?? WindowsShortcutKeyMapper.DefaultWindowsCatalog();
         _snapshot = initialSnapshot ?? WindowsShortcutKeyMapper.DefaultWindowsSnapshot(_keyCatalog);
         _allowOfflineMutations = allowOfflineMutations;
+        _localeStore = localeStore;
     }
 
     public event Action<ShortcutsSnapshot>? ShortcutsChanged;
@@ -800,7 +803,7 @@ public sealed class ShortcutsStore : IDisposable
                 return ApplyOfflineUpdate(action, keyCodes);
             }
 
-            LastErrorMessage = "CrossPaste is still starting...";
+            LastErrorMessage = _localeStore?.T("crosspaste_still_starting") ?? "CrossPaste is still starting…";
             return null;
         }
 
