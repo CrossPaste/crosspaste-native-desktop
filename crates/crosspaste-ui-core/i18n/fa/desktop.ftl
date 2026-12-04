@@ -181,3 +181,7 @@ update_restart_now = راه‌اندازی مجدد و به‌روزرسانی
 update_restarting = در حال راه‌اندازی مجدد…
 update_to = به‌روزرسانی به
 update_verifying = در حال تأیید دانلود…
+windows_tray_guide_desc = روی «^» کلیک کنید تا CrossPaste را در نمادهای پنهان پیدا کنید، یا آن را به نوار وظیفه بکشید تا همیشه نمایان بماند.
+windows_tray_guide_dismiss = بستن راهنمای سینی سیستم
+windows_tray_guide_got_it = متوجه شدم
+windows_tray_guide_title = CrossPaste در سینی سیستم است
