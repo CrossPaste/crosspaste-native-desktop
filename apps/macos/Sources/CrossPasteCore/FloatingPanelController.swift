@@ -412,7 +412,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
     public func showPanel() {
         guard let host = lifecycle.activeHost else {
-            fallbackHUD.show(message: "CrossPaste is still starting…")
+            fallbackHUD.show(message: store.localeStore.t("crosspaste_still_starting"))
             return
         }
 

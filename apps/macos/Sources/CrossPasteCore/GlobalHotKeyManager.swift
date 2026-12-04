@@ -248,6 +248,9 @@ public final class GlobalHotKeyManager {
 
     public private(set) var registeredActions: Set<ShortcutAction> = []
     public private(set) var failedActions: Set<ShortcutAction> = []
+    /// Invoked after active hotkey registrations finish syncing with the current set of actions
+    /// that failed to register with the OS.
+    public var onFailedActionsChanged: ((Set<ShortcutAction>) -> Void)?
 
     /// Convenience initializer for legacy single-action callers.
     public convenience init(onTrigger: @escaping () -> Void) {
@@ -330,6 +333,9 @@ public final class GlobalHotKeyManager {
         unregisterAll()
         guard !isSuspended, let snapshot = currentSnapshot else {
             return
+        }
+        defer {
+            onFailedActionsChanged?(failedActions)
         }
 
         let specs: [(ShortcutAction, CarbonHotKeySpec)] = snapshot.bindings.compactMap { binding in

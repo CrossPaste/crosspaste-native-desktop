@@ -87,27 +87,27 @@ Most substantive changes in Kotlin `2.3.2` are sync-engine, transport-stability,
 
 ## Priority 3 — macOS Functional & UI Parity
 
-- [ ] **P3-1: macOS clipboard image EXIF orientation, Display P3 → sRGB normalization, and DPI/`pHYs` preservation** *(Kotlin `#5367` remainder)*
+- [x] **P3-1: macOS clipboard image EXIF orientation, Display P3 → sRGB normalization, and DPI/`pHYs` preservation** *(Kotlin `#5367` remainder)*
   - **Kotlin reference**: `DesktopImageHandler.kt`, `MacosPasteboardNativeImageTest.kt`.
   - **Rust target**: `crates/crosspaste-platform/src/macos/image.rs`.
   - **Scope**: Read `kCGImagePropertyOrientation` and apply EXIF rotation on capture decode, normalize embedded wide-gamut ICC profiles (such as Display P3) to sRGB when encoding cross-platform PNG/JPEG assets while keeping untagged grayscale PNGs intact, and preserve DPI/`pHYs` metadata (144 DPI HiDPI screenshots) instead of passing `None` properties to `CGImageDestination::add_image`.
 
-- [ ] **P3-2: Guard `Quit` while storage migration is in progress (`isMigrating`)**
+- [x] **P3-2: Guard `Quit` while storage migration is in progress (`isMigrating`)**
   - **Windows reference**: `apps/windows/src/CrossPaste.Windows/MainWindow.xaml.cs` (`QuitApplication`), `PastePanelWindowController.cs`.
   - **macOS target**: `apps/macos/Sources/CrossPasteCore/AppDelegate.swift` (and Sidebar / Tray / Main Menu / Paste Panel exit actions).
   - **Scope**: Disable or block quit actions while `storageStore.isMigrating` is true so storage migration cannot be terminated mid-copy.
 
-- [ ] **P3-3: Surface `GlobalHotKeyManager.failedActions` in `ShortcutsStore` and `ShortcutKeysView`**
+- [x] **P3-3: Surface `GlobalHotKeyManager.failedActions` in `ShortcutsStore` and `ShortcutKeysView`**
   - **Windows reference**: `apps/windows/src/CrossPaste.Core/ShortcutsStore.cs`, `apps/windows/src/CrossPaste.Windows/ShortcutsViews.cs`.
   - **macOS targets**: `apps/macos/Sources/CrossPasteCore/{GlobalHotKeyManager,AppDelegate,ShortcutsStore,ShortcutKeysView}.swift`.
   - **Scope**: Forward `GlobalHotKeyManager.failedActions` to `ShortcutsStore` and tint conflicting/failed shortcut keycaps in error colors in `ShortcutKeysView`.
 
-- [ ] **P3-4: Play toggle sound when `ShortcutAction.TogglePasteboardMonitoring` fires via global hotkey**
+- [x] **P3-4: Play toggle sound when `ShortcutAction.TogglePasteboardMonitoring` fires via global hotkey**
   - **Windows reference**: `apps/windows/src/CrossPaste.Windows/MainWindow.xaml.cs`.
   - **macOS target**: `apps/macos/Sources/CrossPasteCore/AppDelegate.swift`.
   - **Scope**: Call `PasteboardSoundPlayer.playToggleListening(enabled:)` when `enableSoundEffect` is enabled and clipboard monitoring is toggled via global shortcut (matching the Settings toggle).
 
-- [ ] **P3-5: Align macOS Search Window empty state and localize remaining hardcoded English strings (macOS & Windows)**
+- [x] **P3-5: Align macOS Search Window empty state and localize remaining hardcoded English strings (macOS & Windows)**
   - **Kotlin / Windows reference**: `PasteEmptyScreenView.kt`, PR `#169` (`MainWindow.xaml.cs`).
   - **Targets**:
     - `apps/macos/Sources/CrossPasteCore/HistoryPanelView.swift`: replace hardcoded `"No clipboard history yet"`, `"No matching items"`, `"Clear filters"`, `"Scroll to start"` with `no_pasteboard_activity_detected_yet` (`22 pt`, no icon when unfiltered) and `scroll_to_top`.
@@ -116,7 +116,7 @@ Most substantive changes in Kotlin `2.3.2` are sync-engine, transport-stability,
     - `apps/macos/Sources/CrossPasteCore/{FloatingPanelController,SettingsStore,ShortcutsStore}.swift` & `apps/windows/src/CrossPaste.Windows/MainWindow.xaml.cs`: localize startup placeholder text (`"CrossPaste is still starting…"` / `"Starting CrossPaste..."`).
     - `apps/macos/Sources/CrossPasteCore/BubbleEditorView.swift` & `apps/windows/src/CrossPaste.Windows/BubbleEditorWindow.cs`: localize rich-text toolbar tooltips (Bold/Italic/Underline/Strikethrough/Undo/Redo) and plain-text flyout labels.
 
-- [ ] **P3-6: Verify image file existence and raster format before showing `Extract text` (OCR) menu item**
+- [x] **P3-6: Verify image file existence and raster format before showing `Extract text` (OCR) menu item**
   - **Windows reference**: `apps/windows/src/CrossPaste.Windows/PasteCardControl.cs` (`WindowsOcrEligibility.CanExtractText`).
   - **macOS target**: `apps/macos/Sources/CrossPasteCore/PasteCardRowView.swift`.
   - **Scope**: Check that the image file exists on disk and is a Vision-supported raster format (excluding SVG or missing files) before exposing `Extract text`.

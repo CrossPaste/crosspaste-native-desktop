@@ -137,10 +137,10 @@ public sealed partial class MainWindow : Window
         _lifecycle = new AppLifecycleController(_dispatcher);
         _historyStore = new HistoryStore(_dispatcher);
         _localeStore = new LocaleStore(_dispatcher);
-        _settingsStore = new SettingsStore(_dispatcher);
+        _settingsStore = new SettingsStore(_dispatcher, localeStore: _localeStore);
         _devicesStore = new DevicesStore(_dispatcher);
         _networkProfileStore = new NetworkProfileStore(_dispatcher);
-        _shortcutsStore = new ShortcutsStore(_dispatcher);
+        _shortcutsStore = new ShortcutsStore(_dispatcher, localeStore: _localeStore);
         _storageStore = new StorageStore(_dispatcher);
         _notificationStore = new NotificationStore(_dispatcher)
         {
@@ -737,6 +737,7 @@ public sealed partial class MainWindow : Window
         SearchBox.PlaceholderText = _localeStore.T("search_clipboard");
         QuickPasteDoubleClickButton.Content = _localeStore.T("double_click");
         CancelCutLabel.Text = _localeStore.T("cancel_cut");
+        ClearFiltersButton.Content = _localeStore.T("clear_filters");
         ToolTipService.SetToolTip(ToStartButton, _localeStore.T("scroll_to_top"));
         _tutorialButton?.UpdateVisuals(_localeStore.T("getting_started"), _palette, fontUri);
         UpdateTutorialButtonVisibility();
@@ -1437,7 +1438,7 @@ public sealed partial class MainWindow : Window
         {
             EmptyStateIcon.Visibility = Visibility.Collapsed;
             ClearFiltersButton.Visibility = Visibility.Collapsed;
-            EmptyStateText.Text = "Starting CrossPaste...";
+            EmptyStateText.Text = _localeStore.T("starting_crosspaste");
             EmptyStateText.FontSize = 14;
             EmptyStateText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.MutedText);
             EmptyStatePanel.Visibility = Visibility.Visible;
@@ -1455,9 +1456,10 @@ public sealed partial class MainWindow : Window
         {
             EmptyStateIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant);
             EmptyStateIcon.Visibility = Visibility.Visible;
-            EmptyStateText.Text = _localeStore.T("no_pasteboard_activity_detected_yet");
+            EmptyStateText.Text = _localeStore.T("no_matching_items");
             EmptyStateText.FontSize = 14;
             EmptyStateText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant);
+            ClearFiltersButton.Content = _localeStore.T("clear_filters");
             ClearFiltersButton.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
             ClearFiltersButton.Visibility = Visibility.Visible;
         }

@@ -270,7 +270,7 @@ private final class PastePanelButtonInteractionView: NSView {
 /// Quick Paste Panel (`CrossPaste Paste Panel`), including session position persistence,
 /// screen-unplug fallback, live button resizing, fullscreen suppression polling, and context menu.
 @MainActor
-public final class PastePanelWindowController: NSObject {
+public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
     public let store: PastePanelStore
     public let buttonState: PastePanelButtonState
 
@@ -279,6 +279,7 @@ public final class PastePanelWindowController: NSObject {
     public var onOpenShortcutKeys: (() -> Void)?
     public var onHideButtonRequested: (() -> Void)?
     public var onQuitApplication: (() -> Void)?
+    public var isQuitEnabled: (() -> Bool)?
 
     private let lifecycle: AppLifecycleController
     private let localeStore: LocaleStore
@@ -784,7 +785,15 @@ public final class PastePanelWindowController: NSObject {
         onHideButtonRequested?()
     }
 
+    public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(handleMenuQuit) {
+            return isQuitEnabled?() ?? true
+        }
+        return true
+    }
+
     @objc private func handleMenuQuit() {
+        guard isQuitEnabled?() ?? true else { return }
         onQuitApplication?()
     }
 }

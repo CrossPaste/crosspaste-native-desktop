@@ -235,13 +235,13 @@ private struct PasteTextBubbleEditorView: View {
             HStack(spacing: 2) {
                 BubbleToolbarIconButton(
                     icon: .undo,
-                    help: "Undo (⌘Z)",
+                    help: "\(localeStore.t("undo")) (⌘Z)",
                     isEnabled: history.canUndo,
                     action: performUndo
                 )
                 BubbleToolbarIconButton(
                     icon: .redo,
-                    help: "Redo (⇧⌘Z)",
+                    help: "\(localeStore.t("redo")) (⇧⌘Z)",
                     isEnabled: history.canRedo,
                     action: performRedo
                 )
@@ -434,41 +434,41 @@ private struct PasteHtmlBubbleEditorView: View {
             HStack(spacing: 2) {
                 BubbleToolbarIconButton(
                     icon: .formatBold,
-                    help: "Bold (⌘B)",
+                    help: "\(localeStore.t("format_bold")) (⌘B)",
                     isEnabled: true
                 ) {
                     commandBridge.toggle(.bold)
                 }
                 BubbleToolbarIconButton(
                     icon: .formatItalic,
-                    help: "Italic (⌘I)",
+                    help: "\(localeStore.t("format_italic")) (⌘I)",
                     isEnabled: true
                 ) {
                     commandBridge.toggle(.italic)
                 }
                 BubbleToolbarIconButton(
                     icon: .formatUnderlined,
-                    help: "Underline (⌘U)",
+                    help: "\(localeStore.t("format_underline")) (⌘U)",
                     isEnabled: true
                 ) {
                     commandBridge.toggle(.underline)
                 }
                 BubbleToolbarIconButton(
                     icon: .formatStrikethrough,
-                    help: "Strikethrough",
+                    help: localeStore.t("format_strikethrough"),
                     isEnabled: true
                 ) {
                     commandBridge.toggle(.strikethrough)
                 }
                 BubbleToolbarIconButton(
                     icon: .undo,
-                    help: "Undo (⌘Z)",
+                    help: "\(localeStore.t("undo")) (⌘Z)",
                     isEnabled: history.canUndo || currentDocument != history.current,
                     action: performUndo
                 )
                 BubbleToolbarIconButton(
                     icon: .redo,
-                    help: "Redo (⇧⌘Z)",
+                    help: "\(localeStore.t("redo")) (⇧⌘Z)",
                     isEnabled: canRedo,
                     action: performRedo
                 )

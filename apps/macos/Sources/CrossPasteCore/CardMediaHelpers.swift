@@ -1114,6 +1114,69 @@ public final class VideoThumbnailCache: @unchecked Sendable {
 
 // MARK: - Image OCR Service (macOS Vision framework)
 
+/// Determines whether an image clipboard card can invoke macOS Apple Vision raster OCR.
+public enum MacOSOCREligibility {
+    /// Raster image extensions decodable by Apple ImageIO (`CGImageSource`) and Vision
+    /// (`VNImageRequestHandler`). Vector formats such as `.svg` and non-image files are excluded.
+    public static let supportedRasterExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "jfif", "gif", "webp", "bmp",
+        "tif", "tiff", "heic", "heif", "ico", "avif", "jp2",
+    ]
+
+    public static func regularFileExists(atPath path: String) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+            && !isDirectory.boolValue
+    }
+
+    public static func isSupportedRasterExtension(_ path: String?) -> Bool {
+        guard let raw = path?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return false
+        }
+        let ext = (raw as NSString).pathExtension.lowercased()
+        return supportedRasterExtensions.contains(ext)
+    }
+
+    /// Returns `true` when `path` points to an existing regular file on disk whose extension is a
+    /// Vision-supported raster image format.
+    public static func isEligibleImagePath(
+        _ path: String?,
+        fileExists: (String) -> Bool = regularFileExists(atPath:)
+    ) -> Bool {
+        guard let raw = path?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return false
+        }
+        guard isSupportedRasterExtension(raw) else {
+            return false
+        }
+        return fileExists(raw)
+    }
+
+    /// Returns `true` when `card` should expose the `Extract text` context menu action:
+    /// - Excludes non-image cards and still-loading placeholders.
+    /// - For multi-image cards with resolved `batchFilePaths`, requires at least one existing
+    ///   Vision-supported raster image file in the batch (mixed raster + SVG batches stay eligible;
+    ///   pure-SVG or missing-file batches are excluded).
+    /// - Otherwise verifies that `thumbnailPath` or `primaryFilePath` exists on disk and has a
+    ///   Vision-supported raster extension.
+    public static func canExtractText(
+        card: PasteCardViewModel,
+        batchFilePaths: [String]? = nil,
+        fileExists: (String) -> Bool = regularFileExists(atPath:)
+    ) -> Bool {
+        guard !card.isLoading, card.kind == .image else {
+            return false
+        }
+
+        if let batchFilePaths, !batchFilePaths.isEmpty {
+            return batchFilePaths.contains { isEligibleImagePath($0, fileExists: fileExists) }
+        }
+
+        let candidates = [card.thumbnailPath, card.primaryFilePath].compactMap { $0 }
+        return candidates.contains { isEligibleImagePath($0, fileExists: fileExists) }
+    }
+}
+
 /// Language selection mode for macOS system Apple Vision OCR.
 public enum MacOSOCRLanguageMode: String, Hashable, Sendable {
     case auto

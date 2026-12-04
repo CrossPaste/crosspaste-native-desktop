@@ -698,9 +698,10 @@ public struct PasteCardRowView: View {
                 Button(localeStore.t("quick_preview")) { onOpenDetail() }
             }
 
-            if card.kind == .image,
-               card.thumbnailPath != nil || card.primaryFilePath != nil || (card.fileCount ?? 0) > 0
-            {
+            if MacOSOCREligibility.canExtractText(
+                card: card,
+                batchFilePaths: cachedMultiFileURLs.isEmpty ? nil : cachedMultiFileURLs.map(\.path)
+            ) {
                 Button(localeStore.t("extract_text")) {
                     onExtractText()
                 }
@@ -744,7 +745,7 @@ public struct PasteCardRowView: View {
             } else {
                 switch pasteTagsState {
                 case .loading:
-                    Text("Loading…")
+                    Text(localeStore.t("loading"))
                     ForEach(tags, id: \.id) { tag in
                         Button {} label: {
                             tagMenuItemLabel(for: tag)
