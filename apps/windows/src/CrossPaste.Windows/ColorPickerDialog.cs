@@ -36,8 +36,6 @@ internal static class ColorPickerDialog
         {
             Background = new SolidColorBrush(initialUiColor),
         };
-        var checkerboardBackdrop = CardColorAccessibility.CheckerboardBackdropArgb(
-            palette.Scheme.SurfaceContainer);
         var hexOverlayLabel = new TextBlock
         {
             Text = ColorFormatting.ToKotlinRgbaHexString(initialArgb),
@@ -46,16 +44,33 @@ internal static class ColorPickerDialog
             FontWeight = FontWeights.SemiBold,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            Foreground = ThemeBrushHelper.BrushFromArgb(
-                CardColorAccessibility.ResolveColorCardTextArgb(
-                    initialArgb,
-                    checkerboardBackdrop)),
         };
+        var hexOverlayBadge = new Border
+        {
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(10, 3, 10, 3),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = hexOverlayLabel,
+        };
+
+        void ApplyHexOverlayStyle(int argb)
+        {
+            var style = CardColorAccessibility.ResolveCheckerboardTextStyle(
+                argb,
+                palette.Scheme.SurfaceContainerHigh);
+            hexOverlayLabel.Foreground = ThemeBrushHelper.BrushFromArgb(style.TextArgb);
+            hexOverlayBadge.Background = style.BadgeBackgroundArgb is uint badgeArgb
+                ? ThemeBrushHelper.BrushFromArgb(badgeArgb)
+                : new SolidColorBrush(Colors.Transparent);
+        }
+
+        ApplyHexOverlayStyle(initialArgb);
 
         var previewGrid = new Grid { Height = 76 };
         previewGrid.Children.Add(checkerboardCanvas);
         previewGrid.Children.Add(swatchFill);
-        previewGrid.Children.Add(hexOverlayLabel);
+        previewGrid.Children.Add(hexOverlayBadge);
         previewGrid.SizeChanged += (_, e) => RenderCheckerboard(checkerboardCanvas, e.NewSize.Width, e.NewSize.Height);
 
         var previewBorder = new Border
@@ -118,10 +133,7 @@ internal static class ColorPickerDialog
             var c = ColorFormatting.FromArgbInt32(argb);
             swatchFill.Background = new SolidColorBrush(Color.FromArgb(c.A, c.R, c.G, c.B));
             hexOverlayLabel.Text = ColorFormatting.ToKotlinRgbaHexString(argb);
-            hexOverlayLabel.Foreground = ThemeBrushHelper.BrushFromArgb(
-                CardColorAccessibility.ResolveColorCardTextArgb(
-                    argb,
-                    checkerboardBackdrop));
+            ApplyHexOverlayStyle(argb);
         }
 
         picker.ColorChanged += (_, args) =>

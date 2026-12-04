@@ -87,15 +87,70 @@ public enum CardColorAccessibility {
         Color(argb: resolveColorCardTextArgb(colorArgb: colorArgb, backdropArgb: backdropArgb))
     }
 
-    /// Computes the effective opaque backdrop ARGB of the checkerboard pattern
-    /// (`white @ 0.90` and `gray @ 0.28`) composited over `surfaceArgb`.
-    public static func checkerboardBackdropArgb(over surfaceArgb: UInt32) -> UInt32 {
-        let lightTile = TagChipPalette.compositeOver(foregroundArgb: 0xE6FF_FFFF, backgroundArgb: surfaceArgb)
-        let darkTile = TagChipPalette.compositeOver(foregroundArgb: 0x4780_8080, backgroundArgb: surfaceArgb)
-        let r = (((lightTile >> 16) & 0xFF) + ((darkTile >> 16) & 0xFF)) / 2
-        let g = (((lightTile >> 8) & 0xFF) + ((darkTile >> 8) & 0xFF)) / 2
-        let b = ((lightTile & 0xFF) + (darkTile & 0xFF)) / 2
-        return 0xFF00_0000 | (r << 16) | (g << 8) | b
+    /// Text foreground and optional opaque pill backdrop for a hex label rendered over a
+    /// checkerboard swatch preview.
+    public struct CheckerboardTextStyle: Equatable, Sendable {
+        public let textArgb: UInt32
+        public let badgeBackgroundArgb: UInt32?
+
+        public init(textArgb: UInt32, badgeBackgroundArgb: UInt32?) {
+            self.textArgb = textArgb
+            self.badgeBackgroundArgb = badgeBackgroundArgb
+        }
+
+        public var textColor: Color {
+            Color(argb: textArgb)
+        }
+
+        public var badgeBackgroundColor: Color? {
+            badgeBackgroundArgb.map { Color(argb: $0) }
+        }
+    }
+
+    /// Evaluates WCAG contrast independently against both the composited light (`white @ 0.90`)
+    /// and dark (`gray @ 0.28`) checkerboard tiles over `surfaceArgb`. When neither black nor
+    /// white text achieves at least 4.5:1 contrast across both tiles (e.g. a transparent color
+    /// over a dark-theme checkerboard), returns an opaque pill backdrop matching `surfaceArgb`
+    /// with guaranteed high-contrast text.
+    public static func resolveCheckerboardTextStyle(
+        colorArgb: Int32,
+        surfaceArgb: UInt32
+    ) -> CheckerboardTextStyle {
+        let minContrast = 4.5
+        let opaqueSurface = surfaceArgb | 0xFF00_0000
+        let lightTile = TagChipPalette.compositeOver(foregroundArgb: 0xE6FF_FFFF, backgroundArgb: opaqueSurface)
+        let darkTile = TagChipPalette.compositeOver(foregroundArgb: 0x4780_8080, backgroundArgb: opaqueSurface)
+
+        let rawBits = UInt32(bitPattern: colorArgb)
+        let isOpaque = ((rawBits >> 24) & 0xFF) == 0xFF
+        let overLight = isOpaque ? rawBits : TagChipPalette.compositeOver(foregroundArgb: rawBits, backgroundArgb: lightTile)
+        let overDark = isOpaque ? rawBits : TagChipPalette.compositeOver(foregroundArgb: rawBits, backgroundArgb: darkTile)
+
+        let blackMinContrast = min(
+            contrastRatio(overLight, blackArgb),
+            contrastRatio(overDark, blackArgb)
+        )
+        let whiteMinContrast = min(
+            contrastRatio(overLight, whiteArgb),
+            contrastRatio(overDark, whiteArgb)
+        )
+
+        if max(blackMinContrast, whiteMinContrast) >= minContrast {
+            let textArgb = blackMinContrast >= whiteMinContrast ? blackArgb : whiteArgb
+            return CheckerboardTextStyle(textArgb: textArgb, badgeBackgroundArgb: nil)
+        }
+
+        if isOpaque {
+            return CheckerboardTextStyle(
+                textArgb: bestTextColorArgb(forBackgroundArgb: rawBits),
+                badgeBackgroundArgb: nil
+            )
+        }
+
+        return CheckerboardTextStyle(
+            textArgb: bestTextColorArgb(forBackgroundArgb: opaqueSurface),
+            badgeBackgroundArgb: opaqueSurface
+        )
     }
 
     /// Exact 1:1 port of Kotlin `RichTextSidePreviewView.kt` lines 52-66:

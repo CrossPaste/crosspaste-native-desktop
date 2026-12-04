@@ -139,20 +139,25 @@ public struct PasteDetailSheetView: View {
                 case .color:
                     if let argb = detail.colorArgb {
                         let color = ColorFormatting.swiftUIColor(fromArgb: argb)
-                        let checkerboardBackdrop = CardColorAccessibility.checkerboardBackdropArgb(
-                            over: theme.palette.scheme.surfaceContainer
-                        )
-                        let fg = CardColorAccessibility.resolveColorCardTextColor(
+                        let previewStyle = CardColorAccessibility.resolveCheckerboardTextStyle(
                             colorArgb: argb,
-                            backdropArgb: checkerboardBackdrop
+                            surfaceArgb: theme.palette.scheme.surfaceContainerHigh
                         )
                         ZStack {
                             CheckerboardPatternView()
                             color
                             Text(ColorFormatting.hexString(fromArgb: argb))
                                 .font(.system(size: 24, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(fg)
+                                .foregroundStyle(previewStyle.textColor)
                                 .textSelection(.enabled)
+                                .padding(.horizontal, previewStyle.badgeBackgroundColor != nil ? 12 : 0)
+                                .padding(.vertical, previewStyle.badgeBackgroundColor != nil ? 4 : 0)
+                                .background {
+                                    if let badgeBg = previewStyle.badgeBackgroundColor {
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(badgeBg)
+                                    }
+                                }
                         }
                         .frame(maxWidth: .infinity)
                         .frame(height: 160)

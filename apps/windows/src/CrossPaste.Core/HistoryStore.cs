@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using CrossPaste.FFI;
 
 namespace CrossPaste.Core;
@@ -186,6 +187,7 @@ public sealed class HistoryStore : IDisposable
     private List<ConnectedDeviceViewModel> _connectedDevices = new();
     private Dictionary<long, string> _relativeTimeLabels = new();
     private Dictionary<long, HashSet<long>> _pasteTagsByPasteId = new();
+    private readonly ConcurrentDictionary<long, SemaphoreSlim> _pasteTagToggleGates = new();
 
     private HistoryCursor? _nextCursor;
     private HistoryCursor? _failedLoadMoreCursor;
@@ -1249,24 +1251,33 @@ public sealed class HistoryStore : IDisposable
         }
     }
 
-    public async Task TogglePasteTagAsync(long pasteId, long tagId)
+    public async Task<IReadOnlySet<long>?> TogglePasteTagAsync(long pasteId, long tagId)
     {
-        var host = _host;
-        if (host is null)
-        {
-            return;
-        }
-
+        var gate = _pasteTagToggleGates.GetOrAdd(pasteId, static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync();
         try
         {
+            var host = _host;
+            if (host is null)
+            {
+                return null;
+            }
+
             var updated = await Task.Run(() => host.TogglePasteTag(pasteId, tagId));
-            _pasteTagsByPasteId[pasteId] = new HashSet<long>(updated);
+            var set = new HashSet<long>(updated);
+            _pasteTagsByPasteId[pasteId] = set;
             NotifyChanged();
+            return set;
         }
         catch (CrossPasteException error)
         {
             _lastError = FfiErrorFormatter.Describe(error);
             NotifyChanged();
+            return null;
+        }
+        finally
+        {
+            gate.Release();
         }
     }
 

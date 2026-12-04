@@ -4154,11 +4154,7 @@ public sealed partial class MainWindow : Window
                 _dispatcher,
                 onCopy: id => _ = HandleCopyPasteAsync(id),
                 onPaste: (id, mode) => TriggerPaste(id, mode),
-                onToggleTagAsync: async (id, tagId) =>
-                {
-                    await _historyStore.TogglePasteTagAsync(id, tagId);
-                    return _historyStore.GetCachedPasteTags(id);
-                },
+                onToggleTagAsync: (id, tagId) => _historyStore.TogglePasteTagAsync(id, tagId),
                 onDelete: id => _ = _historyStore.DeletePasteAsync(id),
                 fontUri: _settingsStore.Snapshot.Font,
                 requestedTheme: _palette.IsDark ? ElementTheme.Dark : ElementTheme.Light);

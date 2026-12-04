@@ -379,8 +379,15 @@ internal sealed class FakeHost : ICrossPasteHost
     public long[] GetPasteTags(long pasteId) =>
         PasteTags.TryGetValue(pasteId, out var set) ? set.ToArray() : Array.Empty<long>();
 
+    public Func<long, long, long[]>? OnTogglePasteTag { get; set; }
+
     public long[] TogglePasteTag(long pasteId, long tagId)
     {
+        if (OnTogglePasteTag is not null)
+        {
+            return OnTogglePasteTag(pasteId, tagId);
+        }
+
         if (!PasteTags.TryGetValue(pasteId, out var set))
         {
             set = new HashSet<long>();
@@ -3377,6 +3384,69 @@ public sealed class CoreLogicTests
         Assert.Equal(new[] { "以太网 2" }, store.Snapshot.UseNetworkInterfaces);
         Assert.Empty(store.Snapshot.UnresolvedLegacyNetworkInterfaces);
         Assert.True(store.Snapshot.EnableDiscovery);
+    }
+
+    [Fact]
+    public async Task HistoryStore_TogglePasteTagAsync_SerializesConcurrentTogglesForSamePaste()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var host = new FakeAppHost();
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var activeCalls = 0;
+        var maxConcurrentCalls = 0;
+        var committed = new HashSet<long>();
+
+        host.OnTogglePasteTag = (pasteId, tagId) =>
+        {
+            var current = Interlocked.Increment(ref activeCalls);
+            while (true)
+            {
+                var prev = maxConcurrentCalls;
+                if (current <= prev || Interlocked.CompareExchange(ref maxConcurrentCalls, current, prev) == prev)
+                {
+                    break;
+                }
+            }
+            try
+            {
+                if (tagId == 1)
+                {
+                    firstEntered.TrySetResult();
+                    releaseFirst.Task.GetAwaiter().GetResult();
+                }
+                if (!committed.Remove(tagId))
+                {
+                    committed.Add(tagId);
+                }
+                return committed.ToArray();
+            }
+            finally
+            {
+                Interlocked.Decrement(ref activeCalls);
+            }
+        };
+
+        using var store = new HistoryStore(dispatcher);
+        store.Attach(host);
+
+        var firstTask = store.TogglePasteTagAsync(42, 1);
+        await firstEntered.Task;
+        var secondTask = store.TogglePasteTagAsync(42, 2);
+
+        // While the first toggle is blocked, the second toggle must wait rather than overlap.
+        await Task.Delay(30);
+        Assert.Equal(1, maxConcurrentCalls);
+
+        releaseFirst.SetResult();
+        var firstResult = await firstTask;
+        var secondResult = await secondTask;
+
+        Assert.Equal(1, maxConcurrentCalls);
+        Assert.NotNull(firstResult);
+        Assert.NotNull(secondResult);
+        Assert.True(secondResult!.SetEquals(new long[] { 1, 2 }));
+        Assert.True(store.GetCachedPasteTags(42)!.SetEquals(new long[] { 1, 2 }));
     }
 
     private static async Task WaitUntilAsync(ManualUiDispatcher dispatcher, Func<bool> condition, int timeoutMs = 3000)

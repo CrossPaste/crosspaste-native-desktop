@@ -26,11 +26,6 @@ namespace CrossPaste.Windows;
 /// </summary>
 internal static class PasteDetailDialog
 {
-    private const double DialogWidth = 560.0;
-    private const double DialogHeight = 460.0;
-    private const double ImagePreviewMaxWidth = 528.0;
-    private const double ImagePreviewMaxHeight = 240.0;
-
     private enum DetailDialogAction
     {
         None,
@@ -61,8 +56,10 @@ internal static class PasteDetailDialog
         AnimatedFramePlayer? activeFramePlayer = null;
         var linkedTagIds = new HashSet<long>(detail.TagIds);
         var pendingTagIds = new HashSet<long>();
+        var tagToggleGate = new SemaphoreSlim(1, 1);
 
         var dpiScale = xamlRoot.RasterizationScale is double scale and > 0 ? scale : 2.0;
+        var layout = PasteDetailLayoutMetrics.Compute(xamlRoot.Size.Width, xamlRoot.Size.Height);
 
         // --- Header ---
         var headerBgArgb = ThemePaletteHelper.HeaderBackgroundArgb(palette, detail.Kind);
@@ -205,9 +202,9 @@ internal static class PasteDetailDialog
                     {
                         Background = new SolidColorBrush(Color.FromArgb(swatchColor.A, swatchColor.R, swatchColor.G, swatchColor.B)),
                     };
-                    var checkerboardBackdrop = CardColorAccessibility.CheckerboardBackdropArgb(
-                        palette.Scheme.SurfaceContainer);
-                    var hexFg = CardColorAccessibility.ResolveColorCardTextArgb(argb, checkerboardBackdrop);
+                    var hexStyle = CardColorAccessibility.ResolveCheckerboardTextStyle(
+                        argb,
+                        palette.Scheme.SurfaceContainerHigh);
                     var hexText = new TextBlock
                     {
                         Text = ColorFormatting.ToHexString(argb),
@@ -217,13 +214,24 @@ internal static class PasteDetailDialog
                         HorizontalAlignment = HorizontalAlignment.Center,
                         VerticalAlignment = VerticalAlignment.Center,
                         IsTextSelectionEnabled = true,
-                        Foreground = ThemeBrushHelper.BrushFromArgb(hexFg),
+                        Foreground = ThemeBrushHelper.BrushFromArgb(hexStyle.TextArgb),
+                    };
+                    var hexBadge = new Border
+                    {
+                        CornerRadius = new CornerRadius(8),
+                        Padding = new Thickness(12, 4, 12, 4),
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Background = hexStyle.BadgeBackgroundArgb is uint badgeArgb
+                            ? ThemeBrushHelper.BrushFromArgb(badgeArgb)
+                            : new SolidColorBrush(Colors.Transparent),
+                        Child = hexText,
                     };
 
-                    var swatchGrid = new Grid { Height = 160 };
+                    var swatchGrid = new Grid { Height = layout.ColorSwatchHeight };
                     swatchGrid.Children.Add(checkerboardCanvas);
                     swatchGrid.Children.Add(swatchFill);
-                    swatchGrid.Children.Add(hexText);
+                    swatchGrid.Children.Add(hexBadge);
                     swatchGrid.SizeChanged += (_, e) =>
                         ColorPickerDialog.RenderCheckerboard(checkerboardCanvas, e.NewSize.Width, e.NewSize.Height);
 
@@ -247,13 +255,13 @@ internal static class PasteDetailDialog
                         Stretch = Stretch.Uniform,
                         HorizontalAlignment = HorizontalAlignment.Center,
                         VerticalAlignment = VerticalAlignment.Center,
-                        MaxWidth = ImagePreviewMaxWidth,
-                        MaxHeight = ImagePreviewMaxHeight,
+                        MaxWidth = layout.ImagePreviewMaxWidth,
+                        MaxHeight = layout.ImagePreviewMaxHeight,
                     };
 
                     var previewHost = new Grid
                     {
-                        Height = ImagePreviewMaxHeight,
+                        Height = layout.ImagePreviewMaxHeight,
                         HorizontalAlignment = HorizontalAlignment.Stretch,
                     };
                     previewHost.Children.Add(checkerboardCanvas);
@@ -273,6 +281,8 @@ internal static class PasteDetailDialog
                         detail,
                         imagePath,
                         dpiScale,
+                        layout.ImagePreviewMaxWidth,
+                        layout.ImagePreviewMaxHeight,
                         previewImage,
                         previewHost,
                         palette,
@@ -443,8 +453,13 @@ internal static class PasteDetailDialog
                         return;
                     }
                     pillButton.IsEnabled = false;
+                    await tagToggleGate.WaitAsync();
                     try
                     {
+                        if (isClosed)
+                        {
+                            return;
+                        }
                         var updated = await onToggleTagAsync(detail.Id, capturedTag.Id);
                         if (isClosed)
                         {
@@ -453,18 +468,15 @@ internal static class PasteDetailDialog
                         if (updated is not null)
                         {
                             linkedTagIds = new HashSet<long>(updated);
-                        }
-                        else if (!linkedTagIds.Remove(capturedTag.Id))
-                        {
-                            linkedTagIds.Add(capturedTag.Id);
-                        }
-                        foreach (var refresh in refreshTagChips)
-                        {
-                            refresh();
+                            foreach (var refresh in refreshTagChips)
+                            {
+                                refresh();
+                            }
                         }
                     }
                     finally
                     {
+                        tagToggleGate.Release();
                         pendingTagIds.Remove(capturedTag.Id);
                         if (!isClosed)
                         {
@@ -593,8 +605,8 @@ internal static class PasteDetailDialog
         // --- Assemble Root Grid ---
         var rootGrid = new Grid
         {
-            Width = DialogWidth,
-            Height = DialogHeight,
+            Width = layout.Width,
+            MaxHeight = layout.MaxHeight,
             Background = ThemeBrushHelper.BrushFromArgb(palette.Scheme.SurfaceContainerHigh),
         };
         rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -650,8 +662,16 @@ internal static class PasteDetailDialog
             FlowDirection = localeStore.IsRightToLeft ? FlowDirection.RightToLeft : FlowDirection.LeftToRight,
         };
         dialog.Resources["ContentDialogPadding"] = new Thickness(0);
-        dialog.Resources["ContentDialogMaxWidth"] = DialogWidth + 4.0;
-        dialog.Resources["ContentDialogMinWidth"] = DialogWidth;
+        dialog.Resources["ContentDialogMaxWidth"] = layout.Width + 4.0;
+        dialog.Resources["ContentDialogMinWidth"] = Math.Min(layout.Width, PasteDetailLayoutMetrics.DefaultWidth);
+        dialog.Resources["ContentDialogMaxHeight"] = layout.MaxHeight + 4.0;
+        dialog.Opened += (_, _) =>
+        {
+            // Explicitly focus the safe primary action ("Paste") rather than the first footer
+            // button ("Delete") so pressing Enter/Space immediately after opening never deletes
+            // clipboard history items.
+            pasteButton.Button.Focus(FocusState.Programmatic);
+        };
         dialog.PreviewKeyDown += (_, e) =>
         {
             if (e.Key == VirtualKey.Escape)
@@ -733,6 +753,8 @@ internal static class PasteDetailDialog
         PasteDetailViewModel detail,
         string imagePath,
         double dpiScale,
+        double previewMaxWidth,
+        double previewMaxHeight,
         Image previewImage,
         Grid previewHost,
         ThemePalette palette,
@@ -748,8 +770,8 @@ internal static class PasteDetailDialog
             {
                 var svgResult = await CardMediaServices.LoadSvgImageSourceAsync(
                     imagePath,
-                    ImagePreviewMaxWidth * dpiScale,
-                    ImagePreviewMaxHeight * dpiScale,
+                    previewMaxWidth * dpiScale,
+                    previewMaxHeight * dpiScale,
                     dispatcherQueue);
                 if (isClosed())
                 {
@@ -768,7 +790,7 @@ internal static class PasteDetailDialog
                 else
                 {
                     previewHost.Children.Clear();
-                    previewHost.Children.Add(CardVisualBuilders.BuildBrokenImageFallback(ImagePreviewMaxHeight, palette));
+                    previewHost.Children.Add(CardVisualBuilders.BuildBrokenImageFallback(previewMaxHeight, palette));
                 }
                 return;
             }
@@ -807,8 +829,8 @@ internal static class PasteDetailDialog
                 var animDecodeMaxPx = SmartImageDisplayStrategy.Default.ComputeDecodeMaxPixelSize(
                     effWidth,
                     effHeight,
-                    ImagePreviewMaxWidth * dpiScale,
-                    ImagePreviewMaxHeight * dpiScale);
+                    previewMaxWidth * dpiScale,
+                    previewMaxHeight * dpiScale);
                 var seq = await CardMediaServices.LoadAnimatedFramesAsync(detail.Id, imagePath, animDecodeMaxPx, dispatcherQueue);
                 if (isClosed())
                 {
@@ -827,8 +849,8 @@ internal static class PasteDetailDialog
             var decodeMaxPx = SmartImageDisplayStrategy.Default.ComputeDecodeMaxPixelSize(
                 effWidth,
                 effHeight,
-                ImagePreviewMaxWidth * dpiScale,
-                ImagePreviewMaxHeight * dpiScale);
+                previewMaxWidth * dpiScale,
+                previewMaxHeight * dpiScale);
             var entry = await CardMediaServices.LoadSmartImageAsync(detail.Id, imagePath, decodeMaxPx, dispatcherQueue);
             if (isClosed())
             {
@@ -842,7 +864,7 @@ internal static class PasteDetailDialog
             else
             {
                 previewHost.Children.Clear();
-                previewHost.Children.Add(CardVisualBuilders.BuildBrokenImageFallback(ImagePreviewMaxHeight, palette));
+                previewHost.Children.Add(CardVisualBuilders.BuildBrokenImageFallback(previewMaxHeight, palette));
             }
         }
         catch
@@ -850,7 +872,7 @@ internal static class PasteDetailDialog
             if (!isClosed())
             {
                 previewHost.Children.Clear();
-                previewHost.Children.Add(CardVisualBuilders.BuildBrokenImageFallback(ImagePreviewMaxHeight, palette));
+                previewHost.Children.Add(CardVisualBuilders.BuildBrokenImageFallback(previewMaxHeight, palette));
             }
         }
     }

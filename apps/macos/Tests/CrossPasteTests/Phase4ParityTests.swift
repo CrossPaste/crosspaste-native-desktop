@@ -25,53 +25,66 @@ final class Phase4ParityTests: XCTestCase {
         XCTAssertNotNil(rendered)
     }
 
-    // MARK: - P4-2: ColorPickerSheetView checkerboard alpha-composited text contrast
+    // MARK: - P4-2: ColorPickerSheetView checkerboard dual-tile contrast
 
     func testColorCardTextContrastCompositesTranslucentColorsOverCheckerboard() {
         let lightSurface: UInt32 = 0xFFFF_FFFF
-        let lightBackdrop = CardColorAccessibility.checkerboardBackdropArgb(over: lightSurface)
-        XCTAssertEqual((lightBackdrop >> 24) & 0xFF, 0xFF)
+        let darkSurface: UInt32 = 0xFF1F_1F1F
 
         // Transparent black (#00000000) over the light checkerboard resolves to black text
-        // (previously ignored alpha and picked white text on a bright checkerboard).
+        // with no extra backdrop because both light and dark tiles are bright enough (>= 4.5:1).
         let transparentBlack = Int32(bitPattern: 0x0000_0000)
-        XCTAssertEqual(
-            CardColorAccessibility.resolveColorCardTextArgb(
-                colorArgb: transparentBlack,
-                backdropArgb: lightBackdrop
-            ),
-            CardColorAccessibility.blackArgb
+        let lightTransparentStyle = CardColorAccessibility.resolveCheckerboardTextStyle(
+            colorArgb: transparentBlack,
+            surfaceArgb: lightSurface
         )
+        XCTAssertEqual(lightTransparentStyle.textArgb, CardColorAccessibility.blackArgb)
+        XCTAssertNil(lightTransparentStyle.badgeBackgroundArgb)
 
-        // Very faint black (#1A000000) over the light checkerboard also resolves to black text.
+        // Very faint black (#1A000000) over the light checkerboard also resolves to bare black text.
         let faintBlack = Int32(bitPattern: 0x1A00_0000)
-        XCTAssertEqual(
-            CardColorAccessibility.resolveColorCardTextArgb(
-                colorArgb: faintBlack,
-                backdropArgb: lightBackdrop
-            ),
-            CardColorAccessibility.blackArgb
+        let lightFaintStyle = CardColorAccessibility.resolveCheckerboardTextStyle(
+            colorArgb: faintBlack,
+            surfaceArgb: lightSurface
+        )
+        XCTAssertEqual(lightFaintStyle.textArgb, CardColorAccessibility.blackArgb)
+        XCTAssertNil(lightFaintStyle.badgeBackgroundArgb)
+
+        // Transparent black (#00000000) over the dark checkerboard spans high-contrast light and
+        // dark tiles where neither bare black nor bare white reaches 4.5:1 across both tiles, so
+        // it must supply an opaque dark pill backdrop with white text.
+        let darkTransparentStyle = CardColorAccessibility.resolveCheckerboardTextStyle(
+            colorArgb: transparentBlack,
+            surfaceArgb: darkSurface
+        )
+        XCTAssertEqual(darkTransparentStyle.badgeBackgroundArgb, darkSurface)
+        XCTAssertEqual(darkTransparentStyle.textArgb, CardColorAccessibility.whiteArgb)
+        XCTAssertGreaterThanOrEqual(
+            CardColorAccessibility.contrastRatio(darkTransparentStyle.textArgb, darkSurface),
+            4.5
         )
 
-        // Opaque dark color resolves to white text regardless of backdrop.
+        // Opaque dark color resolves to bare white text regardless of surface theme.
         let opaqueBlack = Int32(bitPattern: 0xFF00_0000)
-        XCTAssertEqual(
-            CardColorAccessibility.resolveColorCardTextArgb(
+        for surface in [lightSurface, darkSurface] {
+            let style = CardColorAccessibility.resolveCheckerboardTextStyle(
                 colorArgb: opaqueBlack,
-                backdropArgb: lightBackdrop
-            ),
-            CardColorAccessibility.whiteArgb
-        )
+                surfaceArgb: surface
+            )
+            XCTAssertEqual(style.textArgb, CardColorAccessibility.whiteArgb)
+            XCTAssertNil(style.badgeBackgroundArgb)
+        }
 
-        // Opaque light color resolves to black text regardless of backdrop.
+        // Opaque light color resolves to bare black text regardless of surface theme.
         let opaqueWhite = Int32(bitPattern: 0xFFFF_FFFF)
-        XCTAssertEqual(
-            CardColorAccessibility.resolveColorCardTextArgb(
+        for surface in [lightSurface, darkSurface] {
+            let style = CardColorAccessibility.resolveCheckerboardTextStyle(
                 colorArgb: opaqueWhite,
-                backdropArgb: lightBackdrop
-            ),
-            CardColorAccessibility.blackArgb
-        )
+                surfaceArgb: surface
+            )
+            XCTAssertEqual(style.textArgb, CardColorAccessibility.blackArgb)
+            XCTAssertNil(style.badgeBackgroundArgb)
+        }
     }
 
     // MARK: - P4-3: InstallCliDialog startup gating & dismissal

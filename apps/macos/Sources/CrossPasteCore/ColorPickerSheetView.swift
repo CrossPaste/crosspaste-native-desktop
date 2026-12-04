@@ -33,12 +33,9 @@ public struct ColorPickerSheetView: View {
     }
 
     public var body: some View {
-        let checkerboardBackdrop = CardColorAccessibility.checkerboardBackdropArgb(
-            over: theme.palette.scheme.surfaceContainer
-        )
-        let previewFg = CardColorAccessibility.resolveColorCardTextColor(
+        let previewStyle = CardColorAccessibility.resolveCheckerboardTextStyle(
             colorArgb: selectedArgb,
-            backdropArgb: checkerboardBackdrop
+            surfaceArgb: theme.palette.ui.sectionCardBackground
         )
 
         VStack(alignment: .leading, spacing: 16) {
@@ -51,7 +48,15 @@ public struct ColorPickerSheetView: View {
                 ColorFormatting.swiftUIColor(fromArgb: selectedArgb)
                 Text(ColorFormatting.rgbaHexString(fromArgb: selectedArgb))
                     .font(.system(size: 18, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(previewFg)
+                    .foregroundStyle(previewStyle.textColor)
+                    .padding(.horizontal, previewStyle.badgeBackgroundColor != nil ? 10 : 0)
+                    .padding(.vertical, previewStyle.badgeBackgroundColor != nil ? 4 : 0)
+                    .background {
+                        if let badgeBg = previewStyle.badgeBackgroundColor {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(badgeBg)
+                        }
+                    }
             }
             .frame(maxWidth: .infinity)
             .frame(height: 88)
