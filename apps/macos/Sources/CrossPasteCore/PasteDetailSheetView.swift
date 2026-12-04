@@ -16,6 +16,7 @@ public struct PasteDetailSheetView: View {
     public let onClose: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.crossPasteTheme) private var theme
     @Environment(\.displayScale) private var displayScale
     @State private var imageMetadata: ImageFileMetadata?
 
@@ -138,16 +139,33 @@ public struct PasteDetailSheetView: View {
                 case .color:
                     if let argb = detail.colorArgb {
                         let color = ColorFormatting.swiftUIColor(fromArgb: argb)
-                        let fg = SearchWindowMetrics.bestTextColor(forBackgroundArgb: argb)
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(color)
-                            .frame(height: 160)
-                            .overlay {
-                                Text(ColorFormatting.hexString(fromArgb: argb))
-                                    .font(.system(size: 24, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(fg)
-                                    .textSelection(.enabled)
-                            }
+                        let previewStyle = CardColorAccessibility.resolveCheckerboardTextStyle(
+                            colorArgb: argb,
+                            surfaceArgb: theme.palette.scheme.surfaceContainerHigh
+                        )
+                        ZStack {
+                            CheckerboardPatternView()
+                            color
+                            Text(ColorFormatting.hexString(fromArgb: argb))
+                                .font(.system(size: 24, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(previewStyle.textColor)
+                                .textSelection(.enabled)
+                                .padding(.horizontal, previewStyle.badgeBackgroundColor != nil ? 12 : 0)
+                                .padding(.vertical, previewStyle.badgeBackgroundColor != nil ? 4 : 0)
+                                .background {
+                                    if let badgeBg = previewStyle.badgeBackgroundColor {
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(badgeBg)
+                                    }
+                                }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 160)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(theme.outlineVariant, lineWidth: 1)
+                        )
                     }
 
                 case .image:

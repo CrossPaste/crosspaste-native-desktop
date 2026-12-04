@@ -67,6 +67,48 @@ public sealed class CardDisplayParityTests
             CardColorAccessibility.ResolveBottomGradientTextArgb(0xFF1C_1B1Fu));
         Assert.NotEqual(CardColorAccessibility.BottomGradientDefaultTextArgb,
             CardColorAccessibility.ResolveBottomGradientTextArgb(0xFF80_8080u));
+
+        // Translucent dark colors over light checkerboard resolve to bare dark text (>= 4.5:1 on both tiles).
+        var lightTransparent = CardColorAccessibility.ResolveCheckerboardTextStyle(0x0000_0000, 0xFFFF_FFFFu);
+        Assert.Equal(CardColorAccessibility.BlackArgb, lightTransparent.TextArgb);
+        Assert.Null(lightTransparent.BadgeBackgroundArgb);
+
+        var lightFaint = CardColorAccessibility.ResolveCheckerboardTextStyle(0x1A00_0000, 0xFFFF_FFFFu);
+        Assert.Equal(CardColorAccessibility.BlackArgb, lightFaint.TextArgb);
+        Assert.Null(lightFaint.BadgeBackgroundArgb);
+
+        // Transparent color over dark checkerboard spans light and dark tiles where neither bare
+        // black nor bare white reaches 4.5:1 across both tiles, so a solid pill backdrop is added.
+        var darkTransparent = CardColorAccessibility.ResolveCheckerboardTextStyle(0x0000_0000, 0xFF1F_1F1Fu);
+        Assert.Equal(0xFF1F_1F1Fu, darkTransparent.BadgeBackgroundArgb);
+        Assert.Equal(CardColorAccessibility.WhiteArgb, darkTransparent.TextArgb);
+        Assert.True(CardColorAccessibility.ContrastRatio(darkTransparent.TextArgb, 0xFF1F_1F1Fu) >= 4.5);
+
+        // Opaque colors use direct WCAG text contrast without a pill backdrop.
+        var opaqueDark = CardColorAccessibility.ResolveCheckerboardTextStyle(unchecked((int)0xFF00_0000), 0xFF1F_1F1Fu);
+        Assert.Equal(CardColorAccessibility.WhiteArgb, opaqueDark.TextArgb);
+        Assert.Null(opaqueDark.BadgeBackgroundArgb);
+    }
+
+    [Fact]
+    public void PasteDetailLayoutMetrics_FitsWithinCompactSearchWindowHeights()
+    {
+        var minHost = PasteDetailLayoutMetrics.Compute(1280, SearchWindowMetrics.MinHeight);
+        Assert.True(minHost.MaxHeight < SearchWindowMetrics.MinHeight);
+        Assert.Equal(SearchWindowMetrics.MinHeight - PasteDetailLayoutMetrics.VerticalMargin, minHost.MaxHeight);
+        Assert.InRange(minHost.ImagePreviewMaxHeight, PasteDetailLayoutMetrics.MinImagePreviewMaxHeight, PasteDetailLayoutMetrics.DefaultImagePreviewMaxHeight);
+        Assert.InRange(minHost.ColorSwatchHeight, PasteDetailLayoutMetrics.MinColorSwatchHeight, PasteDetailLayoutMetrics.DefaultColorSwatchHeight);
+
+        var defaultHost = PasteDetailLayoutMetrics.Compute(1280, SearchWindowMetrics.DefaultHeight);
+        Assert.True(defaultHost.MaxHeight < SearchWindowMetrics.DefaultHeight);
+        Assert.Equal(SearchWindowMetrics.DefaultHeight - PasteDetailLayoutMetrics.VerticalMargin, defaultHost.MaxHeight);
+
+        var maxHost = PasteDetailLayoutMetrics.Compute(1280, SearchWindowMetrics.MaxHeight);
+        Assert.True(maxHost.MaxHeight < SearchWindowMetrics.MaxHeight);
+
+        var largeHost = PasteDetailLayoutMetrics.Compute(1920, 1080);
+        Assert.Equal(PasteDetailLayoutMetrics.DefaultMaxHeight, largeHost.MaxHeight);
+        Assert.Equal(PasteDetailLayoutMetrics.DefaultWidth, largeHost.Width);
     }
 
     [Fact]

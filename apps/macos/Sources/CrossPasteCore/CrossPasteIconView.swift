@@ -22,6 +22,7 @@ public struct CrossPasteIconView: View {
                     ForEach(Array(layers.enumerated()), id: \.offset) { index, layer in
                         CrossPasteIconLayerShape(icon: icon, layerIndex: index)
                             .fill(style: FillStyle(eoFill: layer.evenOdd))
+                            .opacity(layer.opacity)
                     }
                 }
             case let .monochromeStroke(_, strokeWidth):
@@ -98,8 +99,9 @@ public extension CrossPasteIcon {
                 ctx.translateBy(x: dx, y: dy)
                 ctx.scaleBy(x: scale, y: scale)
                 let color = (tintColor ?? .labelColor).cgColor
-                ctx.setFillColor(color)
                 for (cgPath, layer) in zip(cgPaths, layers) {
+                    let layerColor = color.copy(alpha: color.alpha * CGFloat(layer.opacity)) ?? color
+                    ctx.setFillColor(layerColor)
                     ctx.addPath(cgPath)
                     ctx.fillPath(using: layer.evenOdd ? .evenOdd : .winding)
                 }

@@ -33,7 +33,10 @@ public struct ColorPickerSheetView: View {
     }
 
     public var body: some View {
-        let previewFg = SearchWindowMetrics.bestTextColor(forBackgroundArgb: selectedArgb)
+        let previewStyle = CardColorAccessibility.resolveCheckerboardTextStyle(
+            colorArgb: selectedArgb,
+            surfaceArgb: theme.palette.ui.sectionCardBackground
+        )
 
         VStack(alignment: .leading, spacing: 16) {
             Text(localeStore.t("color_picker"))
@@ -45,7 +48,15 @@ public struct ColorPickerSheetView: View {
                 ColorFormatting.swiftUIColor(fromArgb: selectedArgb)
                 Text(ColorFormatting.rgbaHexString(fromArgb: selectedArgb))
                     .font(.system(size: 18, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(previewFg)
+                    .foregroundStyle(previewStyle.textColor)
+                    .padding(.horizontal, previewStyle.badgeBackgroundColor != nil ? 10 : 0)
+                    .padding(.vertical, previewStyle.badgeBackgroundColor != nil ? 4 : 0)
+                    .background {
+                        if let badgeBg = previewStyle.badgeBackgroundColor {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(badgeBg)
+                        }
+                    }
             }
             .frame(maxWidth: .infinity)
             .frame(height: 88)
@@ -130,7 +141,7 @@ public struct ColorPickerSheetView: View {
     }
 }
 
-private struct CheckerboardPatternView: View {
+struct CheckerboardPatternView: View {
     var body: some View {
         Canvas { context, size in
             let tile: CGFloat = 8

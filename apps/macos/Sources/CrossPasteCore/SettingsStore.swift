@@ -85,6 +85,7 @@ public final class SettingsStore: ObservableObject {
     @Published public private(set) var networkInterfaces: [NetworkInterfaceViewModel] = []
     @Published public private(set) var isLoadingNetworkInterfaces: Bool = true
     @Published public private(set) var isAttached: Bool = false
+    @Published public private(set) var cliStartupProbeState: CliSymlinkState = .probing
     @Published public var lastErrorMessage: String?
 
     /// Only unit tests and SwiftUI previews should allow in-memory mutations while detached from a
@@ -102,6 +103,7 @@ public final class SettingsStore: ObservableObject {
     private var networkInterfacesBridge: NetworkInterfacesListenerBridge?
     private var appliedHostRevision: UInt64 = 0
     private var appliedNetworkInterfacesRevision: UInt64 = 0
+    private var hasStartedCliStartupProbe: Bool = false
 
     public init(
         initialSnapshot: SettingsSnapshot = SettingsStore.defaultSnapshot(),
@@ -231,6 +233,62 @@ public final class SettingsStore: ObservableObject {
         isAttached = false
         appliedHostRevision = 0
         appliedNetworkInterfacesRevision = 0
+        hasStartedCliStartupProbe = false
+        cliStartupProbeState = .probing
+    }
+
+    /// Probes the bundled CLI symlink state once after the host attaches so the one-time
+    /// `InstallCliDialog` prompt can decide whether to appear without blocking the main thread.
+    public func probeCliToolStatusIfNeeded(
+        inspector: @escaping @Sendable () -> CliToolStatus = { inspectCliTool(probeShells: false) }
+    ) {
+        guard !hasStartedCliStartupProbe,
+              isAttached || allowOfflineMutations,
+              snapshot.showInstallCliPrompt
+        else {
+            return
+        }
+        hasStartedCliStartupProbe = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let status = inspector()
+            Task { @MainActor [weak self] in
+                guard let self, self.isAttached || self.allowOfflineMutations else { return }
+                self.cliStartupProbeState = status.state
+            }
+        }
+    }
+
+    public func markCliToolInstalled() {
+        cliStartupProbeState = .installed
+    }
+
+    public func dismissInstallCliPrompt() {
+        _ = update(SettingsPatch(showInstallCliPrompt: false))
+    }
+
+    /// 1:1 with Kotlin `MainWindow.kt` `StartupPrompts`: shows the one-time macOS CLI install
+    /// offer only when the host is attached, `showInstallCliPrompt` is enabled, the CLI symlink
+    /// probe reported `.notInstalled`, and no higher-priority modal (such as
+    /// `GrantAccessibilityDialog`) is currently displayed.
+    public static func shouldShowInstallCliPrompt(
+        isAttached: Bool,
+        showInstallCliPrompt: Bool,
+        cliState: CliSymlinkState,
+        hasBlockingModal: Bool
+    ) -> Bool {
+        isAttached
+            && showInstallCliPrompt
+            && cliState == .notInstalled
+            && !hasBlockingModal
+    }
+
+    public func isShowingInstallCliPrompt(hasBlockingModal: Bool) -> Bool {
+        Self.shouldShowInstallCliPrompt(
+            isAttached: isAttached || allowOfflineMutations,
+            showInstallCliPrompt: snapshot.showInstallCliPrompt,
+            cliState: cliStartupProbeState,
+            hasBlockingModal: hasBlockingModal
+        )
     }
 
     /// Applies a partial settings update through Rust's `ConfigStore` abstraction.
