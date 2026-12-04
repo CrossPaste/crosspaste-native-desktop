@@ -236,6 +236,8 @@ fn wire_card_interactions(outer: &gtk4::Box, card: &PasteCardViewModel, callback
     let kind = card.kind;
     let is_loading = card.is_loading;
     let is_ref_files = card.is_ref_files;
+    let is_remote = card.is_remote;
+    let primary_file_path = card.primary_file_path.clone();
 
     // Primary button press / double-tap
     {
@@ -258,6 +260,7 @@ fn wire_card_interactions(outer: &gtk4::Box, card: &PasteCardViewModel, callback
     // Secondary button (right-click) context menu (uses gesture.widget() to avoid reference cycle).
     {
         let cbs = callbacks.clone();
+        let primary_file_path = primary_file_path.clone();
         let rclick = gtk4::GestureClick::new();
         rclick.set_button(3);
         rclick.connect_pressed(move |gesture, _, x, y| {
@@ -271,6 +274,8 @@ fn wire_card_interactions(outer: &gtk4::Box, card: &PasteCardViewModel, callback
                     kind,
                     is_loading,
                     is_ref_files,
+                    is_remote,
+                    primary_file_path.as_deref(),
                     &cbs,
                 );
             }
@@ -583,6 +588,8 @@ fn show_paste_context_menu(
     kind: PasteKind,
     is_loading: bool,
     is_ref_files: bool,
+    is_remote: bool,
+    primary_file_path: Option<&str>,
     callbacks: &CardCallbacks,
 ) {
     let is_rtl = anchor.direction() == gtk4::TextDirection::Rtl;
@@ -909,7 +916,9 @@ fn show_paste_context_menu(
         }
 
         // 1b. Contributed actions (Kotlin `DesktopPasteComponentModule`: OCR then Plugins)
-        if kind == PasteKind::Image {
+        if kind == PasteKind::Image
+            && crate::ocr::can_extract_text_from_image_path(primary_file_path)
+        {
             let on_extract = callbacks.on_extract_text.clone();
             add_action(
                 &root,
@@ -1028,55 +1037,58 @@ fn show_paste_context_menu(
             tag_count,
         );
 
-        // 3. Sync to cascading submenu
-        let devices = (callbacks.get_connected_devices)();
-        let devices_list = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        let device_count = devices.len();
-        if devices.is_empty() {
-            devices_list.append(&build_empty_context_row(&(callbacks.translate)(
-                "no_connected_devices",
-            )));
-        } else {
-            for dev in devices {
-                let btn = gtk4::Button::new();
-                btn.add_css_class("flat");
-                btn.add_css_class("cp-context-item");
-                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                row.set_hexpand(true);
-                row.set_halign(gtk4::Align::Fill);
-                let leading = icon_image(CrossPasteIcon::Devices, 16);
-                leading.add_css_class("cp-context-item-icon");
-                row.append(&leading);
-                let lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(&dev.display_name)));
-                lbl.set_hexpand(true);
-                lbl.set_xalign(0.0);
-                lbl.set_ellipsize(pango::EllipsizeMode::End);
-                lbl.set_max_width_chars(24);
-                row.append(&lbl);
-                btn.set_child(Some(&row));
-                let on_sync = callbacks.on_sync_to_device.clone();
-                let pop_weak = popover.downgrade();
-                let coord_weak = Rc::downgrade(&coordinator);
-                let target_id = dev.app_instance_id;
-                btn.connect_clicked(move |_| {
-                    if let Some(coord) = coord_weak.upgrade() {
-                        coord.close_active_submenu();
-                    }
-                    if let Some(pop) = pop_weak.upgrade() {
-                        pop.popdown();
-                    }
-                    on_sync(paste_id, target_id.clone());
-                });
-                devices_list.append(&btn);
+        // 3. Sync to cascading submenu (hidden on remote cards because `sync_paste_to_device`
+        // rejects remote pastes, matching macOS and Windows)
+        if !is_remote {
+            let devices = (callbacks.get_connected_devices)();
+            let devices_list = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+            let device_count = devices.len();
+            if devices.is_empty() {
+                devices_list.append(&build_empty_context_row(&(callbacks.translate)(
+                    "no_connected_devices",
+                )));
+            } else {
+                for dev in devices {
+                    let btn = gtk4::Button::new();
+                    btn.add_css_class("flat");
+                    btn.add_css_class("cp-context-item");
+                    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                    row.set_hexpand(true);
+                    row.set_halign(gtk4::Align::Fill);
+                    let leading = icon_image(CrossPasteIcon::Devices, 16);
+                    leading.add_css_class("cp-context-item-icon");
+                    row.append(&leading);
+                    let lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(&dev.display_name)));
+                    lbl.set_hexpand(true);
+                    lbl.set_xalign(0.0);
+                    lbl.set_ellipsize(pango::EllipsizeMode::End);
+                    lbl.set_max_width_chars(24);
+                    row.append(&lbl);
+                    btn.set_child(Some(&row));
+                    let on_sync = callbacks.on_sync_to_device.clone();
+                    let pop_weak = popover.downgrade();
+                    let coord_weak = Rc::downgrade(&coordinator);
+                    let target_id = dev.app_instance_id;
+                    btn.connect_clicked(move |_| {
+                        if let Some(coord) = coord_weak.upgrade() {
+                            coord.close_active_submenu();
+                        }
+                        if let Some(pop) = pop_weak.upgrade() {
+                            pop.popdown();
+                        }
+                        on_sync(paste_id, target_id.clone());
+                    });
+                    devices_list.append(&btn);
+                }
             }
+            add_submenu(
+                &root,
+                CrossPasteIcon::Sync,
+                (callbacks.translate)("sync_to"),
+                devices_list,
+                device_count,
+            );
         }
-        add_submenu(
-            &root,
-            CrossPasteIcon::Sync,
-            (callbacks.translate)("sync_to"),
-            devices_list,
-            device_count,
-        );
 
         // 4. Divider + Delete
         root.append(&build_context_separator());
@@ -1762,9 +1774,9 @@ fn build_color_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
         .color_argb
         .map(ArgbColor::from_argb_i32)
         .unwrap_or(ArgbColor::BLACK);
-    let base_bg = ArgbColor::from_u32(ctx.palette.ui.paste_background);
-    let effective = color.composite_over(base_bg);
-    let ink = effective.best_text_color();
+    // Checkerboard tiles painted by `build_checkerboard_canvas()` are `#FFFFFF` and `#E2E2E2`.
+    let text_style =
+        color.resolve_checkerboard_text_style(ArgbColor::WHITE, ArgbColor::from_u32(0xFFE2_E2E2));
 
     let hex_text = if !ctx.card.preview.is_empty() && ctx.card.preview.starts_with('#') {
         ctx.card.preview.clone()
@@ -1792,7 +1804,7 @@ fn build_color_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
         &format!(
             "box {{ background-color: {}; color: {}; }}",
             color.to_css_rgba(),
-            ink.to_css_rgba()
+            text_style.text.to_css_rgba()
         ),
     );
 
@@ -1802,7 +1814,27 @@ fn build_color_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     label.set_valign(gtk4::Align::Center);
     label.set_vexpand(true);
     label.set_hexpand(true);
-    swatch.append(&label);
+    if let Some(pill) = text_style.backdrop_pill {
+        label.set_vexpand(false);
+        label.set_hexpand(false);
+        let holder = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        holder.set_halign(gtk4::Align::Center);
+        holder.set_valign(gtk4::Align::Center);
+        holder.set_vexpand(true);
+        holder.set_hexpand(true);
+        apply_inline_css(
+            &label,
+            &format!(
+                "label.cp-color-hex-label {{ background-color: {}; color: {}; padding: 3px 10px; border-radius: 6px; }}",
+                pill.to_css_rgba(),
+                text_style.text.to_css_rgba()
+            ),
+        );
+        holder.append(&label);
+        swatch.append(&holder);
+    } else {
+        swatch.append(&label);
+    }
 
     if color.a < 0xFF {
         overlay.add_overlay(&swatch);
@@ -2263,7 +2295,7 @@ fn build_bottom_gradient(text: &str, background: ArgbColor) -> gtk4::Box {
 }
 
 /// 5px `#E2E2E2` / `#FFFFFF` checkerboard matching Kotlin `TransparentBackground`.
-fn build_checkerboard_canvas() -> gtk4::DrawingArea {
+pub(crate) fn build_checkerboard_canvas() -> gtk4::DrawingArea {
     let area = gtk4::DrawingArea::new();
     area.set_hexpand(true);
     area.set_vexpand(true);

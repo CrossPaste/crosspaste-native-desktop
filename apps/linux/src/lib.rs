@@ -17,6 +17,7 @@ pub mod network_monitor;
 pub mod ocr;
 pub mod paste_action;
 pub mod paste_panel_model;
+pub mod portal_settings;
 pub mod search_keys;
 pub mod session;
 pub mod sound;

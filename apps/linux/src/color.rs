@@ -12,6 +12,14 @@ pub struct ArgbColor {
     pub b: u8,
 }
 
+/// Foreground text color plus optional high-contrast backdrop pill for labels painted over a
+/// color swatch (including translucent colors over a two-tone checkerboard).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckerboardTextStyle {
+    pub text: ArgbColor,
+    pub backdrop_pill: Option<ArgbColor>,
+}
+
 impl ArgbColor {
     pub const BLACK: Self = Self::from_u32(0xFF00_0000);
     pub const WHITE: Self = Self::from_u32(0xFFFF_FFFF);
@@ -210,6 +218,54 @@ impl ArgbColor {
         }
 
         base
+    }
+
+    /// Resolves a readable foreground text color (and optional backdrop pill) for labels painted
+    /// over `self` on a two-tone checkerboard (`light_tile` / `dark_tile`), matching macOS and
+    /// Windows `CardColorAccessibility.resolveCheckerboardTextStyle`.
+    pub fn resolve_checkerboard_text_style(
+        self,
+        light_tile: Self,
+        dark_tile: Self,
+    ) -> CheckerboardTextStyle {
+        const MIN_CONTRAST: f32 = 4.5;
+        if self.a == 0xFF {
+            return CheckerboardTextStyle {
+                text: self.best_text_color(),
+                backdrop_pill: None,
+            };
+        }
+
+        let over_light = self.composite_over(light_tile);
+        let over_dark = self.composite_over(dark_tile);
+
+        let min_black = over_light
+            .contrast_ratio(Self::BLACK)
+            .min(over_dark.contrast_ratio(Self::BLACK));
+        let min_white = over_light
+            .contrast_ratio(Self::WHITE)
+            .min(over_dark.contrast_ratio(Self::WHITE));
+
+        let (text, worst_contrast) = if min_black >= min_white {
+            (Self::BLACK, min_black)
+        } else {
+            (Self::WHITE, min_white)
+        };
+
+        let backdrop_pill = if worst_contrast < MIN_CONTRAST {
+            if text == Self::WHITE {
+                Some(Self::new(0xB0, 0x00, 0x00, 0x00))
+            } else {
+                Some(Self::new(0xCC, 0xFF, 0xFF, 0xFF))
+            }
+        } else {
+            None
+        };
+
+        CheckerboardTextStyle {
+            text,
+            backdrop_pill,
+        }
     }
 }
 
@@ -710,5 +766,30 @@ mod tests {
         assert!((i32::from(back.r) - i32::from(orig.r)).abs() <= 1);
         assert!((i32::from(back.g) - i32::from(orig.g)).abs() <= 1);
         assert!((i32::from(back.b) - i32::from(orig.b)).abs() <= 1);
+    }
+
+    #[test]
+    fn checkerboard_text_style_picks_dark_ink_for_translucent_colors_on_light_checkerboard() {
+        let light = ArgbColor::WHITE;
+        let dark = ArgbColor::from_u32(0xFFE2_E2E2);
+
+        // Very translucent dark color over bright checkerboard must use black text (never white).
+        let faint_black = ArgbColor::new(0x20, 0x00, 0x00, 0x00);
+        let style = faint_black.resolve_checkerboard_text_style(light, dark);
+        assert_eq!(style.text, ArgbColor::BLACK);
+        assert_eq!(style.backdrop_pill, None);
+
+        // Mostly opaque dark color over checkerboard uses white text.
+        let deep_navy = ArgbColor::new(0xE0, 0x10, 0x20, 0x40);
+        let style = deep_navy.resolve_checkerboard_text_style(light, dark);
+        assert_eq!(style.text, ArgbColor::WHITE);
+        assert_eq!(style.backdrop_pill, None);
+
+        // When checkerboard tiles span light and dark extremes (so black fails on dark tile
+        // while white fails on light tile), a contrast backdrop pill is emitted.
+        let translucent_mid = ArgbColor::new(0x40, 0x80, 0x80, 0x80);
+        let style = translucent_mid
+            .resolve_checkerboard_text_style(ArgbColor::WHITE, ArgbColor::from_u32(0xFF40_4040));
+        assert!(style.backdrop_pill.is_some());
     }
 }

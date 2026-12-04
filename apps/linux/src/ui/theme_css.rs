@@ -597,12 +597,29 @@ entry.cp-card-title-entry {{
     background-color: {app_bg};
 }}
 
-/* Empty state */
+/* Empty state (`PasteEmptyScreenView.kt`: 22 pt titleLarge) */
 .cp-empty-tips {{
     color: {general_fg};
-    font-size: 16px;
+    font-size: 22px;
     font-weight: 500;
     opacity: 0.72;
+}}
+
+.cp-empty-clear-btn {{
+    margin-top: 10px;
+    padding: 6px 16px;
+    border-radius: 999px;
+    background-color: {secondary_container};
+    color: {on_secondary_container};
+    font-size: 13px;
+    font-weight: 600;
+    border: none;
+    background-image: none;
+}}
+
+.cp-empty-clear-btn:hover {{
+    background-color: {primary_container};
+    color: {on_primary_container};
 }}
 
 /* Notification toast & status banners */
@@ -1097,6 +1114,12 @@ button.cp-setting-row:hover {{
     font-weight: 600;
 }}
 
+.cp-keycap.cp-keycap-error {{
+    background-color: {error_bg};
+    color: {error_fg};
+    border-color: {error};
+}}
+
 .cp-pin-display {{
     font-size: 28px;
     font-weight: 700;
@@ -1397,6 +1420,92 @@ button.cp-paste-panel-row.highlighted {{
 
 label.cp-paste-panel-row-label {{
     font-size: 13px;
+}}
+
+/* Paste Detail Dialog (`PasteDetailSheetView` / `PasteDetailDialog` parity) */
+window.cp-detail-window {{
+    background-color: {general_bg};
+    color: {on_surface};
+}}
+
+.cp-detail-header {{
+    padding: 14px 18px;
+}}
+
+.cp-detail-title {{
+    font-size: 15px;
+    font-weight: 700;
+}}
+
+.cp-detail-subtitle {{
+    font-size: 12px;
+    opacity: 0.82;
+}}
+
+.cp-detail-body-scroll {{
+    background-color: {paste_bg};
+    border: 1px solid {outline_variant};
+    border-radius: 10px;
+}}
+
+.cp-detail-textview {{
+    background-color: transparent;
+    color: {on_surface};
+    font-size: 13px;
+    padding: 12px;
+}}
+
+.cp-detail-textview text {{
+    background-color: transparent;
+    color: {on_surface};
+}}
+
+.cp-detail-url-title {{
+    font-size: 15px;
+    font-weight: 600;
+    color: {on_surface};
+}}
+
+.cp-detail-url-raw {{
+    font-size: 13px;
+    color: {primary};
+}}
+
+.cp-detail-file-header {{
+    font-size: 12px;
+    font-weight: 600;
+    color: {on_surface_subtle};
+}}
+
+.cp-detail-file-row {{
+    padding: 6px 10px;
+    border-radius: 8px;
+    background-color: {surface_container};
+}}
+
+button.cp-detail-tag-chip {{
+    min-height: 26px;
+    padding: 2px 10px;
+    border-radius: 999px;
+    border: 1px solid {outline_variant};
+    background-color: {surface_container};
+    background-image: none;
+    color: {on_surface};
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+button.cp-detail-tag-chip.cp-active {{
+    border-color: {primary};
+    background-color: {primary_container};
+    color: {on_primary_container};
+    font-weight: 600;
+}}
+
+.cp-detail-footer {{
+    padding: 10px 16px 14px 16px;
+    border-top: 1px solid {outline_variant};
+    background-color: {general_bg};
 }}
 "#
     )
