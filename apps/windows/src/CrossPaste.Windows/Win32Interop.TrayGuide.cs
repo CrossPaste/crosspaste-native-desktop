@@ -67,6 +67,7 @@ internal static unsafe partial class Win32Interop
 
         PixelRect? trayNotifyRect = null;
         PixelRect? overflowChevronRect = null;
+        var chevronProbeCompleted = false;
 
         if (shellTrayHwnd != 0)
         {
@@ -85,13 +86,24 @@ internal static unsafe partial class Win32Interop
                     && TryGetPixelWindowRect(chevronHwnd, out var classicChevron))
                 {
                     overflowChevronRect = classicChevron;
+                    chevronProbeCompleted = true;
+                }
+                else if (!SupportsWindows11Blur)
+                {
+                    // Classic Win10 / Win11 21H2 taskbar without a visible Button HWND confirms
+                    // no overflow chevron is displayed.
+                    chevronProbeCompleted = true;
                 }
             }
 
             // Windows 11 22H2 / 23H2 / 24H2 XAML taskbar chevron button via NativeAOT-safe COM UIA.
             if (overflowChevronRect is null && allowUiAutomation)
             {
-                overflowChevronRect = TryFindWin11OverflowChevronRect(shellTrayHwnd);
+                overflowChevronRect = TryFindWin11OverflowChevronRect(shellTrayHwnd, out var uiaCompleted);
+                if (uiaCompleted)
+                {
+                    chevronProbeCompleted = true;
+                }
             }
         }
 
@@ -109,7 +121,8 @@ internal static unsafe partial class Win32Interop
             TaskbarRect: taskbarRect,
             TrayNotifyRect: trayNotifyRect,
             OverflowChevronRect: overflowChevronRect,
-            TrayIconRect: trayIconRect);
+            TrayIconRect: trayIconRect,
+            ChevronProbeCompleted: chevronProbeCompleted);
     }
 
     /// <summary>
@@ -304,9 +317,12 @@ internal static unsafe partial class Win32Interop
     /// <summary>
     /// Locates the Windows 11 22H2+ XAML taskbar "Show hidden icons" chevron (<c>^</c>) bounding
     /// rectangle using raw COM vtable calls into <c>IUIAutomation</c> (100% NativeAOT-compatible).
+    /// Sets <paramref name="probeCompleted"/> to <c>true</c> only when UIA attached to
+    /// <paramref name="shellTrayHwnd"/> and completed its queries without COM failure.
     /// </summary>
-    private static PixelRect? TryFindWin11OverflowChevronRect(nint shellTrayHwnd)
+    private static PixelRect? TryFindWin11OverflowChevronRect(nint shellTrayHwnd, out bool probeCompleted)
     {
+        probeCompleted = false;
         var hrInit = CoInitializeEx(0, CoinitMultithreaded);
         var shouldUninit = hrInit is 0 or 1; // S_OK or S_FALSE
 
@@ -327,30 +343,34 @@ internal static unsafe partial class Win32Interop
             }
 
             // Prefer the dedicated Windows 11 chevron XAML class name first.
-            if (TryFindDescendantBoundingRectByStringProperty(
-                    automation,
-                    taskbarElem,
-                    UiaClassNamePropertyId,
-                    "SystemTray.ChevronIconView",
-                    out var chevronRect))
+            var (classQueryOk, chevronRect) = TryFindDescendantBoundingRectByStringProperty(
+                automation,
+                taskbarElem,
+                UiaClassNamePropertyId,
+                "SystemTray.ChevronIconView");
+            if (chevronRect is PixelRect foundChevron)
             {
-                return chevronRect;
+                probeCompleted = true;
+                return foundChevron;
             }
 
             // Fallback: Button with AutomationId == "SystemTrayIcon" inside Shell_TrayWnd.
-            if (TryFindDescendantButtonByAutomationId(
-                    automation,
-                    taskbarElem,
-                    "SystemTrayIcon",
-                    out var buttonRect))
+            var (buttonQueryOk, buttonRect) = TryFindDescendantButtonByAutomationId(
+                automation,
+                taskbarElem,
+                "SystemTrayIcon");
+            if (buttonRect is PixelRect foundButton)
             {
-                return buttonRect;
+                probeCompleted = true;
+                return foundButton;
             }
 
+            probeCompleted = classQueryOk && buttonQueryOk;
             return null;
         }
         catch
         {
+            probeCompleted = false;
             return null;
         }
         finally
@@ -364,20 +384,18 @@ internal static unsafe partial class Win32Interop
         }
     }
 
-    private static bool TryFindDescendantBoundingRectByStringProperty(
+    private static (bool QuerySucceeded, PixelRect? Rect) TryFindDescendantBoundingRectByStringProperty(
         nint automation,
         nint rootElement,
         int propertyId,
-        string expectedValue,
-        out PixelRect rect)
+        string expectedValue)
     {
-        rect = default;
         nint condition = 0;
         nint found = 0;
         var bstr = SysAllocString(expectedValue);
         if (bstr == 0)
         {
-            return false;
+            return (false, null);
         }
 
         try
@@ -385,15 +403,20 @@ internal static unsafe partial class Win32Interop
             var variant = new ComVariant { vt = VtBstr, bstrVal = bstr };
             if (UiaCreatePropertyCondition(automation, propertyId, variant, out condition) != 0 || condition == 0)
             {
-                return false;
+                return (false, null);
             }
 
-            if (UiaFindFirst(rootElement, TreeScopeDescendants, condition, out found) != 0 || found == 0)
+            if (UiaFindFirst(rootElement, TreeScopeDescendants, condition, out found) != 0)
             {
-                return false;
+                return (false, null);
             }
 
-            return TryReadUiaBoundingRect(found, out rect);
+            if (found == 0)
+            {
+                return (true, null);
+            }
+
+            return TryReadUiaBoundingRect(found);
         }
         finally
         {
@@ -403,13 +426,11 @@ internal static unsafe partial class Win32Interop
         }
     }
 
-    private static bool TryFindDescendantButtonByAutomationId(
+    private static (bool QuerySucceeded, PixelRect? Rect) TryFindDescendantButtonByAutomationId(
         nint automation,
         nint rootElement,
-        string automationId,
-        out PixelRect rect)
+        string automationId)
     {
-        rect = default;
         nint typeCond = 0;
         nint idCond = 0;
         nint andCond = 0;
@@ -417,7 +438,7 @@ internal static unsafe partial class Win32Interop
         var bstr = SysAllocString(automationId);
         if (bstr == 0)
         {
-            return false;
+            return (false, null);
         }
 
         try
@@ -426,27 +447,32 @@ internal static unsafe partial class Win32Interop
             if (UiaCreatePropertyCondition(automation, UiaControlTypePropertyId, typeVariant, out typeCond) != 0
                 || typeCond == 0)
             {
-                return false;
+                return (false, null);
             }
 
             var idVariant = new ComVariant { vt = VtBstr, bstrVal = bstr };
             if (UiaCreatePropertyCondition(automation, UiaAutomationIdPropertyId, idVariant, out idCond) != 0
                 || idCond == 0)
             {
-                return false;
+                return (false, null);
             }
 
             if (UiaCreateAndCondition(automation, typeCond, idCond, out andCond) != 0 || andCond == 0)
             {
-                return false;
+                return (false, null);
             }
 
-            if (UiaFindFirst(rootElement, TreeScopeDescendants, andCond, out found) != 0 || found == 0)
+            if (UiaFindFirst(rootElement, TreeScopeDescendants, andCond, out found) != 0)
             {
-                return false;
+                return (false, null);
             }
 
-            return TryReadUiaBoundingRect(found, out rect);
+            if (found == 0)
+            {
+                return (true, null);
+            }
+
+            return TryReadUiaBoundingRect(found);
         }
         finally
         {
@@ -458,21 +484,21 @@ internal static unsafe partial class Win32Interop
         }
     }
 
-    private static bool TryReadUiaBoundingRect(nint element, out PixelRect rect)
+    private static (bool QuerySucceeded, PixelRect? Rect) TryReadUiaBoundingRect(nint element)
     {
-        if (UiaGetCurrentBoundingRectangle(element, out var raw) == 0)
+        if (UiaGetCurrentBoundingRectangle(element, out var raw) != 0)
         {
-            var width = raw.Right - raw.Left;
-            var height = raw.Bottom - raw.Top;
-            if (width > 0 && height > 0)
-            {
-                rect = new PixelRect(raw.Left, raw.Top, width, height);
-                return true;
-            }
+            return (false, null);
         }
 
-        rect = default;
-        return false;
+        var width = raw.Right - raw.Left;
+        var height = raw.Bottom - raw.Top;
+        if (width > 0 && height > 0)
+        {
+            return (true, new PixelRect(raw.Left, raw.Top, width, height));
+        }
+
+        return (true, null);
     }
 
     private static void ReleaseComObject(nint ptr)

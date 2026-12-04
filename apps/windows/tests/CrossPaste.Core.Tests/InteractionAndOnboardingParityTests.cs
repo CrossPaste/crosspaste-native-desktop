@@ -1354,7 +1354,7 @@ public sealed class InteractionAndOnboardingParityTests
             TaskbarRect: new PixelRect(0, 0, 1920, 48),
             OverflowChevronRect: new PixelRect(1700, 6, 32, 36))));
 
-        // Hidden-icons chevron disabled & CrossPaste icon already directly visible -> skip.
+        // Hidden-icons chevron disabled & CrossPaste icon already directly visible (probe completed) -> skip.
         Assert.False(TrayGuideBubbleMetrics.ShouldShowBubble(new TrayAnchorProbe(
             MonitorBounds: monitor,
             WorkArea: bottomWork,
@@ -1362,7 +1362,28 @@ public sealed class InteractionAndOnboardingParityTests
             TaskbarRect: bottomTaskbar,
             TrayNotifyRect: trayNotify,
             OverflowChevronRect: null,
-            TrayIconRect: icon)));
+            TrayIconRect: icon,
+            ChevronProbeCompleted: true)));
+
+        // Windows 11 UIA timeout/fallback (ChevronProbeCompleted == false): Shell_NotifyIconGetRect
+        // returns the overflow chevron rect for hidden icons -> MUST keep showing and anchor to it.
+        var uiaFallbackProbe = new TrayAnchorProbe(
+            MonitorBounds: monitor,
+            WorkArea: bottomWork,
+            DpiScale: 1.0,
+            TaskbarRect: bottomTaskbar,
+            TrayNotifyRect: trayNotify,
+            OverflowChevronRect: null,
+            TrayIconRect: chevron,
+            ChevronProbeCompleted: false);
+        Assert.True(TrayGuideBubbleMetrics.ShouldShowBubble(uiaFallbackProbe));
+        var fallbackPlacement = TrayGuideBubbleMetrics.ComputePlacement(uiaFallbackProbe);
+        Assert.Equal(TrayAnchorSource.TrayIcon, fallbackPlacement.AnchorSource);
+        var expectedChevronCenterX = chevron.X + (chevron.Width / 2.0);
+        Assert.Equal(
+            (expectedChevronCenterX - fallbackPlacement.WindowRect.X) / fallbackPlacement.WindowRect.Width,
+            fallbackPlacement.TailCenterFraction,
+            precision: 4);
 
         // Windows 10 right-docked vertical taskbar -> skip, and ResolveAnchor never collapses AnchorY to 0.
         var rightTaskbar = new PixelRect(1880, 0, 40, 1080);

@@ -26,7 +26,8 @@ public readonly record struct TrayAnchorProbe(
     PixelRect? TaskbarRect = null,
     PixelRect? TrayNotifyRect = null,
     PixelRect? OverflowChevronRect = null,
-    PixelRect? TrayIconRect = null);
+    PixelRect? TrayIconRect = null,
+    bool ChevronProbeCompleted = true);
 
 public readonly record struct TrayGuideAnchor(
     double AnchorX,
@@ -120,8 +121,11 @@ public static class TrayGuideBubbleMetrics
     /// <summary>
     /// Returns <c>true</c> only when the hidden-tray bubble guide should be displayed for
     /// <paramref name="probe"/>: skips Windows 10 left/right vertical taskbars (where a top/bottom
-    /// speech tail would mispoint) and skips when no overflow chevron exists because CrossPaste's
-    /// tray icon is already directly visible on the taskbar.
+    /// speech tail would mispoint) and skips when the overflow-chevron probe completed without
+    /// finding a chevron while CrossPaste's tray icon is directly visible on the taskbar.
+    /// When the chevron probe timed out or could not run (<c>ChevronProbeCompleted == false</c>),
+    /// <c>TrayIconRect</c> may still be the Windows 11 overflow chevron rect for a hidden icon and
+    /// is preserved so first-launch guidance is never silently dropped.
     /// </summary>
     public static bool ShouldShowBubble(TrayAnchorProbe probe)
     {
@@ -130,7 +134,12 @@ public static class TrayGuideBubbleMetrics
             return false;
         }
 
-        return ResolveAnchor(probe).Source != TrayAnchorSource.TrayIcon;
+        if (probe.ChevronProbeCompleted && ResolveAnchor(probe).Source == TrayAnchorSource.TrayIcon)
+        {
+            return false;
+        }
+
+        return true;
     }
 
     public static TrayGuideAnchor ResolveAnchor(TrayAnchorProbe probe)
