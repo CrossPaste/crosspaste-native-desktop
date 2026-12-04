@@ -49,6 +49,14 @@ impl Emitter {
         ResolveCallback::new(self.version_relation.clone(), None, on_complete)
     }
 
+    /// Kotlin `createCallback` with `onReconnectFailure`: used by `fast_reconnect` so a
+    /// failed immediate attempt falls back to the short retry step while preserving any
+    /// already-scheduled earlier poll deadline.
+    fn reconnect_callback(&self) -> ResolveCallback {
+        self.callback(None)
+            .with_reconnect_failure(self.sync_polling_manager.clone())
+    }
+
     /// Kotlin `createPollingCallback`: a failed poll moves the backoff.
     fn polling_callback(&self) -> ResolveCallback {
         ResolveCallback::new(
@@ -85,14 +93,23 @@ impl Emitter {
 
         if current.connect_state != previous.connect_state {
             match current.connect_state {
-                // Kotlin also asks mDNS to refresh the device here, and in the three states
-                // below (comes with mDNS). Reconnect at once only after a connection
-                // dropped; a failed attempt (CONNECTING to DISCONNECTED) is retried by
-                // polling, with backoff.
+                // Ask active mDNS to refresh this device when entering non-connected states.
+                // Reconnect at once only after a connection dropped; a failed attempt
+                // (CONNECTING to DISCONNECTED) is retried by polling, with backoff.
                 sync_state::DISCONNECTED => {
+                    self.emit(SyncEvent::RefreshSyncInfo {
+                        app_instance_id: current.app_instance_id.clone(),
+                        host_info_list: current.host_info_list.clone(),
+                    });
                     if previous.connect_state == sync_state::CONNECTED {
                         self.resolve(current, self.callback(None));
                     }
+                }
+                sync_state::INCOMPATIBLE | sync_state::UNMATCHED | sync_state::UNVERIFIED => {
+                    self.emit(SyncEvent::RefreshSyncInfo {
+                        app_instance_id: current.app_instance_id.clone(),
+                        host_info_list: current.host_info_list.clone(),
+                    });
                 }
                 sync_state::CONNECTED => {
                     self.sync_polling_manager.reset();
@@ -102,8 +119,7 @@ impl Emitter {
                     self.resolve(current, self.callback(None));
                 }
                 // CONNECTING: the resolver finishes the pass by itself, and polling picks up
-                // a pass that never finished (an app restart). INCOMPATIBLE, UNMATCHED,
-                // UNVERIFIED: only the mDNS refresh.
+                // a pass that never finished (an app restart).
                 _ => {}
             }
             return;
@@ -224,11 +240,17 @@ impl SyncHandler {
     }
 
     /// Discovery-driven fast reconnect, for when mDNS sees a paired but disconnected peer
-    /// again: clears the backoff, so polling retries promptly if this attempt races the
-    /// peer's server coming up, then resolves at once.
+    /// again or a user-initiated reconnect triggers: clears the failure backoff without
+    /// pushing any already-scheduled earlier poll further out, then resolves at once and
+    /// falls back to the short retry step if this attempt still lands in `DISCONNECTED`.
     pub fn fast_reconnect(&self) {
-        self.emitter.sync_polling_manager.reset();
-        self.force_resolve();
+        self.emitter
+            .sync_polling_manager
+            .reset_backoff_preserving_earlier_deadline();
+        self.emitter.emit(SyncEvent::ForceResolve {
+            sync_runtime_info: self.current_sync_runtime_info(),
+            callback: self.emitter.reconnect_callback(),
+        });
     }
 
     pub fn update_allow_send(&self, allow_send: bool) {
@@ -384,14 +406,16 @@ mod tests {
         assert_eq!(h.next().await, "Resolve");
         assert_eq!(h.handler.sync_polling_manager().current_fail_count(), 0);
 
-        // A dropped connection reconnects at once
+        // A dropped connection asks mDNS to refresh the peer and reconnects at once
         h.change(|info| info.connect_state = sync_state::DISCONNECTED);
+        assert_eq!(h.next().await, "RefreshSyncInfo");
         assert_eq!(h.next().await, "Resolve");
 
-        // A failed attempt waits for polling, and its write does not move the backoff
+        // A failed attempt asks mDNS to refresh and waits for polling without moving the backoff
         h.change(|info| info.connect_state = sync_state::CONNECTING);
         h.assert_quiet().await;
         h.change(|info| info.connect_state = sync_state::DISCONNECTED);
+        assert_eq!(h.next().await, "RefreshSyncInfo");
         h.assert_quiet().await;
         assert_eq!(h.handler.sync_polling_manager().current_fail_count(), 0);
 
@@ -401,6 +425,7 @@ mod tests {
             sync_state::UNMATCHED,
         ] {
             h.change(|info| info.connect_state = state);
+            assert_eq!(h.next().await, "RefreshSyncInfo");
             h.assert_quiet().await;
         }
     }
@@ -485,5 +510,34 @@ mod tests {
         handler.cancel_scope();
         tokio::time::advance(Duration::from_secs(600)).await;
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_reconnect_failure_triggers_short_retry_without_affecting_manual_force_resolve() {
+        let device = Device::new("desktop");
+        let info = device.know_as("phone", 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let handler = SyncHandler::new(info, sender);
+        events.recv().await.unwrap(); // initial Resolve
+
+        // Manual force_resolve does not move backoff on reconnect failure.
+        handler.force_resolve();
+        let SyncEvent::ForceResolve { callback, .. } = events.recv().await.unwrap() else {
+            panic!("expected ForceResolve");
+        };
+        callback.mark_reconnect_failure();
+        assert_eq!(handler.sync_polling_manager().current_fail_count(), 0);
+
+        // fast_reconnect resets backoff, then on DISCONNECTED moves to step 1 (1_500ms).
+        handler.sync_polling_manager().fail();
+        handler.sync_polling_manager().fail();
+        handler.fast_reconnect();
+        assert_eq!(handler.sync_polling_manager().current_fail_count(), 0);
+        let SyncEvent::ForceResolve { callback, .. } = events.recv().await.unwrap() else {
+            panic!("expected ForceResolve");
+        };
+        callback.mark_reconnect_failure();
+        assert_eq!(handler.sync_polling_manager().current_fail_count(), 1);
+        handler.cancel_scope();
     }
 }

@@ -17,7 +17,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::net::plugin::server_encryption::server_encryption;
-use crate::net::routing::pairing_v3::pairing_v3_routing;
+use crate::net::routing::pairing_v3::pairing_v3_routing_with_sync;
 use crate::net::routing::paste::{PasteRouting, paste_routing};
 use crate::net::routing::pull::{PullRouting, pull_routing};
 use crate::net::routing::sync::{SyncRouting, sync_routing};
@@ -46,10 +46,11 @@ pub fn server_module(
         .clone()
         .unwrap_or_else(|| Arc::new(PairingVersionCoordinator::new()));
     Router::new()
-        .merge(sync_routing(sync))
-        .merge(pairing_v3_routing(
+        .merge(sync_routing(sync.clone()))
+        .merge(pairing_v3_routing_with_sync(
             pairing_protocol_v3_service,
             version_coordinator,
+            Some(sync),
         ))
         .merge(pull_routing(pull))
         .merge(paste_routing(paste))
@@ -190,6 +191,7 @@ mod tests {
         server: PasteServer,
         service: Arc<PairingProtocolV3Service>,
         secure_io: Arc<crosspaste_storage::secure::SqlSecureDao>,
+        sync_runtime_info_dao: Arc<crosspaste_storage::sync::SqlSyncRuntimeInfoDao>,
         to: HostAndPort,
     }
 
@@ -235,6 +237,7 @@ mod tests {
             secure_store.clone(),
             Arc::default(),
         );
+        let sync_runtime_info_dao = sync.sync_runtime_info_dao.clone();
         let server = PasteServer::new(
             0,
             server_module(
@@ -252,6 +255,7 @@ mod tests {
             server,
             service,
             secure_io,
+            sync_runtime_info_dao,
             to: HostAndPort::new("127.0.0.1", port),
         }
     }
@@ -494,5 +498,75 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.is_connect(), "{error}");
+    }
+
+    #[tokio::test]
+    async fn pairing_v3_commit_registers_peer_immediately_from_sync_info_header() {
+        use crate::app_info_factory::create_app_info;
+        use crate::endpoint_info_factory::EndpointInfoFactory;
+        use crate::net::network_interface::{
+            DiscoverySelection, NetworkInterfaceInfo, NetworkInterfaceService,
+        };
+        use crate::net::sync_info_advertiser::SyncInfoAdvertiser;
+        use crate::net::sync_info_factory::SyncInfoFactory;
+        use crate::platform_utils::platform;
+
+        let acceptor = acceptor().await;
+        let (_port_tx, port_rx) = watch::channel(16789u16);
+        let interfaces = Arc::new(NetworkInterfaceService::with_enumerate(
+            DiscoverySelection {
+                enable_discovery: true,
+                use_network_interfaces: "[]".into(),
+            },
+            Box::new(|| {
+                vec![NetworkInterfaceInfo {
+                    name: "en0".into(),
+                    network_prefix_length: 24,
+                    host_address: "192.168.10.55".into(),
+                    is_likely_virtual: false,
+                }]
+            }),
+        ));
+        let advertiser = Arc::new(SyncInfoAdvertiser::new(
+            interfaces,
+            Arc::new(SyncInfoFactory::new(
+                create_app_info(INITIATOR_ID.into()),
+                EndpointInfoFactory::new(port_rx, platform().clone()),
+            )),
+        ));
+        let transport = Arc::new(
+            PairingV3ClientApi::new(Arc::new(PasteClient::new(
+                INITIATOR_ID.into(),
+                Arc::new(SecureStore::in_memory()),
+            )))
+            .with_sync_info_advertiser(advertiser),
+        );
+        let (initiator, _, _) = service(INITIATOR_ID, Options::default(), transport);
+
+        let PairingV3StartResult::Started { session_id, .. } = initiator
+            .start_pairing(ACCEPTOR_ID, "Acceptor", &acceptor.to)
+            .await
+        else {
+            panic!("expected started");
+        };
+        let result = initiator
+            .submit_pin(&session_id, &acceptor.displayed_pin(), &acceptor.to)
+            .await;
+        assert_eq!(
+            result,
+            PairingV3PinResult::Paired {
+                peer_app_instance_id: ACCEPTOR_ID.into()
+            }
+        );
+
+        let registered = acceptor
+            .sync_runtime_info_dao
+            .get_sync_runtime_info(INITIATOR_ID)
+            .unwrap()
+            .expect("acceptor must immediately register initiator SyncInfo on commit");
+        assert_eq!(registered.port, 16789);
+        assert_eq!(registered.host_info_list.len(), 1);
+        assert_eq!(registered.host_info_list[0].host_address, "192.168.10.55");
+        acceptor.server.stop().await;
     }
 }

@@ -1,8 +1,8 @@
 //! Receive sessions for Kotlin's chunked HTTP push protocol.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock, TryLockError};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, TryLockError, Weak};
 use std::time::Duration;
 
 use base64::Engine;
@@ -27,6 +27,7 @@ use crate::sync::file_receive_destination::FileReceiveDestination;
 use crate::sync::files_index::{
     CHUNK_SIZE, FilesIndex, discard_file_receive, validate_file_transfer_metadata,
 };
+use crate::sync::paste_sync_service::PasteSyncService;
 use crate::sync::progress::{PasteSyncProgressManager, ProgressGuard};
 
 const MAX_ACTIVE: usize = 16;
@@ -39,6 +40,7 @@ pub struct PushSessionManager {
     identity: Arc<SecureKeyPair>,
     destination: FileReceiveDestination,
     pasteboard: Option<Arc<crate::paste::macos_pasteboard_service::MacosPasteboardService>>,
+    paste_sync: OnceLock<Weak<PasteSyncService>>,
     accepting: RwLock<bool>,
     slots: Arc<Semaphore>,
     sessions: Mutex<HashMap<i64, Arc<PushSession>>>,
@@ -49,6 +51,7 @@ pub struct PushSessionManager {
 struct PushSession {
     paste: PasteData,
     receipt: Option<i64>,
+    relay_seen: BTreeSet<String>,
     token: String,
     files: FilesIndex,
     directories: Vec<PathBuf>,
@@ -87,6 +90,7 @@ impl PushSessionManager {
             identity,
             destination: FileReceiveDestination::new(config),
             pasteboard: None,
+            paste_sync: OnceLock::new(),
             accepting: RwLock::new(true),
             slots: Arc::new(Semaphore::new(MAX_ACTIVE)),
             sessions: Mutex::default(),
@@ -108,6 +112,10 @@ impl PushSessionManager {
         self
     }
 
+    pub fn attach_paste_sync(&self, sync: &Arc<PasteSyncService>) {
+        let _ = self.paste_sync.set(Arc::downgrade(sync));
+    }
+
     pub fn with_config_manager(
         mut self,
         config_manager: Arc<crate::config::ConfigManager>,
@@ -122,7 +130,15 @@ impl PushSessionManager {
         self
     }
 
-    pub fn prepare(&self, mut paste: PasteData) -> Result<PushPrepareResponse, Code> {
+    pub fn prepare(&self, paste: PasteData) -> Result<PushPrepareResponse, Code> {
+        self.prepare_with_seen(paste, BTreeSet::new())
+    }
+
+    pub fn prepare_with_seen(
+        &self,
+        mut paste: PasteData,
+        relay_seen: BTreeSet<String>,
+    ) -> Result<PushPrepareResponse, Code> {
         let accepting = self.accepting.read().unwrap_or_else(|e| e.into_inner());
         if !*accepting {
             return Err(Code::PUSH_SESSION_REJECTED);
@@ -189,6 +205,7 @@ impl PushSessionManager {
             Arc::new(PushSession {
                 paste,
                 receipt,
+                relay_seen,
                 token,
                 files,
                 directories: created_directories,
@@ -399,6 +416,13 @@ impl PushSessionManager {
         }
         if let Some(pasteboard) = &self.pasteboard {
             pasteboard.enqueue_remote_paste(session.paste.clone());
+        }
+        if let Some(paste_sync) = self.paste_sync.get().and_then(Weak::upgrade) {
+            paste_sync.enqueue_relay(
+                session.paste.id,
+                session.paste.app_instance_id.clone(),
+                session.relay_seen.clone(),
+            );
         }
         Ok(())
     }

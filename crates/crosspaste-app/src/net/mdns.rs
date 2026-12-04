@@ -1,17 +1,17 @@
 //! Kotlin desktop Bonjour advertisements and nearby-device presence over DNS-SD.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crosspaste_core::dto::sync::SyncInfo;
+use crosspaste_core::dto::sync::{HostInfo, SyncInfo};
 use crosspaste_core::net::txt_record;
 use indexmap::IndexMap;
 use mdns_sd::{
     DaemonEvent, IfKind, Receiver, ServiceDaemon, ServiceEvent, ServiceInfo, TxtProperties,
 };
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::network_interface::{NetworkInterfaceInfo, NetworkInterfaceService};
@@ -22,6 +22,9 @@ use crate::sync::sync_manager::SyncManager;
 const SERVICE_TYPE: &str = "_crosspasteService._tcp.local.";
 const SERVICE_LABEL_LEN: u8 = "crosspasteService".len() as u8;
 const INTERFACE_SCAN_INTERVAL: Duration = Duration::from_secs(5);
+const DEVICE_RESOLVE_INTERVAL: Duration = Duration::from_secs(2);
+const ACTIVE_SCAN_TIMEOUT: Duration = Duration::from_secs(3);
+const TARGET_REFRESH_QUEUE_CAPACITY: usize = 64;
 /// Matches Kotlin `DesktopNetworkInterfaceService.NETWORK_CHANGE_DEBOUNCE`.
 const NETWORK_CHANGE_DEBOUNCE: Duration = Duration::from_millis(500);
 const MANUAL_SEARCH_DURATION: Duration = Duration::from_secs(3);
@@ -41,6 +44,7 @@ pub struct MdnsDiscovery {
     generation: watch::Sender<u64>,
     refresh_notify: Arc<Notify>,
     rebuild_notify: Arc<Notify>,
+    target_refresh_tx: Mutex<Option<mpsc::Sender<String>>>,
     task: Mutex<Option<(oneshot::Sender<()>, JoinHandle<()>)>>,
 }
 
@@ -62,6 +66,7 @@ impl MdnsDiscovery {
             generation: watch::Sender::new(0),
             refresh_notify: Arc::new(Notify::new()),
             rebuild_notify: Arc::new(Notify::new()),
+            target_refresh_tx: Mutex::new(None),
             task: Mutex::new(None),
         }
     }
@@ -116,6 +121,23 @@ impl MdnsDiscovery {
         self.refresh_notify.notify_one();
     }
 
+    /// Requests an active per-device mDNS lookup/verification for `app_instance_id`
+    /// (matching Kotlin `DesktopPasteBonjourService.refreshTarget`). Throttled inside the
+    /// discovery loop so bursts do not flood the LAN.
+    pub fn refresh_target(&self, app_instance_id: &str, _host_info_list: &[HostInfo]) {
+        if app_instance_id.is_empty() || app_instance_id == self.local_id {
+            return;
+        }
+        if let Some(tx) = self
+            .target_refresh_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let _ = tx.try_send(app_instance_id.to_owned());
+        }
+    }
+
     /// Forces a full mDNS daemon teardown and rebuild even if the selected interface list looks
     /// identical (for example after macOS wakes from sleep with stale multicast sockets).
     pub fn force_rebuild(&self) {
@@ -129,6 +151,11 @@ impl MdnsDiscovery {
             return;
         }
         let (stop, stopped) = oneshot::channel();
+        let (target_refresh_tx, target_refresh_rx) = mpsc::channel(TARGET_REFRESH_QUEUE_CAPACITY);
+        *self
+            .target_refresh_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(target_refresh_tx);
         let task = tokio::spawn(run(
             self.local_id.clone(),
             self.interfaces.clone(),
@@ -141,6 +168,7 @@ impl MdnsDiscovery {
             self.generation.clone(),
             self.refresh_notify.clone(),
             self.rebuild_notify.clone(),
+            target_refresh_rx,
             sync_manager,
             stopped,
         ));
@@ -148,6 +176,10 @@ impl MdnsDiscovery {
     }
 
     pub async fn stop(&self) {
+        self.target_refresh_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         let taken = self.task.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some((stop, task)) = taken {
             let _ = stop.send(());
@@ -174,6 +206,7 @@ async fn run(
     generation_tx: watch::Sender<u64>,
     refresh_notify: Arc<Notify>,
     rebuild_notify: Arc<Notify>,
+    mut target_refresh_rx: mpsc::Receiver<String>,
     sync_manager: Arc<SyncManager>,
     mut stopped: oneshot::Receiver<()>,
 ) {
@@ -191,13 +224,15 @@ async fn run(
     let mut presence = Presence::new(local_id, nearby);
     let mut active: Option<ActiveDiscovery> = None;
     let mut search_deadline: Option<tokio::time::Instant> = None;
+    let mut device_resolve_throttle: HashMap<String, tokio::time::Instant> = HashMap::new();
+    let mut last_target_scan: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
             _ = &mut stopped => break,
             changed = wait_config_change(config_rx.as_mut()) => {
                 if changed {
                     network_debounce_deadline = None;
-                    reconcile_discovery(
+                    if reconcile_discovery(
                         &interfaces,
                         &sync_info,
                         &mut presence,
@@ -207,7 +242,10 @@ async fn run(
                         &searching,
                         &mut search_deadline,
                         false,
-                    ).await;
+                    ).await {
+                        device_resolve_throttle.clear();
+                        last_target_scan = None;
+                    }
                 } else {
                     config_rx = None;
                 }
@@ -228,7 +266,7 @@ async fn run(
                 }
             } => {
                 network_debounce_deadline = None;
-                reconcile_discovery(
+                if reconcile_discovery(
                     &interfaces,
                     &sync_info,
                     &mut presence,
@@ -238,11 +276,14 @@ async fn run(
                     &searching,
                     &mut search_deadline,
                     false,
-                ).await;
+                ).await {
+                    device_resolve_throttle.clear();
+                    last_target_scan = None;
+                }
             }
             _ = rebuild_notify.notified() => {
                 network_debounce_deadline = None;
-                reconcile_discovery(
+                if reconcile_discovery(
                     &interfaces,
                     &sync_info,
                     &mut presence,
@@ -252,10 +293,13 @@ async fn run(
                     &searching,
                     &mut search_deadline,
                     true,
-                ).await;
+                ).await {
+                    device_resolve_throttle.clear();
+                    last_target_scan = None;
+                }
             }
             _ = refresh_notify.notified() => {
-                reconcile_discovery(
+                if reconcile_discovery(
                     &interfaces,
                     &sync_info,
                     &mut presence,
@@ -265,7 +309,10 @@ async fn run(
                     &searching,
                     &mut search_deadline,
                     false,
-                ).await;
+                ).await {
+                    device_resolve_throttle.clear();
+                    last_target_scan = None;
+                }
                 // Re-browse on the active daemon without clearing `presence`, so devices
                 // already on screen stay visible during a manual refresh.
                 if let Some(current) = active.as_mut() {
@@ -273,6 +320,42 @@ async fn run(
                     search_deadline = Some(tokio::time::Instant::now() + MANUAL_SEARCH_DURATION);
                     if let Ok(events) = current.daemon.0.browse(SERVICE_TYPE) {
                         current.events = events;
+                    }
+                }
+            }
+            Some(target_peer) = target_refresh_rx.recv() => {
+                if let Some(current) = active.as_mut() {
+                    let now = tokio::time::Instant::now();
+                    let cached_names = presence.cached_service_names(&target_peer);
+                    if !cached_names.is_empty() {
+                        let allowed = device_resolve_throttle
+                            .get(&target_peer)
+                            .is_none_or(|last| now.saturating_duration_since(*last) >= DEVICE_RESOLVE_INTERVAL);
+                        if allowed {
+                            device_resolve_throttle.insert(target_peer.clone(), now);
+                            tracing::debug!(
+                                peer = %target_peer,
+                                records = cached_names.len(),
+                                "Verifying cached mDNS records for target peer"
+                            );
+                            for fullname in cached_names {
+                                let _ = current.daemon.0.verify(fullname, ACTIVE_SCAN_TIMEOUT);
+                            }
+                            if let Some((merged, addrs)) = presence.refresh_payload(&target_peer) {
+                                sync_manager.refresh_from_discovery(merged, &addrs);
+                            }
+                        }
+                    } else if last_target_scan.is_none_or(|last| {
+                        now.saturating_duration_since(last) >= INTERFACE_SCAN_INTERVAL
+                    }) {
+                        last_target_scan = Some(now);
+                        tracing::debug!(
+                            peer = %target_peer,
+                            "Performing active mDNS browse for uncached target peer"
+                        );
+                        if let Ok(events) = current.daemon.0.browse(SERVICE_TYPE) {
+                            current.events = events;
+                        }
                     }
                 }
             }
@@ -287,7 +370,7 @@ async fn run(
                 searching.send_replace(false);
             }
             _ = scans.tick() => {
-                reconcile_discovery(
+                if reconcile_discovery(
                     &interfaces,
                     &sync_info,
                     &mut presence,
@@ -297,7 +380,10 @@ async fn run(
                     &searching,
                     &mut search_deadline,
                     false,
-                ).await;
+                ).await {
+                    device_resolve_throttle.clear();
+                    last_target_scan = None;
+                }
             }
             event = next_event(active.as_ref()) => {
                 match event {
@@ -308,6 +394,8 @@ async fn run(
                     Some(event) => presence.handle(event),
                     None => {
                         presence.clear();
+                        device_resolve_throttle.clear();
+                        last_target_scan = None;
                         active_tx.send_replace(false);
                         if let Some(old) = active.take() {
                             old.stop().await;
@@ -356,7 +444,7 @@ async fn reconcile_discovery(
     searching: &watch::Sender<bool>,
     search_deadline: &mut Option<tokio::time::Instant>,
     force_rebuild: bool,
-) {
+) -> bool {
     let mut selected = interfaces.resolve_network_interfaces();
     selected.sort_unstable_by(|a, b| (&a.name, &a.host_address).cmp(&(&b.name, &b.host_address)));
     if !force_rebuild
@@ -364,7 +452,7 @@ async fn reconcile_discovery(
             .as_ref()
             .is_some_and(|current| current.interfaces == selected)
     {
-        return;
+        return false;
     }
     if let Some(old) = active.take() {
         active_tx.send_replace(false);
@@ -393,6 +481,7 @@ async fn reconcile_discovery(
             Err(error) => tracing::warn!(%error, "Could not start Bonjour discovery"),
         }
     }
+    true
 }
 
 /// The daemon's DNS cache is specific to the selected interfaces. Recreate it on a change
@@ -505,10 +594,17 @@ async fn next_event(active: Option<&ActiveDiscovery>) -> Option<ServiceEvent> {
     }
 }
 
+struct ServiceRecord {
+    fullname: String,
+    sync_info: SyncInfo,
+    addresses: Vec<IpAddr>,
+}
+
 struct Presence {
     local_id: String,
-    // In resolution order, so a remaining service can supply the peer's latest metadata.
-    by_service: IndexMap<String, SyncInfo>,
+    // In resolution order, so the newest active service supplies metadata while older active
+    // records for the same peer still contribute their distinct IPv4 host addresses.
+    by_service: IndexMap<String, ServiceRecord>,
     nearby: watch::Sender<NearbySnapshot>,
 }
 
@@ -521,12 +617,16 @@ impl Presence {
         properties: &TxtProperties,
         addresses: impl Iterator<Item = IpAddr>,
     ) {
+        let addresses: Vec<IpAddr> = addresses.collect();
         if let Some(info) = decode_service(port, properties)
-            && self.resolved(name, &info)
+            && self.resolved_with_addresses(name, &info, addresses)
+            && let Some((merged, source_addresses)) =
+                self.refresh_payload(&info.app_info.app_instance_id)
         {
-            manager.refresh_from_discovery(info, &addresses.collect::<Vec<_>>());
+            manager.refresh_from_discovery(merged, &source_addresses);
         }
     }
+
     fn new(local_id: String, nearby: watch::Sender<NearbySnapshot>) -> Self {
         Self {
             local_id,
@@ -537,35 +637,106 @@ impl Presence {
 
     fn handle(&mut self, event: ServiceEvent) {
         if let ServiceEvent::ServiceRemoved(_, name) = event
-            && let Some(info) = self.by_service.shift_remove(&name.to_ascii_lowercase())
+            && let Some(record) = self.by_service.shift_remove(&name.to_ascii_lowercase())
         {
-            self.publish(&info.app_info.app_instance_id);
+            self.publish(&record.sync_info.app_info.app_instance_id);
         }
     }
 
+    #[cfg(test)]
     fn resolved(&mut self, name: &str, info: &SyncInfo) -> bool {
+        self.resolved_with_addresses(name, info, Vec::new())
+    }
+
+    fn resolved_with_addresses(
+        &mut self,
+        name: &str,
+        info: &SyncInfo,
+        addresses: Vec<IpAddr>,
+    ) -> bool {
         let peer = &info.app_info.app_instance_id;
         if peer == &self.local_id {
             return false;
         }
-        let name = name.to_ascii_lowercase();
-        let previous = self.by_service.shift_remove(&name);
+        let key = name.to_ascii_lowercase();
+        let previous = self.by_service.shift_remove(&key);
         let peer = peer.clone();
-        self.by_service.insert(name, info.clone());
-        if let Some(previous) = previous.filter(|old| old.app_info.app_instance_id != peer) {
-            self.publish(&previous.app_info.app_instance_id);
+        self.by_service.insert(
+            key,
+            ServiceRecord {
+                fullname: name.to_owned(),
+                sync_info: info.clone(),
+                addresses,
+            },
+        );
+        if let Some(previous) =
+            previous.filter(|old| old.sync_info.app_info.app_instance_id != peer)
+        {
+            self.publish(&previous.sync_info.app_info.app_instance_id);
         }
         self.publish(&peer);
         true
     }
 
-    fn publish(&self, peer: &str) {
-        let latest = self
+    fn cached_service_names(&self, peer: &str) -> Vec<String> {
+        self.by_service
+            .values()
+            .rev()
+            .filter(|record| record.sync_info.app_info.app_instance_id == peer)
+            .map(|record| record.fullname.clone())
+            .collect()
+    }
+
+    /// Merges IPv4 addresses across all active DNS-SD service records for `peer`, using the
+    /// freshest record for metadata and deduplicating host entries in recency order.
+    fn merged_sync_info(&self, peer: &str) -> Option<SyncInfo> {
+        let mut records = self
             .by_service
             .values()
             .rev()
-            .find(|info| info.app_info.app_instance_id == peer);
-        self.nearby.send_if_modified(|nearby| match latest {
+            .filter(|record| record.sync_info.app_info.app_instance_id == peer);
+        let latest = records.next()?;
+        let mut merged = latest.sync_info.clone();
+        let mut seen = HashSet::new();
+        let mut hosts = Vec::new();
+        for host in &latest.sync_info.endpoint_info.host_info_list {
+            if seen.insert(host.host_address.clone()) {
+                hosts.push(host.clone());
+            }
+        }
+        for record in records {
+            for host in &record.sync_info.endpoint_info.host_info_list {
+                if seen.insert(host.host_address.clone()) {
+                    hosts.push(host.clone());
+                }
+            }
+        }
+        merged.endpoint_info.host_info_list = hosts;
+        Some(merged)
+    }
+
+    fn refresh_payload(&self, peer: &str) -> Option<(SyncInfo, Vec<IpAddr>)> {
+        let merged = self.merged_sync_info(peer)?;
+        let port = merged.endpoint_info.port;
+        let mut seen = HashSet::new();
+        let mut addrs = Vec::new();
+        for record in self.by_service.values().rev() {
+            if record.sync_info.app_info.app_instance_id == peer
+                && record.sync_info.endpoint_info.port == port
+            {
+                for addr in &record.addresses {
+                    if seen.insert(*addr) {
+                        addrs.push(*addr);
+                    }
+                }
+            }
+        }
+        Some((merged, addrs))
+    }
+
+    fn publish(&self, peer: &str) {
+        let merged = self.merged_sync_info(peer);
+        self.nearby.send_if_modified(|nearby| match &merged {
             Some(info) if nearby.get(peer) != Some(info) => {
                 if !nearby.contains_key(peer) {
                     tracing::info!(
@@ -900,5 +1071,51 @@ mod tests {
 
         discovery.stop().await;
         sync_manager.stop();
+    }
+
+    #[test]
+    fn merges_ipv4_addresses_across_multiple_active_records_and_drops_removed() {
+        let (_, mut info_a) = kotlin_advertisement();
+        info_a.endpoint_info.host_info_list = vec![HostInfo {
+            network_prefix_length: 24,
+            host_address: "192.168.0.10".into(),
+            last_seen: 0,
+        }];
+        let mut info_b = info_a.clone();
+        info_b.endpoint_info.host_info_list = vec![HostInfo {
+            network_prefix_length: 24,
+            host_address: "192.168.1.10".into(),
+            last_seen: 0,
+        }];
+
+        let rec_a = format!("crosspaste@app-1@192_168_0_10.{SERVICE_TYPE}");
+        let rec_b = format!("crosspaste@app-1@192_168_1_10.{SERVICE_TYPE}");
+        let (nearby, snapshot) = watch::channel(BTreeMap::new());
+        let mut presence = Presence::new("self".into(), nearby);
+
+        presence.resolved_with_addresses(&rec_a, &info_a, vec!["192.168.0.10".parse().unwrap()]);
+        presence.resolved_with_addresses(&rec_b, &info_b, vec!["192.168.1.10".parse().unwrap()]);
+
+        let merged = snapshot.borrow().get("app-1").unwrap().clone();
+        let hosts: Vec<&str> = merged
+            .endpoint_info
+            .host_info_list
+            .iter()
+            .map(|h| h.host_address.as_str())
+            .collect();
+        assert_eq!(hosts, vec!["192.168.1.10", "192.168.0.10"]);
+        let (_, addrs) = presence.refresh_payload("app-1").unwrap();
+        assert_eq!(addrs.len(), 2);
+
+        // Removing one record keeps the peer with only the remaining record's address.
+        presence.handle(ServiceEvent::ServiceRemoved(SERVICE_TYPE.into(), rec_b));
+        let remaining = snapshot.borrow().get("app-1").unwrap().clone();
+        let hosts: Vec<&str> = remaining
+            .endpoint_info
+            .host_info_list
+            .iter()
+            .map(|h| h.host_address.as_str())
+            .collect();
+        assert_eq!(hosts, vec!["192.168.0.10"]);
     }
 }

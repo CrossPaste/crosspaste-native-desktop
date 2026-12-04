@@ -131,19 +131,38 @@ async fn sync_paste(
         return fail_response(StandardErrorCode::UNKNOWN_ERROR);
     };
     bind_peer(&mut paste, &peer);
+    let seen_header = headers
+        .get(RELAY_SEEN_HEADER)
+        .and_then(|value| value.to_str().ok());
     if push_mode {
-        return super::push::prepare(routing.push_sessions.clone(), paste).await;
+        let seen = seen_header
+            .into_iter()
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .take(256)
+            .map(str::to_owned)
+            .collect();
+        return super::push::prepare(routing.push_sessions.clone(), paste, seen).await;
     }
     let result = if paste.is_file_type()
         && let Some(file_pull) = &routing.file_pull
     {
-        file_pull.receive_live_file(paste).await
+        let seen = seen_header
+            .into_iter()
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .take(256)
+            .map(str::to_owned)
+            .collect();
+        file_pull.receive_live_file_with_seen(paste, seen).await
     } else if let Some(sync) = &routing.paste_sync {
-        let seen = headers
-            .get(RELAY_SEEN_HEADER)
-            .and_then(|value| value.to_str().ok());
-        sync.receive_live(paste, seen.into_iter().flat_map(|value| value.split(',')))
-            .await
+        sync.receive_live(
+            paste,
+            seen_header.into_iter().flat_map(|value| value.split(',')),
+        )
+        .await
     } else {
         store_live(
             routing.paste_dao.clone(),
@@ -1427,5 +1446,368 @@ BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
         trigger.stop().await;
         manager.stop();
         phone_manager.stop();
+    }
+
+    #[tokio::test]
+    async fn relays_live_file_and_image_across_three_devices_via_push_and_pull_fallback() {
+        use crate::config::{AppConfig, PasteSyncConfig};
+        use crate::net::client_api::pull::PullClientApi;
+        use crate::net::client_api::push::PushClientApi;
+        use crate::net::routing::pull::{PullRouting, pull_routing};
+        use crate::net::ws::WsSessionManager;
+        use crate::sync::file_push_service::{FilePushService, FileSendOutcome};
+        use crosspaste_core::dto::pull::PullFileRequest;
+        use crosspaste_core::dto::sync::HostInfo;
+        use crosspaste_core::paste::{FileInfoTree, PasteType, create, paste_state};
+        use crosspaste_storage::paste::files::get_file_paths;
+
+        // Three devices: A (origin) -> B (relay with enable_clipboard_relay) -> C (downstream)
+        // Plus D (unauthorized 4th peer) to verify scoped pull authorization.
+        let dev_a = Device::new("dev-a");
+        let dev_b = Device::new("dev-b");
+        let dev_c = Device::new("dev-c");
+        let dev_d = Device::new("dev-d");
+        dev_a.pair(&dev_b);
+        dev_b.pair(&dev_c);
+        dev_b.pair(&dev_d);
+
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let root_c = tempfile::tempdir().unwrap();
+        let paths_a = Arc::new(UserDataPathProvider::new(root_a.path().into()));
+        let paths_b = Arc::new(UserDataPathProvider::new(root_b.path().into()));
+        let paths_c = Arc::new(UserDataPathProvider::new(root_c.path().into()));
+
+        let dao_a = Arc::new(SqlPasteDao::new(
+            dev_a.app_info.clone(),
+            dev_a.database.clone(),
+            paths_a.clone(),
+        ));
+        let dao_b = Arc::new(SqlPasteDao::new(
+            dev_b.app_info.clone(),
+            dev_b.database.clone(),
+            paths_b.clone(),
+        ));
+        let dao_c = Arc::new(SqlPasteDao::new(
+            dev_c.app_info.clone(),
+            dev_c.database.clone(),
+            paths_c.clone(),
+        ));
+
+        let relay_config = AppConfig {
+            enable_clipboard_relay: true,
+            enable_encrypt_sync: true,
+            ..AppConfig::default()
+        };
+
+        // Start C first so B knows C's port.
+        let manager_c = dev_c.sync_manager();
+        manager_c.start();
+        let client_c = Arc::new(PasteClient::new(
+            dev_c.id().into(),
+            dev_c.secure_store.clone(),
+        ));
+        let pull_c = Arc::new(PastePullService::new(
+            dao_c.clone(),
+            PullClientApi::new(client_c.clone(), true),
+            manager_c.clone(),
+            &relay_config,
+        ));
+        let push_sessions_c = Arc::new(PushSessionManager::new(
+            dao_c.clone(),
+            paths_c.clone(),
+            dev_c.secure_store.secure_key_pair().clone(),
+            &relay_config,
+        ));
+        let routes_c = paste_routing(Arc::new(
+            PasteRouting::new(
+                dev_c.id().into(),
+                manager_c.clone(),
+                dao_c.clone(),
+                8,
+                push_sessions_c.clone(),
+            )
+            .with_file_pull(pull_c.clone()),
+        ));
+        let server_c = dev_c.serve_routes(manager_c.clone(), routes_c).await;
+
+        // Start B (the relay) with FilePushService + PasteSyncService + PullRouting + PushSessionManager.
+        let manager_b = dev_b.sync_manager();
+        manager_b.start();
+        let client_b = Arc::new(PasteClient::new(
+            dev_b.id().into(),
+            dev_b.secure_store.clone(),
+        ));
+        let file_push_b = Arc::new(FilePushService::new(
+            PushClientApi::new(client_b.clone(), true),
+            paths_b.clone(),
+        ));
+        let (sync_b, jobs_b) = PasteSyncService::new(
+            dev_b.id().into(),
+            dao_b.clone(),
+            dev_b.dao.clone(),
+            client_b.clone(),
+            Arc::new(WsSessionManager::default()),
+            &relay_config,
+        );
+        let sync_b = Arc::new(sync_b);
+        sync_b.attach_sync_manager(&manager_b);
+        sync_b.attach_file_push(file_push_b);
+        let relay_worker_b = tokio::spawn(sync_b.clone().run_sync_jobs(jobs_b));
+
+        let push_sessions_b = Arc::new(PushSessionManager::new(
+            dao_b.clone(),
+            paths_b.clone(),
+            dev_b.secure_store.secure_key_pair().clone(),
+            &relay_config,
+        ));
+        push_sessions_b.attach_paste_sync(&sync_b);
+
+        let pull_routing_b = Arc::new(
+            PullRouting::new(
+                dev_b.id().into(),
+                dao_b.clone(),
+                manager_b.clone(),
+                PasteSyncConfig::default(),
+            )
+            .with_encrypt_sync(true),
+        );
+        let routes_b = paste_routing(Arc::new(
+            PasteRouting::new(
+                dev_b.id().into(),
+                manager_b.clone(),
+                dao_b.clone(),
+                8,
+                push_sessions_b.clone(),
+            )
+            .with_paste_sync(sync_b.clone()),
+        ))
+        .merge(pull_routing(pull_routing_b));
+        let server_b = dev_b.serve_routes(manager_b.clone(), routes_b).await;
+
+        // Wire peer topology:
+        // On B: A is on 192.168.1.2/24, C is on 127.0.0.1/8 (different subnet -> eligible for relay),
+        // D is paired on 10.10.10.2/24 with allow_send = true (but not a relay target because seen/unrelated).
+        dev_b.know(
+            &dev_a,
+            13129,
+            vec![HostInfo {
+                network_prefix_length: 24,
+                host_address: "192.168.1.2".into(),
+                last_seen: 1,
+            }],
+            sync_state::CONNECTED,
+            Some("192.168.1.2"),
+        );
+        dev_b.know(
+            &dev_c,
+            server_c.port,
+            vec![HostInfo {
+                network_prefix_length: 8,
+                host_address: LOOPBACK.into(),
+                last_seen: 1,
+            }],
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        dev_b.know(
+            &dev_d,
+            13129,
+            vec![HostInfo {
+                network_prefix_length: 24,
+                host_address: "192.168.1.99".into(),
+                last_seen: 1,
+            }],
+            sync_state::CONNECTED,
+            Some("192.168.1.99"),
+        );
+        dev_c.know(
+            &dev_b,
+            server_b.port,
+            vec![HostInfo {
+                network_prefix_length: 8,
+                host_address: LOOPBACK.into(),
+                last_seen: 1,
+            }],
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        wait_until(|| {
+            manager_b.get_sync_handler(dev_a.id()).is_some()
+                && manager_b.get_sync_handler(dev_c.id()).is_some()
+                && manager_b.get_sync_handler(dev_d.id()).is_some()
+                && manager_c.get_sync_handler(dev_b.id()).is_some()
+        })
+        .await;
+
+        let push_from_a = FilePushService::new(
+            PushClientApi::new(
+                Arc::new(PasteClient::new(
+                    dev_a.id().into(),
+                    dev_a.secure_store.clone(),
+                )),
+                true,
+            ),
+            paths_a.clone(),
+        );
+        let addr_b = HostAndPort::new(LOOPBACK, server_b.port);
+
+        // --- Case 1: Push relay (A -> B -> C via chunked FilePushService) ---
+        let file_bytes: Vec<u8> = (0..(128 * 1024 + 37)).map(|i| (i % 251) as u8).collect();
+        fs::write(root_a.path().join("report.bin"), &file_bytes).unwrap();
+        let file_item = create::files(
+            Vec::new(),
+            Some(root_a.path().to_str().unwrap().into()),
+            vec!["report.bin".into()],
+            [(
+                "report.bin".into(),
+                FileInfoTree::File {
+                    size: file_bytes.len() as i64,
+                    hash: "report-hash".into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            None,
+        );
+        let mut paste_1 = PasteData {
+            app_instance_id: dev_a.id().into(),
+            paste_type: PasteType::FILE.code,
+            size: file_item.size,
+            hash: file_item.hash.clone(),
+            paste_appear_item: Some(PasteItem::Files(file_item)),
+            ..PasteData::default()
+        };
+        paste_1.id = dao_a
+            .create_paste_data(&paste_1, Some(paste_state::LOADED))
+            .unwrap();
+        let hash_1 = paste_1.hash.clone();
+
+        assert_eq!(
+            push_from_a
+                .push_files(paste_1, dev_b.id(), &addr_b)
+                .await
+                .unwrap(),
+            FileSendOutcome::Pushed
+        );
+
+        wait_until(|| {
+            dao_c
+                .get_paste_data_list(10)
+                .unwrap()
+                .iter()
+                .any(|row| row.hash == hash_1 && row.paste_state == paste_state::LOADED)
+        })
+        .await;
+        let landed_c_1 = dao_c
+            .get_paste_data_list(10)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.hash == hash_1)
+            .unwrap();
+        let landed_paths_1 = get_file_paths(
+            landed_c_1.paste_appear_item.as_ref().unwrap(),
+            dao_c.user_data_path_provider(),
+        );
+        assert_eq!(fs::read(&landed_paths_1[0]).unwrap(), file_bytes);
+
+        // --- Case 2: Pull-fallback relay with scoped authorization ---
+        // Stop C's push receiver so B's prepare_push gets PUSH_SESSION_REJECTED and falls back
+        // to scoped pull grant + notify_file_pull -> C pulls chunks from B's /pull/file.
+        push_sessions_c.stop();
+        let image_bytes = b"\x89PNG\r\n\x1a\nrelayed-image-bytes-1234567890".to_vec();
+        fs::write(root_a.path().join("shot.png"), &image_bytes).unwrap();
+        let image_item = create::files(
+            Vec::new(),
+            Some(root_a.path().to_str().unwrap().into()),
+            vec!["shot.png".into()],
+            [(
+                "shot.png".into(),
+                FileInfoTree::File {
+                    size: image_bytes.len() as i64,
+                    hash: "shot-hash".into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            None,
+        );
+        let mut paste_2 = PasteData {
+            app_instance_id: dev_a.id().into(),
+            paste_type: PasteType::IMAGE.code,
+            size: image_item.size,
+            hash: image_item.hash.clone(),
+            paste_appear_item: Some(PasteItem::Images(image_item)),
+            ..PasteData::default()
+        };
+        paste_2.id = dao_a
+            .create_paste_data(&paste_2, Some(paste_state::LOADED))
+            .unwrap();
+        let hash_2 = paste_2.hash.clone();
+
+        assert_eq!(
+            push_from_a
+                .push_files(paste_2, dev_b.id(), &addr_b)
+                .await
+                .unwrap(),
+            FileSendOutcome::Pushed
+        );
+
+        wait_until(|| {
+            dao_c
+                .get_paste_data_list(10)
+                .unwrap()
+                .iter()
+                .any(|row| row.hash == hash_2 && row.paste_state == paste_state::LOADED)
+        })
+        .await;
+        let landed_c_2 = dao_c
+            .get_paste_data_list(10)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.hash == hash_2)
+            .unwrap();
+        let landed_paths_2 = get_file_paths(
+            landed_c_2.paste_appear_item.as_ref().unwrap(),
+            dao_c.user_data_path_provider(),
+        );
+        assert_eq!(fs::read(&landed_paths_2[0]).unwrap(), image_bytes);
+
+        // Unauthorized peer D (which was NOT granted pull access for B's relayed remote paste)
+        // must be denied by B's /pull/file!
+        let relayed_on_b = dao_b
+            .get_paste_data_list(10)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.hash == hash_2)
+            .unwrap();
+        let pull_from_d = PullClientApi::new(
+            Arc::new(PasteClient::new(
+                dev_d.id().into(),
+                dev_d.secure_store.clone(),
+            )),
+            true,
+        );
+        let d_err = pull_from_d
+            .pull_file_chunk(
+                &PullFileRequest {
+                    id: relayed_on_b.id,
+                    chunk_index: 0,
+                },
+                dev_b.id(),
+                &addr_b,
+                image_bytes.len(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            d_err.error_code(),
+            Some(StandardErrorCode::NOT_FOUND_FILES_INDEX.code())
+        );
+
+        relay_worker_b.abort();
+        pull_c.stop_downloads().await;
+        manager_b.stop();
+        manager_c.stop();
     }
 }

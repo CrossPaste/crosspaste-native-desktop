@@ -244,7 +244,20 @@ impl PasteClient {
         let url = response.url().to_string();
         let status = response.status();
         let headers = response.headers().clone();
-        let processor = processor.filter(|_| status.is_success());
+        let response_secure = status.is_success()
+            && (processor.is_some()
+                || headers.get(HEADER_SECURE).map(HeaderValue::as_bytes) == Some(b"1"));
+        let processor = if response_secure {
+            match processor {
+                Some(processor) => Some(processor),
+                None => match target {
+                    Some(target) => Some(self.message_processor(target.app_instance_id)?),
+                    None => None,
+                },
+            }
+        } else {
+            None
+        };
         let body = match (processor, response_limit) {
             (Some(processor), limit) => read_decrypted(response, &processor, limit).await?,
             (None, Some(limit)) => read_bounded(response, limit).await?,

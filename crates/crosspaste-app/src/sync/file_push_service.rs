@@ -146,6 +146,16 @@ impl FilePushService {
         peer: &str,
         address: &HostAndPort,
     ) -> ClientApiResult<FileSendOutcome> {
+        self.push_files_with_seen(paste, peer, address, &[]).await
+    }
+
+    pub async fn push_files_with_seen(
+        &self,
+        paste: PasteData,
+        peer: &str,
+        address: &HostAndPort,
+        seen: &[String],
+    ) -> ClientApiResult<FileSendOutcome> {
         if !paste.is_file_type() {
             return Err(ClientApiError::with_code(
                 Code::PUSH_NOT_FILE_TYPE,
@@ -154,7 +164,11 @@ impl FilePushService {
         }
         let total_size = validate_file_transfer_metadata(&paste)
             .map_err(|error| local_error(Code::PUSH_PREPARE_FAIL, error))?;
-        let session = match self.client.prepare_push(&paste, peer, address).await {
+        let session = match self
+            .client
+            .prepare_push_with_seen(&paste, peer, address, seen)
+            .await
+        {
             Ok(session) => session,
             Err(error)
                 if error.error_code().is_some_and(|code| {
@@ -162,9 +176,12 @@ impl FilePushService {
                 }) =>
             {
                 // Verify that the sender can serve the same source through /pull/file.
+                // Relayed remote pastes and local-only MCP pastes are not served to arbitrary
+                // pull callers, so record a scoped per-peer grant before triggering fallback pull.
                 let paths = self.paths.clone();
                 let source = paste.clone();
-                let grant_peer = (paste.source.as_deref() == Some("MCP")).then(|| peer.to_owned());
+                let grant_peer = (paste.remote || paste.source.as_deref() == Some("MCP"))
+                    .then(|| peer.to_owned());
                 tokio::task::spawn_blocking(move || {
                     let index = FilesIndex::for_send(&source, &paths, CHUNK_SIZE, total_size)?;
                     if let Some(target_peer) = grant_peer {
@@ -175,7 +192,9 @@ impl FilePushService {
                 .await
                 .map_err(|error| local_error(Code::PUSH_PREPARE_FAIL, error))?
                 .map_err(|error| local_error(Code::PUSH_PREPARE_FAIL, error))?;
-                self.client.notify_file_pull(&paste, peer, address).await?;
+                self.client
+                    .notify_file_pull_with_seen(&paste, peer, address, seen)
+                    .await?;
                 return Ok(FileSendOutcome::PullAccepted);
             }
             Err(error) => return Err(error),

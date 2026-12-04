@@ -4,10 +4,11 @@
 //! Discovery supplies candidate endpoints for existing peers. Active mDNS lookup and the v2
 //! pairing events are pending.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
+use crosspaste_core::dto::sync::HostInfo;
 use crosspaste_storage::sync::SyncRuntimeInfo;
-use std::net::IpAddr;
 use tokio::sync::{oneshot, watch};
 
 use crate::net::sync_api::VersionRelation;
@@ -44,6 +45,11 @@ pub enum SyncEvent {
     },
     /// The peer said it is going offline.
     MarkExit { sync_runtime_info: SyncRuntimeInfo },
+    /// Ask active mDNS discovery to re-query a specific peer's service records.
+    RefreshSyncInfo {
+        app_instance_id: String,
+        host_info_list: Vec<HostInfo>,
+    },
     /// Forget the device, telling it first.
     RemoveDevice { sync_runtime_info: SyncRuntimeInfo },
 }
@@ -58,10 +64,20 @@ pub struct DiscoveryHint {
 
 impl SyncEvent {
     pub fn app_instance_id(&self) -> &str {
-        &self.sync_runtime_info().app_instance_id
+        match self {
+            Self::RefreshSyncInfo {
+                app_instance_id, ..
+            } => app_instance_id,
+            _ => {
+                &self
+                    .sync_runtime_info()
+                    .expect("non-RefreshSyncInfo events carry SyncRuntimeInfo")
+                    .app_instance_id
+            }
+        }
     }
 
-    pub fn sync_runtime_info(&self) -> &SyncRuntimeInfo {
+    pub fn sync_runtime_info(&self) -> Option<&SyncRuntimeInfo> {
         match self {
             Self::Resolve {
                 sync_runtime_info, ..
@@ -82,7 +98,8 @@ impl SyncEvent {
                 sync_runtime_info, ..
             }
             | Self::MarkExit { sync_runtime_info }
-            | Self::RemoveDevice { sync_runtime_info } => sync_runtime_info,
+            | Self::RemoveDevice { sync_runtime_info } => Some(sync_runtime_info),
+            Self::RefreshSyncInfo { .. } => None,
         }
     }
 
@@ -95,6 +112,7 @@ impl SyncEvent {
             Self::UpdateNoteName { .. } => "UpdateNoteName",
             Self::NotifyExit { .. } => "NotifyExit",
             Self::MarkExit { .. } => "MarkExit",
+            Self::RefreshSyncInfo { .. } => "RefreshSyncInfo",
             Self::RemoveDevice { .. } => "RemoveDevice",
         }
     }
@@ -110,6 +128,9 @@ pub struct ResolveCallback {
     version_relation: Arc<watch::Sender<VersionRelation>>,
     /// Set for the polling callback only: a manual resolve never moves the backoff.
     poll_failure: Option<Arc<SyncPollingManager>>,
+    /// Set for `fast_reconnect` only: schedules the first short retry step while preserving
+    /// any earlier poll deadline when `ForceResolve` still ends in `DISCONNECTED`.
+    reconnect_failure: Option<Arc<SyncPollingManager>>,
     on_complete: std::sync::Mutex<Option<oneshot::Sender<i32>>>,
 }
 
@@ -122,8 +143,14 @@ impl ResolveCallback {
         Self {
             version_relation,
             poll_failure,
+            reconnect_failure: None,
             on_complete: std::sync::Mutex::new(on_complete),
         }
+    }
+
+    pub fn with_reconnect_failure(mut self, polling: Arc<SyncPollingManager>) -> Self {
+        self.reconnect_failure = Some(polling);
+        self
     }
 
     pub fn complete(&self, final_state: i32) {
@@ -148,6 +175,12 @@ impl ResolveCallback {
     pub fn mark_poll_failure(&self) {
         if let Some(polling) = &self.poll_failure {
             polling.fail();
+        }
+    }
+
+    pub fn mark_reconnect_failure(&self) {
+        if let Some(polling) = &self.reconnect_failure {
+            polling.fail_preserving_earlier_deadline();
         }
     }
 }

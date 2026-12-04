@@ -105,5 +105,6 @@ pub mod message_type {
 /// Optional transport behaviors advertised during the handshake.
 pub mod capability {
     pub const PASTE_PUSH_ACK: &str = "paste_push_ack";
-    pub const SUPPORTED: &[&str] = &[PASTE_PUSH_ACK];
+    pub const HEARTBEAT_ACK: &str = "heartbeat_ack";
+    pub const SUPPORTED: &[&str] = &[PASTE_PUSH_ACK, HEARTBEAT_ACK];
 }

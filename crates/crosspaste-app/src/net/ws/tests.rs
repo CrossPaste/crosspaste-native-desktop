@@ -1159,8 +1159,10 @@ async fn ack_tracks_commits_permissions_legacy_delivery_and_retries() {
         None,
     )
     .await;
+    // Control frames (HEARTBEAT) are decoupled from business paste ingestion, so wait for the
+    // per-session worker to commit paste 12 before checking the watermark.
     heartbeat_round_trip(&mut socket, &mut auth).await;
-    assert_eq!(dao.pull_after_id(client.id()).unwrap(), Some(12));
+    wait_until(|| dao.pull_after_id(client.id()).unwrap() == Some(12)).await;
     assert!(relays.try_recv().is_ok());
 
     // Retry an ID below the high-water mark after a newer live paste landed.
@@ -1779,4 +1781,81 @@ mod extension_file_pull {
         assert_eq!(reply.request_id.as_deref(), Some("pull"));
         desktop.stop().await;
     }
+}
+
+#[tokio::test]
+async fn pause_rejects_new_handshakes_cancels_inflight_and_resume_restores() {
+    let client = Device::new("client");
+    let server = Device::new("server");
+    client.pair(&server);
+    let server = connector(&server);
+    let client = connector(&client);
+    let listening = serve(ws_routing(server.clone())).await;
+    let query = "appInstanceId=client&targetAppInstanceId=server&authVersion=1";
+
+    let mut active = dial(listening.port, query).await;
+    let mut auth = authenticate(&mut active, &client, "server").await;
+    // Also verify HEARTBEAT_ACK echoes request_id (#5345/#5346).
+    let mut hb = WsEnvelopeHeader::new(message_type::HEARTBEAT);
+    hb.request_id = Some("hb-req-1".into());
+    send_envelope(&mut active, &mut auth, hb, Vec::new(), false)
+        .await
+        .unwrap();
+    let (ack, _) = read_envelope(&mut active, 1).await.unwrap().unwrap();
+    assert_eq!(ack.kind, message_type::HEARTBEAT_ACK);
+    assert_eq!(ack.request_id.as_deref(), Some("hb-req-1"));
+
+    // Start an in-flight handshake that hasn't answered AUTH_CHALLENGE yet.
+    let mut inflight = dial(listening.port, query).await;
+    let _: WsAuthChallenge = read_auth(&mut inflight, message_type::AUTH_CHALLENGE)
+        .await
+        .unwrap();
+
+    // Pause closes active + cancels in-flight and rejects new upgrades with 1001 (AWAY).
+    timeout(Duration::from_secs(2), server.sessions.pause())
+        .await
+        .unwrap();
+    expect_close(&mut active, close_code::NORMAL).await;
+    expect_close(&mut inflight, close_code::NORMAL).await;
+    assert!(!server.sessions.is_accepting_sessions());
+    assert!(server.sessions.is_paused());
+
+    let mut rejected = dial(listening.port, query).await;
+    expect_close(&mut rejected, close_code::AWAY).await;
+
+    // Resume restores normal session acceptance.
+    server.sessions.resume();
+    assert!(server.sessions.is_accepting_sessions());
+    let mut resumed = dial(listening.port, query).await;
+    let mut resumed_auth = authenticate(&mut resumed, &client, "server").await;
+    heartbeat_round_trip(&mut resumed, &mut resumed_auth).await;
+    assert!(server.sessions.is_connected("client"));
+    server.sessions.stop().await;
+}
+
+#[tokio::test]
+async fn inbound_business_queue_overflow_closes_session_with_try_again_later() {
+    let client = Device::new("client");
+    let server = Device::new("server");
+    client.pair(&server);
+    // Tiny payload budget (64 bytes) so a single PASTE_PUSH > 64 bytes overflows immediately
+    // and closes the session with RFC 6455 1013 (TRY_AGAIN_LATER).
+    let server = connector(&server).with_inbound_queue_limits(64, 256);
+    let client = connector(&client);
+    let listening = serve(ws_routing(server.clone())).await;
+    let query = "appInstanceId=client&targetAppInstanceId=server&authVersion=1";
+
+    let mut socket = dial(listening.port, query).await;
+    let mut auth = authenticate(&mut socket, &client, "server").await;
+    heartbeat_round_trip(&mut socket, &mut auth).await;
+
+    let mut push = WsEnvelopeHeader::new(message_type::PASTE_PUSH);
+    push.request_id = Some("too-large-for-budget".into());
+    send_envelope(&mut socket, &mut auth, push, vec![b'x'; 128], false)
+        .await
+        .unwrap();
+
+    expect_close(&mut socket, CLOSE_CODE_TRY_AGAIN_LATER).await;
+    wait_until(|| !server.sessions.is_connected("client")).await;
+    server.sessions.stop().await;
 }

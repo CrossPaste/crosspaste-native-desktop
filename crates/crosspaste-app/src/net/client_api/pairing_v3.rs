@@ -6,15 +6,22 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crosspaste_core::dto::pairing_v3::{
     PairingCancelV3, PairingCommitAckV3, PairingCommitV3, PairingIntentV3, PairingOfferV3,
     PairingProofResponseV3, PairingProofV3,
 };
+use crosspaste_core::net::sync_info_header;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use super::{ClientApiResult, request_json, request_unit};
 use crate::net::HostAndPort;
 use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, PasteResponse};
+use crate::net::sync_info_advertiser::SyncInfoAdvertiser;
+
+/// Port of Kotlin `PairingV3ClientApi.COMMIT_ADVERTISE_TIMEOUT`.
+const COMMIT_ADVERTISE_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -46,15 +53,24 @@ pub trait PairingV3Transport: Send + Sync {
     ) -> BoxFuture<'a, ClientApiResult<()>>;
 }
 
-/// The HTTP transport. Kotlin also attaches a sync-info header to the commit so the acceptor
-/// learns this device's address without mDNS; that comes with `SyncInfoHeaderCodec`.
+/// The HTTP transport. Attaches a `crosspaste-sync-info` header to the commit when a
+/// [`SyncInfoAdvertiser`] is wired so the acceptor learns this device's address without mDNS.
 pub struct PairingV3ClientApi {
     paste_client: Arc<PasteClient>,
+    sync_info_advertiser: Option<Arc<SyncInfoAdvertiser>>,
 }
 
 impl PairingV3ClientApi {
     pub fn new(paste_client: Arc<PasteClient>) -> Self {
-        Self { paste_client }
+        Self {
+            paste_client,
+            sync_info_advertiser: None,
+        }
+    }
+
+    pub fn with_sync_info_advertiser(mut self, advertiser: Arc<SyncInfoAdvertiser>) -> Self {
+        self.sync_info_advertiser = Some(advertiser);
+        self
     }
 
     async fn post<T: serde::Serialize>(
@@ -63,9 +79,36 @@ impl PairingV3ClientApi {
         to: &HostAndPort,
         endpoint: &str,
     ) -> ClientApiResult<PasteResponse> {
+        self.post_with_headers(message, to, endpoint, HeaderMap::new())
+            .await
+    }
+
+    async fn post_with_headers<T: serde::Serialize>(
+        &self,
+        message: &T,
+        to: &HostAndPort,
+        endpoint: &str,
+        headers: HeaderMap,
+    ) -> ClientApiResult<PasteResponse> {
         let url = to.url(&format!("sync/pairing/v3/{endpoint}"));
         self.paste_client
-            .post(message, None, &url, DEFAULT_TIMEOUT)
+            .post_json(message, None, &url, DEFAULT_TIMEOUT, headers, None)
+            .await
+    }
+
+    /// Prefer the interface(s) on the acceptor's subnet; when none share its subnet, advertise
+    /// all currently listened addresses so the acceptor's reachability probe can pick a candidate.
+    async fn build_commit_advertise_header(&self, to: &HostAndPort) -> Option<String> {
+        let advertiser = self.sync_info_advertiser.as_ref()?;
+        let mut hosts = advertiser.subnet_matched_host_info(&to.host);
+        if hosts.is_empty() {
+            hosts = advertiser.all_host_info();
+        }
+        if hosts.is_empty() {
+            return None;
+        }
+        advertiser
+            .build_header_with_timeout(hosts, COMMIT_ADVERTISE_TIMEOUT)
             .await
     }
 }
@@ -92,7 +135,15 @@ impl PairingV3Transport for PairingV3ClientApi {
         commit: &'a PairingCommitV3,
         to: &'a HostAndPort,
     ) -> BoxFuture<'a, ClientApiResult<PairingCommitAckV3>> {
-        Box::pin(async move { request_json(self.post(commit, to, "commit").await) })
+        Box::pin(async move {
+            let mut headers = HeaderMap::new();
+            if let Some(encoded) = self.build_commit_advertise_header(to).await
+                && let Ok(value) = HeaderValue::from_str(&encoded)
+            {
+                headers.insert(HeaderName::from_static(sync_info_header::HEADER), value);
+            }
+            request_json(self.post_with_headers(commit, to, "commit", headers).await)
+        })
     }
 
     fn send_cancel<'a>(
@@ -277,6 +328,59 @@ mod tests {
         assert_eq!(
             api().send_cancel(&cancel(), &to).await,
             Err(ClientApiError::ConnectionRefused)
+        );
+    }
+
+    #[tokio::test]
+    async fn send_commit_attaches_sync_info_header_when_advertiser_wired() {
+        use crate::app_info_factory::create_app_info;
+        use crate::endpoint_info_factory::EndpointInfoFactory;
+        use crate::net::network_interface::{
+            DiscoverySelection, NetworkInterfaceInfo, NetworkInterfaceService,
+        };
+        use crate::net::sync_info_factory::SyncInfoFactory;
+        use crate::platform_utils::platform;
+
+        let ack = PairingCommitAckV3 {
+            session_id: vec![1; 16],
+            transcript_hash: vec![2; 32],
+            receipt_mac: vec![4; 32],
+        };
+        let (to, server) = serve_once("200 OK", serde_json::to_string(&ack).unwrap()).await;
+        let (_port_tx, port_rx) = tokio::sync::watch::channel(15432u16);
+        let interfaces = Arc::new(NetworkInterfaceService::with_enumerate(
+            DiscoverySelection {
+                enable_discovery: true,
+                use_network_interfaces: "[]".into(),
+            },
+            Box::new(|| {
+                vec![NetworkInterfaceInfo {
+                    name: "en0".into(),
+                    network_prefix_length: 24,
+                    host_address: "192.168.1.42".into(),
+                    is_likely_virtual: false,
+                }]
+            }),
+        ));
+        let factory = Arc::new(SyncInfoFactory::new(
+            create_app_info("initiator-app".into()),
+            EndpointInfoFactory::new(port_rx, platform().clone()),
+        ));
+        let advertiser = Arc::new(SyncInfoAdvertiser::new(interfaces, factory));
+        let client = api().with_sync_info_advertiser(advertiser);
+
+        assert_eq!(client.send_commit(&commit(), &to).await, Ok(ack));
+        let received = server.await.unwrap();
+        let encoded = received
+            .header(sync_info_header::HEADER)
+            .expect("commit must include crosspaste-sync-info header");
+        let decoded = sync_info_header::decode(encoded).unwrap();
+        assert_eq!(decoded.app_info.app_instance_id, "initiator-app");
+        assert_eq!(decoded.endpoint_info.port, 15432);
+        assert_eq!(decoded.endpoint_info.host_info_list.len(), 1);
+        assert_eq!(
+            decoded.endpoint_info.host_info_list[0].host_address,
+            "192.168.1.42"
         );
     }
 }

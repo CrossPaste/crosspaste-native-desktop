@@ -17,6 +17,7 @@ use crosspaste_storage::sync::{ConnectInfo, SqlSyncRuntimeInfoDao, SyncRuntimeIn
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::net::normalize_routable_ipv4;
 use crate::sync::sync_event::{DiscoveryHint, SyncEvent};
 use crate::sync::sync_handler::{EventSender, SyncHandler};
 use crate::sync::sync_resolver::SyncResolver;
@@ -537,13 +538,51 @@ impl SyncManager {
         }
     }
 
+    /// Persists an updated `SyncInfo` (merging candidate hosts without forcing `CONNECTED`)
+    /// and immediately triggers `fast_reconnect()` if the peer already has a `DISCONNECTED`
+    /// handler (Kotlin `GeneralSyncManager.updateSyncInfoAndReconnect`, used by Add Device).
+    pub fn update_sync_info_and_reconnect(&self, sync_info: &SyncInfo) {
+        let app_instance_id = &sync_info.app_info.app_instance_id;
+        let written = {
+            let removing = lock(&self.removing_devices);
+            if removing.contains(app_instance_id) {
+                tracing::info!("Drop SyncInfo write for {app_instance_id}: removal in progress");
+                false
+            } else {
+                match self
+                    .sync_runtime_info_dao
+                    .insert_or_update_sync_info(sync_info, None)
+                {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::error!("failed to save the sync info of {app_instance_id}: {e}");
+                        false
+                    }
+                }
+            }
+        };
+        if written
+            && let Some(handler) = self.get_sync_handler(app_instance_id)
+            && handler.current_sync_runtime_info().connect_state
+                == crosspaste_storage::sync::sync_state::DISCONNECTED
+        {
+            handler.fast_reconnect();
+        }
+    }
+
     /// Records a trusted peer's `SyncInfo`. With the `host` it reached us at, the peer is
-    /// marked connected on its own address in that subnet.
+    /// marked connected on its own address in that subnet. When `observed_remote_address` is a
+    /// routable non-loopback IPv4 address (e.g. across a VPN/Tailscale link), it is recorded as
+    /// a `/32` candidate host without forcing `CONNECTED`, and triggers `fast_reconnect()` if a
+    /// `DISCONNECTED` peer just learned a new candidate address.
     ///
-    /// Kotlin also remembers which pairing credential the peer supports, for the v2 and QR
-    /// pairing dialogs; with pairing v3 only, there is nothing to choose. Kotlin writes on its
-    /// sync scope; here the write is done before returning.
-    pub fn trust_sync_info(&self, sync_info: &SyncInfo, host: Option<&str>) {
+    /// Port of Kotlin `GeneralSyncManager.trustSyncInfo` (#5350).
+    pub fn trust_sync_info(
+        &self,
+        sync_info: &SyncInfo,
+        host: Option<&str>,
+        observed_remote_address: Option<&str>,
+    ) {
         let connect_info = host.and_then(|host| {
             sync_info
                 .endpoint_info
@@ -555,20 +594,81 @@ impl SyncManager {
                     host_address: host_info.host_address.clone(),
                 })
         });
-        let app_instance_id = &sync_info.app_info.app_instance_id;
-        let removing = lock(&self.removing_devices);
-        if removing.contains(app_instance_id) {
-            tracing::info!("Drop SyncInfo write for {app_instance_id}: removal in progress");
-            return;
-        }
-        if let Err(e) = self
-            .sync_runtime_info_dao
-            .insert_or_update_sync_info(sync_info, connect_info.as_ref())
+        let normalized_remote = normalize_routable_ipv4(observed_remote_address);
+        let effective_sync_info = if let Some(ref remote) = normalized_remote
+            && !sync_info.endpoint_info.platform.is_extension()
+            && sync_info.endpoint_info.port > 0
+            && !sync_info
+                .endpoint_info
+                .host_info_list
+                .iter()
+                .any(|h| h.host_address == *remote)
         {
-            tracing::error!(
-                "failed to save the sync info of {}: {e}",
-                sync_info.app_info.app_instance_id
-            );
+            let observed_host = HostInfo {
+                network_prefix_length: 32,
+                host_address: remote.clone(),
+                last_seen: 0,
+            };
+            let mut merged_hosts =
+                Vec::with_capacity(sync_info.endpoint_info.host_info_list.len() + 1);
+            if connect_info.is_none() {
+                merged_hosts.push(observed_host);
+                merged_hosts.extend(sync_info.endpoint_info.host_info_list.iter().cloned());
+            } else {
+                merged_hosts.extend(sync_info.endpoint_info.host_info_list.iter().cloned());
+                merged_hosts.push(observed_host);
+            }
+            let mut copy = sync_info.clone();
+            copy.endpoint_info.host_info_list = merged_hosts;
+            std::borrow::Cow::Owned(copy)
+        } else {
+            std::borrow::Cow::Borrowed(sync_info)
+        };
+
+        let app_instance_id = &effective_sync_info.app_info.app_instance_id;
+        let existing_handler = self.get_sync_handler(app_instance_id);
+        let should_fast_reconnect = existing_handler.as_ref().is_some_and(|handler| {
+            let current = handler.current_sync_runtime_info();
+            current.connect_state == crosspaste_storage::sync::sync_state::DISCONNECTED
+                && connect_info.is_none()
+                && normalized_remote.as_ref().is_some_and(|remote| {
+                    effective_sync_info
+                        .endpoint_info
+                        .host_info_list
+                        .iter()
+                        .any(|h| h.host_address == *remote)
+                        && !current
+                            .host_info_list
+                            .iter()
+                            .any(|h| h.host_address == *remote)
+                })
+        });
+
+        let written = {
+            let removing = lock(&self.removing_devices);
+            if removing.contains(app_instance_id) {
+                tracing::info!("Drop SyncInfo write for {app_instance_id}: removal in progress");
+                return;
+            }
+            match self
+                .sync_runtime_info_dao
+                .insert_or_update_sync_info(&effective_sync_info, connect_info.as_ref())
+            {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::error!(
+                        "failed to save the sync info of {}: {e}",
+                        effective_sync_info.app_info.app_instance_id
+                    );
+                    false
+                }
+            }
+        };
+        if written
+            && should_fast_reconnect
+            && let Some(handler) = existing_handler
+        {
+            handler.fast_reconnect();
         }
     }
 }
@@ -650,7 +750,7 @@ mod tests {
             vec![host_at("10.0.0.7", 8), host_at("192.168.1.20", 24)],
         );
 
-        manager.trust_sync_info(&peer, Some("192.168.1.5"));
+        manager.trust_sync_info(&peer, Some("192.168.1.5"), None);
         let stored = desktop.stored("phone");
         assert_eq!(stored.connect_host_address.as_deref(), Some("192.168.1.20"));
         assert_eq!(stored.connect_network_prefix_length, Some(24));
@@ -658,7 +758,7 @@ mod tests {
 
         // No host: the addresses are saved, the connect state is not touched.
         let other = sync_info("tablet", vec![host_at("192.168.1.30", 24)]);
-        manager.trust_sync_info(&other, None);
+        manager.trust_sync_info(&other, None, None);
         let stored = desktop.stored("tablet");
         assert_eq!(stored.connect_host_address, None);
         assert_eq!(stored.host_info_list.len(), 1);
@@ -712,7 +812,7 @@ mod tests {
         let tablet = Device::new("tablet");
         desktop.pair(&tablet);
         let paired_peer = sync_info("tablet", vec![host_at("192.168.1.30", 24)]);
-        manager.trust_sync_info(&paired_peer, Some("192.168.1.5"));
+        manager.trust_sync_info(&paired_peer, Some("192.168.1.5"), None);
         let mut spoofed = sync_info("tablet", vec![host_at("10.99.99.99", 8)]);
         spoofed.endpoint_info.port = 55555;
         assert_eq!(
@@ -1121,7 +1221,7 @@ mod tests {
             manager.remove_sync_handler(peer.id());
             // Arrives while the peer is being told: dropped, or it could land after the
             // delete and bring the device back.
-            manager.trust_sync_info(&sync_info, Some(LOOPBACK));
+            manager.trust_sync_info(&sync_info, Some(LOOPBACK), None);
             assert_eq!(local.stored(peer.id()).device_name, info.device_name);
 
             wait_until(|| !known(&local, peer.id())).await;
@@ -1133,7 +1233,7 @@ mod tests {
             );
             // The handler is gone and the marker with it: a later write is a new pairing.
             wait_until(|| manager.get_sync_handler(peer.id()).is_none()).await;
-            manager.trust_sync_info(&sync_info, Some(LOOPBACK));
+            manager.trust_sync_info(&sync_info, Some(LOOPBACK), None);
             assert!(known(&local, peer.id()));
             manager.stop();
         }
@@ -1360,6 +1460,62 @@ mod tests {
 
             manager.stop();
             local_ws.sessions().stop().await;
+        }
+
+        #[tokio::test]
+        async fn trust_sync_info_records_observed_remote_ip_and_updates_without_forcing_connected()
+        {
+            let desktop = Device::new("desktop");
+            let peer = sync_info("vpn-peer", vec![host_at("192.168.1.20", 24)]);
+            let manager = desktop.sync_manager();
+
+            // Cross-subnet/VPN peer: host doesn't match LAN list, observed source IP is added as /32
+            // candidate at the front without forcing CONNECTED.
+            manager.trust_sync_info(&peer, None, Some("::ffff:100.64.0.5"));
+            let stored = desktop.stored("vpn-peer");
+            assert_eq!(stored.connect_state, sync_state::DISCONNECTED);
+            assert_eq!(stored.connect_host_address, None);
+            assert_eq!(stored.host_info_list[0].host_address, "100.64.0.5");
+            assert_eq!(stored.host_info_list[0].network_prefix_length, 32);
+            assert!(
+                stored
+                    .host_info_list
+                    .iter()
+                    .any(|h| h.host_address == "192.168.1.20")
+            );
+
+            // Loopback observed remote IP is ignored.
+            let peer2 = sync_info("loopback-peer", vec![host_at("192.168.1.30", 24)]);
+            manager.trust_sync_info(&peer2, None, Some("127.0.0.1"));
+            let stored2 = desktop.stored("loopback-peer");
+            assert_eq!(stored2.host_info_list.len(), 1);
+            assert_eq!(stored2.host_info_list[0].host_address, "192.168.1.30");
+        }
+
+        #[tokio::test]
+        async fn update_sync_info_and_reconnect_reconnects_disconnected_paired_peer() {
+            let desktop = Device::new("desktop");
+            let phone = Device::new("phone");
+            desktop.pair(&phone);
+            let served = phone.serve().await;
+            desktop.know(
+                &phone,
+                1,
+                vec![host(REFUSING, 1)],
+                sync_state::DISCONNECTED,
+                None,
+            );
+            let manager = desktop.sync_manager();
+            manager.start();
+            wait_until(|| manager.get_sync_handler("phone").is_some()).await;
+            assert_eq!(desktop.state_of("phone"), sync_state::DISCONNECTED);
+
+            let mut updated = sync_info("phone", vec![host_at(LOOPBACK, 8)]);
+            updated.endpoint_info.port = i32::from(served.port);
+            manager.update_sync_info_and_reconnect(&updated);
+
+            wait_until(|| desktop.state_of("phone") == sync_state::CONNECTED).await;
+            manager.stop();
         }
     }
 }
