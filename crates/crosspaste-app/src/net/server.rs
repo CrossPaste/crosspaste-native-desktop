@@ -524,6 +524,7 @@ mod tests {
                     network_prefix_length: 24,
                     host_address: "192.168.10.55".into(),
                     is_likely_virtual: false,
+                    kind: Default::default(),
                 }]
             }),
         ));

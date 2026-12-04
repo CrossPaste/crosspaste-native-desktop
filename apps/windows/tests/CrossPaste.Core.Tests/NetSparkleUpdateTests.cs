@@ -1684,4 +1684,54 @@ public sealed class NetSparkleUpdateTests
             }
         }
     }
+
+    [Fact]
+    public async Task PortableZip_FormatPortableUpdateTrayLabel_ReturnsLocalizedLabelOnlyWhenAvailable()
+    {
+        var dispatcher = new ImmediateDispatcher();
+        using var localeStore = new LocaleStore(dispatcher);
+        using var notificationStore = new NotificationStore(dispatcher);
+        var candidate = new SparkleUpdateCandidate(
+            Version: "3.8.0",
+            Tag: "3.8.0.1",
+            DownloadUrl: "https://oss.crosspaste.com/site/CrossPaste-3.8.0-x64-windows.zip",
+            ReleaseUrl: "https://example.test/releases/tag/3.8.0.1",
+            Signature: "valid-sig");
+        var settings = SettingsStore.DefaultSnapshot(appVersion: "3.7.0") with
+        {
+            AutoDownloadUpdate = false,
+        };
+
+        var portableDriver = new FakeSparkleDriver
+        {
+            Channel = WindowsUpdateChannel.PortableZip,
+            NextCheckOutcome = new SparkleCheckOutcome(true, true, candidate),
+        };
+        using var portableStore = new UpdateCheckStore(
+            dispatcher,
+            _ => { },
+            getEndpoints: () => TestEndpoints(),
+            sparkleDriver: portableDriver);
+
+        Assert.Null(portableStore.FormatPortableUpdateTrayLabel(localeStore));
+
+        await portableStore.CheckForUpdatesAsync(settings, localeStore, notificationStore, userInitiated: false);
+        Assert.True(portableStore.HasPortableZipUpdateAvailable);
+        Assert.Equal("Update to v3.8.0", portableStore.FormatPortableUpdateTrayLabel(localeStore));
+
+        var sparkleDriver = new FakeSparkleDriver
+        {
+            Channel = WindowsUpdateChannel.Sparkle,
+            NextCheckOutcome = new SparkleCheckOutcome(true, true, candidate),
+        };
+        using var sparkleStore = new UpdateCheckStore(
+            dispatcher,
+            _ => { },
+            getEndpoints: () => TestEndpoints(),
+            sparkleDriver: sparkleDriver);
+
+        await sparkleStore.CheckForUpdatesAsync(settings, localeStore, notificationStore, userInitiated: false);
+        Assert.False(sparkleStore.HasPortableZipUpdateAvailable);
+        Assert.Null(sparkleStore.FormatPortableUpdateTrayLabel(localeStore));
+    }
 }

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crosspaste_app::app_startup::sync_launch_at_login_from_config;
 use crosspaste_app::config::{AppConfig, ConfigManager, ConfigValue};
+use crosspaste_app::net::network_interface::NetworkInterfaceService;
 use crosspaste_app::paste::source_exclusion::DesktopSourceExclusionService;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -84,6 +85,7 @@ pub struct SettingsSnapshot {
     pub paste_panel_button_size: PastePanelButtonSize,
     pub enable_pasteboard_listening: bool,
     pub paste_primary_type_only: bool,
+    pub legacy_software_compatibility: bool,
     pub enable_url_preview: bool,
     pub enable_sound_effect: bool,
     pub source_exclusions: Vec<String>,
@@ -95,6 +97,7 @@ pub struct SettingsSnapshot {
     pub port: u16,
     pub enable_discovery: bool,
     pub use_network_interfaces: Vec<String>,
+    pub unresolved_legacy_network_interfaces: Vec<String>,
     pub enable_encrypt_sync: bool,
     pub enable_clipboard_relay: bool,
     pub enable_auto_paste_pull: bool,
@@ -147,6 +150,7 @@ pub struct SettingsPatch {
     pub paste_panel_button_size: Option<PastePanelButtonSize>,
     pub enable_pasteboard_listening: Option<bool>,
     pub paste_primary_type_only: Option<bool>,
+    pub legacy_software_compatibility: Option<bool>,
     pub enable_url_preview: Option<bool>,
     pub enable_sound_effect: Option<bool>,
     pub source_exclusions: Option<Vec<String>>,
@@ -226,6 +230,7 @@ pub struct SettingsService {
     app_version: String,
     apply_launch_at_login: bool,
     server_port: Option<watch::Receiver<u16>>,
+    network_interfaces: Option<Arc<NetworkInterfaceService>>,
     runtime: Handle,
 }
 
@@ -243,6 +248,7 @@ impl SettingsService {
             app_version: app_version.into(),
             apply_launch_at_login,
             server_port: None,
+            network_interfaces: None,
             runtime,
         }
     }
@@ -251,6 +257,16 @@ impl SettingsService {
     /// actual bound port (including ephemeral `port == 0` binds and `0` when sync is unavailable).
     pub fn with_server_port(mut self, server_port: watch::Receiver<u16>) -> Self {
         self.server_port = Some(server_port);
+        self
+    }
+
+    /// Attaches [`NetworkInterfaceService`] so `SettingsSnapshot.unresolved_legacy_network_interfaces`
+    /// stays synchronized with Windows Kotlin-migration adapter resolution.
+    pub fn with_network_interfaces(
+        mut self,
+        network_interfaces: Arc<NetworkInterfaceService>,
+    ) -> Self {
+        self.network_interfaces = Some(network_interfaces);
         self
     }
 
@@ -265,6 +281,8 @@ impl SettingsService {
 
     pub fn update(&self, patch: SettingsPatch) -> Result<SettingsSnapshot, UiError> {
         let mut updates: Vec<(&str, ConfigValue)> = Vec::new();
+        let discovery_selection_changed =
+            patch.enable_discovery.is_some() || patch.use_network_interfaces.is_some();
 
         if let Some(font) = patch.font {
             updates.push(("font", ConfigValue::String(font)));
@@ -307,6 +325,9 @@ impl SettingsService {
         }
         if let Some(v) = patch.paste_primary_type_only {
             updates.push(("pastePrimaryTypeOnly", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.legacy_software_compatibility {
+            updates.push(("legacySoftwareCompatibility", ConfigValue::Bool(v)));
         }
         if let Some(v) = patch.enable_url_preview {
             updates.push(("enableUrlPreview", ConfigValue::Bool(v)));
@@ -510,6 +531,10 @@ impl SettingsService {
             .update_fields_with_revision(&updates)
             .map_err(|e| UiError::InvalidInput(format!("failed to persist settings: {e}")))?;
 
+        if discovery_selection_changed && let Some(ni) = &self.network_interfaces {
+            ni.refresh_unresolved_legacy_interfaces();
+        }
+
         if patch.enable_auto_start_up.is_some() && self.apply_launch_at_login {
             sync_launch_at_login_from_config(&self.config_manager);
         }
@@ -522,12 +547,21 @@ impl SettingsService {
         let (initial_rev, initial_cfg) = rx.borrow_and_update().clone();
         let mut port_rx = self.server_port.clone();
         let initial_live_port = port_rx.as_mut().map(|p| *p.borrow_and_update());
+        let mut unresolved_rx = self
+            .network_interfaces
+            .as_ref()
+            .map(|ni| ni.subscribe_unresolved_legacy_interfaces());
+        let initial_unresolved = unresolved_rx
+            .as_mut()
+            .map(|u| u.borrow_and_update().clone())
+            .unwrap_or_default();
         let initial = snapshot_from_config(
             &initial_cfg,
             initial_rev,
             &self.app_version,
             &self.effective_storage_path,
             initial_live_port,
+            initial_unresolved,
         );
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -547,12 +581,17 @@ impl SettingsService {
                         }
                         let (rev, cfg) = rx.borrow_and_update().clone();
                         let live_port = port_rx.as_ref().map(|p| *p.borrow());
+                        let unresolved = unresolved_rx
+                            .as_ref()
+                            .map(|u| u.borrow().clone())
+                            .unwrap_or_default();
                         let snap = snapshot_from_config(
                             &cfg,
                             rev,
                             &app_version,
                             &effective_storage_path,
                             live_port,
+                            unresolved,
                         );
                         listener.on_snapshot(snap);
                     }
@@ -571,12 +610,46 @@ impl SettingsService {
                         }
                         let (rev, cfg) = rx.borrow().clone();
                         let live_port = port_rx.as_mut().map(|p| *p.borrow_and_update());
+                        let unresolved = unresolved_rx
+                            .as_ref()
+                            .map(|u| u.borrow().clone())
+                            .unwrap_or_default();
                         let snap = snapshot_from_config(
                             &cfg,
                             rev,
                             &app_version,
                             &effective_storage_path,
                             live_port,
+                            unresolved,
+                        );
+                        listener.on_snapshot(snap);
+                    }
+                    unresolved_changed = async {
+                        match unresolved_rx.as_mut() {
+                            Some(u) => u.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if unresolved_changed.is_err() {
+                            unresolved_rx = None;
+                            continue;
+                        }
+                        if cancelled_for_task.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let (rev, cfg) = rx.borrow().clone();
+                        let live_port = port_rx.as_ref().map(|p| *p.borrow());
+                        let unresolved = unresolved_rx
+                            .as_mut()
+                            .map(|u| u.borrow_and_update().clone())
+                            .unwrap_or_default();
+                        let snap = snapshot_from_config(
+                            &cfg,
+                            rev,
+                            &app_version,
+                            &effective_storage_path,
+                            live_port,
+                            unresolved,
                         );
                         listener.on_snapshot(snap);
                     }
@@ -595,12 +668,18 @@ impl SettingsService {
 
     fn build_snapshot(&self, cfg: &AppConfig, revision: u64) -> SettingsSnapshot {
         let live_port = self.server_port.as_ref().map(|p| *p.borrow());
+        let unresolved = self
+            .network_interfaces
+            .as_ref()
+            .map(|ni| ni.unresolved_legacy_interfaces())
+            .unwrap_or_default();
         snapshot_from_config(
             cfg,
             revision,
             &self.app_version,
             &self.effective_storage_path,
             live_port,
+            unresolved,
         )
     }
 }
@@ -611,6 +690,7 @@ fn snapshot_from_config(
     app_version: &str,
     effective_storage_path: &str,
     live_port: Option<u16>,
+    unresolved_legacy_network_interfaces: Vec<String>,
 ) -> SettingsSnapshot {
     let language_code = cfg
         .language
@@ -642,6 +722,7 @@ fn snapshot_from_config(
         paste_panel_button_size: PastePanelButtonSize::from_config(&cfg.paste_panel_button_size),
         enable_pasteboard_listening: cfg.enable_pasteboard_listening,
         paste_primary_type_only: cfg.paste_primary_type_only,
+        legacy_software_compatibility: cfg.legacy_software_compatibility,
         enable_url_preview: cfg.enable_url_preview,
         enable_sound_effect: cfg.enable_sound_effect,
         source_exclusions: DesktopSourceExclusionService::decode_list(&cfg.source_exclusions),
@@ -659,6 +740,7 @@ fn snapshot_from_config(
         enable_discovery: cfg.enable_discovery,
         use_network_interfaces: serde_json::from_str::<Vec<String>>(&cfg.use_network_interfaces)
             .unwrap_or_default(),
+        unresolved_legacy_network_interfaces,
         enable_encrypt_sync: cfg.enable_encrypt_sync,
         enable_clipboard_relay: cfg.enable_clipboard_relay,
         enable_auto_paste_pull: cfg.enable_auto_paste_pull,
@@ -872,5 +954,103 @@ mod tests {
         std::thread::sleep(Duration::from_millis(40));
         let received = listener.0.lock().unwrap();
         assert_eq!(received.last().unwrap().port, 56349);
+    }
+
+    #[test]
+    fn settings_service_persists_legacy_software_compatibility() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(JsonConfigStore::for_user_dir(dir.path()));
+        let manager = Arc::new(ConfigManager::new(store.clone(), AppConfig::default()));
+        let service = SettingsService::new(
+            manager,
+            dir.path().to_path_buf(),
+            "3.0.0",
+            false,
+            rt.handle().clone(),
+        );
+
+        assert!(!service.current_snapshot().legacy_software_compatibility);
+
+        let updated = service
+            .update(SettingsPatch {
+                legacy_software_compatibility: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(updated.legacy_software_compatibility);
+
+        let reloaded = store.load().unwrap();
+        assert!(reloaded.legacy_software_compatibility);
+    }
+
+    #[test]
+    fn settings_service_surfaces_and_clears_unresolved_legacy_network_interfaces() {
+        use crosspaste_app::net::network_interface::{
+            DiscoverySelection, NetworkInterfaceInfo, NetworkInterfaceKind,
+        };
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let initial = AppConfig {
+            enable_discovery: true,
+            use_network_interfaces: r#"["eth1"]"#.into(),
+            ..AppConfig::default()
+        };
+        let store = Arc::new(JsonConfigStore::for_user_dir(dir.path()));
+        let manager = Arc::new(ConfigManager::new(store, initial.clone()));
+        let ni = Arc::new(
+            NetworkInterfaceService::with_enumerate(
+                DiscoverySelection {
+                    enable_discovery: true,
+                    use_network_interfaces: initial.use_network_interfaces,
+                },
+                Box::new(|| {
+                    vec![
+                        NetworkInterfaceInfo {
+                            name: "以太网".into(),
+                            network_prefix_length: 24,
+                            host_address: "192.168.1.10".into(),
+                            is_likely_virtual: false,
+                            kind: NetworkInterfaceKind::Ethernet,
+                        },
+                        NetworkInterfaceInfo {
+                            name: "以太网 2".into(),
+                            network_prefix_length: 24,
+                            host_address: "10.0.0.20".into(),
+                            is_likely_virtual: false,
+                            kind: NetworkInterfaceKind::Ethernet,
+                        },
+                    ]
+                }),
+            )
+            .with_windows_legacy_migration(true)
+            .with_config_manager(manager.clone()),
+        );
+        let service = SettingsService::new(
+            manager,
+            dir.path().to_path_buf(),
+            "3.0.0",
+            false,
+            rt.handle().clone(),
+        )
+        .with_network_interfaces(ni.clone());
+
+        assert!(ni.resolve_network_interfaces().is_empty());
+        assert_eq!(
+            service
+                .current_snapshot()
+                .unresolved_legacy_network_interfaces,
+            vec!["eth1"]
+        );
+
+        let updated = service
+            .update(SettingsPatch {
+                use_network_interfaces: Some(vec!["以太网 2".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(updated.unresolved_legacy_network_interfaces.is_empty());
+        assert_eq!(updated.use_network_interfaces, vec!["以太网 2"]);
     }
 }

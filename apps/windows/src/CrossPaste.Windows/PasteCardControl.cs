@@ -1102,8 +1102,11 @@ internal sealed partial class PasteCardControl : UserControl
         // right-click never opens empty, then update in place if fresh async results differ.
         RebuildContextMenu(flyout, initialTags, initialDevices, batchImagePaths: null);
 
+        var shouldShowSyncTo = !_card.IsRemote;
         var tagsTask = _callbacks.OnLoadPasteTagsAsync(cardId);
-        var devicesTask = _callbacks.OnLoadConnectedDevicesAsync();
+        var devicesTask = shouldShowSyncTo
+            ? _callbacks.OnLoadConnectedDevicesAsync()
+            : Task.FromResult<IReadOnlyList<ConnectedDeviceViewModel>>(_connectedDevices);
         Task<PasteDetailViewModel?>? detailTask = !_card.IsLoading
             && _card.Kind == PasteKind.Image
             && (_card.FileCount ?? 1) > 1
@@ -1247,23 +1250,26 @@ internal sealed partial class PasteCardControl : UserControl
             }
             flyout.Items.Add(tagsSub);
 
-            // 3. Sync to submenu
-            var syncSub = new MenuFlyoutSubItem { Text = _localeStore.T("sync_to") };
-            if (connectedDevices.Count == 0)
+            // 3. Sync to submenu (hidden on remote cards because sync_paste_to_device rejects them)
+            if (!_card.IsRemote)
             {
-                syncSub.Items.Add(new MenuFlyoutItem { Text = _localeStore.T("no_connected_devices"), IsEnabled = false });
-            }
-            else
-            {
-                foreach (var device in connectedDevices)
+                var syncSub = new MenuFlyoutSubItem { Text = _localeStore.T("sync_to") };
+                if (connectedDevices.Count == 0)
                 {
-                    var capturedDeviceId = device.AppInstanceId;
-                    var devItem = new MenuFlyoutItem { Text = device.DisplayName };
-                    devItem.Click += (_, _) => _ = _callbacks.OnSyncToDeviceAsync(_card.Id, capturedDeviceId);
-                    syncSub.Items.Add(devItem);
+                    syncSub.Items.Add(new MenuFlyoutItem { Text = _localeStore.T("no_connected_devices"), IsEnabled = false });
                 }
+                else
+                {
+                    foreach (var device in connectedDevices)
+                    {
+                        var capturedDeviceId = device.AppInstanceId;
+                        var devItem = new MenuFlyoutItem { Text = device.DisplayName };
+                        devItem.Click += (_, _) => _ = _callbacks.OnSyncToDeviceAsync(_card.Id, capturedDeviceId);
+                        syncSub.Items.Add(devItem);
+                    }
+                }
+                flyout.Items.Add(syncSub);
             }
-            flyout.Items.Add(syncSub);
         }
 
         flyout.Items.Add(new MenuFlyoutSeparator());

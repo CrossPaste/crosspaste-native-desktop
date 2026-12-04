@@ -236,6 +236,7 @@ mod tests {
             network_prefix_length: 24,
             host_address: "10.8.0.2".into(),
             is_likely_virtual: is_likely_virtual_by_name("utun3"),
+            kind: Default::default(),
         };
         let vm = NetworkInterfaceViewModel::from(info);
         assert_eq!(vm.name, "utun3");

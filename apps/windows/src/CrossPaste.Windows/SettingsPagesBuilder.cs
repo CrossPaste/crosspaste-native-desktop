@@ -811,6 +811,16 @@ internal static class SettingsPagesBuilder
                 isSmall: false,
                 isOn: s.PastePrimaryTypeOnly,
                 onChange: enabled => ctx.SettingsStore.Update(new SettingsPatch(PastePrimaryTypeOnly: enabled))),
+            CreateRowDivider(ctx),
+            CreateSwitchRow(
+                ctx,
+                title: ctx.LocaleStore.T("legacy_app_compatibility"),
+                subtitle: null,
+                icon: CrossPasteIcon.DesktopWindows,
+                iconColor: ctx.Palette.IconColors.Indigo,
+                isSmall: false,
+                isOn: s.LegacySoftwareCompatibility,
+                onChange: enabled => ctx.SettingsStore.Update(new SettingsPatch(LegacySoftwareCompatibility: enabled))),
         ]));
 
         return WrapInScrollViewer(root);
@@ -1303,6 +1313,45 @@ internal static class SettingsPagesBuilder
                 onChange: enabled => ctx.SettingsStore.SetDiscoveryEnabled(enabled)),
             CreateRowDivider(ctx, leadingInset: 48),
         };
+
+        if (s.UnresolvedLegacyNetworkInterfaces.Length > 0)
+        {
+            var warningNotice = new Grid
+            {
+                ColumnSpacing = 10,
+                Padding = new Thickness(12, 10, 12, 10),
+                Margin = new Thickness(16, 8, 16, 4),
+                CornerRadius = new CornerRadius(8),
+                Background = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.ErrorContainer),
+            };
+            warningNotice.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            warningNotice.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var warningIcon = new CrossPasteIconView
+            {
+                Icon = CrossPasteIcon.Warning,
+                IconSize = 18,
+                Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnErrorContainer),
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 1, 0, 0),
+            };
+            var warningText = new TextBlock
+            {
+                Text = ctx.LocaleStore.T(
+                    "legacy_network_interface_reselect_message",
+                    ("interfaces", string.Join(", ", s.UnresolvedLegacyNetworkInterfaces))),
+                FontFamily = fontFamily,
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnErrorContainer),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            Grid.SetColumn(warningIcon, 0);
+            Grid.SetColumn(warningText, 1);
+            warningNotice.Children.Add(warningIcon);
+            warningNotice.Children.Add(warningText);
+            localDeviceRows.Add(warningNotice);
+        }
 
         if (ctx.SettingsStore.IsLoadingNetworkInterfaces)
         {
