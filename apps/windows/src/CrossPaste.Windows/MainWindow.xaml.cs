@@ -3761,8 +3761,18 @@ public sealed partial class MainWindow : Window
             {
                 if (token.IsCancellationRequested
                     || _isQuitting
-                    || _isPanelVisible
-                    || !_trayGuideState.TryBeginDisplay())
+                    || _isPanelVisible)
+                {
+                    return;
+                }
+
+                if (!TrayGuideBubbleMetrics.ShouldShowBubble(probe))
+                {
+                    _ = _trayGuideState.Dismiss();
+                    return;
+                }
+
+                if (!_trayGuideState.TryBeginDisplay())
                 {
                     return;
                 }
@@ -3811,6 +3821,11 @@ public sealed partial class MainWindow : Window
             {
                 if (!_isQuitting && _trayGuideWindow is { IsWindowVisible: true } guide)
                 {
+                    if (!TrayGuideBubbleMetrics.ShouldShowBubble(probe))
+                    {
+                        DismissFirstLaunchTrayGuide();
+                        return;
+                    }
                     guide.Reposition(probe);
                 }
             });

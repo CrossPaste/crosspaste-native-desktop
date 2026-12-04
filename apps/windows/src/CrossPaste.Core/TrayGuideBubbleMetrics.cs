@@ -114,6 +114,25 @@ public static class TrayGuideBubbleMetrics
     public static double TotalAnimationDurationMs =>
         EntranceDurationMs + (BobCycleCount * BobCycleDurationMs);
 
+    public static bool IsVerticalTaskbar(PixelRect? taskbarRect) =>
+        taskbarRect is PixelRect tb && tb.Width > 0 && tb.Height > 0 && tb.Height > tb.Width;
+
+    /// <summary>
+    /// Returns <c>true</c> only when the hidden-tray bubble guide should be displayed for
+    /// <paramref name="probe"/>: skips Windows 10 left/right vertical taskbars (where a top/bottom
+    /// speech tail would mispoint) and skips when no overflow chevron exists because CrossPaste's
+    /// tray icon is already directly visible on the taskbar.
+    /// </summary>
+    public static bool ShouldShowBubble(TrayAnchorProbe probe)
+    {
+        if (IsVerticalTaskbar(probe.TaskbarRect))
+        {
+            return false;
+        }
+
+        return ResolveAnchor(probe).Source != TrayAnchorSource.TrayIcon;
+    }
+
     public static TrayGuideAnchor ResolveAnchor(TrayAnchorProbe probe)
     {
         var scale = probe.DpiScale > 0 ? probe.DpiScale : 1.0;
@@ -347,10 +366,14 @@ public static class TrayGuideBubbleMetrics
         PixelRect workArea,
         TrayGuideTailEdge tailEdge)
     {
+        var isHorizontalTaskbar = taskbarRect is PixelRect htb
+            && htb.Width > htb.Height
+            && htb.Height > 4;
+
         if (tailEdge == TrayGuideTailEdge.Top)
         {
             var bottom = target.Y + target.Height;
-            if (taskbarRect is PixelRect tb && tb.Height > 4)
+            if (isHorizontalTaskbar && taskbarRect is PixelRect tb)
             {
                 bottom = Math.Max(bottom, tb.Y + tb.Height);
             }
@@ -358,7 +381,7 @@ public static class TrayGuideBubbleMetrics
         }
 
         var top = target.Y;
-        if (taskbarRect is PixelRect bottomTb && bottomTb.Height > 4)
+        if (isHorizontalTaskbar && taskbarRect is PixelRect bottomTb)
         {
             top = Math.Min(top, bottomTb.Y);
         }

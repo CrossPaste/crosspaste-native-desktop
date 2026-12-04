@@ -429,7 +429,7 @@ public sealed class LocaleStore : IDisposable
         "drop_to_clipboard_and_sync" => "Drop to add to the clipboard and sync to your devices",
         "drop_hint" => "Files will sync to the Downloads folder on paired devices",
         "windows_tray_guide_title" => "CrossPaste is in the system tray",
-        "windows_tray_guide_desc" => "Click \"^\" below to find CrossPaste in hidden icons, or drag it onto the taskbar to keep it visible.",
+        "windows_tray_guide_desc" => "Click \"^\" to find CrossPaste in hidden icons, or drag it onto the taskbar to keep it visible.",
         "windows_tray_guide_got_it" => "Got it",
         "windows_tray_guide_dismiss" => "Dismiss tray guide",
         _ => key,

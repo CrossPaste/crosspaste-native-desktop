@@ -1313,4 +1313,79 @@ public sealed class InteractionAndOnboardingParityTests
         Assert.Equal(0.0, settled.ArrowOffsetYDip, precision: 4);
         Assert.Equal(1.0, settled.ContentOpacity, precision: 4);
     }
+
+    [Fact]
+    public void TrayGuideBubbleMetrics_ShouldShowBubbleSkipsVisibleTrayIconAndVerticalTaskbars()
+    {
+        var monitor = new PixelRect(0, 0, 1920, 1080);
+        var bottomWork = new PixelRect(0, 0, 1920, 1032);
+        var bottomTaskbar = new PixelRect(0, 1032, 1920, 48);
+        var trayNotify = new PixelRect(1660, 1032, 260, 48);
+        var chevron = new PixelRect(1664, 1038, 32, 36);
+        var icon = new PixelRect(1708, 1038, 28, 36);
+
+        // Hidden-icons chevron present on bottom taskbar -> show.
+        Assert.True(TrayGuideBubbleMetrics.ShouldShowBubble(new TrayAnchorProbe(
+            MonitorBounds: monitor,
+            WorkArea: bottomWork,
+            DpiScale: 1.0,
+            TaskbarRect: bottomTaskbar,
+            TrayNotifyRect: trayNotify,
+            OverflowChevronRect: chevron,
+            TrayIconRect: icon)));
+
+        // Fallback to TrayNotifyArea or WorkArea when hidden icon has no rect -> show.
+        Assert.True(TrayGuideBubbleMetrics.ShouldShowBubble(new TrayAnchorProbe(
+            MonitorBounds: monitor,
+            WorkArea: bottomWork,
+            DpiScale: 1.0,
+            TaskbarRect: bottomTaskbar,
+            TrayNotifyRect: trayNotify)));
+        Assert.True(TrayGuideBubbleMetrics.ShouldShowBubble(new TrayAnchorProbe(
+            MonitorBounds: monitor,
+            WorkArea: bottomWork,
+            DpiScale: 1.0)));
+
+        // Top horizontal taskbar with chevron -> show.
+        Assert.True(TrayGuideBubbleMetrics.ShouldShowBubble(new TrayAnchorProbe(
+            MonitorBounds: monitor,
+            WorkArea: new PixelRect(0, 48, 1920, 1032),
+            DpiScale: 1.0,
+            TaskbarRect: new PixelRect(0, 0, 1920, 48),
+            OverflowChevronRect: new PixelRect(1700, 6, 32, 36))));
+
+        // Hidden-icons chevron disabled & CrossPaste icon already directly visible -> skip.
+        Assert.False(TrayGuideBubbleMetrics.ShouldShowBubble(new TrayAnchorProbe(
+            MonitorBounds: monitor,
+            WorkArea: bottomWork,
+            DpiScale: 1.0,
+            TaskbarRect: bottomTaskbar,
+            TrayNotifyRect: trayNotify,
+            OverflowChevronRect: null,
+            TrayIconRect: icon)));
+
+        // Windows 10 right-docked vertical taskbar -> skip, and ResolveAnchor never collapses AnchorY to 0.
+        var rightTaskbar = new PixelRect(1880, 0, 40, 1080);
+        var rightWork = new PixelRect(0, 0, 1880, 1080);
+        var rightChevron = new PixelRect(1885, 900, 30, 30);
+        var rightProbe = new TrayAnchorProbe(
+            MonitorBounds: monitor,
+            WorkArea: rightWork,
+            DpiScale: 1.0,
+            TaskbarRect: rightTaskbar,
+            OverflowChevronRect: rightChevron);
+        Assert.True(TrayGuideBubbleMetrics.IsVerticalTaskbar(rightTaskbar));
+        Assert.False(TrayGuideBubbleMetrics.ShouldShowBubble(rightProbe));
+        Assert.Equal(900.0, TrayGuideBubbleMetrics.ResolveAnchor(rightProbe).AnchorY, precision: 3);
+
+        // Windows 10 left-docked vertical taskbar -> skip.
+        var leftTaskbar = new PixelRect(0, 0, 40, 1080);
+        Assert.True(TrayGuideBubbleMetrics.IsVerticalTaskbar(leftTaskbar));
+        Assert.False(TrayGuideBubbleMetrics.ShouldShowBubble(new TrayAnchorProbe(
+            MonitorBounds: monitor,
+            WorkArea: new PixelRect(40, 0, 1880, 1080),
+            DpiScale: 1.0,
+            TaskbarRect: leftTaskbar,
+            OverflowChevronRect: new PixelRect(5, 900, 30, 30))));
+    }
 }
