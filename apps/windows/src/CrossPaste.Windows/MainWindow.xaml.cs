@@ -74,6 +74,9 @@ public sealed partial class MainWindow : Window
     private bool _isColorPickerOpen;
     private bool _isCardDragActive;
     private bool _firstLaunchCompleted;
+    private readonly FirstLaunchTrayGuideState _trayGuideState = new();
+    private TrayGuideBubbleWindow? _trayGuideWindow;
+    private CancellationTokenSource? _trayGuideScheduleCts;
     private TutorialButtonControl? _tutorialButton;
     private double? _previewWindowHeight;
     private long _lastTaskbarDeactivateHideTickMs;
@@ -298,6 +301,7 @@ public sealed partial class MainWindow : Window
 
     public void ShowPanel()
     {
+        DismissFirstLaunchTrayGuide();
         _pasteController.CancelPendingSequence();
         CancelActiveTagDrag();
         _isCardDragActive = false;
@@ -457,6 +461,10 @@ public sealed partial class MainWindow : Window
         }
         _bubbleStore.EditOutcomeReported -= OnBubbleEditOutcome;
         _bubbleStore.Dispose();
+
+        CancelFirstLaunchTrayGuideSchedule();
+        _trayGuideWindow?.CloseForShutdown();
+        _trayGuideWindow = null;
 
         _pastePanelController.Shutdown();
         _managementWindow?.CloseForShutdown();
@@ -645,6 +653,10 @@ public sealed partial class MainWindow : Window
         {
             SyncBubbleAnchor();
         }
+        if (_trayGuideWindow is { IsWindowVisible: true })
+        {
+            _trayGuideWindow.ApplyAppearance(_palette, fontUri);
+        }
 
         SearchBox.PlaceholderText = _localeStore.T("search_clipboard");
         QuickPasteDoubleClickButton.Content = _localeStore.T("double_click");
@@ -753,6 +765,10 @@ public sealed partial class MainWindow : Window
                 {
                     PositionBottomDockedOnActiveMonitor(useWindowMonitor: true);
                 }
+                if (_trayGuideWindow is { IsWindowVisible: true })
+                {
+                    _ = RepositionActiveTrayGuideAsync();
+                }
             });
             return false;
         }
@@ -766,6 +782,10 @@ public sealed partial class MainWindow : Window
                     if (_isPanelVisible || _isShowingHeightPreview)
                     {
                         PositionBottomDockedOnActiveMonitor(useWindowMonitor: true);
+                    }
+                    if (_trayGuideWindow is { IsWindowVisible: true })
+                    {
+                        _ = RepositionActiveTrayGuideAsync();
                     }
                 });
             }
@@ -856,6 +876,7 @@ public sealed partial class MainWindow : Window
 
     private void HandleTrayIconLeftButtonDown()
     {
+        DismissFirstLaunchTrayGuide();
         if (_isPanelVisible)
         {
             _trayDownDismissedPanel = true;
@@ -875,6 +896,7 @@ public sealed partial class MainWindow : Window
 
     private void HandleTrayIconLeftButtonUp()
     {
+        DismissFirstLaunchTrayGuide();
         if (_trayDownDismissedPanel)
         {
             _trayDownDismissedPanel = false;
@@ -904,6 +926,7 @@ public sealed partial class MainWindow : Window
 
     private void OpenTrayContextMenu()
     {
+        DismissFirstLaunchTrayGuide();
         var entries = new TrayMenuEntry[]
         {
             new(MenuCmdDevices, _localeStore.T("devices")),
@@ -973,7 +996,11 @@ public sealed partial class MainWindow : Window
                             route: MainWindowRoute.Devices,
                             trigger: MainWindowTrigger.System),
                         markFirstLaunchCompleted: MarkFirstLaunchCompleted);
-                    if (!isFirstLaunch)
+                    if (isFirstLaunch)
+                    {
+                        ScheduleFirstLaunchTrayGuide();
+                    }
+                    else
                     {
                         ShowPanel();
                     }
@@ -1056,6 +1083,7 @@ public sealed partial class MainWindow : Window
 
     private void RecoverFromMigrationFailure(string errorMessage)
     {
+        DismissFirstLaunchTrayGuide();
         _bubbleWindow?.HideBubble(restoreSearchFocus: false);
         _pastePanelController.HidePanel();
         if (_isPanelVisible)
@@ -3696,6 +3724,154 @@ public sealed partial class MainWindow : Window
         _firstLaunchCompleted = true;
         _managementWindow?.SetFirstLaunchCompleted(true);
         UpdateTutorialButtonVisibility();
+    }
+
+    private void ScheduleFirstLaunchTrayGuide()
+    {
+        if (!_trayGuideState.TryScheduleForFirstLaunch(
+                isFirstLaunch: true,
+                startMinimized: _launchOptions.StartMinimized))
+        {
+            return;
+        }
+
+        CancelFirstLaunchTrayGuideSchedule();
+        var cts = new CancellationTokenSource();
+        _trayGuideScheduleCts = cts;
+        _ = ShowFirstLaunchTrayGuideAfterDelayAsync(cts.Token);
+    }
+
+    private async Task ShowFirstLaunchTrayGuideAfterDelayAsync(CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(TrayGuideBubbleMetrics.ShowDelayMs, token).ConfigureAwait(false);
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            var probe = await ProbeTrayGuideAnchorWithTimeoutAsync(token).ConfigureAwait(false);
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (token.IsCancellationRequested
+                    || _isQuitting
+                    || _isPanelVisible)
+                {
+                    return;
+                }
+
+                if (!TrayGuideBubbleMetrics.ShouldShowBubble(probe))
+                {
+                    _ = _trayGuideState.Dismiss();
+                    return;
+                }
+
+                if (!_trayGuideState.TryBeginDisplay())
+                {
+                    return;
+                }
+
+                _trayGuideWindow ??= new TrayGuideBubbleWindow(
+                    localeStore: _localeStore,
+                    initialPalette: _palette,
+                    initialFontUri: _settingsStore.Snapshot.Font,
+                    onDismissed: OnTrayGuideBubbleDismissed);
+
+                _trayGuideWindow.ShowWithAnchor(probe, _palette, _settingsStore.Snapshot.Font);
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancelled due to user dismissal, search panel open, or shutdown.
+        }
+        catch
+        {
+            // Never allow an onboarding tooltip probe failure to disrupt app startup.
+            _dispatcher.TryEnqueue(() => _ = _trayGuideState.Dismiss());
+        }
+    }
+
+    private void OnTrayGuideBubbleDismissed()
+    {
+        _ = _trayGuideState.Dismiss();
+        // Defer Window.Close() to the next dispatcher turn so we never tear down the XAML tree
+        // re-entrantly inside a PointerReleased handler.
+        _dispatcher.TryEnqueue(ReleaseTrayGuideWindow);
+    }
+
+    private void ReleaseTrayGuideWindow()
+    {
+        var guide = _trayGuideWindow;
+        _trayGuideWindow = null;
+        guide?.CloseForShutdown();
+    }
+
+    private async Task RepositionActiveTrayGuideAsync()
+    {
+        try
+        {
+            var probe = await ProbeTrayGuideAnchorWithTimeoutAsync(CancellationToken.None).ConfigureAwait(false);
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (!_isQuitting && _trayGuideWindow is { IsWindowVisible: true } guide)
+                {
+                    if (!TrayGuideBubbleMetrics.ShouldShowBubble(probe))
+                    {
+                        DismissFirstLaunchTrayGuide();
+                        return;
+                    }
+                    guide.Reposition(probe);
+                }
+            });
+        }
+        catch
+        {
+            // Ignore transient display-change probe errors.
+        }
+    }
+
+    private async Task<TrayAnchorProbe> ProbeTrayGuideAnchorWithTimeoutAsync(CancellationToken token)
+    {
+        var hwnd = _hwnd;
+        var probeTask = Task.Run(() => Win32Interop.ProbeTrayGuideAnchor(hwnd, TrayIconId, allowUiAutomation: true));
+        try
+        {
+            return await probeTask.WaitAsync(TimeSpan.FromMilliseconds(400), token).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            return Win32Interop.ProbeTrayGuideAnchor(hwnd, TrayIconId, allowUiAutomation: false);
+        }
+    }
+
+    private void DismissFirstLaunchTrayGuide()
+    {
+        CancelFirstLaunchTrayGuideSchedule();
+        _ = _trayGuideState.Dismiss();
+        _trayGuideWindow?.Dismiss();
+    }
+
+    private void CancelFirstLaunchTrayGuideSchedule()
+    {
+        var cts = _trayGuideScheduleCts;
+        _trayGuideScheduleCts = null;
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch
+            {
+            }
+            cts.Dispose();
+        }
     }
 
     private void UpdateTutorialButtonVisibility()

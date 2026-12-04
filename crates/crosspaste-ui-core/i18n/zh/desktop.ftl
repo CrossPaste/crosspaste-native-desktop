@@ -181,3 +181,7 @@ update_restart_now = 重启并更新
 update_restarting = 正在重启…
 update_to = 更新到
 update_verifying = 正在校验下载…
+windows_tray_guide_desc = 点击「^」可找到隐藏的 CrossPaste 图标，拖动到任务栏即可常驻显示。
+windows_tray_guide_dismiss = 关闭托盘引导
+windows_tray_guide_got_it = 我知道了
+windows_tray_guide_title = CrossPaste 正在托盘中运行
