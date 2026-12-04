@@ -32,14 +32,14 @@ internal sealed partial class StorageSettingsPageView : Grid
 
     // Live references updated in-place on 5-second statistics ticks without tearing down the page
     private readonly List<StatsRowRefs> _statsRows = new();
-    private Button? _allSegmentBtn;
-    private Button? _taggedSegmentBtn;
-    private TextBlock? _allSegmentLabel;
-    private TextBlock? _taggedSegmentLabel;
+    private AnimatedSegmentedControl? _statisticsSegmentedControl;
     private Button? _clearNowButton;
     private TextBlock? _clearNowLabel;
     private Button? _changeStorageButton;
     private TextBlock? _changeStorageLabel;
+
+    private const string AllStatisticsKey = "all";
+    private const string TaggedStatisticsKey = "tagged";
 
     private sealed record StatsRowRefs(
         TextBlock CountText,
@@ -116,6 +116,8 @@ internal sealed partial class StorageSettingsPageView : Grid
         _detached = true;
         _refreshTimer.Stop();
         _storageStore.StateChanged -= OnStorageStateChanged;
+        _statisticsSegmentedControl?.Detach();
+        _statisticsSegmentedControl = null;
         _statsRows.Clear();
     }
 
@@ -142,6 +144,8 @@ internal sealed partial class StorageSettingsPageView : Grid
     private void RebuildLayout()
     {
         var savedOffset = _scrollViewer.VerticalOffset;
+        _statisticsSegmentedControl?.Detach();
+        _statisticsSegmentedControl = null;
         _statsRows.Clear();
 
         var s = _settingsStore.Snapshot;
@@ -194,7 +198,8 @@ internal sealed partial class StorageSettingsPageView : Grid
 
     private UIElement BuildStorageStatisticsHeader()
     {
-        var fontFamily = ThemeBrushHelper.ResolveFontFamily(_settingsStore.Snapshot.Font);
+        var fontUri = _settingsStore.Snapshot.Font;
+        var fontFamily = ThemeBrushHelper.ResolveFontFamily(fontUri);
         var grid = new Grid
         {
             Margin = new Thickness(8, 0, 8, 4),
@@ -214,64 +219,22 @@ internal sealed partial class StorageSettingsPageView : Grid
         Grid.SetColumn(title, 0);
         grid.Children.Add(title);
 
-        var segGrid = new Grid { MinWidth = 132 };
-        segGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        segGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var segmentedControl = new AnimatedSegmentedControl(
+            options:
+            [
+                new AnimatedSegmentedOption(AllStatisticsKey, _localeStore.T("all")),
+                new AnimatedSegmentedOption(TaggedStatisticsKey, _localeStore.T("tagged")),
+            ],
+            selectedKey: _storageStore.TaggedOnlyStatistics ? TaggedStatisticsKey : AllStatisticsKey,
+            palette: _palette,
+            fontUri: fontUri,
+            onSelected: key => _storageStore.SetTaggedOnlyStatistics(
+                string.Equals(key, TaggedStatisticsKey, StringComparison.Ordinal)));
+        segmentedControl.HorizontalAlignment = HorizontalAlignment.Right;
+        _statisticsSegmentedControl = segmentedControl;
 
-        _allSegmentLabel = new TextBlock
-        {
-            Text = _localeStore.T("all"),
-            FontFamily = fontFamily,
-            FontSize = 12,
-            MaxLines = 1,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        _allSegmentBtn = new Button
-        {
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            Height = 28,
-            MinHeight = 28,
-            Padding = new Thickness(12, 0, 12, 0),
-            CornerRadius = new CornerRadius(14),
-            BorderThickness = new Thickness(0),
-            Content = _allSegmentLabel,
-        };
-        _allSegmentBtn.Click += (_, _) => _storageStore.SetTaggedOnlyStatistics(false);
-        Grid.SetColumn(_allSegmentBtn, 0);
-        segGrid.Children.Add(_allSegmentBtn);
-
-        _taggedSegmentLabel = new TextBlock
-        {
-            Text = _localeStore.T("tagged"),
-            FontFamily = fontFamily,
-            FontSize = 12,
-            MaxLines = 1,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        _taggedSegmentBtn = new Button
-        {
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            Height = 28,
-            MinHeight = 28,
-            Padding = new Thickness(12, 0, 12, 0),
-            CornerRadius = new CornerRadius(14),
-            BorderThickness = new Thickness(0),
-            Content = _taggedSegmentLabel,
-        };
-        _taggedSegmentBtn.Click += (_, _) => _storageStore.SetTaggedOnlyStatistics(true);
-        Grid.SetColumn(_taggedSegmentBtn, 1);
-        segGrid.Children.Add(_taggedSegmentBtn);
-
-        var segContainer = new Border
-        {
-            Padding = new Thickness(2),
-            CornerRadius = new CornerRadius(16),
-            Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SurfaceContainerHighest),
-            VerticalAlignment = VerticalAlignment.Center,
-            Child = segGrid,
-        };
-        Grid.SetColumn(segContainer, 1);
-        grid.Children.Add(segContainer);
+        Grid.SetColumn(segmentedControl, 1);
+        grid.Children.Add(segmentedControl);
 
         return grid;
     }
@@ -687,8 +650,9 @@ internal sealed partial class StorageSettingsPageView : Grid
     private void UpdateStatisticsInPlace()
     {
         var taggedOnly = _storageStore.TaggedOnlyStatistics;
-        ApplySegmentVisual(_allSegmentBtn, _allSegmentLabel, selected: !taggedOnly);
-        ApplySegmentVisual(_taggedSegmentBtn, _taggedSegmentLabel, selected: taggedOnly);
+        _statisticsSegmentedControl?.SetSelectedKey(
+            taggedOnly ? TaggedStatisticsKey : AllStatisticsKey,
+            animate: true);
 
         var stats = _storageStore.Statistics;
         foreach (var row in _statsRows)
@@ -739,21 +703,6 @@ internal sealed partial class StorageSettingsPageView : Grid
                 StoragePillStyle.Tonal,
                 enabled: !_storageStore.IsMigrating);
         }
-    }
-
-    private void ApplySegmentVisual(Button? button, TextBlock? label, bool selected)
-    {
-        if (button is null || label is null)
-        {
-            return;
-        }
-
-        button.Background = selected
-            ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary)
-            : new SolidColorBrush(Colors.Transparent);
-        label.Foreground = ThemeBrushHelper.BrushFromArgb(
-            selected ? _palette.Scheme.OnPrimary : _palette.Scheme.OnSurfaceVariant);
-        label.FontWeight = selected ? FontWeights.Medium : FontWeights.Normal;
     }
 }
 
