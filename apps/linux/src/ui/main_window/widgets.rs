@@ -5,6 +5,7 @@ use std::rc::Rc;
 use crosspaste_ui_core::{
     DeviceConnectState, DevicePlatformKind, IconColorPair, ShortcutKeyViewModel,
 };
+use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
 
@@ -388,8 +389,72 @@ pub fn theme_mode_slider(
     track
 }
 
+/// Weak handle to a mounted `setting_counter_control` allowing in-place synchronization
+/// when a `SettingsSnapshot` arrives without rebuilding the page or discarding a focused
+/// sibling counter's draft.
+#[derive(Clone)]
+pub struct SettingCounterHandle {
+    entry: glib::WeakRef<gtk4::Entry>,
+    dec_btn: glib::WeakRef<gtk4::Button>,
+    inc_btn: glib::WeakRef<gtk4::Button>,
+    current: Rc<std::cell::Cell<i64>>,
+    updating: Rc<std::cell::Cell<bool>>,
+    min: i64,
+    max: Option<i64>,
+    step: i64,
+    enabled: bool,
+}
+
+impl SettingCounterHandle {
+    /// Synchronizes the persisted value in place. Returns `false` if any underlying widget has
+    /// been dropped. Preserves uncommitted drafts when this counter's persisted value did not
+    /// change or when the user is actively editing this entry.
+    pub fn sync_value(&self, next: i64) -> bool {
+        let (Some(entry), Some(dec), Some(inc)) = (
+            self.entry.upgrade(),
+            self.dec_btn.upgrade(),
+            self.inc_btn.upgrade(),
+        ) else {
+            return false;
+        };
+        let prev = self.current.replace(next);
+        if prev == next {
+            return true;
+        }
+        let current_text = entry.text();
+        if entry.has_focus() && current_text.as_str() != prev.to_string() {
+            let base =
+                counter_parse_value(current_text.as_str(), self.min, self.max).unwrap_or(next);
+            dec.set_sensitive(
+                self.enabled
+                    && counter_stepped_value(base, -self.step, self.min, self.max).is_some(),
+            );
+            inc.set_sensitive(
+                self.enabled
+                    && counter_stepped_value(base, self.step, self.min, self.max).is_some(),
+            );
+            return true;
+        }
+
+        let next_str = next.to_string();
+        if current_text.as_str() != next_str {
+            self.updating.set(true);
+            entry.set_text(&next_str);
+            self.updating.set(false);
+        }
+        dec.set_sensitive(
+            self.enabled && counter_stepped_value(next, -self.step, self.min, self.max).is_some(),
+        );
+        inc.set_sensitive(
+            self.enabled && counter_stepped_value(next, self.step, self.min, self.max).is_some(),
+        );
+        true
+    }
+}
+
 /// Builds the unified bordered `[- | value unit | +]` counter matching Kotlin `Counter.kt`
-/// and macOS `CrossPasteCounterControl` (`34 px` tall).
+/// and macOS `CrossPasteCounterControl` (`34 px` tall), returning both the container widget
+/// and a weak [`SettingCounterHandle`] for in-place snapshot sync.
 ///
 /// Text edits validate the draft in place and refresh the `-`/`+` sensitivity immediately without
 /// triggering async settings writes mid-keystroke (preventing multi-digit input interruption).
@@ -404,7 +469,7 @@ pub fn setting_counter_control(
     unit: &str,
     enabled: bool,
     on_change: Rc<dyn Fn(i64)>,
-) -> gtk4::Box {
+) -> (gtk4::Box, SettingCounterHandle) {
     let container = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     container.add_css_class("cp-counter");
     container.set_valign(gtk4::Align::Center);
@@ -564,12 +629,24 @@ pub fn setting_counter_control(
         value_box.append(&unit_lbl);
     }
 
+    let handle = SettingCounterHandle {
+        entry: entry.downgrade(),
+        dec_btn: dec_btn.downgrade(),
+        inc_btn: inc_btn.downgrade(),
+        current,
+        updating,
+        min,
+        max,
+        step,
+        enabled,
+    };
+
     container.append(&dec_btn);
     container.append(&vsep1);
     container.append(&value_box);
     container.append(&vsep2);
     container.append(&inc_btn);
-    container
+    (container, handle)
 }
 
 /// An option inside a themed settings selection popover (`Language`, `Font`, `Retention Period`).
@@ -1164,7 +1241,7 @@ pub fn open_file_chooser_in_dir(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn find_counter_parts(container: &gtk4::Box) -> (gtk4::Button, gtk4::Entry, gtk4::Button) {
@@ -1188,15 +1265,12 @@ mod tests {
         (dec, entry, inc)
     }
 
-    #[test]
-    #[ignore = "requires live GTK4 display (run under Xvfb)"]
-    fn xvfb_setting_counter_control_drafts_commit_and_drops_cleanly() {
-        gtk4::init().expect("GTK4 should initialize under Xvfb");
-
+    /// Invoked from the single GTK4 Xvfb test thread in `ui::tests::xvfb_gtk4_menus_css_and_submenus`.
+    pub(crate) fn assert_xvfb_setting_counter_control_behavior() {
         // 1. Multi-digit typing does not trigger intermediate writes until activate/step.
         let committed = Rc::new(std::cell::RefCell::new(Vec::<i64>::new()));
         let committed_cb = committed.clone();
-        let counter = setting_counter_control(
+        let (counter, handle) = setting_counter_control(
             10,
             10,
             Some(50),
@@ -1228,6 +1302,10 @@ mod tests {
             "typing valid draft 30 must immediately enable decrement button"
         );
 
+        // Unchanged persisted snapshot sync must preserve uncommitted draft text.
+        assert!(handle.sync_value(10));
+        assert_eq!(entry.text().as_str(), "30");
+
         // Clicking `-` steps from the valid draft (30 -> 29) and commits once.
         dec.emit_clicked();
         assert_eq!(entry.text().as_str(), "29");
@@ -1240,13 +1318,18 @@ mod tests {
         assert_eq!(entry.text().as_str(), "42");
         assert_eq!(*committed.borrow(), vec![29, 42]);
 
+        // External persisted value change syncs entry and stepper buttons in place.
+        assert!(handle.sync_value(50));
+        assert_eq!(entry.text().as_str(), "50");
+        assert!(!inc.is_sensitive());
+
         // Invalid draft reverts on activate without calling on_change.
         entry.set_text("999");
         entry.emit_activate();
-        assert_eq!(entry.text().as_str(), "42");
+        assert_eq!(entry.text().as_str(), "50");
         assert_eq!(*committed.borrow(), vec![29, 42]);
 
-        // 2. WeakRef cycle check: removing and dropping all strong handles frees child widgets.
+        // 2. WeakRef cycle check: dropping all strong handles frees child widgets even while handle lives.
         let dec_weak = dec.downgrade();
         let entry_weak = entry.downgrade();
         let inc_weak = inc.downgrade();
@@ -1256,5 +1339,6 @@ mod tests {
         assert!(dec_weak.upgrade().is_none(), "decrement button leaked");
         assert!(entry_weak.upgrade().is_none(), "counter entry leaked");
         assert!(inc_weak.upgrade().is_none(), "increment button leaked");
+        assert!(!handle.sync_value(20));
     }
 }

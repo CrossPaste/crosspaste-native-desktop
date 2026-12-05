@@ -42,8 +42,8 @@ use crate::layout_metrics::{MonitorGeometry, select_active_monitor};
 use crate::lifecycle::AppLifecycleController;
 use crate::main_window_model::{
     CrossPasteWebUrl, MainWindowDropAction, MainWindowMetrics, MainWindowRoute, MainWindowRouter,
-    MainWindowTrigger, classify_dropped_paths, effective_usable_logical_height,
-    should_apply_storage_stats_response, should_wake_on_pairing_code_seq,
+    MainWindowTrigger, StorageStatsRequestToken, StorageStatsRequestTracker,
+    classify_dropped_paths, effective_usable_logical_height, should_wake_on_pairing_code_seq,
 };
 use crate::session::DisplayServer;
 use crate::ui::icons::icon_image;
@@ -72,8 +72,7 @@ pub enum MainEvent {
     SavedNotifications(NotificationCenterSnapshot),
     Plugins(PluginListSnapshot),
     StorageStats {
-        request_id: u64,
-        tagged_only: bool,
+        token: StorageStatsRequestToken,
         result: Box<Result<StorageStatisticsViewModel, UiError>>,
     },
     ClearUntaggedFinished(Result<u64, UiError>),
@@ -297,8 +296,10 @@ pub struct MainWindowController {
     pub plugins: RefCell<Option<PluginListSnapshot>>,
     pub storage_stats: RefCell<Option<StorageStatisticsViewModel>>,
     pub storage_stats_tagged_only: Cell<bool>,
-    storage_stats_request_id: Cell<u64>,
+    storage_stats_tracker: RefCell<StorageStatsRequestTracker>,
     active_storage_stats_table: RefCell<Option<settings_pages::ActiveStorageStatsTable>>,
+    active_storage_counters: RefCell<Option<settings_pages::ActiveStorageCounters>>,
+    active_network_counters: RefCell<Option<settings_pages::ActiveNetworkCounters>>,
     pub active_pairing_code_view: RefCell<Option<devices_pages::ActivePairingCodeView>>,
     pub cli_status: RefCell<Option<CliToolStatus>>,
     pub ocr_env: RefCell<Option<crate::ocr::LinuxOcrEnvironment>>,
@@ -532,8 +533,10 @@ impl MainWindowController {
             plugins: RefCell::new(None),
             storage_stats: RefCell::new(None),
             storage_stats_tagged_only: Cell::new(false),
-            storage_stats_request_id: Cell::new(0),
+            storage_stats_tracker: RefCell::new(StorageStatsRequestTracker::default()),
             active_storage_stats_table: RefCell::new(None),
+            active_storage_counters: RefCell::new(None),
+            active_network_counters: RefCell::new(None),
             active_pairing_code_view: RefCell::new(None),
             cli_status: RefCell::new(None),
             ocr_env: RefCell::new(None),
@@ -906,7 +909,7 @@ impl MainWindowController {
                 ctrl.storage_stats_refresh_source.borrow_mut().take();
                 return glib::ControlFlow::Break;
             }
-            ctrl.spawn_load_storage_stats();
+            ctrl.spawn_load_storage_stats_periodic();
             glib::ControlFlow::Continue
         });
         *self.storage_stats_refresh_source.borrow_mut() = Some(src);
@@ -916,14 +919,45 @@ impl MainWindowController {
         if let Some(src) = self.storage_stats_refresh_source.borrow_mut().take() {
             src.remove();
         }
+        self.storage_stats_tracker.borrow_mut().reset_generation();
     }
 
     pub fn register_storage_stats_table(&self, table: settings_pages::ActiveStorageStatsTable) {
         *self.active_storage_stats_table.borrow_mut() = Some(table);
     }
 
+    pub fn register_storage_counters(&self, counters: settings_pages::ActiveStorageCounters) {
+        *self.active_storage_counters.borrow_mut() = Some(counters);
+    }
+
+    pub fn register_network_counters(&self, counters: settings_pages::ActiveNetworkCounters) {
+        *self.active_network_counters.borrow_mut() = Some(counters);
+    }
+
     pub fn register_pairing_code_view(&self, view: devices_pages::ActivePairingCodeView) {
         *self.active_pairing_code_view.borrow_mut() = Some(view);
+    }
+
+    fn sync_storage_counters_in_place(&self, settings: &SettingsSnapshot) -> bool {
+        let counters = self.active_storage_counters.borrow().clone();
+        if let Some(counters) = counters {
+            if counters.sync_from_settings(settings) {
+                return true;
+            }
+            self.active_storage_counters.borrow_mut().take();
+        }
+        false
+    }
+
+    fn sync_network_counters_in_place(&self, settings: &SettingsSnapshot) -> bool {
+        let counters = self.active_network_counters.borrow().clone();
+        if let Some(counters) = counters {
+            if counters.sync_from_settings(settings) {
+                return true;
+            }
+            self.active_network_counters.borrow_mut().take();
+        }
+        false
     }
 
     fn refresh_storage_stats_table(&self) -> bool {
@@ -942,6 +976,7 @@ impl MainWindowController {
 
     pub fn set_storage_stats_tagged_only(self: &Rc<Self>, tagged_only: bool) {
         if self.storage_stats_tagged_only.replace(tagged_only) != tagged_only {
+            self.storage_stats_tracker.borrow_mut().reset_generation();
             *self.storage_stats.borrow_mut() = None;
             let updated_in_place = {
                 let table = self.active_storage_stats_table.borrow().clone();
@@ -1026,7 +1061,12 @@ impl MainWindowController {
     pub fn on_settings_updated(self: &Rc<Self>, snapshot: SettingsSnapshot) {
         let prev = self.settings.borrow().clone();
         *self.settings.borrow_mut() = Some(snapshot.clone());
-        self.render_sidebar();
+        if prev.as_ref().is_none_or(|p| {
+            p.show_changelog_badge != snapshot.show_changelog_badge
+                || p.show_tutorial != snapshot.show_tutorial
+        }) {
+            self.render_sidebar();
+        }
         let route = self.router.borrow().current_route();
         // Do not destroy the active Appearance height slider mid-preview when an echoed
         // height-only snapshot arrives.
@@ -1038,6 +1078,24 @@ impl MainWindowController {
                     && p.show_paste_panel_button == snapshot.show_paste_panel_button
                     && p.paste_panel_button_size == snapshot.paste_panel_button_size
             })
+        {
+            return;
+        }
+        // Sync numeric counters in place on Storage/Network pages so saving one counter on blur
+        // never tears down a sibling counter's focus or uncommitted draft.
+        if route == MainWindowRoute::StorageSettings
+            && prev.as_ref().is_some_and(|p| {
+                settings_pages::storage_settings_only_counters_changed(p, &snapshot)
+            })
+            && self.sync_storage_counters_in_place(&snapshot)
+        {
+            return;
+        }
+        if route == MainWindowRoute::NetworkSettings
+            && prev.as_ref().is_some_and(|p| {
+                settings_pages::network_settings_only_counters_changed(p, &snapshot)
+            })
+            && self.sync_network_counters_in_place(&snapshot)
         {
             return;
         }
@@ -1354,17 +1412,13 @@ impl MainWindowController {
                         self.render_content();
                     }
                 }
-                MainEvent::StorageStats {
-                    request_id,
-                    tagged_only,
-                    result,
-                } => {
-                    if !should_apply_storage_stats_response(
-                        self.storage_stats_request_id.get(),
+                MainEvent::StorageStats { token, result } => {
+                    let should_apply = self.storage_stats_tracker.borrow_mut().complete_request(
+                        token,
                         self.storage_stats_tagged_only.get(),
-                        request_id,
-                        tagged_only,
-                    ) {
+                        result.is_ok(),
+                    );
+                    if !should_apply {
                         continue;
                     }
                     if let Ok(stats) = *result {
@@ -2103,6 +2157,8 @@ impl MainWindowController {
 
     pub fn render_content(self: &Rc<Self>) {
         self.active_storage_stats_table.borrow_mut().take();
+        self.active_storage_counters.borrow_mut().take();
+        self.active_network_counters.borrow_mut().take();
         self.active_pairing_code_view.borrow_mut().take();
         clear_box(&self.content_container);
 
@@ -2358,17 +2414,29 @@ impl MainWindowController {
     }
 
     pub fn spawn_load_storage_stats(&self) {
-        let request_id = self.storage_stats_request_id.get().wrapping_add(1);
-        self.storage_stats_request_id.set(request_id);
+        self.spawn_load_storage_stats_inner(false);
+    }
+
+    fn spawn_load_storage_stats_periodic(&self) {
+        self.spawn_load_storage_stats_inner(true);
+    }
+
+    fn spawn_load_storage_stats_inner(&self, is_periodic: bool) {
         let Some(host) = self.lifecycle.active_host() else {
             return;
         };
         let tagged_only = self.storage_stats_tagged_only.get();
+        let Some(token) = self
+            .storage_stats_tracker
+            .borrow_mut()
+            .begin_request(tagged_only, is_periodic)
+        else {
+            return;
+        };
         let events = self.events.clone();
         std::thread::spawn(move || {
             events.post(MainEvent::StorageStats {
-                request_id,
-                tagged_only,
+                token,
                 result: Box::new(host.get_storage_statistics(tagged_only)),
             });
         });
@@ -2788,7 +2856,7 @@ fn active_monitor_usable_height(display_server: DisplayServer) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crosspaste_ui_core::{
         DevicePlatformKind, DevicesSnapshot, LocalDeviceViewModel, PastePanelButtonSize,
@@ -2920,6 +2988,17 @@ mod tests {
         None
     }
 
+    fn collect_widgets<T: IsA<gtk4::Widget>>(root: &gtk4::Widget, out: &mut Vec<T>) {
+        if let Ok(found) = root.clone().downcast::<T>() {
+            out.push(found);
+        }
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            collect_widgets(&c, out);
+            child = c.next_sibling();
+        }
+    }
+
     fn collect_label_texts(root: &gtk4::Widget, out: &mut Vec<String>) {
         if let Ok(lbl) = root.clone().downcast::<gtk4::Label>() {
             out.push(lbl.text().to_string());
@@ -2931,11 +3010,8 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires live GTK4 display (run under Xvfb)"]
-    fn xvfb_storage_stats_and_pairing_countdown_update_in_place() {
-        gtk4::init().expect("GTK4 should initialize under Xvfb");
-
+    /// Invoked from the single GTK4 Xvfb test thread in `ui::tests::xvfb_gtk4_menus_css_and_submenus`.
+    pub(crate) fn assert_xvfb_main_window_in_place_updates() {
         let app = gtk4::Application::builder()
             .application_id("com.crosspaste.linux.test.mainwindow")
             .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -2951,28 +3027,70 @@ mod tests {
             "en".to_owned(),
             dummy_callbacks(),
         );
-        *ctrl.settings.borrow_mut() = Some(dummy_settings_snapshot());
+        let initial_settings = dummy_settings_snapshot();
+        *ctrl.settings.borrow_mut() = Some(initial_settings.clone());
 
-        // --- StorageSettings: in-place refresh + stale-response rejection ---
+        // --- StorageSettings: sibling counter draft preservation on blur writeback ---
         ctrl.navigate_and_clear_stack(MainWindowRoute::StorageSettings, None);
-        let counter_entry: gtk4::Entry =
-            find_first_widget(ctrl.content_container.upcast_ref()).expect("counter entry mounted");
-        let entry_weak = counter_entry.downgrade();
-        counter_entry.set_text("32");
+        let mut entries: Vec<gtk4::Entry> = Vec::new();
+        collect_widgets(ctrl.content_container.upcast_ref(), &mut entries);
+        assert!(entries.len() >= 2, "expected multiple storage counters");
+        let first_entry = entries[0].clone();
+        let second_entry = entries[1].clone();
+        let first_weak = first_entry.downgrade();
+        let second_weak = second_entry.downgrade();
 
-        // Switch to Tagged -> request_id becomes 1, tagged_only becomes true
+        // Simulate editing counter 1 to 32, moving to counter 2 and typing draft "4", then
+        // receiving the async SettingsSnapshot from counter 1's save.
+        first_entry.set_text("32");
+        second_entry.set_text("4");
+        let mut after_first_save = initial_settings;
+        after_first_save.max_non_file_paste_size_mib = 32;
+        ctrl.on_settings_updated(after_first_save);
+
+        assert!(
+            first_weak.upgrade().is_some() && second_weak.upgrade().is_some(),
+            "counter writeback must sync in place without destroying sibling entries"
+        );
+        assert_eq!(first_entry.text().as_str(), "32");
+        assert_eq!(
+            second_entry.text().as_str(),
+            "4",
+            "sibling counter draft must be preserved across first counter writeback"
+        );
+
+        // --- StorageSettings: in-place refresh, stale-filter guard & slow >5s query ---
+        let stale_all_token = ctrl
+            .storage_stats_tracker
+            .borrow_mut()
+            .begin_request(false, false)
+            .expect("stale All request token");
+
+        // Switch to Tagged -> resets generation and preserves mounted counter entries
         ctrl.set_storage_stats_tagged_only(true);
         assert!(
-            entry_weak.upgrade().is_some(),
+            second_weak.upgrade().is_some(),
             "All/Tagged toggle must preserve counter entry in place"
         );
-        assert_eq!(counter_entry.text().as_str(), "32");
+        assert_eq!(second_entry.text().as_str(), "4");
 
-        let req_id = ctrl.storage_stats_request_id.get();
-        // Post a stale All response (old request_id + wrong filter) followed by matching Tagged response
+        let slow_tagged_token = ctrl
+            .storage_stats_tracker
+            .borrow_mut()
+            .begin_request(true, false)
+            .expect("Tagged request token");
+        // Periodic 5s tick while slow Tagged query is still running must be skipped
+        assert_eq!(
+            ctrl.storage_stats_tracker
+                .borrow_mut()
+                .begin_request(true, true),
+            None,
+            "periodic poll must skip while slow query is in flight"
+        );
+
+        // Stale All response arrives late -> must be ignored
         ctrl.events.post(MainEvent::StorageStats {
-            request_id: req_id.wrapping_sub(1),
-            tagged_only: false,
+            token: stale_all_token,
             result: Box::new(Ok(StorageStatisticsViewModel {
                 paste_count: 999,
                 paste_size_formatted: "999 MB".to_owned(),
@@ -2985,9 +3103,9 @@ mod tests {
             "stale All response must be ignored"
         );
 
+        // Slow Tagged query finally completes after skipped 5s tick -> must still update UI
         ctrl.events.post(MainEvent::StorageStats {
-            request_id: req_id,
-            tagged_only: true,
+            token: slow_tagged_token,
             result: Box::new(Ok(StorageStatisticsViewModel {
                 paste_count: 7,
                 paste_size_formatted: "1.2 MB".to_owned(),
@@ -2997,10 +3115,10 @@ mod tests {
         ctrl.drain_events();
 
         assert!(
-            entry_weak.upgrade().is_some(),
+            second_weak.upgrade().is_some(),
             "StorageStats arrival must update table in place without destroying counter entry"
         );
-        assert_eq!(counter_entry.text().as_str(), "32");
+        assert_eq!(second_entry.text().as_str(), "4");
         let mut labels = Vec::new();
         collect_label_texts(ctrl.content_container.upcast_ref(), &mut labels);
         assert!(labels.iter().any(|t| t == "7"));

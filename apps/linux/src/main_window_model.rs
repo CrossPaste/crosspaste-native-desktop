@@ -1001,15 +1001,83 @@ pub fn counter_parse_value(raw: &str, min: i64, max: Option<i64>) -> Option<i64>
     Some(parsed)
 }
 
-/// Returns `true` only when an asynchronous storage-statistics response belongs to the latest
-/// request and still matches the active `All` / `Tagged` filter.
-pub const fn should_apply_storage_stats_response(
-    latest_request_id: u64,
-    current_tagged_only: bool,
-    response_request_id: u64,
-    response_tagged_only: bool,
-) -> bool {
-    response_request_id == latest_request_id && response_tagged_only == current_tagged_only
+/// Token identifying one asynchronous storage-statistics query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageStatsRequestToken {
+    pub filter_generation: u64,
+    pub request_id: u64,
+    pub tagged_only: bool,
+}
+
+/// Tracks in-flight storage-statistics requests across `All` / `Tagged` filter switches and
+/// periodic 5-second refreshes:
+/// - Rejects stale responses from an earlier filter generation or mismatched filter.
+/// - Prevents out-of-order responses within the same generation from overwriting newer results.
+/// - Skips overlapping periodic refreshes while a query for the active filter is still running
+///   so queries taking longer than 5 seconds still complete and update the UI.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StorageStatsRequestTracker {
+    filter_generation: u64,
+    next_request_id: u64,
+    last_applied_request_id: u64,
+    in_flight_for_current_filter: usize,
+}
+
+impl StorageStatsRequestTracker {
+    /// Advances the filter generation so any in-flight responses from prior filters or earlier
+    /// page visits are discarded on arrival.
+    pub fn reset_generation(&mut self) {
+        self.filter_generation = self.filter_generation.wrapping_add(1);
+        self.last_applied_request_id = 0;
+        self.in_flight_for_current_filter = 0;
+    }
+
+    /// Starts a new request if allowed. Periodic refreshes return `None` when a query for the
+    /// current filter generation is already in flight.
+    pub fn begin_request(
+        &mut self,
+        tagged_only: bool,
+        is_periodic: bool,
+    ) -> Option<StorageStatsRequestToken> {
+        if is_periodic && self.in_flight_for_current_filter > 0 {
+            return None;
+        }
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        if self.next_request_id == 0 {
+            self.next_request_id = 1;
+        }
+        self.in_flight_for_current_filter = self.in_flight_for_current_filter.saturating_add(1);
+        Some(StorageStatsRequestToken {
+            filter_generation: self.filter_generation,
+            request_id: self.next_request_id,
+            tagged_only,
+        })
+    }
+
+    /// Records completion of a request and returns `true` only when its result should be applied.
+    pub fn complete_request(
+        &mut self,
+        token: StorageStatsRequestToken,
+        current_tagged_only: bool,
+        succeeded: bool,
+    ) -> bool {
+        if token.filter_generation == self.filter_generation {
+            self.in_flight_for_current_filter = self.in_flight_for_current_filter.saturating_sub(1);
+        }
+        if !succeeded
+            || token.filter_generation != self.filter_generation
+            || token.tagged_only != current_tagged_only
+            || token.request_id <= self.last_applied_request_id
+        {
+            return false;
+        }
+        self.last_applied_request_id = token.request_id;
+        true
+    }
+
+    pub const fn in_flight_count(&self) -> usize {
+        self.in_flight_for_current_filter
+    }
 }
 
 /// Computes the updated `(use_network_interfaces, enable_discovery)` pair when toggling one
@@ -1389,14 +1457,59 @@ mod tests {
     }
 
     #[test]
-    fn storage_stats_response_guard_rejects_stale_and_mismatched_filters() {
-        assert!(should_apply_storage_stats_response(3, true, 3, true));
-        assert!(should_apply_storage_stats_response(3, false, 3, false));
-        // Late response from an earlier request with the opposite filter
-        assert!(!should_apply_storage_stats_response(3, true, 2, false));
-        // Late response from an earlier request even if the filter was toggled back
-        assert!(!should_apply_storage_stats_response(3, false, 1, false));
-        // Mismatched filter even with matching id
-        assert!(!should_apply_storage_stats_response(3, true, 3, false));
+    fn storage_stats_request_tracker_handles_slow_queries_and_filter_switches() {
+        let mut tracker = StorageStatsRequestTracker::default();
+
+        // 1. Slow query (>5s): periodic poll skips overlapping launch and slow response still applies.
+        let slow = tracker
+            .begin_request(false, false)
+            .expect("initial load starts");
+        assert_eq!(tracker.in_flight_count(), 1);
+        assert_eq!(
+            tracker.begin_request(false, true),
+            None,
+            "periodic poll must not overlap an in-flight query for the active filter"
+        );
+        assert!(
+            tracker.complete_request(slow, false, true),
+            "slow query must still apply after skipped periodic tick"
+        );
+        assert_eq!(tracker.in_flight_count(), 0);
+
+        // Next periodic tick now proceeds once the slow query finished.
+        let next_poll = tracker
+            .begin_request(false, true)
+            .expect("periodic poll resumes after completion");
+        assert!(tracker.complete_request(next_poll, false, true));
+
+        // 2. Rapid All -> Tagged -> All switch discards earlier generations even for same filter.
+        let old_all = tracker.begin_request(false, false).unwrap();
+        tracker.reset_generation();
+        let tagged = tracker.begin_request(true, false).unwrap();
+        tracker.reset_generation();
+        let new_all = tracker.begin_request(false, false).unwrap();
+
+        assert!(!tracker.complete_request(old_all, false, true));
+        assert!(!tracker.complete_request(tagged, false, true));
+        assert_eq!(
+            tracker.in_flight_count(),
+            1,
+            "stale completions must not decrement current generation in-flight count"
+        );
+        assert!(tracker.complete_request(new_all, false, true));
+        assert_eq!(tracker.in_flight_count(), 0);
+
+        // 3. Out-of-order responses within same generation never overwrite newer applied data,
+        // and errors still release the in-flight slot so future periodic polls can run.
+        let req_a = tracker.begin_request(false, false).unwrap();
+        let req_b = tracker.begin_request(false, false).unwrap();
+        assert!(tracker.complete_request(req_b, false, true));
+        assert!(!tracker.complete_request(req_a, false, true));
+        assert_eq!(tracker.in_flight_count(), 0);
+
+        let failed = tracker.begin_request(false, true).unwrap();
+        assert!(!tracker.complete_request(failed, false, false));
+        assert_eq!(tracker.in_flight_count(), 0);
+        assert!(tracker.begin_request(false, true).is_some());
     }
 }

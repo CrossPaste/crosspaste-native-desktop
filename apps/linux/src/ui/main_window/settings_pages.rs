@@ -6,7 +6,8 @@ use std::rc::Rc;
 
 use crosspaste_ui_core::{
     MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT, NotificationMessageType,
-    PastePanelButtonSize, SettingsPatch, StorageStatisticsViewModel, ThemeMode, clean_time_options,
+    PastePanelButtonSize, SettingsPatch, SettingsSnapshot, StorageStatisticsViewModel, ThemeMode,
+    clean_time_options,
 };
 use gtk4::glib;
 use gtk4::pango;
@@ -20,10 +21,10 @@ use crate::main_window_model::{
 };
 use crate::ui::icons::icon_image;
 use crate::ui::main_window::widgets::{
-    DIVIDER_INSET_COMPACT, DIVIDER_INSET_NORMAL, PopoverMenuOption, SettingRowOptions,
-    apply_inline_css, circle_remove_button, compact_checkbox_row, open_file_chooser_in_dir,
-    open_folder_chooser, platform_icon, row_divider, section_header, segmented_control,
-    setting_counter_control, setting_dropdown_button, setting_list_item,
+    DIVIDER_INSET_COMPACT, DIVIDER_INSET_NORMAL, PopoverMenuOption, SettingCounterHandle,
+    SettingRowOptions, apply_inline_css, circle_remove_button, compact_checkbox_row,
+    open_file_chooser_in_dir, open_folder_chooser, platform_icon, row_divider, section_header,
+    segmented_control, setting_counter_control, setting_dropdown_button, setting_list_item,
     setting_list_item_with_options, setting_popover_nav_row, setting_section_card,
     setting_switch_item, setting_switch_item_with_options, show_confirm_dialog, theme_mode_slider,
 };
@@ -1064,7 +1065,7 @@ pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
     }
     if settings.enabled_sync_file_size_limit {
         let c = ctrl.clone();
-        let counter = setting_counter_control(
+        let (counter, handle) = setting_counter_control(
             settings.max_sync_file_size_mib.max(0),
             0,
             None,
@@ -1078,6 +1079,9 @@ pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
                 });
             }),
         );
+        ctrl.register_network_counters(ActiveNetworkCounters {
+            max_sync_file_size: handle,
+        });
         sync_rows.push(setting_list_item_with_options(
             Some((CrossPasteIcon::Docs, palette.icon_colors.red)),
             &ctrl.translate("max_sync_file_size"),
@@ -1294,6 +1298,84 @@ pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
 // + `DesktopStoragePathManager.kt`)
 // ============================================================================
 
+/// Weak handle for the mounted `NetworkSettings` counter so echoed numeric saves sync in place.
+#[derive(Clone)]
+pub struct ActiveNetworkCounters {
+    max_sync_file_size: SettingCounterHandle,
+}
+
+impl ActiveNetworkCounters {
+    pub fn sync_from_settings(&self, settings: &SettingsSnapshot) -> bool {
+        self.max_sync_file_size
+            .sync_value(settings.max_sync_file_size_mib.max(0))
+    }
+}
+
+/// Returns `true` when all non-counter `NetworkSettings` fields are unchanged between snapshots.
+pub fn network_settings_only_counters_changed(
+    prev: &SettingsSnapshot,
+    next: &SettingsSnapshot,
+) -> bool {
+    prev.enable_discovery == next.enable_discovery
+        && prev.use_network_interfaces == next.use_network_interfaces
+        && prev.port == next.port
+        && prev.enable_encrypt_sync == next.enable_encrypt_sync
+        && prev.enabled_sync_file_size_limit == next.enabled_sync_file_size_limit
+        && prev.enable_auto_paste_pull == next.enable_auto_paste_pull
+        && prev.enable_auto_pull_write_clipboard == next.enable_auto_pull_write_clipboard
+        && prev.enable_clipboard_relay == next.enable_clipboard_relay
+        && prev.enable_sync_text == next.enable_sync_text
+        && prev.enable_sync_url == next.enable_sync_url
+        && prev.enable_sync_html == next.enable_sync_html
+        && prev.enable_sync_rtf == next.enable_sync_rtf
+        && prev.enable_sync_image == next.enable_sync_image
+        && prev.enable_sync_file == next.enable_sync_file
+        && prev.enable_sync_color == next.enable_sync_color
+}
+
+/// Weak handles for the mounted `StorageSettings` counters so saving one counter on blur syncs
+/// saved values in place without rebuilding sibling counters or discarding an active draft.
+#[derive(Clone)]
+pub struct ActiveStorageCounters {
+    max_non_file_paste_size: SettingCounterHandle,
+    max_backup_file_size: SettingCounterHandle,
+    max_storage: Option<SettingCounterHandle>,
+    cleanup_percentage: Option<SettingCounterHandle>,
+}
+
+impl ActiveStorageCounters {
+    pub fn sync_from_settings(&self, settings: &SettingsSnapshot) -> bool {
+        let mut ok = self
+            .max_non_file_paste_size
+            .sync_value(settings.max_non_file_paste_size_mib.clamp(1, 64))
+            && self
+                .max_backup_file_size
+                .sync_value(settings.max_backup_file_size_mib.max(0));
+        if let Some(ref max_storage) = self.max_storage {
+            ok = ok && max_storage.sync_value(settings.max_storage_mib.max(256));
+        }
+        if let Some(ref pct) = self.cleanup_percentage {
+            ok = ok && pct.sync_value(i64::from(settings.cleanup_percentage.clamp(10, 50)));
+        }
+        ok
+    }
+}
+
+/// Returns `true` when all non-counter `StorageSettings` fields are unchanged between snapshots.
+pub fn storage_settings_only_counters_changed(
+    prev: &SettingsSnapshot,
+    next: &SettingsSnapshot,
+) -> bool {
+    prev.effective_storage_path == next.effective_storage_path
+        && prev.use_default_storage_path == next.use_default_storage_path
+        && prev.large_file_destination_path == next.large_file_destination_path
+        && prev.resolved_large_file_destination_path == next.resolved_large_file_destination_path
+        && prev.enable_expiration_cleanup == next.enable_expiration_cleanup
+        && prev.image_clean_time_index == next.image_clean_time_index
+        && prev.file_clean_time_index == next.file_clean_time_index
+        && prev.enable_threshold_cleanup == next.enable_threshold_cleanup
+}
+
 type StorageStatSlotPair = (glib::WeakRef<gtk4::Box>, glib::WeakRef<gtk4::Box>);
 
 /// Weak widget handles for the mounted Storage Statistics table so periodic 5s refreshes and
@@ -1502,7 +1584,7 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
     // 3. Size Limits (`SizeLimitsCard`)
     root.append(&section_header(&ctrl.translate("size_limits"), 16, None));
 
-    let nf_counter = {
+    let (nf_counter, nf_handle) = {
         let c = ctrl.clone();
         setting_counter_control(
             settings.max_non_file_paste_size_mib.clamp(1, 64),
@@ -1519,7 +1601,7 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
             }),
         )
     };
-    let bf_counter = {
+    let (bf_counter, bf_handle) = {
         let c = ctrl.clone();
         setting_counter_control(
             settings.max_backup_file_size_mib.max(0),
@@ -1726,8 +1808,10 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
             }),
         ));
     }
+    let mut max_storage_handle = None;
+    let mut cleanup_pct_handle = None;
     if settings.enable_threshold_cleanup {
-        let max_counter = {
+        let (max_counter, max_handle) = {
             let c = ctrl.clone();
             setting_counter_control(
                 settings.max_storage_mib.max(256),
@@ -1744,6 +1828,7 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
                 }),
             )
         };
+        max_storage_handle = Some(max_handle);
         clean_rows.push(setting_list_item(
             Some((CrossPasteIcon::Storage, palette.icon_colors.blue)),
             &ctrl.translate("maximum_storage"),
@@ -1753,7 +1838,7 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
             None,
         ));
 
-        let pct_counter = {
+        let (pct_counter, pct_handle) = {
             let c = ctrl.clone();
             setting_counter_control(
                 i64::from(settings.cleanup_percentage.clamp(10, 50)),
@@ -1770,6 +1855,7 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
                 }),
             )
         };
+        cleanup_pct_handle = Some(pct_handle);
         clean_rows.push(setting_list_item(
             Some((CrossPasteIcon::Percent, palette.icon_colors.yellow)),
             &ctrl.translate("cleanup_percentage"),
@@ -1779,6 +1865,13 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
             None,
         ));
     }
+
+    ctrl.register_storage_counters(ActiveStorageCounters {
+        max_non_file_paste_size: nf_handle,
+        max_backup_file_size: bf_handle,
+        max_storage: max_storage_handle,
+        cleanup_percentage: cleanup_pct_handle,
+    });
 
     root.append(&setting_section_card(clean_rows, DIVIDER_INSET_NORMAL));
 
