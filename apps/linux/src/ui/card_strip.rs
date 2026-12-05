@@ -31,6 +31,7 @@ pub struct CardStripCallbacks {
     pub on_need_load_more: Rc<dyn Fn()>,
     pub on_scrolled: Rc<dyn Fn()>,
     pub on_clear_filters: Rc<dyn Fn()>,
+    pub on_popover_closed: Rc<dyn Fn()>,
     pub translate: Rc<dyn Fn(&str) -> String>,
 }
 
@@ -60,6 +61,7 @@ pub struct HorizontalCardStrip {
     last_click_paste_id: Cell<Option<i64>>,
     pending_drag: RefCell<Option<PendingCardDrag>>,
     active_drag_widget: RefCell<Option<glib::WeakRef<gtk4::Box>>>,
+    open_context_popover: RefCell<Option<glib::WeakRef<gtk4::Popover>>>,
     pending_scroll_anchor: RefCell<Option<(i64, f64)>>,
     scroll_restore_scheduled: Cell<bool>,
 }
@@ -200,6 +202,7 @@ impl HorizontalCardStrip {
             last_click_paste_id: Cell::new(None),
             pending_drag: RefCell::new(None),
             active_drag_widget: RefCell::new(None),
+            open_context_popover: RefCell::new(None),
             pending_scroll_anchor: RefCell::new(None),
             scroll_restore_scheduled: Cell::new(false),
         });
@@ -369,7 +372,31 @@ impl HorizontalCardStrip {
         }
     }
 
+    pub fn is_drag_active(&self) -> bool {
+        self.active_drag_widget.borrow().is_some()
+    }
+
+    pub fn has_open_popover(&self) -> bool {
+        self.open_context_popover
+            .borrow()
+            .as_ref()
+            .and_then(glib::WeakRef::upgrade)
+            .is_some_and(|p| p.is_visible())
+    }
+
+    pub fn close_context_menu(&self) {
+        if let Some(pop) = self
+            .open_context_popover
+            .borrow_mut()
+            .take()
+            .and_then(|w| w.upgrade())
+        {
+            pop.popdown();
+        }
+    }
+
     fn clear_dragging_visual(&self) {
+        self.pending_drag.borrow_mut().take();
         if let Some(weak) = self.active_drag_widget.borrow_mut().take()
             && let Some(widget) = weak.upgrade()
         {
@@ -444,7 +471,8 @@ impl HorizontalCardStrip {
                     (handle.root.clone(), handle.card.clone())
                 };
                 (cbs.on_press)(card.id, false);
-                show_paste_context_menu(
+                strip.close_context_menu();
+                let popover = show_paste_context_menu(
                     &anchor,
                     local_x,
                     local_y,
@@ -456,6 +484,23 @@ impl HorizontalCardStrip {
                     card.primary_file_path.as_deref(),
                     &cbs,
                 );
+                let pop_weak = popover.downgrade();
+                *strip.open_context_popover.borrow_mut() = Some(pop_weak.clone());
+                let strip_closed = Rc::downgrade(&strip);
+                popover.connect_closed(move |p| {
+                    if let Some(s) = strip_closed.upgrade() {
+                        let should_clear = s
+                            .open_context_popover
+                            .borrow()
+                            .as_ref()
+                            .and_then(glib::WeakRef::upgrade)
+                            .is_none_or(|cur| cur == *p);
+                        if should_clear {
+                            s.open_context_popover.borrow_mut().take();
+                        }
+                        (s.callbacks.on_popover_closed)();
+                    }
+                });
             });
             self.cards_row.add_controller(rclick);
         }
@@ -795,6 +840,7 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
             on_cancel_cut: Rc::new(|| {}),
             on_open_settings: Rc::new(|| {}),
             on_focus_zone_changed: Rc::new(|_| {}),
+            on_popover_closed: Rc::new(|| {}),
             translate: translate.clone(),
         },
     );
@@ -804,6 +850,7 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
             on_need_load_more: Rc::new(|| {}),
             on_scrolled: Rc::new(|| {}),
             on_clear_filters: Rc::new(|| {}),
+            on_popover_closed: Rc::new(|| {}),
             translate: translate.clone(),
         },
     );
