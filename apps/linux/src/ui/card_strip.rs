@@ -752,10 +752,14 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
 
     use crosspaste_ui_core::{PasteCardViewModel, PasteKind, theme_palette};
 
+    use crate::layout_metrics::{
+        TAG_ADD_CHIP_MIN_WIDTH, TAG_CHIP_HEIGHT, default_tag_color_for_next_sort_order,
+    };
     use crate::ui::horizontal_scrollbar::HorizontalScrollbarMetrics;
     use crate::ui::paste_card::{CardCallbacks, CardRenderContext, build_paste_card};
     use crate::ui::theme_css::build_search_window_css;
     use crate::ui::top_bar::{SearchTopBar, TopBarCallbacks};
+    use crosspaste_ui_core::PasteTagViewModel;
 
     let palette = theme_palette(false);
     let metrics = SearchWindowMetrics::default();
@@ -768,6 +772,8 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
 
+    let created_tags: Rc<RefCell<Vec<(String, i64)>>> = Rc::new(RefCell::new(Vec::new()));
+    let created_tags_cb = created_tags.clone();
     let translate: Rc<dyn Fn(&str) -> String> = Rc::new(|k| k.to_owned());
     let top_bar = SearchTopBar::new(
         palette,
@@ -779,7 +785,9 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
             on_search_activate: Rc::new(|| {}),
             on_select_type: Rc::new(|_| {}),
             on_toggle_tag: Rc::new(|_| {}),
-            on_create_tag: Rc::new(|_, _| {}),
+            on_create_tag: Rc::new(move |name, color| {
+                created_tags_cb.borrow_mut().push((name, color));
+            }),
             on_rename_tag: Rc::new(|_, _| {}),
             on_update_tag_color: Rc::new(|_, _| {}),
             on_delete_tag: Rc::new(|_| {}),
@@ -923,6 +931,234 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         .expect("settings button bounds");
     assert_eq!(st_bounds.width().round() as i32, 32);
     assert_eq!(st_bounds.height().round() as i32, 32);
+
+    // 1b. Tag chips & inline tag editor match macOS/Windows/Kotlin dimensions, compact initial
+    //     width, actual allocated growth in a crowded 1280px tag bar, trailing close icon button,
+    //     and draft/cursor/selection preservation across live theme switches.
+    top_bar.set_tags(
+        vec![
+            PasteTagViewModel {
+                id: 1,
+                name: "Work".to_owned(),
+                color: 0xFF00_7AFF,
+                sort_order: 1,
+            },
+            PasteTagViewModel {
+                id: 2,
+                name: "Design".to_owned(),
+                color: 0xFFFF_9500,
+                sort_order: 2,
+            },
+            PasteTagViewModel {
+                id: 3,
+                name: "Snippets".to_owned(),
+                color: 0xFF4C_D964,
+                sort_order: 3,
+            },
+            PasteTagViewModel {
+                id: 4,
+                name: "Release".to_owned(),
+                color: 0xFFAF_52DE,
+                sort_order: 4,
+            },
+        ],
+        Some(1),
+    );
+    top_bar.start_create_tag();
+    let pump_layout = || {
+        for _ in 0..20 {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    pump_layout();
+
+    let tags_box = top_bar.test_tags_box();
+    let tag_chip_widget = tags_box.first_child().expect("first tag chip");
+    let find_inline_chip = || -> (gtk4::Box, gtk4::Text, gtk4::Button) {
+        let mut cur = tags_box.first_child();
+        while let Some(w) = cur {
+            if w.has_css_class("cp-tag-editing") {
+                let inline_box = w.downcast::<gtk4::Box>().expect("inline tag chip is a Box");
+                let dot_child = inline_box.first_child().expect("leading dot");
+                let overlay_child = dot_child
+                    .next_sibling()
+                    .expect("input overlay")
+                    .downcast::<gtk4::Overlay>()
+                    .expect("input host is an Overlay");
+                let text_child = overlay_child
+                    .first_child()
+                    .and_then(|c| c.next_sibling())
+                    .expect("overlay text widget")
+                    .downcast::<gtk4::Text>()
+                    .expect("overlay child is a Text");
+                let close_btn_child = overlay_child
+                    .next_sibling()
+                    .expect("trailing close button")
+                    .downcast::<gtk4::Button>()
+                    .expect("trailing close widget is a Button");
+                return (inline_box, text_child, close_btn_child);
+            }
+            cur = w.next_sibling();
+        }
+        panic!("expected active inline tag editor chip in tags_box");
+    };
+
+    let (inline_box, text_child, close_btn_initial) = find_inline_chip();
+    let add_btn_widget = inline_box.next_sibling().expect("trailing add tag button");
+    let tags_scrolled = top_bar.test_tags_scrolled();
+    let scrolled_w = tags_scrolled.width() as f32;
+    assert!(scrolled_w > 100.0);
+
+    let (_, chip_nat_h, _, _) = tag_chip_widget.measure(gtk4::Orientation::Vertical, -1);
+    assert_eq!(chip_nat_h, TAG_CHIP_HEIGHT);
+
+    let (_, add_nat_w, _, _) = add_btn_widget.measure(gtk4::Orientation::Horizontal, -1);
+    let (_, add_nat_h, _, _) = add_btn_widget.measure(gtk4::Orientation::Vertical, -1);
+    assert_eq!(add_nat_w, TAG_ADD_CHIP_MIN_WIDTH);
+    assert_eq!(add_nat_h, TAG_CHIP_HEIGHT);
+
+    let (_, inline_nat_w, _, _) = inline_box.measure(gtk4::Orientation::Horizontal, -1);
+    let (_, inline_nat_h, _, _) = inline_box.measure(gtk4::Orientation::Vertical, -1);
+    assert_eq!(inline_nat_h, TAG_CHIP_HEIGHT);
+    assert!(
+        inline_nat_w < 130,
+        "initial inline tag chip for 'unnamed' must stay compact (< 130px), got {inline_nat_w}px"
+    );
+
+    // Even in a crowded 1280px tag bar with 4 existing tags, the mounted GtkText must receive
+    // its natural width (not collapse to 30px), grow in actual allocated width when progressively
+    // typing a longer name, and auto-scroll the viewport so the caret and close icon stay visible.
+    top_bar.set_cancel_cut_visible(false);
+    pump_layout();
+    let scrolled_w = tags_scrolled.width() as f32;
+    assert!(scrolled_w >= 180.0);
+    let initial_alloc_w = text_child.width();
+    let initial_scroll_x = tags_scrolled.hadjustment().value();
+    assert!(
+        initial_alloc_w > 45,
+        "crowded tag bar must not crush initial GtkText allocation to ~30px, got {initial_alloc_w}px"
+    );
+    for prefix in ["T", "Team", "Team Release", "Team Release Planning"] {
+        text_child.set_text(prefix);
+        text_child.set_position(-1);
+        pump_layout();
+    }
+    let (_, long_nat_w, _, _) = inline_box.measure(gtk4::Orientation::Horizontal, -1);
+    let long_alloc_w = text_child.width();
+    let final_scroll_x = tags_scrolled.hadjustment().value();
+    let text_bounds = text_child
+        .compute_bounds(tags_scrolled)
+        .expect("inline GtkText bounds in tags_scrolled");
+    let close_bounds = close_btn_initial
+        .compute_bounds(tags_scrolled)
+        .expect("inline close button bounds in tags_scrolled");
+    assert!(
+        long_nat_w > inline_nat_w && long_nat_w < 240,
+        "long inline tag width should grow smoothly and stay capped: initial={inline_nat_w}px, long={long_nat_w}px"
+    );
+    assert!(
+        long_alloc_w > initial_alloc_w + 40 && long_alloc_w < 200,
+        "actual allocated GtkText width must grow smoothly in crowded bar and stay capped: initial={initial_alloc_w}px, long={long_alloc_w}px"
+    );
+    assert!(
+        final_scroll_x > initial_scroll_x + 20.0,
+        "horizontal scroll offset must advance as the inline chip grows: initial={initial_scroll_x}, final={final_scroll_x}"
+    );
+    assert!(
+        text_bounds.x() >= 0.0 && text_bounds.x() + text_bounds.width() <= scrolled_w + 1.0,
+        "grown GtkText must stay inside the visible viewport ({scrolled_w}px), got x={}..{}",
+        text_bounds.x(),
+        text_bounds.x() + text_bounds.width()
+    );
+    assert!(
+        close_bounds.x() + close_bounds.width() <= scrolled_w + 1.0,
+        "trailing close button must stay inside the visible viewport ({scrolled_w}px), got right={}",
+        close_bounds.x() + close_bounds.width()
+    );
+    top_bar.set_cancel_cut_visible(true);
+    pump_layout();
+    // Narrow viewport (Cancel Cut visible -> ~131px < 206px chip width): continuing to type past
+    // the max chip width must keep the rendered caret inside the viewport with zero scroll
+    // oscillation between the chip's left and right edges.
+    let narrow_w = tags_scrolled.width() as f32;
+    assert!(
+        narrow_w < inline_box.width() as f32,
+        "expected narrow viewport ({narrow_w}px) smaller than grown inline chip ({}px)",
+        inline_box.width()
+    );
+    let mut stable_scroll: Option<f64> = None;
+    for extended in [
+        "Team Release Planning Q",
+        "Team Release Planning Q4",
+        "Team Release Planning Q4 ",
+        "Team Release Planning Q4 2",
+        "Team Release Planning Q4 2026",
+    ] {
+        text_child.set_text(extended);
+        text_child.set_position(-1);
+        pump_layout();
+
+        let cur_scroll = tags_scrolled.hadjustment().value();
+        let tb = text_child
+            .compute_bounds(tags_scrolled)
+            .expect("narrow-viewport GtkText bounds");
+        let pos = text_child.position().max(0) as usize;
+        let (strong, _) = text_child.compute_cursor_extents(pos);
+        let caret_vp_x = tb.x() + strong.x().clamp(0.0, tb.width());
+        assert!(
+            caret_vp_x >= 0.0 && caret_vp_x <= narrow_w + 1.0,
+            "caret must stay visible in narrow viewport ({narrow_w}px) for '{extended}', got x={caret_vp_x}"
+        );
+        if let Some(prev) = stable_scroll {
+            assert!(
+                (cur_scroll - prev).abs() < 1.0,
+                "narrow viewport must not oscillate on continued typing '{extended}': prev={prev}, cur={cur_scroll}"
+            );
+        } else {
+            stable_scroll = Some(cur_scroll);
+        }
+    }
+    assert_eq!(
+        window.width(),
+        1280,
+        "natural hscroll viewport must not stretch the search window width"
+    );
+
+    // Live theme switch while editing must preserve typed text, selection, and cursor position.
+    text_child.set_text("Custom Draft");
+    text_child.select_region(2, 7);
+    top_bar.update_palette(theme_palette(true));
+    pump_layout();
+    let (_, text_after_dark, _) = find_inline_chip();
+    assert_eq!(text_after_dark.text().as_str(), "Custom Draft");
+    assert_eq!(text_after_dark.selection_bounds(), Some((2, 7)));
+
+    text_after_dark.select_region(5, 5);
+    text_after_dark.set_position(5);
+    top_bar.update_palette(palette);
+    pump_layout();
+    let (_, text_after_light, close_btn_after_light) = find_inline_chip();
+    assert_eq!(text_after_light.text().as_str(), "Custom Draft");
+    assert_eq!(text_after_light.selection_bounds(), None);
+    assert_eq!(text_after_light.position(), 5);
+
+    let (_, close_nat_w, _, _) = close_btn_after_light.measure(gtk4::Orientation::Horizontal, -1);
+    let (_, close_nat_h, _, _) = close_btn_after_light.measure(gtk4::Orientation::Vertical, -1);
+    assert_eq!(close_nat_w, 16);
+    assert_eq!(close_nat_h, 16);
+    assert!(close_btn_after_light.has_css_class("cp-tag-inline-close"));
+    assert!(!close_btn_after_light.is_focusable());
+    close_btn_after_light.emit_clicked();
+    while ctx.iteration(false) {}
+    assert!(!top_bar.is_tag_inline_editing());
+    assert_eq!(
+        created_tags.borrow().as_slice(),
+        &[(
+            "Custom Draft".to_owned(),
+            default_tag_color_for_next_sort_order(4)
+        )]
+    );
     assert_eq!(
         strip.root.height(),
         metrics.card_size + metrics.padding,

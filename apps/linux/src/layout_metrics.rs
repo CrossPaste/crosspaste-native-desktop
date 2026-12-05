@@ -4,8 +4,17 @@ use crosspaste_ui_core::{
     DEFAULT_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT, PasteKind,
 };
 
+use crate::color::ArgbColor;
+
 /// Top bar height (`AppUISize.enormous` = 64 dp).
 pub const TOP_BAR_HEIGHT: i32 = 64;
+/// Unified pill height for tag chips, inline editable tag chips, and the trailing `+` button,
+/// matching Kotlin `AppUISize.xxLarge` (`32 dp`), macOS `SearchWindowMetrics.tagChipHeight`, and
+/// Windows `SearchWindowMetrics.TagChipHeight`.
+pub const TAG_CHIP_HEIGHT: i32 = 32;
+/// Minimum width for the pill-shaped `+` add-tag button (`44 dp`), matching Kotlin `AddTagChip`,
+/// macOS `SearchWindowMetrics.tagAddChipMinWidth`, and Windows `SearchWindowMetrics.TagAddChipMinWidth`.
+pub const TAG_ADD_CHIP_MIN_WIDTH: i32 = 44;
 /// Standard outer/inter-card spacing (`AppUISize.medium` = 16 dp).
 pub const SEARCH_WINDOW_PADDING: i32 = 16;
 /// Kotlin `DesktopAppSize.SIDE_TITLE_HEIGHT_RATIO` (60 / 252).
@@ -231,9 +240,92 @@ pub fn select_active_monitor(
     fallback.unwrap_or(MonitorGeometry::FALLBACK)
 }
 
-/// Picks the next default tag color given the existing tag count/order.
-pub fn next_default_tag_color(existing_count: usize) -> i64 {
-    DEFAULT_TAG_COLORS[existing_count % DEFAULT_TAG_COLORS.len()]
+/// Computes the next default tag color from `max_sort_order`, matching Kotlin
+/// `PasteTag.createDefaultPasteTag`, macOS `SearchWindowMetrics.defaultTagColor(forNextSortOrder:)`,
+/// and Windows `SearchWindowMetrics.DefaultTagColorForNextSortOrder`.
+pub fn default_tag_color_for_next_sort_order(max_sort_order: i64) -> i64 {
+    let next_order = max_sort_order.saturating_add(1);
+    let count = DEFAULT_TAG_COLORS.len() as i64;
+    let idx = next_order.rem_euclid(count) as usize;
+    DEFAULT_TAG_COLORS[idx]
+}
+
+/// Visual interaction edge state for a tag chip, matching Kotlin `TagChipEdge` (`EditableTagChip.kt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagChipEdge {
+    Rest,
+    Hovered,
+    Selected,
+}
+
+impl TagChipEdge {
+    pub const fn border_width(self) -> f64 {
+        match self {
+            Self::Rest => 1.0,
+            Self::Hovered => 1.5,
+            Self::Selected => 2.0,
+        }
+    }
+
+    /// Crescent bottom-lip depth in logical pixels matching Kotlin `EditableTagChip.kt`
+    /// (`animatedLip`), macOS `TagChipEdge.lipDepth`, and Windows `TagChipPalette.LipDepth`.
+    pub const fn lip_depth(self) -> f64 {
+        match self {
+            Self::Rest => 0.0,
+            Self::Hovered | Self::Selected => 1.0,
+        }
+    }
+}
+
+/// 1:1 port of Kotlin `TagChipPalette` / `rememberTagChipPalette` (`EditableTagChip.kt`),
+/// matching macOS `SearchWindowMetrics.swift` and Windows `SearchWindowMetrics.cs`.
+///
+/// Tag chip fills are flattened onto the opaque app surface rather than left translucent so they
+/// remain crisp, legible pastel pills on every desktop surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TagChipPalette {
+    pub accent: ArgbColor,
+    pub content: ArgbColor,
+    pub container: ArgbColor,
+    pub selected_container: ArgbColor,
+    pub rest_border: ArgbColor,
+    pub close_icon: ArgbColor,
+}
+
+impl TagChipPalette {
+    pub fn resolve(tag_color: i64, is_dark: bool, surface_argb: u32) -> Self {
+        let accent = ArgbColor::from_argb_i64(tag_color);
+        let surface = ArgbColor::from_u32(surface_argb);
+        let content = if is_dark {
+            accent.lerp_oklab(ArgbColor::WHITE, 0.35)
+        } else {
+            accent.lerp_oklab(ArgbColor::BLACK, 0.50)
+        };
+        let container = accent
+            .with_alpha(if is_dark { 0.22 } else { 0.16 })
+            .composite_over(surface);
+        let selected_container = accent
+            .with_alpha(if is_dark { 0.36 } else { 0.28 })
+            .composite_over(surface);
+        let rest_border = accent.with_alpha(if is_dark { 0.45 } else { 0.40 });
+        let close_icon = content.with_alpha(0.75);
+
+        Self {
+            accent,
+            content,
+            container,
+            selected_container,
+            rest_border,
+            close_icon,
+        }
+    }
+
+    pub const fn border_color(self, edge: TagChipEdge) -> ArgbColor {
+        match edge {
+            TagChipEdge::Rest => self.rest_border,
+            TagChipEdge::Hovered | TagChipEdge::Selected => self.accent,
+        }
+    }
 }
 
 /// Returns the Fluent i18n key for a [`PasteKind`] (used in type filter menu and card default title).
@@ -391,5 +483,108 @@ mod tests {
         // Disjoint workarea (e.g. another monitor) keeps original monitor unchanged.
         let disjoint = mon.intersect_x11_workarea((1920, 0, 1920, 1080));
         assert_eq!(disjoint, mon);
+    }
+
+    #[test]
+    fn tag_chip_palette_matches_kotlin_editable_tag_chip_light_and_dark() {
+        let light_surface = crosspaste_ui_core::theme_palette(false).scheme.surface;
+        let dark_surface = crosspaste_ui_core::theme_palette(true).scheme.surface;
+
+        let orange: i64 = 0xFFFF_9500;
+        let light_orange = TagChipPalette::resolve(orange, false, light_surface);
+        // Opaque fills flattened over light surface.
+        assert_eq!(light_orange.container.a, 0xFF);
+        assert_eq!(light_orange.selected_container.a, 0xFF);
+        assert_eq!(light_orange.accent.to_u32(), 0xFFFF_9500);
+        // Compose Desktop Oklab lerp(#FF9500, Black, 0.5) -> #633700.
+        assert_eq!(light_orange.content.to_u32(), 0xFF63_3700);
+        // Selected container is visibly stronger than resting container.
+        assert!(light_orange.selected_container.b < light_orange.container.b);
+        assert_eq!(light_orange.rest_border.a, (0.40f64 * 255.0).round() as u8);
+        assert_eq!(light_orange.close_icon.a, (0.75f64 * 255.0).round() as u8);
+
+        let dark_orange = TagChipPalette::resolve(orange, true, dark_surface);
+        assert_eq!(dark_orange.container.a, 0xFF);
+        assert_eq!(dark_orange.selected_container.a, 0xFF);
+        // Compose Desktop Oklab lerp(#FF9500, White, 0.35) -> #FFBC7D.
+        assert_eq!(dark_orange.content.to_u32(), 0xFFFF_BC7D);
+        assert_eq!(dark_orange.rest_border.a, (0.45f64 * 255.0).round() as u8);
+
+        // Additional Compose Desktop 1.12.2 / macOS / Windows Oklab lerp outputs + WCAG contrast.
+        let yellow_light = TagChipPalette::resolve(0xFFFF_CC00, false, light_surface);
+        assert_eq!(yellow_light.content.to_u32(), 0xFF63_4E00);
+        assert!(
+            yellow_light
+                .content
+                .contrast_ratio(yellow_light.selected_container)
+                > 6.5
+        );
+        assert_eq!(
+            TagChipPalette::resolve(0xFFFF_CC00, true, dark_surface)
+                .content
+                .to_u32(),
+            0xFFFF_DF86
+        );
+        assert_eq!(
+            TagChipPalette::resolve(0xFF00_7AFF, false, light_surface)
+                .content
+                .to_u32(),
+            0xFF00_2B63
+        );
+        assert_eq!(
+            TagChipPalette::resolve(0xFF00_7AFF, true, dark_surface)
+                .content
+                .to_u32(),
+            0xFF70_ACFF
+        );
+        assert_eq!(
+            TagChipPalette::resolve(0xFFFF_3B30, false, light_surface)
+                .content
+                .to_u32(),
+            0xFF63_110C
+        );
+        assert_eq!(
+            TagChipPalette::resolve(0xFFFF_3B30, true, dark_surface)
+                .content
+                .to_u32(),
+            0xFFFF_8D7D
+        );
+
+        assert_eq!(TagChipEdge::Rest.border_width(), 1.0);
+        assert_eq!(TagChipEdge::Hovered.border_width(), 1.5);
+        assert_eq!(TagChipEdge::Selected.border_width(), 2.0);
+        assert_eq!(TagChipEdge::Rest.lip_depth(), 0.0);
+        assert_eq!(TagChipEdge::Hovered.lip_depth(), 1.0);
+        assert_eq!(TagChipEdge::Selected.lip_depth(), 1.0);
+        assert_eq!(
+            light_orange.border_color(TagChipEdge::Rest),
+            light_orange.rest_border
+        );
+        assert_eq!(
+            light_orange.border_color(TagChipEdge::Hovered),
+            light_orange.accent
+        );
+        assert_eq!(
+            light_orange.border_color(TagChipEdge::Selected),
+            light_orange.accent
+        );
+    }
+
+    #[test]
+    fn default_tag_color_for_next_sort_order_matches_kotlin_and_macos() {
+        assert_eq!(
+            default_tag_color_for_next_sort_order(0),
+            DEFAULT_TAG_COLORS[1]
+        );
+        assert_eq!(
+            default_tag_color_for_next_sort_order(7),
+            DEFAULT_TAG_COLORS[0]
+        );
+        assert_eq!(
+            default_tag_color_for_next_sort_order(-1),
+            DEFAULT_TAG_COLORS[0]
+        );
+        assert_eq!(TAG_CHIP_HEIGHT, 32);
+        assert_eq!(TAG_ADD_CHIP_MIN_WIDTH, 44);
     }
 }
