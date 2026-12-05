@@ -912,15 +912,17 @@ impl SearchTopBar {
     }
 
     fn scroll_active_inline_chip_into_view(&self) {
-        let chip = self
-            .active_inline_editor
-            .borrow()
-            .as_ref()
-            .and_then(|editor| editor.chip.upgrade());
-        let Some(chip) = chip else {
-            return;
+        let (chip, text_widget) = {
+            let guard = self.active_inline_editor.borrow();
+            let Some(editor) = guard.as_ref() else {
+                return;
+            };
+            match (editor.chip.upgrade(), editor.text.upgrade()) {
+                (Some(c), Some(t)) => (c, t),
+                _ => return,
+            }
         };
-        let Some(bounds) = chip.compute_bounds(&self.tags_box) else {
+        let Some(chip_bounds) = chip.compute_bounds(&self.tags_box) else {
             return;
         };
         let hadj = self.tags_scrolled.hadjustment();
@@ -931,18 +933,20 @@ impl SearchTopBar {
         let max_val = (hadj.upper() - page).max(0.0);
         let cur = hadj.value();
         let margin_start = f64::from(self.tags_box.margin_start());
-        let chip_left = margin_start + f64::from(bounds.x());
-        let chip_right = chip_left + f64::from(bounds.width());
-        let pad = 4.0;
+        let chip_left = margin_start + f64::from(chip_bounds.x());
+        let chip_right = chip_left + f64::from(chip_bounds.width());
+        let caret_x = text_widget
+            .compute_bounds(&self.tags_box)
+            .map(|text_bounds| {
+                let pos = text_widget.position().max(0) as usize;
+                let (strong, _) = text_widget.compute_cursor_extents(pos);
+                let local_x = f64::from(strong.x()).clamp(0.0, f64::from(text_bounds.width()));
+                margin_start + f64::from(text_bounds.x()) + local_x
+            })
+            .unwrap_or(chip_right);
 
-        let desired = if chip_right + pad > cur + page {
-            (chip_right + pad - page).clamp(0.0, max_val)
-        } else if chip_left - pad < cur {
-            (chip_left - pad).clamp(0.0, max_val)
-        } else {
-            cur
-        };
-
+        let desired =
+            compute_inline_scroll_target(cur, page, max_val, chip_left, chip_right, caret_x, 4.0);
         if (desired - cur).abs() > 0.5 {
             hadj.set_value(desired);
         }
@@ -1164,6 +1168,14 @@ impl SearchTopBar {
                         current.as_str()
                     });
                 }
+                if let Some(bar) = bar_weak.upgrade() {
+                    bar.scroll_active_inline_chip_into_view_deferred();
+                }
+            });
+        }
+        {
+            let bar_weak = Rc::downgrade(self);
+            text_widget.connect_notify_local(Some("cursor-position"), move |_, _| {
                 if let Some(bar) = bar_weak.upgrade() {
                     bar.scroll_active_inline_chip_into_view_deferred();
                 }
@@ -1541,4 +1553,115 @@ pub fn apply_inline_css<W: IsA<gtk4::Widget>>(widget: &W, css: &str) {
     widget
         .style_context()
         .add_provider(&provider, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+}
+
+/// Computes the horizontal scroll target for an active inline tag editor chip without oscillating.
+///
+/// - When the entire chip (`[chip_left - pad, chip_right + pad]`) fits inside `page`, keeps the
+///   whole chip visible.
+/// - When the chip is wider than `page` (narrow window or Cancel Cut pill visible), anchors the
+///   scroll window strictly to a bounded region (`<= page`) around `caret_x` (including the
+///   trailing close button when it fits alongside the caret) so consecutive keystrokes never
+///   alternate between aligning the left and right edges.
+fn compute_inline_scroll_target(
+    cur: f64,
+    page: f64,
+    max_val: f64,
+    chip_left: f64,
+    chip_right: f64,
+    caret_x: f64,
+    pad: f64,
+) -> f64 {
+    if page <= 0.0 || max_val <= 0.0 {
+        return 0.0;
+    }
+    let full_left = chip_left - pad;
+    let full_right = chip_right + pad;
+
+    let (target_left, target_right) = if full_right - full_left <= page {
+        (full_left, full_right)
+    } else {
+        let caret_margin = 16.0_f64.min((page - 2.0).max(0.0) / 2.0);
+        let clamped_caret = caret_x.clamp(chip_left, chip_right);
+        let left = (clamped_caret - caret_margin).max(full_left);
+        // Keep the trailing close icon in view alongside the caret whenever both fit within `page`.
+        let right_with_chip_end = (clamped_caret + caret_margin).max(full_right);
+        let right = if right_with_chip_end - left <= page {
+            right_with_chip_end
+        } else {
+            (clamped_caret + caret_margin).min(full_right)
+        };
+        (left, right)
+    };
+
+    if target_right > cur + page {
+        (target_right - page).clamp(0.0, max_val)
+    } else if target_left < cur {
+        target_left.clamp(0.0, max_val)
+    } else {
+        cur.clamp(0.0, max_val)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_inline_scroll_target;
+
+    #[test]
+    fn inline_scroll_target_is_stable_when_chip_exceeds_viewport_width() {
+        // Reproduce Codex's narrow-viewport scenario: 206px chip in 155px viewport.
+        let page = 155.0;
+        let max_val = 550.0;
+        let chip_left = 428.0;
+        let chip_right = 634.0;
+        let caret_at_end = chip_right - 30.0; // right edge of GtkText before close button
+
+        let after_first = compute_inline_scroll_target(
+            391.0,
+            page,
+            max_val,
+            chip_left,
+            chip_right,
+            caret_at_end,
+            4.0,
+        );
+        assert_eq!(after_first, 483.0);
+        // Caret stays comfortably inside [0, page].
+        assert!(caret_at_end - after_first >= 0.0 && caret_at_end - after_first <= page);
+
+        // Subsequent keystrokes at max width must NOT oscillate back to chip_left!
+        let after_second = compute_inline_scroll_target(
+            after_first,
+            page,
+            max_val,
+            chip_left,
+            chip_right,
+            caret_at_end,
+            4.0,
+        );
+        assert_eq!(after_second, after_first);
+
+        // Moving caret to the start of the chip scrolls left cleanly and stays idempotent.
+        let caret_at_start = chip_left + 26.0;
+        let after_home = compute_inline_scroll_target(
+            after_second,
+            page,
+            max_val,
+            chip_left,
+            chip_right,
+            caret_at_start,
+            4.0,
+        );
+        assert!(caret_at_start - after_home >= 0.0 && caret_at_start - after_home <= page);
+        let after_home_again = compute_inline_scroll_target(
+            after_home,
+            page,
+            max_val,
+            chip_left,
+            chip_right,
+            caret_at_start,
+            4.0,
+        );
+        assert_eq!(after_home_again, after_home);
+    }
 }

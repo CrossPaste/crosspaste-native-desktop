@@ -1077,6 +1077,48 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         close_bounds.x() + close_bounds.width()
     );
     top_bar.set_cancel_cut_visible(true);
+    pump_layout();
+    // Narrow viewport (Cancel Cut visible -> ~131px < 206px chip width): continuing to type past
+    // the max chip width must keep the rendered caret inside the viewport with zero scroll
+    // oscillation between the chip's left and right edges.
+    let narrow_w = tags_scrolled.width() as f32;
+    assert!(
+        narrow_w < inline_box.width() as f32,
+        "expected narrow viewport ({narrow_w}px) smaller than grown inline chip ({}px)",
+        inline_box.width()
+    );
+    let mut stable_scroll: Option<f64> = None;
+    for extended in [
+        "Team Release Planning Q",
+        "Team Release Planning Q4",
+        "Team Release Planning Q4 ",
+        "Team Release Planning Q4 2",
+        "Team Release Planning Q4 2026",
+    ] {
+        text_child.set_text(extended);
+        text_child.set_position(-1);
+        pump_layout();
+
+        let cur_scroll = tags_scrolled.hadjustment().value();
+        let tb = text_child
+            .compute_bounds(tags_scrolled)
+            .expect("narrow-viewport GtkText bounds");
+        let pos = text_child.position().max(0) as usize;
+        let (strong, _) = text_child.compute_cursor_extents(pos);
+        let caret_vp_x = tb.x() + strong.x().clamp(0.0, tb.width());
+        assert!(
+            caret_vp_x >= 0.0 && caret_vp_x <= narrow_w + 1.0,
+            "caret must stay visible in narrow viewport ({narrow_w}px) for '{extended}', got x={caret_vp_x}"
+        );
+        if let Some(prev) = stable_scroll {
+            assert!(
+                (cur_scroll - prev).abs() < 1.0,
+                "narrow viewport must not oscillate on continued typing '{extended}': prev={prev}, cur={cur_scroll}"
+            );
+        } else {
+            stable_scroll = Some(cur_scroll);
+        }
+    }
     assert_eq!(
         window.width(),
         1280,
