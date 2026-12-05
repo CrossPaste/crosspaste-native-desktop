@@ -7,7 +7,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crosspaste_ui_core::ThemePalette;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -17,7 +16,9 @@ use crate::card_helpers::{
 };
 use crate::icons::CrossPasteIcon;
 use crate::layout_metrics::SearchWindowMetrics;
-use crate::ui::horizontal_scrollbar::HorizontalStripScrollbar;
+use crate::ui::horizontal_scrollbar::{
+    HorizontalStripScrollbar, handle_vertical_wheel_as_horizontal,
+};
 use crate::ui::icons::icon_image;
 use crate::ui::paste_card::{
     CardCallbacks, RenderedCardHandle, build_card_drag_preview_paintable,
@@ -78,11 +79,7 @@ fn set_fixed_content_height(scrolled: &gtk4::ScrolledWindow, height: i32) {
 }
 
 impl HorizontalCardStrip {
-    pub fn new(
-        metrics: SearchWindowMetrics,
-        palette: ThemePalette,
-        callbacks: CardStripCallbacks,
-    ) -> Rc<Self> {
+    pub fn new(metrics: SearchWindowMetrics, callbacks: CardStripCallbacks) -> Rc<Self> {
         let root = gtk4::Overlay::new();
         root.set_hexpand(true);
         root.set_vexpand(true);
@@ -167,8 +164,8 @@ impl HorizontalCardStrip {
         root.add_overlay(&empty_box);
         root.set_measure_overlay(&empty_box, false);
 
-        // Bottom-docked overlay horizontal scrollbar (1:1 with macOS & Windows).
-        let scrollbar = HorizontalStripScrollbar::new(&scrolled, palette);
+        // Bottom-docked overlay horizontal scrollbar (1:1 with macOS & Windows, native GtkScrollbar).
+        let scrollbar = HorizontalStripScrollbar::new(&scrolled);
         root.add_overlay(&scrollbar.widget);
         root.set_measure_overlay(&scrollbar.widget, false);
 
@@ -211,21 +208,13 @@ impl HorizontalCardStrip {
 
         // Mouse vertical scroll wheel -> horizontal scroll (`dy * 50.0`), preserving native horizontal gestures.
         {
-            let scrolled_ref = scrolled.clone();
+            let hadj = scrolled.hadjustment();
             let scroll_ctrl = gtk4::EventControllerScroll::new(
                 gtk4::EventControllerScrollFlags::VERTICAL
                     | gtk4::EventControllerScrollFlags::HORIZONTAL,
             );
             scroll_ctrl.connect_scroll(move |_, dx, dy| {
-                if dy.abs() > 0.0 && dx.abs() < 0.01 {
-                    let hadj = scrolled_ref.hadjustment();
-                    let max_val = (hadj.upper() - hadj.page_size()).max(0.0);
-                    let next = (hadj.value() + dy * 50.0).clamp(0.0, max_val);
-                    hadj.set_value(next);
-                    glib::Propagation::Stop
-                } else {
-                    glib::Propagation::Proceed
-                }
+                handle_vertical_wheel_as_horizontal(&hadj, dx, dy)
             });
             scrolled.add_controller(scroll_ctrl);
         }
@@ -256,10 +245,6 @@ impl HorizontalCardStrip {
         self.trailing_spinner_slot
             .set_size_request(metrics.card_size, metrics.card_size);
         self.scrollbar.sync_from_adjustment(false);
-    }
-
-    pub fn update_palette(&self, palette: ThemePalette) {
-        self.scrollbar.update_palette(palette);
     }
 
     pub fn reset_scrollbar_visibility(&self) {
@@ -807,7 +792,6 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
     );
     let strip = HorizontalCardStrip::new(
         metrics,
-        palette,
         CardStripCallbacks {
             on_need_load_more: Rc::new(|| {}),
             on_scrolled: Rc::new(|| {}),
@@ -815,6 +799,7 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
             translate: translate.clone(),
         },
     );
+    top_bar.set_cancel_cut_visible(true);
 
     let card_callbacks = CardCallbacks {
         on_press: Rc::new(|_, _| {}),
@@ -895,6 +880,7 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
     content_col.append(&strip.root);
 
     let window = gtk4::Window::builder()
+        .title("CrossPaste Search Layout Test")
         .default_width(1280)
         .default_height(metrics.window_height)
         .decorated(false)
@@ -916,11 +902,27 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    // 1. Window & top bar exact heights (332px window = 64px top bar + 268px card strip).
+    // 1. Window & top bar exact heights (332px window = 64px top bar + 268px card strip),
+    //    plus exact top bar button allocations (32x32 icon triggers and 20px Cancel Cut pill).
     let (win_min_h, _, _, _) = window.measure(gtk4::Orientation::Vertical, -1);
     assert_eq!(win_min_h, metrics.window_height);
     assert_eq!(window.height(), metrics.window_height);
     assert_eq!(top_bar.root.height(), metrics.top_bar_height);
+    let (type_filter_btn, cancel_cut_btn, settings_btn) = top_bar.test_buttons();
+    let tf_bounds = type_filter_btn
+        .compute_bounds(&content_col)
+        .expect("type filter button bounds");
+    assert_eq!(tf_bounds.width().round() as i32, 32);
+    assert_eq!(tf_bounds.height().round() as i32, 32);
+    let cc_bounds = cancel_cut_btn
+        .compute_bounds(&content_col)
+        .expect("cancel cut button bounds");
+    assert_eq!(cc_bounds.height().round() as i32, 20);
+    let st_bounds = settings_btn
+        .compute_bounds(&content_col)
+        .expect("settings button bounds");
+    assert_eq!(st_bounds.width().round() as i32, 32);
+    assert_eq!(st_bounds.height().round() as i32, 32);
     assert_eq!(
         strip.root.height(),
         metrics.card_size + metrics.padding,
@@ -962,8 +964,13 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         "unselected card bottom padding must be exact 16px"
     );
 
-    // 3. Bottom horizontal scrollbar docks flush to window bottom inside the 16px bottom strip,
-    //    never overlaps cards, starts hidden at rest, and reveals when scrolled.
+    // 3. Bottom horizontal scrollbar is a native GtkScrollbar (preserving AccessibleRole::Scrollbar
+    //    and GTK 4.14 GtkAccessibleRange), docks flush to window bottom inside the 16px bottom
+    //    strip, never overlaps cards, starts hidden at rest, and reveals when scrolled.
+    assert_eq!(
+        strip.scrollbar.widget.accessible_role(),
+        gtk4::AccessibleRole::Scrollbar
+    );
     let sb_bounds = strip
         .scrollbar
         .widget
@@ -983,7 +990,118 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         "scrollbar must sit strictly below cards inside the 16px bottom padding"
     );
     assert!(!strip.scrollbar.widget.has_css_class("cp-visible"));
+    assert!(strip.scrollbar.widget.is_visible());
     assert!(strip.scrollbar.widget.can_target());
+
+    // 3b. Inject real X11 vertical (button 5) and horizontal (button 7) wheel events directly
+    //     onto the bottom 10px scrollbar strip to ensure neither scroll axis is swallowed.
+    if let Some(win_bounds) = crate::x11_window::query_x11_window_bounds(
+        "CrossPaste Search Layout Test",
+        std::process::id(),
+    ) && let Ok((conn, screen_num)) = x11rb::connect(None)
+    {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
+        };
+        use x11rb::protocol::xtest::fake_input;
+
+        let root_win = conn.setup().roots[screen_num].root;
+        let target_x =
+            (win_bounds.x + (sb_bounds.x() + sb_bounds.width() / 2.0).round() as i32) as i16;
+        let target_y =
+            (win_bounds.y + (sb_bounds.y() + sb_bounds.height() / 2.0).round() as i32) as i16;
+        let _ = fake_input(
+            &conn,
+            MOTION_NOTIFY_EVENT,
+            0,
+            0,
+            root_win,
+            target_x,
+            target_y,
+            0,
+        );
+        let _ = conn.flush();
+        for _ in 0..10 {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let before_vert = strip.scrolled.hadjustment().value();
+        let _ = fake_input(
+            &conn,
+            BUTTON_PRESS_EVENT,
+            5,
+            0,
+            root_win,
+            target_x,
+            target_y,
+            0,
+        );
+        let _ = fake_input(
+            &conn,
+            BUTTON_RELEASE_EVENT,
+            5,
+            0,
+            root_win,
+            target_x,
+            target_y,
+            0,
+        );
+        let _ = conn.flush();
+        for _ in 0..20 {
+            while ctx.iteration(false) {}
+            if strip.scrolled.hadjustment().value() > before_vert + 10.0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let after_vert = strip.scrolled.hadjustment().value();
+        assert!(
+            after_vert > before_vert + 10.0,
+            "vertical wheel over bottom scrollbar strip must scroll horizontally (before={before_vert}, after={after_vert})"
+        );
+        assert!(
+            strip.scrollbar.widget.has_css_class("cp-visible"),
+            "scrollbar should reveal on wheel scroll"
+        );
+
+        let _ = fake_input(
+            &conn,
+            BUTTON_PRESS_EVENT,
+            7,
+            0,
+            root_win,
+            target_x,
+            target_y,
+            0,
+        );
+        let _ = fake_input(
+            &conn,
+            BUTTON_RELEASE_EVENT,
+            7,
+            0,
+            root_win,
+            target_x,
+            target_y,
+            0,
+        );
+        let _ = conn.flush();
+        for _ in 0..20 {
+            while ctx.iteration(false) {}
+            if strip.scrolled.hadjustment().value() > after_vert + 10.0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let after_horiz = strip.scrolled.hadjustment().value();
+        assert!(
+            after_horiz > after_vert + 10.0,
+            "horizontal wheel over bottom scrollbar strip must scroll horizontally (before={after_vert}, after={after_horiz})"
+        );
+    } else {
+        panic!("expected live X11 window bounds and XTEST connection under Xvfb");
+    }
 
     strip.scrolled.hadjustment().set_value(120.0);
     while ctx.iteration(false) {}

@@ -726,7 +726,7 @@ impl ShellController {
             },
             translate: translate_fn,
         };
-        let card_strip = HorizontalCardStrip::new(metrics, palette, card_strip_callbacks);
+        let card_strip = HorizontalCardStrip::new(metrics, card_strip_callbacks);
 
         // Modal click barrier over the Search Window while the Bubble Editor is open:
         // clicking anywhere on the Search Window calls `request_attention()` on the bubble.
@@ -2254,7 +2254,6 @@ impl ShellController {
         self.css_provider
             .load_from_data(&build_search_window_css(&palette, metrics, &font));
         self.top_bar.update_palette(palette);
-        self.card_strip.update_palette(palette);
         self.card_strip.update_metrics(metrics);
         if let Some(bubble) = self.bubble_editor.borrow().as_ref() {
             bubble.update_palette(palette);

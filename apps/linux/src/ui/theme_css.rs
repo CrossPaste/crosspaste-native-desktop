@@ -104,6 +104,14 @@ pub fn build_search_window_css(
     let info_fg = format_css_u32(palette.info.on_container);
     let scrollbar_unhover = format_css_u32(with_alpha(palette.scheme.on_surface, 0.48));
     let scrollbar_hover = format_css_u32(palette.scheme.on_surface);
+    let scrollbar_strip_idle = format_css_u32(with_alpha(
+        palette.scheme.on_surface,
+        crate::ui::horizontal_scrollbar::IDLE_THUMB_ALPHA as f32,
+    ));
+    let scrollbar_strip_active = format_css_u32(with_alpha(
+        palette.scheme.on_surface,
+        crate::ui::horizontal_scrollbar::ACTIVE_THUMB_ALPHA as f32,
+    ));
     let card_shadow = if palette.is_dark {
         "rgba(0, 0, 0, 0.45)"
     } else {
@@ -241,18 +249,19 @@ entry.cp-search-entry > placeholder {{
 }}
 
 /* Type filter & Settings icon triggers (32x32, matching macOS and Windows) */
-.cp-icon-trigger {{
+button.cp-icon-trigger {{
     min-width: 32px;
     min-height: 32px;
     padding: 0;
     border-radius: 6px;
-    background: transparent;
+    background-image: none;
+    background-color: transparent;
     border: none;
     color: {primary};
     box-shadow: none;
 }}
 
-.cp-icon-trigger:hover {{
+button.cp-icon-trigger:hover {{
     background-color: alpha({primary}, 0.12);
 }}
 
@@ -372,30 +381,88 @@ entry.cp-tag-inline-entry {{
 }}
 
 /* Cancel Cut pill (exact 20px height, 4px radius) */
-.cp-cancel-cut-pill {{
+button.cp-cancel-cut-pill {{
+    min-width: 0;
     min-height: 20px;
     padding: 0 8px;
     border-radius: 4px;
+    background-image: none;
     background-color: {primary};
     color: #FFFFFF;
     border: none;
+    box-shadow: none;
     font-size: 11px;
     font-weight: 600;
 }}
 
-.cp-cancel-cut-pill:hover {{
+button.cp-cancel-cut-pill:hover {{
     background-color: alpha({primary}, 0.85);
 }}
 
-/* Bottom-docked custom overlay horizontal scrollbar (10px hit area, 6px thumb, 2px bottom inset) */
-drawingarea.cp-strip-scrollbar {{
+/* Bottom-docked overlay horizontal scrollbar (10px hit area, 6px thumb, 2px bottom inset, 4px horizontal inset) */
+scrollbar.horizontal.cp-strip-scrollbar,
+scrollbar.horizontal.cp-strip-scrollbar:hover,
+scrollbar.horizontal.cp-strip-scrollbar.hovering,
+scrollbar.horizontal.cp-strip-scrollbar.fine-tune {{
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    margin: 0;
+    padding: 0;
+    min-height: 10px;
     opacity: 0;
     transition: opacity 180ms ease;
-    background-color: transparent;
 }}
 
-drawingarea.cp-strip-scrollbar.cp-visible {{
+scrollbar.horizontal.cp-strip-scrollbar.cp-visible {{
     opacity: 1;
+}}
+
+scrollbar.horizontal.cp-strip-scrollbar > range {{
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    margin: 0;
+    padding: 0;
+    min-height: 10px;
+}}
+
+scrollbar.horizontal.cp-strip-scrollbar > range > trough {{
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    margin: 0;
+    padding: 2px 4px 2px 4px;
+    min-height: 6px;
+}}
+
+scrollbar.horizontal.cp-strip-scrollbar > range > trough > slider {{
+    background-image: none;
+    background-color: {scrollbar_strip_idle};
+    border: none;
+    box-shadow: none;
+    outline: none;
+    margin: 0;
+    padding: 0;
+    min-height: 6px;
+    min-width: 16px;
+    border-radius: 3px;
+    transition: background-color 120ms ease;
+}}
+
+scrollbar.horizontal.cp-strip-scrollbar:hover > range > trough > slider,
+scrollbar.horizontal.cp-strip-scrollbar > range > trough > slider:hover,
+scrollbar.horizontal.cp-strip-scrollbar > range > trough > slider:active {{
+    background-color: {scrollbar_strip_active};
+    min-height: 6px;
+    margin: 0;
+    padding: 0;
 }}
 
 /* Square Paste Card Shell (strictly card_size x card_size, radius 10px) */
