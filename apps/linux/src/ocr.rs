@@ -258,6 +258,29 @@ fn find_tesseract_binary() -> Option<PathBuf> {
     None
 }
 
+/// Raster image extensions supported by Tesseract/Leptonica OCR (excluding vector formats like SVG).
+const OCR_SUPPORTED_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "pnm", "pbm", "pgm", "ppm",
+];
+
+/// Returns `true` when `path` points to an existing raster image file supported by Tesseract OCR.
+///
+/// Mirrors macOS `MacOSOCREligibility.canExtractText` and Windows `WindowsOcrEligibility.CanExtractText`.
+pub fn can_extract_text_from_image_path(path: Option<&str>) -> bool {
+    let Some(raw) = path.map(str::trim).filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    let file_path = Path::new(raw);
+    if !file_path.is_file() {
+        return false;
+    }
+    let Some(ext) = file_path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    OCR_SUPPORTED_EXTENSIONS.contains(&lower.as_str())
+}
+
 /// Runs Tesseract OCR sequentially over `image_paths` and returns the cleaned extracted text.
 ///
 /// Mirrors Kotlin `ExtractTextMenuContributor` and Windows `WindowsOcrService`: if one image in a
@@ -545,6 +568,28 @@ osd
             clean_cjk_spacing("第 一 行\r\n\r\nSecond line\n"),
             "第一行\nSecond line"
         );
+    }
+
+    #[test]
+    fn can_extract_text_requires_existing_raster_image() {
+        let dir = std::env::temp_dir().join(format!(
+            "crosspaste-ocr-eligibility-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        let svg = dir.join("vector.svg");
+        let missing = dir.join("missing.png");
+        std::fs::write(&png, b"fake").unwrap();
+        std::fs::write(&svg, b"<svg/>").unwrap();
+
+        assert!(can_extract_text_from_image_path(png.to_str()));
+        assert!(!can_extract_text_from_image_path(svg.to_str()));
+        assert!(!can_extract_text_from_image_path(missing.to_str()));
+        assert!(!can_extract_text_from_image_path(None));
+        assert!(!can_extract_text_from_image_path(Some("   ")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

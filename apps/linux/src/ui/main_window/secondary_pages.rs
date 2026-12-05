@@ -25,9 +25,9 @@ use crate::session::DisplayServer;
 use crate::ui::icons::icon_image;
 use crate::ui::main_window::MainWindowController;
 use crate::ui::main_window::widgets::{
-    apply_inline_css, keycap_row, open_file_chooser, open_folder_chooser, section_header,
-    segmented_control, setting_list_item, setting_section_card, setting_switch_item,
-    show_confirm_dialog, status_pill,
+    apply_inline_css, keycap_row, keycap_row_with_error, open_file_chooser, open_folder_chooser,
+    section_header, segmented_control, setting_list_item, setting_section_card,
+    setting_switch_item, show_confirm_dialog, status_pill, wire_entry_commit_on_activate_and_blur,
 };
 use crate::ui::paste_card::sanitize_for_gtk_label;
 
@@ -150,7 +150,7 @@ pub fn build_shortcuts_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
                 ));
                 trailing_box.append(&badge);
             }
-            trailing_box.append(&keycap_row(&keys, &unassigned));
+            trailing_box.append(&keycap_row_with_error(&keys, &unassigned, has_conflict));
             let c = ctrl.clone();
             let subtitle = has_conflict.then_some("Conflict with window manager or another app");
             rows.push(setting_list_item(
@@ -569,24 +569,29 @@ pub fn build_mcp_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
 
     let port_entry = gtk4::Entry::new();
     port_entry.set_width_chars(7);
-    port_entry.set_text(&port.to_string());
+    let initial_mcp_port = port.to_string();
+    port_entry.set_text(&initial_mcp_port);
     {
         let c = ctrl.clone();
-        port_entry.connect_activate(move |e| {
-            if let Some(valid_port) = McpExtensionConfig::parse_valid_port(&e.text()) {
-                c.update_settings_patch(SettingsPatch {
-                    mcp_server_port: Some(valid_port),
-                    ..Default::default()
-                });
-            } else {
-                c.show_toast(
-                    &c.translate("mcp_server_update_failed"),
-                    None,
-                    NotificationMessageType::Warning,
-                    3_000,
-                );
-            }
-        });
+        wire_entry_commit_on_activate_and_blur(
+            &port_entry,
+            &initial_mcp_port,
+            Box::new(move |text| {
+                if let Some(valid_port) = McpExtensionConfig::parse_valid_port(&text) {
+                    c.update_settings_patch(SettingsPatch {
+                        mcp_server_port: Some(valid_port),
+                        ..Default::default()
+                    });
+                } else {
+                    c.show_toast(
+                        &c.translate("mcp_server_update_failed"),
+                        None,
+                        NotificationMessageType::Warning,
+                        3_000,
+                    );
+                }
+            }),
+        );
     }
 
     let c_en = ctrl.clone();
@@ -671,7 +676,7 @@ pub fn build_ocr_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
 
     // 1. Local Tesseract engine probe card + refresh button
     let refresh_btn = gtk4::Button::new();
-    refresh_btn.add_css_class("cp-mw-icon-btn");
+    refresh_btn.add_css_class("cp-main-icon-btn");
     refresh_btn.set_child(Some(&icon_image(CrossPasteIcon::Refresh, 16)));
     refresh_btn.set_tooltip_text(Some(&ctrl.translate("refresh")));
     {
@@ -715,19 +720,23 @@ pub fn build_ocr_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
     lang_entry.set_text(&current_lang);
     {
         let c = ctrl.clone();
-        lang_entry.connect_activate(move |e| {
-            let normalized = join_ocr_languages(&split_ocr_languages(&e.text()));
-            c.update_settings_patch(SettingsPatch {
-                ocr_language: Some(normalized),
-                ..Default::default()
-            });
-            c.show_toast(
-                &c.translate("save_successful"),
-                None,
-                NotificationMessageType::Success,
-                2_500,
-            );
-        });
+        wire_entry_commit_on_activate_and_blur(
+            &lang_entry,
+            &current_lang,
+            Box::new(move |text| {
+                let normalized = join_ocr_languages(&split_ocr_languages(&text));
+                c.update_settings_patch(SettingsPatch {
+                    ocr_language: Some(normalized),
+                    ..Default::default()
+                });
+                c.show_toast(
+                    &c.translate("save_successful"),
+                    None,
+                    NotificationMessageType::Success,
+                    2_500,
+                );
+            }),
+        );
     }
 
     let header_rows = vec![

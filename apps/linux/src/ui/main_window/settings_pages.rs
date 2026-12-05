@@ -19,6 +19,7 @@ use crate::ui::main_window::MainWindowController;
 use crate::ui::main_window::widgets::{
     open_file_chooser_in_dir, open_folder_chooser, section_header, segmented_control,
     setting_list_item, setting_section_card, setting_switch_item, show_confirm_dialog, status_pill,
+    wire_entry_commit_on_activate_and_blur,
 };
 use crate::ui::paste_card::sanitize_for_gtk_label;
 
@@ -199,15 +200,20 @@ pub fn build_appearance_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
     let font_entry = gtk4::Entry::new();
     font_entry.set_width_chars(14);
     font_entry.set_placeholder_text(Some(&ctrl.translate("system")));
-    font_entry.set_text(&resolve_font_family_name(&settings.font).unwrap_or_default());
+    let initial_font = resolve_font_family_name(&settings.font).unwrap_or_default();
+    font_entry.set_text(&initial_font);
     {
         let c = ctrl.clone();
-        font_entry.connect_activate(move |e| {
-            c.update_settings_patch(SettingsPatch {
-                font: Some(e.text().trim().to_owned()),
-                ..Default::default()
-            });
-        });
+        wire_entry_commit_on_activate_and_blur(
+            &font_entry,
+            &initial_font,
+            Box::new(move |text| {
+                c.update_settings_patch(SettingsPatch {
+                    font: Some(text),
+                    ..Default::default()
+                });
+            }),
+        );
     }
 
     let theme_font_rows = vec![
@@ -745,19 +751,24 @@ pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
 
     let port_entry = gtk4::Entry::new();
     port_entry.set_width_chars(7);
-    port_entry.set_text(&settings.port.to_string());
+    let initial_port = settings.port.to_string();
+    port_entry.set_text(&initial_port);
     {
         let c = ctrl.clone();
-        port_entry.connect_activate(move |e| {
-            if let Ok(port) = e.text().trim().parse::<u16>()
-                && (port == 0 || port >= 1024)
-            {
-                c.update_settings_patch(SettingsPatch {
-                    port: Some(port),
-                    ..Default::default()
-                });
-            }
-        });
+        wire_entry_commit_on_activate_and_blur(
+            &port_entry,
+            &initial_port,
+            Box::new(move |text| {
+                if let Ok(port) = text.parse::<u16>()
+                    && port >= 1024
+                {
+                    c.update_settings_patch(SettingsPatch {
+                        port: Some(port),
+                        ..Default::default()
+                    });
+                }
+            }),
+        );
     }
 
     let ifaces = ctrl
@@ -988,8 +999,8 @@ pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
         }),
     ));
     if settings.enabled_sync_file_size_limit {
-        let spin = gtk4::SpinButton::with_range(1.0, 10240.0, 10.0);
-        spin.set_value(settings.max_sync_file_size_mib.max(1) as f64);
+        let spin = gtk4::SpinButton::with_range(0.0, 10240.0, 10.0);
+        spin.set_value(settings.max_sync_file_size_mib.max(0) as f64);
         let c_sz = ctrl.clone();
         spin.connect_value_changed(move |sp| {
             c_sz.update_settings_patch(SettingsPatch {
@@ -1075,8 +1086,13 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
     } else {
         ctrl.translate("storage_path_custom")
     };
-    let change_btn = gtk4::Button::with_label(&ctrl.translate("change"));
+    let change_btn = gtk4::Button::with_label(&if ctrl.is_migrating.get() {
+        ctrl.translate("loading")
+    } else {
+        ctrl.translate("change")
+    });
     change_btn.add_css_class("cp-tonal-btn");
+    change_btn.set_sensitive(!ctrl.is_migrating.get());
     {
         let c = ctrl.clone();
         change_btn.connect_clicked(move |_| {
@@ -1312,8 +1328,8 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
         ));
     }
     if settings.enable_threshold_cleanup {
-        let max_spin = gtk4::SpinButton::with_range(100.0, 100_000.0, 100.0);
-        max_spin.set_value(settings.max_storage_mib.max(100) as f64);
+        let max_spin = gtk4::SpinButton::with_range(256.0, 100_000.0, 100.0);
+        max_spin.set_value(settings.max_storage_mib.max(256) as f64);
         {
             let c = ctrl.clone();
             max_spin.connect_value_changed(move |sp| {
@@ -1337,8 +1353,8 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
             None,
         ));
 
-        let pct_spin = gtk4::SpinButton::with_range(5.0, 90.0, 5.0);
-        pct_spin.set_value(f64::from(settings.cleanup_percentage.clamp(5, 90)));
+        let pct_spin = gtk4::SpinButton::with_range(10.0, 50.0, 5.0);
+        pct_spin.set_value(f64::from(settings.cleanup_percentage.clamp(10, 50)));
         {
             let c = ctrl.clone();
             pct_spin.connect_value_changed(move |sp| {
@@ -1375,8 +1391,8 @@ fn build_size_limits_section(
     let section = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     section.append(&section_header(&ctrl.translate("size_limits"), 12, None));
 
-    let non_file_spin = gtk4::SpinButton::with_range(1.0, 1024.0, 1.0);
-    non_file_spin.set_value(settings.max_non_file_paste_size_mib.max(1) as f64);
+    let non_file_spin = gtk4::SpinButton::with_range(1.0, 64.0, 1.0);
+    non_file_spin.set_value(settings.max_non_file_paste_size_mib.clamp(1, 64) as f64);
     {
         let c = ctrl.clone();
         non_file_spin.connect_value_changed(move |sp| {
@@ -1392,8 +1408,8 @@ fn build_size_limits_section(
     nf_mb.add_css_class("cp-muted");
     nf_box.append(&nf_mb);
 
-    let backup_spin = gtk4::SpinButton::with_range(1.0, 10240.0, 10.0);
-    backup_spin.set_value(settings.max_backup_file_size_mib.max(1) as f64);
+    let backup_spin = gtk4::SpinButton::with_range(0.0, 10240.0, 10.0);
+    backup_spin.set_value(settings.max_backup_file_size_mib.max(0) as f64);
     {
         let c = ctrl.clone();
         backup_spin.connect_value_changed(move |sp| {

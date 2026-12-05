@@ -1630,12 +1630,19 @@ impl PastePanelController {
             .iter()
             .find(|(m, _)| cx >= m.x && cx < m.x + m.width && cy >= m.y && cy < m.y + m.height)
             .unwrap_or(&monitors[0]);
+        let (mut width, mut height) = (geom.width, geom.height);
+        if self.display_server == DisplayServer::Wayland
+            && let Some((uw, uh)) = wayland_layer_shell::query_usable_size(Some(mon))
+        {
+            width = width.min(uw).max(1);
+            height = height.min(uh).max(1);
+        }
         (
             WindowBounds {
                 x: geom.x,
                 y: geom.y,
-                width: geom.width,
-                height: geom.height,
+                width,
+                height,
             },
             Some(mon.clone()),
         )

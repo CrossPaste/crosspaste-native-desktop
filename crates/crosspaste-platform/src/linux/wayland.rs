@@ -6,8 +6,8 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -34,12 +34,14 @@ use crate::pasteboard::{PasteboardChange, PasteboardContents, RemoteSource};
 use super::active_app::{ActiveAppResolver, LinuxActiveApp};
 use super::mime::{
     build_contents_from_reader, build_mime_payloads, is_concealed, is_from_crosspaste,
+    normalize_mime,
 };
 
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 const SEND_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 const CMD_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CONCURRENT_SENDS: usize = 32;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WaylandSnapshotMeta {
@@ -183,12 +185,16 @@ impl WaylandBackend {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let alive = Arc::new(AtomicBool::new(true));
         let alive_for_thread = alive.clone();
+        let subs_for_exit = subscribers.clone();
 
         let thread = thread::Builder::new()
             .name("crosspaste-wayland-clipboard".into())
             .spawn(move || {
                 run_event_loop(conn, event_queue, state, cmd_rx, wake_read_fd);
                 alive_for_thread.store(false, Ordering::Release);
+                // Wake subscribers so `LinuxPasteboard` can immediately fall back to X11 if the
+                // Wayland data-control device finished or disconnected unexpectedly.
+                subs_for_exit.notify_all();
             })
             .ok()?;
 
@@ -390,6 +396,7 @@ struct WaylandState {
     active_sources: HashMap<ObjectId, StoredSource>,
     current_own_source_id: Option<ObjectId>,
     awaiting_own_echo: bool,
+    active_send_threads: Arc<AtomicUsize>,
 
     initial_roundtrip_done: bool,
     finished: bool,
@@ -421,6 +428,7 @@ impl WaylandState {
             active_sources: HashMap::new(),
             current_own_source_id: None,
             awaiting_own_echo: false,
+            active_send_threads: Arc::new(AtomicUsize::new(0)),
             initial_roundtrip_done: false,
             finished: false,
         }
@@ -544,11 +552,14 @@ impl WaylandState {
         if stored.local_only {
             return is_from_crosspaste(offered);
         }
-        !stored.mime_set.is_empty()
-            && stored
-                .mime_set
-                .iter()
-                .all(|m| offered.iter().any(|o| o.eq_ignore_ascii_case(m)))
+        if stored.mime_set.is_empty() {
+            return false;
+        }
+        let offered_normalized: Vec<String> = offered.iter().map(|o| normalize_mime(o)).collect();
+        stored
+            .mime_set
+            .iter()
+            .all(|m| offered_normalized.contains(&normalize_mime(m)))
     }
 
     fn on_source_send(&self, source_id: ObjectId, mime_type: &str, fd: OwnedFd) {
@@ -560,14 +571,35 @@ impl WaylandState {
         else {
             return;
         };
+        // Bound concurrent send workers so stalled peers cannot spawn unbounded threads.
+        let prev = self.active_send_threads.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_SENDS {
+            self.active_send_threads.fetch_sub(1, Ordering::AcqRel);
+            warn!(
+                active = prev,
+                "Dropping Wayland selection send: too many concurrent transfers"
+            );
+            return;
+        }
+        let active_sends = self.active_send_threads.clone();
         // Write on a short-lived worker thread so a slow consumer never stalls the Wayland loop.
-        let _ = thread::Builder::new()
+        let spawn_result = thread::Builder::new()
             .name("crosspaste-wl-send".into())
             .spawn(move || {
+                struct SendCountGuard(Arc<AtomicUsize>);
+                impl Drop for SendCountGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _guard = SendCountGuard(active_sends);
                 if !write_fd_with_timeout(fd, &data, SEND_STALL_TIMEOUT) {
                     debug!("Wayland selection send did not complete (peer closed or stalled)");
                 }
             });
+        if spawn_result.is_err() {
+            self.active_send_threads.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     fn on_source_cancelled(&mut self, source_id: ObjectId) {
@@ -1089,15 +1121,35 @@ fn read_fd_with_timeout(fd: OwnedFd, timeout: Duration, max_bytes: usize) -> Opt
     }
 }
 
-/// Writes `data` completely to `fd`, supporting both blocking and `O_NONBLOCK` pipes by polling
+/// Sets `O_NONBLOCK` on a file descriptor so writes never block indefinitely in the kernel
+/// when a requesting Wayland client hands over a blocking pipe and stops draining it.
+fn set_fd_nonblocking(raw_fd: RawFd) -> bool {
+    // SAFETY: `raw_fd` is a valid open file descriptor owned by the caller.
+    unsafe {
+        let flags = libc::fcntl(raw_fd, libc::F_GETFL);
+        if flags < 0 {
+            return false;
+        }
+        if (flags & libc::O_NONBLOCK) != 0 {
+            return true;
+        }
+        libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+    }
+}
+
+/// Writes `data` completely to `fd`, forcing `O_NONBLOCK` on blocking peer pipes and polling
 /// for `POLLOUT` whenever the kernel pipe buffer fills (`WouldBlock`).
 fn write_fd_with_timeout(fd: OwnedFd, data: &[u8], stall_timeout: Duration) -> bool {
     let raw_fd = fd.as_raw_fd();
+    let _ = set_fd_nonblocking(raw_fd);
     let mut file = std::fs::File::from(fd);
     let mut written = 0usize;
     let mut deadline = Instant::now() + stall_timeout;
 
     while written < data.len() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
         match file.write(&data[written..]) {
             Ok(0) => return false,
             Ok(n) => {
@@ -1106,9 +1158,6 @@ fn write_fd_with_timeout(fd: OwnedFd, data: &[u8], stall_timeout: Duration) -> b
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    return false;
-                };
                 let timeout_ms =
                     i32::try_from(remaining.as_millis().min(i32::MAX as u128)).unwrap_or(1000);
                 let mut pfd = libc::pollfd {
@@ -1169,5 +1218,30 @@ mod tests {
             &payload,
             Duration::from_secs(2)
         ));
+    }
+
+    #[test]
+    fn write_fd_with_timeout_aborts_stalled_blocking_pipe_within_timeout() {
+        let mut fds = [-1; 2];
+        // Create a blocking pipe (the default for requesting Wayland clients).
+        // SAFETY: `fds` is a valid 2-element buffer for `pipe`.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: `pipe` succeeded and returned two live fds.
+        let _read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        // Exceed Linux's default 64 KiB pipe buffer while leaving `_read_fd` open and unread.
+        let payload = vec![0x5Au8; 512 * 1024];
+        let started = Instant::now();
+        assert!(!write_fd_with_timeout(
+            write_fd,
+            &payload,
+            Duration::from_millis(150)
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "blocking pipe write stalled past timeout: {:?}",
+            started.elapsed()
+        );
     }
 }
