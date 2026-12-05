@@ -238,27 +238,53 @@ pub fn open_external_target(target: &str) -> Result<(), String> {
 
 /// Reveals `item_path` inside its containing directory in the file manager.
 ///
-/// Uses `org.freedesktop.portal.OpenURI.OpenDirectory` with `item_path`'s FD (which highlights
-/// the item inside its parent folder per the portal spec) and falls back to opening the parent
-/// directory via `xdg-open` if the portal is unavailable or fails.
+/// For ordinary files/directories, passes `item_path`'s FD to
+/// `org.freedesktop.portal.OpenURI.OpenDirectory` (which highlights the item inside its parent
+/// folder per the portal spec) and falls back to opening the parent directory via `xdg-open`.
+///
+/// When `item_path` itself is a symbolic link, `File::open` would dereference it so the portal
+/// would reveal the symlink target's directory instead of the copied batch's directory. In that
+/// case, open the symlink's own parent directory directly via `open_external_target` (`OpenFile`).
 pub fn reveal_in_file_manager(item_path: &str) -> Result<(), String> {
     let trimmed = item_path.trim();
     if trimmed.is_empty() {
         return Err("Empty target".to_owned());
     }
 
-    if try_open_via_portal(trimmed, PortalOpenKind::RevealContainingDirectory)
-        == PortalOpenOutcome::Handled
-    {
-        return Ok(());
-    }
+    match resolve_reveal_strategy(Path::new(trimmed)) {
+        RevealStrategy::OpenParentDirectory(parent) => {
+            open_external_target(&parent.to_string_lossy())
+        }
+        RevealStrategy::RevealItem => {
+            if try_open_via_portal(trimmed, PortalOpenKind::RevealContainingDirectory)
+                == PortalOpenOutcome::Handled
+            {
+                return Ok(());
+            }
 
-    let fallback_dir = Path::new(trimmed)
-        .parent()
-        .and_then(|p| p.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(trimmed);
-    spawn_xdg_open(fallback_dir)
+            let fallback_dir = Path::new(trimmed)
+                .parent()
+                .and_then(|p| p.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(trimmed);
+            spawn_xdg_open(fallback_dir)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RevealStrategy {
+    RevealItem,
+    OpenParentDirectory(std::path::PathBuf),
+}
+
+fn resolve_reveal_strategy(path: &Path) -> RevealStrategy {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+        && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+    {
+        return RevealStrategy::OpenParentDirectory(parent.to_path_buf());
+    }
+    RevealStrategy::RevealItem
 }
 
 fn spawn_xdg_open(target: &str) -> Result<(), String> {
@@ -427,5 +453,36 @@ mod tests {
             classify_portal_open_response(2),
             PortalOpenOutcome::Fallback
         );
+    }
+
+    #[test]
+    fn reveal_strategy_opens_link_parent_for_symlinks_and_reveals_regular_files() {
+        let base = std::env::temp_dir().join(format!(
+            "crosspaste-portal-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let batch_dir = base.join("batch");
+        let target_dir = base.join("elsewhere");
+        std::fs::create_dir_all(&batch_dir).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        let regular = batch_dir.join("note.txt");
+        let target = target_dir.join("real.txt");
+        let link = batch_dir.join("link.txt");
+        std::fs::write(&regular, b"hi").unwrap();
+        std::fs::write(&target, b"target").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert_eq!(
+            resolve_reveal_strategy(&regular),
+            RevealStrategy::RevealItem
+        );
+        assert_eq!(
+            resolve_reveal_strategy(&link),
+            RevealStrategy::OpenParentDirectory(batch_dir.clone())
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

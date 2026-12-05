@@ -256,6 +256,12 @@ fn drain_history_mailbox_on_main_thread() {
 /// `AlreadyRunning`, while headless-vs-GUI single-instance contention remains enforced by
 /// `crosspaste-app`'s `app.lock`.
 pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::ExitCode {
+    // Initialize GTK before constructing `gtk4::Application` so secondary instances open the
+    // default `GdkDisplay` prior to remote command-line forwarding; on GTK 4.8 this ensures
+    // `gtk_application_add_platform_data` forwards legacy X11 `DESKTOP_STARTUP_ID` (which GDK
+    // consumes from the environment during option parsing) to the primary instance.
+    let _ = gtk4::init();
+
     let app = gtk4::Application::builder()
         .application_id(APPLICATION_ID)
         .flags(
@@ -3881,30 +3887,48 @@ impl ShellController {
     }
 }
 
-fn extract_activation_token_from_platform_data(data: Option<&glib::Variant>) -> Option<String> {
+fn lookup_platform_data_string(data: Option<&glib::Variant>, key: &str) -> Option<String> {
     let dict = glib::VariantDict::new(data);
-    for key in ["activation-token", "desktop-startup-id"] {
-        if let Ok(Some(val)) = dict.lookup::<String>(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    None
+    dict.lookup::<String>(key)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_activation_token_from_sources(
+    platform_data: Option<&glib::Variant>,
+    env_xdg_activation_token: Option<&str>,
+    env_desktop_startup_id: Option<&str>,
+) -> Option<String> {
+    // Prefer modern Wayland `XDG_ACTIVATION_TOKEN` / `activation-token` over legacy X11
+    // `DESKTOP_STARTUP_ID` / `desktop-startup-id` so GTK 4.8's platform_data startup ID never
+    // shadows a Wayland activation token delivered via `SEND_ENVIRONMENT`.
+    lookup_platform_data_string(platform_data, "activation-token")
+        .or_else(|| {
+            env_xdg_activation_token
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| lookup_platform_data_string(platform_data, "desktop-startup-id"))
+        .or_else(|| {
+            env_desktop_startup_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
 }
 
 fn extract_activation_token(cmd_line: &gio::ApplicationCommandLine) -> Option<String> {
-    if let Some(token) =
-        extract_activation_token_from_platform_data(cmd_line.platform_data().as_ref())
-    {
-        return Some(token);
-    }
-    cmd_line
-        .getenv("XDG_ACTIVATION_TOKEN")
-        .or_else(|| cmd_line.getenv("DESKTOP_STARTUP_ID"))
-        .map(|v| v.to_string())
-        .filter(|s| !s.trim().is_empty())
+    let platform_data = cmd_line.platform_data();
+    let env_xdg = cmd_line.getenv("XDG_ACTIVATION_TOKEN");
+    let env_startup = cmd_line.getenv("DESKTOP_STARTUP_ID");
+    extract_activation_token_from_sources(
+        platform_data.as_ref(),
+        env_xdg.as_deref(),
+        env_startup.as_deref(),
+    )
 }
 
 fn detect_gtk_dark_preference() -> bool {
@@ -4102,13 +4126,20 @@ mod tests {
     }
 
     #[test]
-    fn extracts_activation_token_from_platform_data_dict() {
+    fn extracts_activation_token_with_xdg_precedence_over_legacy_startup_id() {
         let dict = glib::VariantDict::new(None);
         dict.insert("desktop-startup-id", "startup-123");
         let variant = dict.end();
         assert_eq!(
-            extract_activation_token_from_platform_data(Some(&variant)),
+            extract_activation_token_from_sources(Some(&variant), None, None),
             Some("startup-123".to_owned())
+        );
+
+        // Wayland `XDG_ACTIVATION_TOKEN` from SEND_ENVIRONMENT takes precedence over legacy
+        // `desktop-startup-id` in platform_data.
+        assert_eq!(
+            extract_activation_token_from_sources(Some(&variant), Some("wl-env-789"), None),
+            Some("wl-env-789".to_owned())
         );
 
         let dict2 = glib::VariantDict::new(None);
@@ -4116,10 +4147,17 @@ mod tests {
         dict2.insert("desktop-startup-id", "fallback-789");
         let variant2 = dict2.end();
         assert_eq!(
-            extract_activation_token_from_platform_data(Some(&variant2)),
+            extract_activation_token_from_sources(Some(&variant2), Some("wl-env-789"), None),
             Some("xdg-token-456".to_owned())
         );
 
-        assert_eq!(extract_activation_token_from_platform_data(None), None);
+        assert_eq!(
+            extract_activation_token_from_sources(None, None, Some("legacy-env-000")),
+            Some("legacy-env-000".to_owned())
+        );
+        assert_eq!(
+            extract_activation_token_from_sources(None, None, None),
+            None
+        );
     }
 }
