@@ -940,6 +940,146 @@ pub fn format_css_font_family(font: &str) -> Option<String> {
     Some(format!("\"{escaped}\", sans-serif"))
 }
 
+/// Encodes a system font family name into Kotlin's persisted `system:<encoded>` URI format.
+/// Empty or `"System"` / `"Default"` values normalize to an empty string (system default).
+pub fn encode_system_font_uri(family: &str) -> String {
+    let trimmed = family.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("system")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
+        return String::new();
+    }
+    format!("system:{}", percent_encode_query(trimmed))
+}
+
+/// Formats a persisted `font` configuration value for display in the Appearance Font row.
+pub fn font_display_name(raw: &str, system_label: &str) -> String {
+    resolve_font_family_name(raw).unwrap_or_else(|| system_label.to_owned())
+}
+
+/// Formats the sync listener port matching Kotlin `NetworkSettingsContentView.kt`:
+/// `port == 0` displays `unknown_label`, otherwise the decimal port number.
+pub fn format_sync_port(port: u16, unknown_label: &str) -> String {
+    if port == 0 {
+        unknown_label.to_owned()
+    } else {
+        port.to_string()
+    }
+}
+
+/// Pure numeric stepping & draft parsing rules matching Kotlin `Counter.kt` and macOS
+/// `CounterControlLogic`.
+pub fn counter_stepped_value(current: i64, delta: i64, min: i64, max: Option<i64>) -> Option<i64> {
+    let next = current.checked_add(delta)?;
+    if next < min {
+        return None;
+    }
+    if let Some(upper) = max
+        && next > upper
+    {
+        return None;
+    }
+    Some(next)
+}
+
+/// Parses an ASCII-digit integer string within `[min, max]` for `Counter` inputs.
+pub fn counter_parse_value(raw: &str, min: i64, max: Option<i64>) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parsed: i64 = trimmed.parse().ok()?;
+    if parsed < min {
+        return None;
+    }
+    if let Some(upper) = max
+        && parsed > upper
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Token identifying one asynchronous storage-statistics query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageStatsRequestToken {
+    pub filter_generation: u64,
+    pub request_id: u64,
+    pub tagged_only: bool,
+}
+
+/// Tracks in-flight storage-statistics requests across `All` / `Tagged` filter switches and
+/// periodic 5-second refreshes:
+/// - Rejects stale responses from an earlier filter generation or mismatched filter.
+/// - Prevents out-of-order responses within the same generation from overwriting newer results.
+/// - Skips overlapping periodic refreshes while a query for the active filter is still running
+///   so queries taking longer than 5 seconds still complete and update the UI.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StorageStatsRequestTracker {
+    filter_generation: u64,
+    next_request_id: u64,
+    last_applied_request_id: u64,
+    in_flight_for_current_filter: usize,
+}
+
+impl StorageStatsRequestTracker {
+    /// Advances the filter generation so any in-flight responses from prior filters or earlier
+    /// page visits are discarded on arrival.
+    pub fn reset_generation(&mut self) {
+        self.filter_generation = self.filter_generation.wrapping_add(1);
+        self.last_applied_request_id = 0;
+        self.in_flight_for_current_filter = 0;
+    }
+
+    /// Starts a new request if allowed. Periodic refreshes return `None` when a query for the
+    /// current filter generation is already in flight.
+    pub fn begin_request(
+        &mut self,
+        tagged_only: bool,
+        is_periodic: bool,
+    ) -> Option<StorageStatsRequestToken> {
+        if is_periodic && self.in_flight_for_current_filter > 0 {
+            return None;
+        }
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        if self.next_request_id == 0 {
+            self.next_request_id = 1;
+        }
+        self.in_flight_for_current_filter = self.in_flight_for_current_filter.saturating_add(1);
+        Some(StorageStatsRequestToken {
+            filter_generation: self.filter_generation,
+            request_id: self.next_request_id,
+            tagged_only,
+        })
+    }
+
+    /// Records completion of a request and returns `true` only when its result should be applied.
+    pub fn complete_request(
+        &mut self,
+        token: StorageStatsRequestToken,
+        current_tagged_only: bool,
+        succeeded: bool,
+    ) -> bool {
+        if token.filter_generation == self.filter_generation {
+            self.in_flight_for_current_filter = self.in_flight_for_current_filter.saturating_sub(1);
+        }
+        if !succeeded
+            || token.filter_generation != self.filter_generation
+            || token.tagged_only != current_tagged_only
+            || token.request_id <= self.last_applied_request_id
+        {
+            return false;
+        }
+        self.last_applied_request_id = token.request_id;
+        true
+    }
+
+    pub const fn in_flight_count(&self) -> usize {
+        self.in_flight_for_current_filter
+    }
+}
+
 /// Computes the updated `(use_network_interfaces, enable_discovery)` pair when toggling one
 /// network interface checkbox (1:1 with Kotlin `NetworkSettingsContentView.kt`).
 pub fn compute_network_interface_toggle(
@@ -1275,5 +1415,101 @@ mod tests {
         let (ifaces4, disc4) = compute_discovery_toggle(&["eth0".into()], false);
         assert!(ifaces4.is_empty());
         assert!(!disc4);
+    }
+
+    #[test]
+    fn system_font_uri_and_display_name_round_trip() {
+        assert_eq!(encode_system_font_uri(""), "");
+        assert_eq!(encode_system_font_uri("System"), "");
+        assert_eq!(encode_system_font_uri("default"), "");
+        assert_eq!(
+            encode_system_font_uri("Noto Sans CJK SC"),
+            "system:Noto%20Sans%20CJK%20SC"
+        );
+        assert_eq!(
+            resolve_font_family_name(&encode_system_font_uri("Noto Sans CJK SC")),
+            Some("Noto Sans CJK SC".into())
+        );
+        assert_eq!(font_display_name("", "System"), "System");
+        assert_eq!(
+            font_display_name("system:DejaVu%20Sans", "System"),
+            "DejaVu Sans"
+        );
+    }
+
+    #[test]
+    fn sync_port_and_counter_bounds_match_kotlin() {
+        assert_eq!(format_sync_port(0, "Unknown"), "Unknown");
+        assert_eq!(format_sync_port(13135, "Unknown"), "13135");
+
+        assert_eq!(counter_stepped_value(1, -1, 1, Some(64)), None);
+        assert_eq!(counter_stepped_value(1, 1, 1, Some(64)), Some(2));
+        assert_eq!(counter_stepped_value(64, 1, 1, Some(64)), None);
+        assert_eq!(counter_stepped_value(0, -1, 0, None), None);
+        assert_eq!(counter_stepped_value(0, 1, 0, None), Some(1));
+
+        assert_eq!(counter_parse_value("", 1, Some(64)), None);
+        assert_eq!(counter_parse_value("-5", 0, None), None);
+        assert_eq!(counter_parse_value("0", 1, Some(64)), None);
+        assert_eq!(counter_parse_value("65", 1, Some(64)), None);
+        assert_eq!(counter_parse_value("32", 1, Some(64)), Some(32));
+        assert_eq!(counter_parse_value("256", 256, None), Some(256));
+    }
+
+    #[test]
+    fn storage_stats_request_tracker_handles_slow_queries_and_filter_switches() {
+        let mut tracker = StorageStatsRequestTracker::default();
+
+        // 1. Slow query (>5s): periodic poll skips overlapping launch and slow response still applies.
+        let slow = tracker
+            .begin_request(false, false)
+            .expect("initial load starts");
+        assert_eq!(tracker.in_flight_count(), 1);
+        assert_eq!(
+            tracker.begin_request(false, true),
+            None,
+            "periodic poll must not overlap an in-flight query for the active filter"
+        );
+        assert!(
+            tracker.complete_request(slow, false, true),
+            "slow query must still apply after skipped periodic tick"
+        );
+        assert_eq!(tracker.in_flight_count(), 0);
+
+        // Next periodic tick now proceeds once the slow query finished.
+        let next_poll = tracker
+            .begin_request(false, true)
+            .expect("periodic poll resumes after completion");
+        assert!(tracker.complete_request(next_poll, false, true));
+
+        // 2. Rapid All -> Tagged -> All switch discards earlier generations even for same filter.
+        let old_all = tracker.begin_request(false, false).unwrap();
+        tracker.reset_generation();
+        let tagged = tracker.begin_request(true, false).unwrap();
+        tracker.reset_generation();
+        let new_all = tracker.begin_request(false, false).unwrap();
+
+        assert!(!tracker.complete_request(old_all, false, true));
+        assert!(!tracker.complete_request(tagged, false, true));
+        assert_eq!(
+            tracker.in_flight_count(),
+            1,
+            "stale completions must not decrement current generation in-flight count"
+        );
+        assert!(tracker.complete_request(new_all, false, true));
+        assert_eq!(tracker.in_flight_count(), 0);
+
+        // 3. Out-of-order responses within same generation never overwrite newer applied data,
+        // and errors still release the in-flight slot so future periodic polls can run.
+        let req_a = tracker.begin_request(false, false).unwrap();
+        let req_b = tracker.begin_request(false, false).unwrap();
+        assert!(tracker.complete_request(req_b, false, true));
+        assert!(!tracker.complete_request(req_a, false, true));
+        assert_eq!(tracker.in_flight_count(), 0);
+
+        let failed = tracker.begin_request(false, true).unwrap();
+        assert!(!tracker.complete_request(failed, false, false));
+        assert_eq!(tracker.in_flight_count(), 0);
+        assert!(tracker.begin_request(false, true).is_some());
     }
 }

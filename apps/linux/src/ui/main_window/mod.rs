@@ -42,8 +42,8 @@ use crate::layout_metrics::{MonitorGeometry, select_active_monitor};
 use crate::lifecycle::AppLifecycleController;
 use crate::main_window_model::{
     CrossPasteWebUrl, MainWindowDropAction, MainWindowMetrics, MainWindowRoute, MainWindowRouter,
-    MainWindowTrigger, classify_dropped_paths, effective_usable_logical_height,
-    should_wake_on_pairing_code_seq,
+    MainWindowTrigger, StorageStatsRequestToken, StorageStatsRequestTracker,
+    classify_dropped_paths, effective_usable_logical_height, should_wake_on_pairing_code_seq,
 };
 use crate::session::DisplayServer;
 use crate::ui::icons::icon_image;
@@ -71,7 +71,10 @@ pub enum MainEvent {
     Shortcuts(ShortcutsSnapshot),
     SavedNotifications(NotificationCenterSnapshot),
     Plugins(PluginListSnapshot),
-    StorageStats(Box<Result<StorageStatisticsViewModel, UiError>>),
+    StorageStats {
+        token: StorageStatsRequestToken,
+        result: Box<Result<StorageStatisticsViewModel, UiError>>,
+    },
     ClearUntaggedFinished(Result<u64, UiError>),
     ExportProgress(f32),
     ExportFinished(Result<ExportResult, UiError>),
@@ -292,6 +295,12 @@ pub struct MainWindowController {
     pub saved_notifications: RefCell<Option<NotificationCenterSnapshot>>,
     pub plugins: RefCell<Option<PluginListSnapshot>>,
     pub storage_stats: RefCell<Option<StorageStatisticsViewModel>>,
+    pub storage_stats_tagged_only: Cell<bool>,
+    storage_stats_tracker: RefCell<StorageStatsRequestTracker>,
+    active_storage_stats_table: RefCell<Option<settings_pages::ActiveStorageStatsTable>>,
+    active_storage_counters: RefCell<Option<settings_pages::ActiveStorageCounters>>,
+    active_network_counters: RefCell<Option<settings_pages::ActiveNetworkCounters>>,
+    pub active_pairing_code_view: RefCell<Option<devices_pages::ActivePairingCodeView>>,
     pub cli_status: RefCell<Option<CliToolStatus>>,
     pub ocr_env: RefCell<Option<crate::ocr::LinuxOcrEnvironment>>,
     pub cli_installing: Cell<bool>,
@@ -317,6 +326,7 @@ pub struct MainWindowController {
     last_show_pairing_code_seq: Cell<Option<u64>>,
     pairing_code_active: Cell<bool>,
     pairing_countdown_source: RefCell<Option<glib::SourceId>>,
+    storage_stats_refresh_source: RefCell<Option<glib::SourceId>>,
     height_preview_hide_source: RefCell<Option<glib::SourceId>>,
     height_commit_debounce: RefCell<Option<glib::SourceId>>,
     pending_search_height: Cell<Option<u32>>,
@@ -341,7 +351,7 @@ impl MainWindowController {
             .default_width(win_w)
             .default_height(win_h)
             .resizable(false)
-            .decorated(true)
+            .decorated(false)
             .hide_on_close(true)
             .build();
         window.add_css_class("cp-main-window");
@@ -355,7 +365,27 @@ impl MainWindowController {
         main_row.set_hexpand(true);
         main_row.set_vexpand(true);
 
-        // Left 160px sidebar (scrollable when window height is clamped)
+        // Left 160px sidebar column: 64px top drag strip + scrollable menu below
+        let sidebar_col = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        sidebar_col.add_css_class("cp-main-sidebar");
+        sidebar_col.set_width_request(MainWindowMetrics::SIDEBAR_WIDTH);
+        sidebar_col.set_hexpand(false);
+        sidebar_col.set_vexpand(true);
+
+        let sidebar_drag_fill = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        sidebar_drag_fill.set_size_request(
+            MainWindowMetrics::SIDEBAR_WIDTH,
+            MainWindowMetrics::WINDOW_DECORATION_HEIGHT,
+        );
+        sidebar_drag_fill.set_hexpand(true);
+        let sidebar_drag_handle = gtk4::WindowHandle::new();
+        sidebar_drag_handle.add_css_class("cp-main-sidebar-drag");
+        sidebar_drag_handle.set_size_request(
+            MainWindowMetrics::SIDEBAR_WIDTH,
+            MainWindowMetrics::WINDOW_DECORATION_HEIGHT,
+        );
+        sidebar_drag_handle.set_child(Some(&sidebar_drag_fill));
+
         let sidebar_scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
@@ -363,14 +393,17 @@ impl MainWindowController {
             .hexpand(false)
             .vexpand(true)
             .build();
-        sidebar_scroll.add_css_class("cp-main-sidebar");
+        sidebar_scroll.add_css_class("cp-main-sidebar-scroll");
 
         let sidebar_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         sidebar_box.set_vexpand(true);
         sidebar_box.set_width_request(MainWindowMetrics::SIDEBAR_WIDTH);
         sidebar_scroll.set_child(Some(&sidebar_box));
 
-        // 1px vertical divider
+        sidebar_col.append(&sidebar_drag_handle);
+        sidebar_col.append(&sidebar_scroll);
+
+        // 1px vertical divider (spans full height including the 64px top bar)
         let divider = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         divider.add_css_class("cp-main-divider");
         divider.set_width_request(MainWindowMetrics::DIVIDER_WIDTH);
@@ -383,10 +416,16 @@ impl MainWindowController {
         right_col.set_vexpand(true);
         right_col.set_width_request(MainWindowMetrics::CONTENT_WIDTH);
 
-        let decoration_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let decoration_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         decoration_bar.add_css_class("cp-main-decoration");
         decoration_bar.set_size_request(-1, MainWindowMetrics::WINDOW_DECORATION_HEIGHT);
-        decoration_bar.set_valign(gtk4::Align::Center);
+        decoration_bar.set_hexpand(true);
+        decoration_bar.set_valign(gtk4::Align::Fill);
+
+        let decoration_handle = gtk4::WindowHandle::new();
+        decoration_handle.set_hexpand(true);
+        decoration_handle.set_size_request(-1, MainWindowMetrics::WINDOW_DECORATION_HEIGHT);
+        decoration_handle.set_child(Some(&decoration_bar));
 
         let content_scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -394,6 +433,7 @@ impl MainWindowController {
             .hexpand(true)
             .vexpand(true)
             .build();
+        content_scroll.add_css_class("cp-main-content-scroll");
 
         let content_container = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         content_container.set_margin_start(16);
@@ -403,10 +443,10 @@ impl MainWindowController {
         content_container.set_vexpand(true);
         content_scroll.set_child(Some(&content_container));
 
-        right_col.append(&decoration_bar);
+        right_col.append(&decoration_handle);
         right_col.append(&content_scroll);
 
-        main_row.append(&sidebar_scroll);
+        main_row.append(&sidebar_col);
         main_row.append(&divider);
         main_row.append(&right_col);
         overlay.set_child(Some(&main_row));
@@ -447,6 +487,14 @@ impl MainWindowController {
         token_overlay_host.set_visible(false);
         overlay.add_overlay(&token_overlay_host);
 
+        // Linux undecorated window 1px outline matching Kotlin `MainWindow.kt#mainWindowOutline`.
+        let outline_frame = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        outline_frame.add_css_class("cp-main-outline");
+        outline_frame.set_halign(gtk4::Align::Fill);
+        outline_frame.set_valign(gtk4::Align::Fill);
+        outline_frame.set_can_target(false);
+        overlay.add_overlay(&outline_frame);
+
         window.set_child(Some(&overlay));
 
         let events = MainEventBridge::new();
@@ -484,6 +532,12 @@ impl MainWindowController {
             saved_notifications: RefCell::new(None),
             plugins: RefCell::new(None),
             storage_stats: RefCell::new(None),
+            storage_stats_tagged_only: Cell::new(false),
+            storage_stats_tracker: RefCell::new(StorageStatsRequestTracker::default()),
+            active_storage_stats_table: RefCell::new(None),
+            active_storage_counters: RefCell::new(None),
+            active_network_counters: RefCell::new(None),
+            active_pairing_code_view: RefCell::new(None),
             cli_status: RefCell::new(None),
             ocr_env: RefCell::new(None),
             cli_installing: Cell::new(false),
@@ -507,6 +561,7 @@ impl MainWindowController {
             last_show_pairing_code_seq: Cell::new(None),
             pairing_code_active: Cell::new(false),
             pairing_countdown_source: RefCell::new(None),
+            storage_stats_refresh_source: RefCell::new(None),
             height_preview_hide_source: RefCell::new(None),
             height_commit_debounce: RefCell::new(None),
             pending_search_height: Cell::new(None),
@@ -783,9 +838,13 @@ impl MainWindowController {
             self.start_pairing_code_session(trigger);
         }
 
-        // Entering StorageSettings loads statistics off-thread.
+        // Entering/leaving StorageSettings manages 5s statistics refresh (matches Kotlin/macOS/Windows).
+        if prev == MainWindowRoute::StorageSettings && next != MainWindowRoute::StorageSettings {
+            self.stop_storage_stats_refresh();
+        }
         if next == MainWindowRoute::StorageSettings {
             self.spawn_load_storage_stats();
+            self.start_storage_stats_refresh();
         }
 
         // Entering SourceControl refreshes distinct paste sources.
@@ -825,7 +884,110 @@ impl MainWindowController {
 
     fn on_window_hidden(&self) {
         self.stop_pairing_code_session();
+        self.stop_storage_stats_refresh();
         self.end_search_height_preview();
+    }
+
+    pub fn hide_window(&self) {
+        self.on_window_hidden();
+        self.window.set_visible(false);
+        (self.callbacks.on_hidden)();
+    }
+
+    fn start_storage_stats_refresh(self: &Rc<Self>) {
+        if self.storage_stats_refresh_source.borrow().is_some() {
+            return;
+        }
+        let ctrl_weak = Rc::downgrade(self);
+        let src = glib::timeout_add_local(Duration::from_secs(5), move || {
+            let Some(ctrl) = ctrl_weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if !ctrl.window.is_visible()
+                || ctrl.router.borrow().current_route() != MainWindowRoute::StorageSettings
+            {
+                ctrl.storage_stats_refresh_source.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            }
+            ctrl.spawn_load_storage_stats_periodic();
+            glib::ControlFlow::Continue
+        });
+        *self.storage_stats_refresh_source.borrow_mut() = Some(src);
+    }
+
+    fn stop_storage_stats_refresh(&self) {
+        if let Some(src) = self.storage_stats_refresh_source.borrow_mut().take() {
+            src.remove();
+        }
+        self.storage_stats_tracker.borrow_mut().reset_generation();
+    }
+
+    pub fn register_storage_stats_table(&self, table: settings_pages::ActiveStorageStatsTable) {
+        *self.active_storage_stats_table.borrow_mut() = Some(table);
+    }
+
+    pub fn register_storage_counters(&self, counters: settings_pages::ActiveStorageCounters) {
+        *self.active_storage_counters.borrow_mut() = Some(counters);
+    }
+
+    pub fn register_network_counters(&self, counters: settings_pages::ActiveNetworkCounters) {
+        *self.active_network_counters.borrow_mut() = Some(counters);
+    }
+
+    pub fn register_pairing_code_view(&self, view: devices_pages::ActivePairingCodeView) {
+        *self.active_pairing_code_view.borrow_mut() = Some(view);
+    }
+
+    fn sync_storage_counters_in_place(&self, settings: &SettingsSnapshot) -> bool {
+        let counters = self.active_storage_counters.borrow().clone();
+        if let Some(counters) = counters {
+            if counters.sync_from_settings(settings) {
+                return true;
+            }
+            self.active_storage_counters.borrow_mut().take();
+        }
+        false
+    }
+
+    fn sync_network_counters_in_place(&self, settings: &SettingsSnapshot) -> bool {
+        let counters = self.active_network_counters.borrow().clone();
+        if let Some(counters) = counters {
+            if counters.sync_from_settings(settings) {
+                return true;
+            }
+            self.active_network_counters.borrow_mut().take();
+        }
+        false
+    }
+
+    fn refresh_storage_stats_table(&self) -> bool {
+        let table = self.active_storage_stats_table.borrow().clone();
+        if let Some(table) = table {
+            let stats = self.storage_stats.borrow();
+            let updated = table.update_stats(stats.as_ref());
+            drop(stats);
+            if updated {
+                return true;
+            }
+            self.active_storage_stats_table.borrow_mut().take();
+        }
+        false
+    }
+
+    pub fn set_storage_stats_tagged_only(self: &Rc<Self>, tagged_only: bool) {
+        if self.storage_stats_tagged_only.replace(tagged_only) != tagged_only {
+            self.storage_stats_tracker.borrow_mut().reset_generation();
+            *self.storage_stats.borrow_mut() = None;
+            let updated_in_place = {
+                let table = self.active_storage_stats_table.borrow().clone();
+                table.is_some_and(|t| t.set_tagged_only(tagged_only) && t.update_stats(None))
+            };
+            if !updated_in_place {
+                self.active_storage_stats_table.borrow_mut().take();
+                self.render_content();
+            }
+            self.spawn_load_storage_stats();
+        }
     }
 
     /// Updates the set of global shortcuts that failed X11 `GrabKey` (e.g. `BadAccess` conflict
@@ -899,7 +1061,12 @@ impl MainWindowController {
     pub fn on_settings_updated(self: &Rc<Self>, snapshot: SettingsSnapshot) {
         let prev = self.settings.borrow().clone();
         *self.settings.borrow_mut() = Some(snapshot.clone());
-        self.render_sidebar();
+        if prev.as_ref().is_none_or(|p| {
+            p.show_changelog_badge != snapshot.show_changelog_badge
+                || p.show_tutorial != snapshot.show_tutorial
+        }) {
+            self.render_sidebar();
+        }
         let route = self.router.borrow().current_route();
         // Do not destroy the active Appearance height slider mid-preview when an echoed
         // height-only snapshot arrives.
@@ -914,9 +1081,28 @@ impl MainWindowController {
         {
             return;
         }
+        // Sync numeric counters in place on Storage/Network pages so saving one counter on blur
+        // never tears down a sibling counter's focus or uncommitted draft.
+        if route == MainWindowRoute::StorageSettings
+            && prev.as_ref().is_some_and(|p| {
+                settings_pages::storage_settings_only_counters_changed(p, &snapshot)
+            })
+            && self.sync_storage_counters_in_place(&snapshot)
+        {
+            return;
+        }
+        if route == MainWindowRoute::NetworkSettings
+            && prev.as_ref().is_some_and(|p| {
+                settings_pages::network_settings_only_counters_changed(p, &snapshot)
+            })
+            && self.sync_network_counters_in_place(&snapshot)
+        {
+            return;
+        }
         if matches!(
             route,
-            MainWindowRoute::Settings
+            MainWindowRoute::PairingCode
+                | MainWindowRoute::Settings
                 | MainWindowRoute::AppearanceSettings
                 | MainWindowRoute::PasteboardSettings
                 | MainWindowRoute::SourceControl
@@ -1183,7 +1369,7 @@ impl MainWindowController {
                 return glib::ControlFlow::Break;
             }
             if on_pairing {
-                ctrl.render_content();
+                devices_pages::refresh_pairing_code_countdown(&ctrl);
             }
             if has_modal {
                 ctrl.refresh_token_overlay_countdown();
@@ -1226,12 +1412,20 @@ impl MainWindowController {
                         self.render_content();
                     }
                 }
-                MainEvent::StorageStats(res) => {
-                    if let Ok(stats) = *res {
+                MainEvent::StorageStats { token, result } => {
+                    let should_apply = self.storage_stats_tracker.borrow_mut().complete_request(
+                        token,
+                        self.storage_stats_tagged_only.get(),
+                        result.is_ok(),
+                    );
+                    if !should_apply {
+                        continue;
+                    }
+                    if let Ok(stats) = *result {
                         *self.storage_stats.borrow_mut() = Some(stats);
                         if self.router.borrow().current_route() == MainWindowRoute::StorageSettings
                         {
-                            self.render_content();
+                            self.refresh_storage_stats_table();
                         }
                     }
                 }
@@ -1588,18 +1782,28 @@ impl MainWindowController {
                     != Some(s.session_id.as_str())
         });
 
+        let prev_pairing_state = self
+            .devices
+            .borrow()
+            .as_ref()
+            .map(|d| (d.qr_code_payload.clone(), d.acceptance_locked));
+        let next_pairing_state = (snapshot.qr_code_payload.clone(), snapshot.acceptance_locked);
+
         *self.devices.borrow_mut() = Some(snapshot);
 
         // Remote `/sync/showPairingCode` wakeup: open Main Window with `MainWindowTrigger::System`
         // so we do NOT falsely re-arm the local acceptance window.
+        let mut routed = false;
         if should_wake_on_pairing_code_seq(prev_seq, next_seq) {
             self.show_route(
                 MainWindowRoute::PairingCode,
                 MainWindowTrigger::System,
                 None,
             );
+            routed = true;
         } else if has_incoming_acceptor && !self.window.is_visible() {
             self.show_route(MainWindowRoute::Devices, MainWindowTrigger::System, None);
+            routed = true;
         }
 
         if has_incoming_acceptor {
@@ -1607,13 +1811,23 @@ impl MainWindowController {
         }
         self.render_token_overlay();
 
+        if routed {
+            return;
+        }
+
         let route = self.router.borrow().current_route();
-        if matches!(
+        if route == MainWindowRoute::PairingCode {
+            if prev_pairing_state.as_ref() == Some(&next_pairing_state)
+                && devices_pages::refresh_pairing_code_countdown(self)
+            {
+                return;
+            }
+            self.render_content();
+        } else if matches!(
             route,
             MainWindowRoute::Devices
                 | MainWindowRoute::DeviceDetail
                 | MainWindowRoute::NearbyDeviceDetail
-                | MainWindowRoute::PairingCode
                 | MainWindowRoute::NetworkSettings
         ) {
             self.render_content();
@@ -1643,7 +1857,6 @@ impl MainWindowController {
 
         // Top primary group (Devices, PairingCode, Settings, Extension)
         let top_group = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        top_group.set_margin_top(12);
         top_group.set_margin_start(8);
         top_group.set_margin_end(8);
 
@@ -1818,11 +2031,13 @@ impl MainWindowController {
         if can_back {
             let back_btn = gtk4::Button::new();
             back_btn.add_css_class("cp-main-back-btn");
+            back_btn.set_valign(gtk4::Align::Center);
             let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
             row.set_valign(gtk4::Align::Center);
             row.append(&icon_image(CrossPasteIcon::ChevronLeft, 22));
             let lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(&title_text)));
             lbl.add_css_class("cp-main-title");
+            lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             row.append(&lbl);
             back_btn.set_child(Some(&row));
             let ctrl = self.clone();
@@ -1832,6 +2047,8 @@ impl MainWindowController {
             let lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(&title_text)));
             lbl.add_css_class("cp-main-title");
             lbl.set_xalign(0.0);
+            lbl.set_valign(gtk4::Align::Center);
+            lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             self.decoration_bar.append(&lbl);
         }
 
@@ -1839,7 +2056,8 @@ impl MainWindowController {
         spacer.set_hexpand(true);
         self.decoration_bar.append(&spacer);
 
-        // Notification Center bell button with red unread dot
+        // Notification Center bell button (matches Kotlin `MainWindow.kt`: disabled & hides dot
+        // while Notification Center is open; primary-colored unread indicator dot).
         let has_saved = self
             .saved_notifications
             .borrow()
@@ -1849,48 +2067,55 @@ impl MainWindowController {
 
         let bell_btn = gtk4::Button::new();
         bell_btn.add_css_class("cp-main-icon-btn");
-        if notif_open {
-            bell_btn.add_css_class("cp-active");
-        }
+        bell_btn.set_valign(gtk4::Align::Start);
+        bell_btn.set_margin_top(16);
+        bell_btn.set_margin_end(4);
+        bell_btn.set_sensitive(!notif_open);
         bell_btn.set_tooltip_text(Some(&self.translate("notification_center")));
 
         let bell_overlay = gtk4::Overlay::new();
-        bell_overlay.set_child(Some(&icon_image(CrossPasteIcon::Notifications, 18)));
-        if has_saved {
+        let bell_icon = icon_image(CrossPasteIcon::Notifications, 20);
+        bell_icon.set_halign(gtk4::Align::Center);
+        bell_icon.set_valign(gtk4::Align::Center);
+        bell_overlay.set_child(Some(&bell_icon));
+        if has_saved && !notif_open {
             let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-            dot.add_css_class("cp-badge-dot");
+            dot.add_css_class("cp-notif-badge-dot");
             dot.set_halign(gtk4::Align::End);
             dot.set_valign(gtk4::Align::Start);
+            dot.set_margin_top(2);
+            dot.set_margin_end(2);
             bell_overlay.add_overlay(&dot);
         }
         bell_btn.set_child(Some(&bell_overlay));
         {
             let ctrl = self.clone();
             bell_btn.connect_clicked(move |_| {
-                if ctrl.router.borrow().current_route() == MainWindowRoute::NotificationCenter {
-                    ctrl.navigate_back();
-                } else {
+                if ctrl.router.borrow().current_route() != MainWindowRoute::NotificationCenter {
                     ctrl.navigate(MainWindowRoute::NotificationCenter, None);
                 }
             });
         }
         self.decoration_bar.append(&bell_btn);
 
-        // Always-on-top pin toggle button
+        // Always-on-top pin toggle button (`pinEndPadding = 8`)
         let pinned = self.always_on_top.get();
         let pin_btn = gtk4::Button::new();
         pin_btn.add_css_class("cp-main-icon-btn");
         if pinned {
-            pin_btn.add_css_class("cp-active");
+            pin_btn.add_css_class("cp-pin-active");
         }
+        pin_btn.set_valign(gtk4::Align::Start);
+        pin_btn.set_margin_top(16);
+        pin_btn.set_margin_end(8);
         pin_btn.set_tooltip_text(Some(&self.translate("always_on_top")));
         pin_btn.set_child(Some(&icon_image(
             if pinned {
-                CrossPasteIcon::PushpinActive
+                CrossPasteIcon::PushPinFilled
             } else {
-                CrossPasteIcon::PushpinInactive
+                CrossPasteIcon::PushPin
             },
-            18,
+            20,
         )));
         {
             let ctrl = self.clone();
@@ -1902,6 +2127,21 @@ impl MainWindowController {
             });
         }
         self.decoration_bar.append(&pin_btn);
+
+        // Undecorated full-height close (hide) button (`48 × 64`, matches Kotlin `TitleBarCloseButton`)
+        let close_btn = gtk4::Button::new();
+        close_btn.add_css_class("cp-main-close-btn");
+        close_btn.set_size_request(48, MainWindowMetrics::WINDOW_DECORATION_HEIGHT);
+        close_btn.set_valign(gtk4::Align::Fill);
+        close_btn.set_tooltip_text(Some(&self.translate("hide_window")));
+        close_btn.set_child(Some(&icon_image(CrossPasteIcon::Close, 20)));
+        {
+            let ctrl = self.clone();
+            close_btn.connect_clicked(move |_| {
+                ctrl.hide_window();
+            });
+        }
+        self.decoration_bar.append(&close_btn);
     }
 
     fn apply_x11_always_on_top(&self) {
@@ -1916,6 +2156,10 @@ impl MainWindowController {
     }
 
     pub fn render_content(self: &Rc<Self>) {
+        self.active_storage_stats_table.borrow_mut().take();
+        self.active_storage_counters.borrow_mut().take();
+        self.active_network_counters.borrow_mut().take();
+        self.active_pairing_code_view.borrow_mut().take();
         clear_box(&self.content_container);
 
         let route = self.router.borrow().current_route();
@@ -2170,14 +2414,31 @@ impl MainWindowController {
     }
 
     pub fn spawn_load_storage_stats(&self) {
+        self.spawn_load_storage_stats_inner(false);
+    }
+
+    fn spawn_load_storage_stats_periodic(&self) {
+        self.spawn_load_storage_stats_inner(true);
+    }
+
+    fn spawn_load_storage_stats_inner(&self, is_periodic: bool) {
         let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        let tagged_only = self.storage_stats_tagged_only.get();
+        let Some(token) = self
+            .storage_stats_tracker
+            .borrow_mut()
+            .begin_request(tagged_only, is_periodic)
+        else {
             return;
         };
         let events = self.events.clone();
         std::thread::spawn(move || {
-            events.post(MainEvent::StorageStats(Box::new(
-                host.get_storage_statistics(false),
-            )));
+            events.post(MainEvent::StorageStats {
+                token,
+                result: Box::new(host.get_storage_statistics(tagged_only)),
+            });
         });
     }
 
@@ -2592,4 +2853,306 @@ fn active_monitor_usable_height(display_server: DisplayServer) -> i32 {
         None
     };
     effective_usable_logical_height(active_mon, x11_workarea)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crosspaste_ui_core::{
+        DevicePlatformKind, DevicesSnapshot, LocalDeviceViewModel, PastePanelButtonSize,
+        SettingsSnapshot, ThemeMode, theme_palette,
+    };
+
+    fn dummy_settings_snapshot() -> SettingsSnapshot {
+        SettingsSnapshot {
+            revision: 1,
+            app_version: "3.0.0".to_owned(),
+            language_code: Some("en".to_owned()),
+            font: String::new(),
+            theme_mode: ThemeMode::System,
+            enable_auto_start_up: false,
+            auto_download_update: false,
+            enable_debug_mode: false,
+            search_window_height: 320,
+            search_window_cover_taskbar: false,
+            show_dock_icon: true,
+            show_paste_panel_button: true,
+            paste_panel_button_size: PastePanelButtonSize::Normal,
+            enable_pasteboard_listening: true,
+            paste_primary_type_only: false,
+            legacy_software_compatibility: false,
+            enable_url_preview: true,
+            enable_sound_effect: true,
+            source_exclusions: Vec::new(),
+            source_exclusion_patterns: Vec::new(),
+            max_non_file_paste_size_mib: 16,
+            max_backup_file_size_mib: 64,
+            large_file_destination_path: String::new(),
+            resolved_large_file_destination_path: "/tmp".to_owned(),
+            port: 13135,
+            enable_discovery: true,
+            use_network_interfaces: Vec::new(),
+            unresolved_legacy_network_interfaces: Vec::new(),
+            enable_encrypt_sync: true,
+            enable_clipboard_relay: false,
+            enable_auto_paste_pull: true,
+            enable_auto_pull_write_clipboard: false,
+            enable_remote_show_pairing_code: true,
+            enable_sync_text: true,
+            enable_sync_url: true,
+            enable_sync_html: true,
+            enable_sync_rtf: true,
+            enable_sync_image: true,
+            enable_sync_file: true,
+            enable_sync_color: true,
+            enabled_sync_file_size_limit: true,
+            max_sync_file_size_mib: 128,
+            use_default_storage_path: true,
+            storage_path: String::new(),
+            effective_storage_path: "/tmp/crosspaste".to_owned(),
+            enable_expiration_cleanup: true,
+            image_clean_time_index: 0,
+            file_clean_time_index: 0,
+            enable_threshold_cleanup: true,
+            max_storage_mib: 1024,
+            cleanup_percentage: 20,
+            show_tutorial: false,
+            last_seen_changelog_version: "3.0.0".to_owned(),
+            show_changelog_badge: false,
+            ocr_language: String::new(),
+            use_manual_proxy: false,
+            proxy_type: String::new(),
+            proxy_host: String::new(),
+            proxy_port: String::new(),
+            show_install_cli_prompt: false,
+            enable_mcp_server: false,
+            mcp_server_port: 13130,
+            linux_remote_desktop_restore_token: String::new(),
+        }
+    }
+
+    fn dummy_devices_snapshot(qr_expires_at: i64, acceptance_open_until: i64) -> DevicesSnapshot {
+        DevicesSnapshot {
+            revision: 1,
+            local_device: LocalDeviceViewModel {
+                app_instance_id: "local".to_owned(),
+                device_name: "Linux".to_owned(),
+                user_name: "tester".to_owned(),
+                app_version: "3.0.0".to_owned(),
+                device_id: "dev-1".to_owned(),
+                platform_kind: DevicePlatformKind::Linux,
+                platform_display_name: "Linux".to_owned(),
+                platform_version: "6.0".to_owned(),
+                arch: "x86_64".to_owned(),
+                port: 13135,
+            },
+            online_devices: Vec::new(),
+            offline_devices: Vec::new(),
+            nearby_devices: Vec::new(),
+            blocked_devices: Vec::new(),
+            searching_nearby: false,
+            unverified_device: None,
+            pairing_sessions: Vec::new(),
+            acceptance_open_until,
+            acceptance_locked: false,
+            show_pairing_code_seq: 0,
+            qr_code_payload: Some("crosspaste://test-payload".to_owned()),
+            qr_code_expires_at: qr_expires_at,
+        }
+    }
+
+    fn dummy_callbacks() -> MainWindowCallbacks {
+        MainWindowCallbacks {
+            on_quit: Rc::new(|| {}),
+            on_hidden: Rc::new(|| {}),
+            on_open_external: Rc::new(|_| {}),
+            on_preview_search_height: Rc::new(|_| {}),
+            on_end_preview_search_height: Rc::new(|| {}),
+            on_check_for_updates: Rc::new(|| {}),
+            on_set_hotkeys_paused: Rc::new(|_| {}),
+            on_configure_wayland_shortcuts: Rc::new(|| false),
+        }
+    }
+
+    fn find_first_widget<T: IsA<gtk4::Widget>>(root: &gtk4::Widget) -> Option<T> {
+        if let Ok(found) = root.clone().downcast::<T>() {
+            return Some(found);
+        }
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            if let Some(found) = find_first_widget::<T>(&c) {
+                return Some(found);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+
+    fn collect_widgets<T: IsA<gtk4::Widget>>(root: &gtk4::Widget, out: &mut Vec<T>) {
+        if let Ok(found) = root.clone().downcast::<T>() {
+            out.push(found);
+        }
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            collect_widgets(&c, out);
+            child = c.next_sibling();
+        }
+    }
+
+    fn collect_label_texts(root: &gtk4::Widget, out: &mut Vec<String>) {
+        if let Ok(lbl) = root.clone().downcast::<gtk4::Label>() {
+            out.push(lbl.text().to_string());
+        }
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            collect_label_texts(&c, out);
+            child = c.next_sibling();
+        }
+    }
+
+    /// Invoked from the single GTK4 Xvfb test thread in `ui::tests::xvfb_gtk4_menus_css_and_submenus`.
+    pub(crate) fn assert_xvfb_main_window_in_place_updates() {
+        let app = gtk4::Application::builder()
+            .application_id("com.crosspaste.linux.test.mainwindow")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE)
+            .expect("register test gtk4::Application");
+        let lifecycle = Arc::new(AppLifecycleController::<AppHost>::new());
+        let ctrl = MainWindowController::new(
+            &app,
+            DisplayServer::X11,
+            lifecycle,
+            theme_palette(false),
+            "en".to_owned(),
+            dummy_callbacks(),
+        );
+        let initial_settings = dummy_settings_snapshot();
+        *ctrl.settings.borrow_mut() = Some(initial_settings.clone());
+
+        // --- StorageSettings: sibling counter draft preservation on blur writeback ---
+        ctrl.navigate_and_clear_stack(MainWindowRoute::StorageSettings, None);
+        let mut entries: Vec<gtk4::Entry> = Vec::new();
+        collect_widgets(ctrl.content_container.upcast_ref(), &mut entries);
+        assert!(entries.len() >= 2, "expected multiple storage counters");
+        let first_entry = entries[0].clone();
+        let second_entry = entries[1].clone();
+        let first_weak = first_entry.downgrade();
+        let second_weak = second_entry.downgrade();
+
+        // Simulate editing counter 1 to 32, moving to counter 2 and typing draft "4", then
+        // receiving the async SettingsSnapshot from counter 1's save.
+        first_entry.set_text("32");
+        second_entry.set_text("4");
+        let mut after_first_save = initial_settings;
+        after_first_save.max_non_file_paste_size_mib = 32;
+        ctrl.on_settings_updated(after_first_save);
+
+        assert!(
+            first_weak.upgrade().is_some() && second_weak.upgrade().is_some(),
+            "counter writeback must sync in place without destroying sibling entries"
+        );
+        assert_eq!(first_entry.text().as_str(), "32");
+        assert_eq!(
+            second_entry.text().as_str(),
+            "4",
+            "sibling counter draft must be preserved across first counter writeback"
+        );
+
+        // --- StorageSettings: in-place refresh, stale-filter guard & slow >5s query ---
+        let stale_all_token = ctrl
+            .storage_stats_tracker
+            .borrow_mut()
+            .begin_request(false, false)
+            .expect("stale All request token");
+
+        // Switch to Tagged -> resets generation and preserves mounted counter entries
+        ctrl.set_storage_stats_tagged_only(true);
+        assert!(
+            second_weak.upgrade().is_some(),
+            "All/Tagged toggle must preserve counter entry in place"
+        );
+        assert_eq!(second_entry.text().as_str(), "4");
+
+        let slow_tagged_token = ctrl
+            .storage_stats_tracker
+            .borrow_mut()
+            .begin_request(true, false)
+            .expect("Tagged request token");
+        // Periodic 5s tick while slow Tagged query is still running must be skipped
+        assert_eq!(
+            ctrl.storage_stats_tracker
+                .borrow_mut()
+                .begin_request(true, true),
+            None,
+            "periodic poll must skip while slow query is in flight"
+        );
+
+        // Stale All response arrives late -> must be ignored
+        ctrl.events.post(MainEvent::StorageStats {
+            token: stale_all_token,
+            result: Box::new(Ok(StorageStatisticsViewModel {
+                paste_count: 999,
+                paste_size_formatted: "999 MB".to_owned(),
+                ..Default::default()
+            })),
+        });
+        ctrl.drain_events();
+        assert!(
+            ctrl.storage_stats.borrow().is_none(),
+            "stale All response must be ignored"
+        );
+
+        // Slow Tagged query finally completes after skipped 5s tick -> must still update UI
+        ctrl.events.post(MainEvent::StorageStats {
+            token: slow_tagged_token,
+            result: Box::new(Ok(StorageStatisticsViewModel {
+                paste_count: 7,
+                paste_size_formatted: "1.2 MB".to_owned(),
+                ..Default::default()
+            })),
+        });
+        ctrl.drain_events();
+
+        assert!(
+            second_weak.upgrade().is_some(),
+            "StorageStats arrival must update table in place without destroying counter entry"
+        );
+        assert_eq!(second_entry.text().as_str(), "4");
+        let mut labels = Vec::new();
+        collect_label_texts(ctrl.content_container.upcast_ref(), &mut labels);
+        assert!(labels.iter().any(|t| t == "7"));
+        assert!(labels.iter().any(|t| t == "1.2 MB"));
+        assert!(!labels.iter().any(|t| t == "999 MB"));
+
+        // --- PairingCode: 1s countdown updates in place without rebuilding switch ---
+        let now = now_epoch_ms();
+        *ctrl.devices.borrow_mut() = Some(dummy_devices_snapshot(now + 30_000, now + 60_000));
+        ctrl.navigate_and_clear_stack(MainWindowRoute::PairingCode, None);
+
+        let switch_widget: gtk4::Switch =
+            find_first_widget(ctrl.content_container.upcast_ref()).expect("remote pairing switch");
+        let switch_weak = switch_widget.downgrade();
+
+        // Advance expiry timestamps and trigger the 1s countdown refresh
+        if let Some(snap) = ctrl.devices.borrow_mut().as_mut() {
+            snap.qr_code_expires_at = now + 5_000;
+            snap.acceptance_open_until = now + 10_000;
+        }
+        assert!(devices_pages::refresh_pairing_code_countdown(&ctrl));
+        assert!(
+            switch_weak.upgrade().is_some(),
+            "1s countdown refresh must preserve remote pairing switch instance"
+        );
+        let mut pairing_labels = Vec::new();
+        collect_label_texts(ctrl.content_container.upcast_ref(), &mut pairing_labels);
+        assert!(
+            pairing_labels
+                .iter()
+                .any(|t| t.contains('5') || t.contains('4')),
+            "QR expiry label should reflect updated countdown: {pairing_labels:?}"
+        );
+
+        ctrl.window.destroy();
+    }
 }
