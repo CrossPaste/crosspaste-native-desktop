@@ -924,6 +924,44 @@ impl AppHost {
         Some(app_name)
     }
 
+    /// Lists distinct running desktop application identifiers exposed by the active platform
+    /// clipboard/window resolver (for example Wayland compositor IPC or
+    /// `zwlr_foreign_toplevel_management_v1` on Linux).
+    pub fn list_running_app_names(&self) -> Vec<String> {
+        let pasteboard = {
+            let guard = self
+                .service_host
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .as_ref()
+                .and_then(|host| host.app())
+                .and_then(|app| app.pasteboard_service().cloned())
+        };
+        pasteboard
+            .map(|service| service.running_app_names())
+            .unwrap_or_default()
+    }
+
+    /// Probes whether another application currently owns a fullscreen window according to the
+    /// active platform resolver (e.g. Wayland foreign-toplevel / Hyprland / Sway), distinguishing
+    /// transient IPC errors from sessions that do not expose fullscreen state.
+    pub fn platform_fullscreen_state(&self) -> crosspaste_platform::pasteboard::FullscreenState {
+        let pasteboard = {
+            let guard = self
+                .service_host
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .as_ref()
+                .and_then(|host| host.app())
+                .and_then(|app| app.pasteboard_service().cloned())
+        };
+        pasteboard
+            .map(|service| service.fullscreen_state())
+            .unwrap_or(crosspaste_platform::pasteboard::FullscreenState::Unsupported)
+    }
+
     pub fn is_running(&self) -> bool {
         self.service_host
             .read()

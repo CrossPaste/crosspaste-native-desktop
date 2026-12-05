@@ -10,4 +10,5 @@ pub mod image;
 pub mod mime;
 pub mod pasteboard;
 pub(crate) mod wayland;
+pub mod wayland_toplevel;
 pub(crate) mod x11;

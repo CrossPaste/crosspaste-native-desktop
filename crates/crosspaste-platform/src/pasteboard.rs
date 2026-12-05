@@ -90,6 +90,22 @@ pub struct ActiveApp {
     pub name: String,
 }
 
+/// Outcome of probing whether another application currently owns a fullscreen window via the
+/// platform resolver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullscreenState {
+    /// Another application's fullscreen window is currently active.
+    Active,
+    /// No other application's fullscreen window is currently active.
+    Inactive,
+    /// The active compositor supports fullscreen queries, but this probe failed transiently
+    /// (e.g. a temporary IPC timeout or socket glitch); callers should keep retrying.
+    TransientError,
+    /// The active session does not expose fullscreen state through the platform resolver;
+    /// callers may stop polling.
+    Unsupported,
+}
+
 /// One platform's clipboard. Every method is cheap enough to call from a polling loop, but may
 /// block on the window server, so callers run it off the async executor.
 pub trait Pasteboard: Send + Sync {
@@ -123,6 +139,18 @@ pub trait Pasteboard: Send + Sync {
     /// Renders a running application's icon as PNG bytes (Kotlin `MacosApi.saveAppIcon`).
     fn app_icon_png(&self, _bundle_id: &str) -> Option<Vec<u8>> {
         None
+    }
+
+    /// Lists distinct running desktop application identifiers exposed by the active windowing
+    /// session (e.g. Wayland compositor IPC or `zwlr_foreign_toplevel_management_v1` on Linux).
+    fn running_app_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Probes whether another application currently owns a fullscreen window on the active
+    /// Wayland compositor, distinguishing transient IPC errors from unsupported sessions.
+    fn fullscreen_state(&self) -> FullscreenState {
+        FullscreenState::Unsupported
     }
 
     /// Replaces the clipboard with `contents`, returning the new change count on success, or
