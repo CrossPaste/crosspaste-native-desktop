@@ -154,7 +154,7 @@ impl SearchTopBar {
         search_box.set_margin_top(12);
         search_box.set_margin_bottom(12);
 
-        let search_icon = icon_image(CrossPasteIcon::Search, 18);
+        let search_icon = icon_image(CrossPasteIcon::Search, 20);
         search_icon.add_css_class("cp-search-icon");
         search_box.append(&search_icon);
 
@@ -165,7 +165,7 @@ impl SearchTopBar {
         search_box.append(&search_entry);
 
         // Trailing Type Filter button + non-focusable Popover
-        let type_filter_icon = icon_image(CrossPasteIcon::Category, 18);
+        let type_filter_icon = icon_image(CrossPasteIcon::Category, 20);
         let type_filter_button = gtk4::Button::new();
         type_filter_button.add_css_class("cp-icon-trigger");
         type_filter_button.set_child(Some(&type_filter_icon));

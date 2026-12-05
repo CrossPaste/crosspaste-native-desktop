@@ -78,6 +78,7 @@ pub fn build_search_window_css(
         .with_alpha(0.65)
         .to_css_rgba();
     let light_border = format_css_u32(palette.ui.light_border_color);
+    let card_hover_border = format_css_u32(with_alpha(palette.scheme.outline, 0.24));
     let important = format_css_u32(palette.ui.important_color);
     let on_important = ArgbColor::from_u32(palette.ui.important_color)
         .best_text_color()
@@ -207,9 +208,9 @@ window.cp-search-window {{
     color: {on_primary};
 }}
 
-/* Center Search Field (600..800px, radius 8px) */
+/* Center Search Field (600..800px, total height 40px = 38px content + 2px border, radius 8px) */
 .cp-search-box {{
-    min-height: 40px;
+    min-height: 38px;
     border-radius: 8px;
     background-color: {search_field_bg};
     border: 1px solid {outline_variant};
@@ -239,11 +240,11 @@ entry.cp-search-entry > placeholder {{
     color: {on_surface_muted};
 }}
 
-/* Type filter icon trigger & popup */
+/* Type filter & Settings icon triggers (32x32, matching macOS and Windows) */
 .cp-icon-trigger {{
-    min-width: 30px;
-    min-height: 30px;
-    padding: 4px;
+    min-width: 32px;
+    min-height: 32px;
+    padding: 0;
     border-radius: 6px;
     background: transparent;
     border: none;
@@ -280,7 +281,7 @@ popover.cp-context-popover > contents {{
 }}
 
 popover.cp-type-popover button.cp-type-menu-row {{
-    min-height: 30px;
+    min-height: 29px;
     min-width: 0;
     padding: 0 10px;
     border-radius: 6px;
@@ -318,10 +319,10 @@ popover.cp-type-popover button.cp-type-menu-row.cp-type-highlight {{
     border-color: {primary};
 }}
 
-/* Tag bar */
+/* Tag bar (32px chip height, 44x32 add pill, matching macOS and Windows) */
 .cp-tag-chip {{
     min-height: 30px;
-    padding: 0 10px;
+    padding: 0 12px;
     border-radius: 999px;
     background-color: {surface_bright};
     color: {on_surface};
@@ -346,8 +347,8 @@ popover.cp-type-popover button.cp-type-menu-row.cp-type-highlight {{
 }}
 
 .cp-tag-add-btn {{
-    min-width: 32px;
-    min-height: 32px;
+    min-width: 42px;
+    min-height: 30px;
     padding: 0;
     border-radius: 999px;
     background-color: {surface_bright};
@@ -360,7 +361,7 @@ popover.cp-type-popover button.cp-type-menu-row.cp-type-highlight {{
 }}
 
 entry.cp-tag-inline-entry {{
-    min-height: 28px;
+    min-height: 29px;
     min-width: 80px;
     padding: 0 8px;
     border-radius: 999px;
@@ -370,10 +371,10 @@ entry.cp-tag-inline-entry {{
     font-size: 12px;
 }}
 
-/* Cancel Cut pill (20px height, 4px radius) */
+/* Cancel Cut pill (exact 20px height, 4px radius) */
 .cp-cancel-cut-pill {{
     min-height: 20px;
-    padding: 2px 8px;
+    padding: 0 8px;
     border-radius: 4px;
     background-color: {primary};
     color: #FFFFFF;
@@ -386,34 +387,25 @@ entry.cp-tag-inline-entry {{
     background-color: alpha({primary}, 0.85);
 }}
 
-/* Horizontal card strip scrollbar (6px thick, radius 4px) */
-scrolledwindow.cp-card-strip scrollbar.horizontal slider {{
-    min-height: 6px;
-    min-width: 24px;
-    border-radius: 4px;
-    background-color: {scrollbar_unhover};
-}}
-
-scrolledwindow.cp-card-strip scrollbar.horizontal:hover slider {{
-    background-color: {scrollbar_hover};
-}}
-
-scrolledwindow.cp-card-strip scrollbar.horizontal trough {{
+/* Bottom-docked custom overlay horizontal scrollbar (10px hit area, 6px thumb, 2px bottom inset) */
+drawingarea.cp-strip-scrollbar {{
+    opacity: 0;
+    transition: opacity 180ms ease;
     background-color: transparent;
 }}
 
-/* Square Paste Card Shell (card_size x card_size, radius 10px) */
+drawingarea.cp-strip-scrollbar.cp-visible {{
+    opacity: 1;
+}}
+
+/* Square Paste Card Shell (strictly card_size x card_size, radius 10px) */
 .cp-paste-card-outer {{
     min-width: {card_size}px;
     min-height: {card_size}px;
     border-radius: 10px;
-    border: 3px solid transparent;
+    border: none;
     padding: 0;
     background-color: transparent;
-}}
-
-.cp-paste-card-outer.cp-selected {{
-    border: 3px solid {important};
 }}
 
 .cp-paste-card-outer.cp-dragging {{
@@ -422,21 +414,35 @@ scrolledwindow.cp-card-strip scrollbar.horizontal trough {{
 }}
 
 .cp-paste-card {{
-    border-radius: 8px;
+    border-radius: 10px;
     background-color: {paste_bg};
-    border: 1px solid {light_border};
+    border: none;
     box-shadow: 0 1px 3px {card_shadow};
 }}
 
-.cp-paste-card:hover {{
+.cp-paste-card-outer:hover .cp-paste-card {{
     box-shadow: 0 3px 9px {card_shadow_hover};
+}}
+
+.cp-paste-card-outer .cp-card-selection-ring {{
+    border-radius: 10px;
+    border: 1px solid {light_border};
+    background-color: transparent;
+}}
+
+.cp-paste-card-outer:hover .cp-card-selection-ring {{
+    border: 1px solid {card_hover_border};
+}}
+
+.cp-paste-card-outer.cp-selected .cp-card-selection-ring {{
+    border: 3px solid {important};
 }}
 
 /* Card Header */
 .cp-card-header {{
     min-height: {card_title_h}px;
-    border-top-left-radius: 8px;
-    border-top-right-radius: 8px;
+    border-top-left-radius: 10px;
+    border-top-right-radius: 10px;
 }}
 
 .cp-card-header-title {{
@@ -496,8 +502,8 @@ entry.cp-card-title-entry {{
     min-height: 60px;
     background-color: {top_bg};
     padding: 0 8px;
-    border-bottom-left-radius: 8px;
-    border-bottom-right-radius: 8px;
+    border-bottom-left-radius: 10px;
+    border-bottom-right-radius: 10px;
 }}
 
 .cp-bottom-solid-title {{
@@ -564,8 +570,8 @@ entry.cp-card-title-entry {{
     min-height: {card_title_h}px;
     background-color: {shimmer_hi};
     animation: cp-shimmer 1.4s ease-in-out infinite;
-    border-top-left-radius: 8px;
-    border-top-right-radius: 8px;
+    border-top-left-radius: 10px;
+    border-top-right-radius: 10px;
 }}
 
 .cp-shimmer-body {{
@@ -577,13 +583,13 @@ entry.cp-card-title-entry {{
 .cp-sync-progress-track {{
     background-color: {progress_track};
     min-height: {card_title_h}px;
-    border-top-left-radius: 8px;
-    border-top-right-radius: 8px;
+    border-top-left-radius: 10px;
+    border-top-right-radius: 10px;
 }}
 
 .cp-sync-progress-fill {{
     background-color: {progress_fill};
-    border-top-left-radius: 8px;
+    border-top-left-radius: 10px;
 }}
 
 /* ToStart floating button (36x36 circular, alpha 0.5 -> 1.0 hover) */
@@ -594,7 +600,7 @@ entry.cp-card-title-entry {{
     border-radius: 999px;
     background-color: {app_bg_half};
     color: {important};
-    border: 1px solid {light_border};
+    border: none;
     box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
 }}
 

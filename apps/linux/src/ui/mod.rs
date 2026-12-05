@@ -9,6 +9,7 @@ pub mod bubble_editor;
 pub mod card_strip;
 pub mod color_picker;
 pub mod detail_dialog;
+pub mod horizontal_scrollbar;
 pub mod icons;
 pub mod main_window;
 pub mod media_cache;
@@ -725,7 +726,7 @@ impl ShellController {
             },
             translate: translate_fn,
         };
-        let card_strip = HorizontalCardStrip::new(metrics, card_strip_callbacks);
+        let card_strip = HorizontalCardStrip::new(metrics, palette, card_strip_callbacks);
 
         // Modal click barrier over the Search Window while the Bubble Editor is open:
         // clicking anywhere on the Search Window calls `request_attention()` on the bubble.
@@ -1115,6 +1116,7 @@ impl ShellController {
         self.top_bar.cancel_tag_editing();
         self.store.borrow_mut().reset_for_window_open();
         self.card_strip.scroll_to_start();
+        self.card_strip.reset_scrollbar_visibility();
 
         if wayland_layer_shell::is_layer_window(&self.window) {
             wayland_layer_shell::set_keyboard_mode(
@@ -2252,6 +2254,7 @@ impl ShellController {
         self.css_provider
             .load_from_data(&build_search_window_css(&palette, metrics, &font));
         self.top_bar.update_palette(palette);
+        self.card_strip.update_palette(palette);
         self.card_strip.update_metrics(metrics);
         if let Some(bubble) = self.bubble_editor.borrow().as_ref() {
             bubble.update_palette(palette);
@@ -4126,6 +4129,10 @@ mod tests {
 
         // 4. Validate scaled, translucent, static clipboard card drag preview paintable.
         crate::ui::paste_card::assert_xvfb_card_drag_preview_paintable();
+
+        // 5. Validate Search Window layout geometry: 64px top bar, exact card_size square cards,
+        //    16px bottom padding, bottom-docked overlay scrollbar, and 48px ToStart bottom offset.
+        crate::ui::card_strip::assert_xvfb_search_window_layout_and_scrollbar();
     }
 
     #[test]
