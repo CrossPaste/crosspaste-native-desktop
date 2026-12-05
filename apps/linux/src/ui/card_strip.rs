@@ -955,6 +955,12 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
                 color: 0xFF4C_D964,
                 sort_order: 3,
             },
+            PasteTagViewModel {
+                id: 4,
+                name: "Release".to_owned(),
+                color: 0xFFAF_52DE,
+                sort_order: 4,
+            },
         ],
         Some(1),
     );
@@ -998,8 +1004,11 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         panic!("expected active inline tag editor chip in tags_box");
     };
 
-    let (inline_box, text_child, _) = find_inline_chip();
+    let (inline_box, text_child, close_btn_initial) = find_inline_chip();
     let add_btn_widget = inline_box.next_sibling().expect("trailing add tag button");
+    let tags_scrolled = top_bar.test_tags_scrolled();
+    let scrolled_w = tags_scrolled.width() as f32;
+    assert!(scrolled_w > 100.0);
 
     let (_, chip_nat_h, _, _) = tag_chip_widget.measure(gtk4::Orientation::Vertical, -1);
     assert_eq!(chip_nat_h, TAG_CHIP_HEIGHT);
@@ -1017,17 +1026,33 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         "initial inline tag chip for 'unnamed' must stay compact (< 130px), got {inline_nat_w}px"
     );
 
-    // Even in a crowded 1280px tag bar with 3 existing tags, the mounted GtkText must receive
-    // its natural width (not collapse to 30px) and grow in actual allocated width when typing.
+    // Even in a crowded 1280px tag bar with 4 existing tags, the mounted GtkText must receive
+    // its natural width (not collapse to 30px), grow in actual allocated width when progressively
+    // typing a longer name, and auto-scroll the viewport so the caret and close icon stay visible.
+    top_bar.set_cancel_cut_visible(false);
+    pump_layout();
+    let scrolled_w = tags_scrolled.width() as f32;
+    assert!(scrolled_w >= 180.0);
     let initial_alloc_w = text_child.width();
+    let initial_scroll_x = tags_scrolled.hadjustment().value();
     assert!(
         initial_alloc_w > 45,
         "crowded tag bar must not crush initial GtkText allocation to ~30px, got {initial_alloc_w}px"
     );
-    text_child.set_text("A very long tag name exceeding eighteen characters");
-    pump_layout();
+    for prefix in ["T", "Team", "Team Release", "Team Release Planning"] {
+        text_child.set_text(prefix);
+        text_child.set_position(-1);
+        pump_layout();
+    }
     let (_, long_nat_w, _, _) = inline_box.measure(gtk4::Orientation::Horizontal, -1);
     let long_alloc_w = text_child.width();
+    let final_scroll_x = tags_scrolled.hadjustment().value();
+    let text_bounds = text_child
+        .compute_bounds(tags_scrolled)
+        .expect("inline GtkText bounds in tags_scrolled");
+    let close_bounds = close_btn_initial
+        .compute_bounds(tags_scrolled)
+        .expect("inline close button bounds in tags_scrolled");
     assert!(
         long_nat_w > inline_nat_w && long_nat_w < 240,
         "long inline tag width should grow smoothly and stay capped: initial={inline_nat_w}px, long={long_nat_w}px"
@@ -1036,6 +1061,22 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         long_alloc_w > initial_alloc_w + 40 && long_alloc_w < 200,
         "actual allocated GtkText width must grow smoothly in crowded bar and stay capped: initial={initial_alloc_w}px, long={long_alloc_w}px"
     );
+    assert!(
+        final_scroll_x > initial_scroll_x + 20.0,
+        "horizontal scroll offset must advance as the inline chip grows: initial={initial_scroll_x}, final={final_scroll_x}"
+    );
+    assert!(
+        text_bounds.x() >= 0.0 && text_bounds.x() + text_bounds.width() <= scrolled_w + 1.0,
+        "grown GtkText must stay inside the visible viewport ({scrolled_w}px), got x={}..{}",
+        text_bounds.x(),
+        text_bounds.x() + text_bounds.width()
+    );
+    assert!(
+        close_bounds.x() + close_bounds.width() <= scrolled_w + 1.0,
+        "trailing close button must stay inside the visible viewport ({scrolled_w}px), got right={}",
+        close_bounds.x() + close_bounds.width()
+    );
+    top_bar.set_cancel_cut_visible(true);
     assert_eq!(
         window.width(),
         1280,
@@ -1073,7 +1114,7 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         created_tags.borrow().as_slice(),
         &[(
             "Custom Draft".to_owned(),
-            default_tag_color_for_next_sort_order(3)
+            default_tag_color_for_next_sort_order(4)
         )]
     );
     assert_eq!(

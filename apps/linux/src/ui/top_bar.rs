@@ -50,6 +50,11 @@ enum InlineEditTarget {
     Create,
 }
 
+struct ActiveInlineEditor {
+    target: InlineEditTarget,
+    chip: glib::WeakRef<gtk4::Box>,
+    text: glib::WeakRef<gtk4::Text>,
+}
 struct SavedInlineEdit {
     target: InlineEditTarget,
     text: String,
@@ -93,7 +98,7 @@ pub struct SearchTopBar {
     editing_tag_id: Cell<Option<i64>>,
     draft_new_tag_color: Cell<Option<i64>>,
     active_inline_edit_finished: RefCell<Option<Rc<Cell<bool>>>>,
-    active_inline_editor: RefCell<Option<(InlineEditTarget, glib::WeakRef<gtk4::Text>)>>,
+    active_inline_editor: RefCell<Option<ActiveInlineEditor>>,
     tag_chip_widgets: RefCell<HashMap<i64, gtk4::Box>>,
     drag_state: RefCell<TagDragReorderState>,
     focused_zone: Cell<FocusZone>,
@@ -430,6 +435,19 @@ impl SearchTopBar {
             self.tags_scrolled.add_controller(scroll_ctrl);
         }
 
+        // Keep the active inline tag editor visible whenever layout growth updates the horizontal
+        // scroll range (`changed` fires on `upper`/`page_size` updates, not on manual scrolling).
+        {
+            let bar_weak = Rc::downgrade(self);
+            self.tags_scrolled.hadjustment().connect_changed(move |_| {
+                if let Some(bar) = bar_weak.upgrade()
+                    && bar.is_tag_inline_editing()
+                {
+                    bar.scroll_active_inline_chip_into_view_deferred();
+                }
+            });
+        }
+
         // Single persistent 200 ms press-and-hold drag reorder gesture on `tags_box` so reordering
         // chips in-place never destroys the active gesture before `drag_end` commits to SQLite.
         self.wire_tag_drag_reorder();
@@ -589,6 +607,11 @@ impl SearchTopBar {
     #[cfg(test)]
     pub(crate) fn test_tags_box(&self) -> &gtk4::Box {
         &self.tags_box
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_tags_scrolled(&self) -> &gtk4::ScrolledWindow {
+        &self.tags_scrolled
     }
 
     pub fn update_palette(self: &Rc<Self>, palette: ThemePalette) {
@@ -879,32 +902,67 @@ impl SearchTopBar {
         self.rebuild_tags();
     }
 
-    fn scroll_tags_to_end_deferred(&self) {
-        let scrolled_weak = self.tags_scrolled.downgrade();
+    fn scroll_active_inline_chip_into_view_deferred(self: &Rc<Self>) {
+        let bar_weak = Rc::downgrade(self);
         glib::idle_add_local_once(move || {
-            if let Some(scrolled) = scrolled_weak.upgrade() {
-                let hadj = scrolled.hadjustment();
-                let max_val = (hadj.upper() - hadj.page_size()).max(0.0);
-                hadj.set_value(max_val);
+            if let Some(bar) = bar_weak.upgrade() {
+                bar.scroll_active_inline_chip_into_view();
             }
         });
+    }
+
+    fn scroll_active_inline_chip_into_view(&self) {
+        let chip = self
+            .active_inline_editor
+            .borrow()
+            .as_ref()
+            .and_then(|editor| editor.chip.upgrade());
+        let Some(chip) = chip else {
+            return;
+        };
+        let Some(bounds) = chip.compute_bounds(&self.tags_box) else {
+            return;
+        };
+        let hadj = self.tags_scrolled.hadjustment();
+        let page = hadj.page_size();
+        if page <= 0.0 {
+            return;
+        }
+        let max_val = (hadj.upper() - page).max(0.0);
+        let cur = hadj.value();
+        let margin_start = f64::from(self.tags_box.margin_start());
+        let chip_left = margin_start + f64::from(bounds.x());
+        let chip_right = chip_left + f64::from(bounds.width());
+        let pad = 4.0;
+
+        let desired = if chip_right + pad > cur + page {
+            (chip_right + pad - page).clamp(0.0, max_val)
+        } else if chip_left - pad < cur {
+            (chip_left - pad).clamp(0.0, max_val)
+        } else {
+            cur
+        };
+
+        if (desired - cur).abs() > 0.5 {
+            hadj.set_value(desired);
+        }
     }
 
     fn rebuild_tags(self: &Rc<Self>) {
         // Preserve in-flight draft text, cursor position, and selection when rebuilding an active
         // inline editor (e.g. during live light/dark theme switches or background tag syncs).
-        let saved_edit =
-            self.active_inline_editor
-                .borrow_mut()
-                .take()
-                .and_then(|(target, weak)| {
-                    weak.upgrade().map(|text_widget| SavedInlineEdit {
-                        target,
-                        text: text_widget.text().to_string(),
-                        cursor_pos: text_widget.position(),
-                        selection: text_widget.selection_bounds(),
-                    })
-                });
+        let saved_edit = self
+            .active_inline_editor
+            .borrow_mut()
+            .take()
+            .and_then(|editor| {
+                editor.text.upgrade().map(|text_widget| SavedInlineEdit {
+                    target: editor.target,
+                    text: text_widget.text().to_string(),
+                    cursor_pos: text_widget.position(),
+                    selection: text_widget.selection_bounds(),
+                })
+            });
 
         // Prevent tearing down a previously mounted inline editor from firing a spurious
         // `focus-leave` commit during theme or list refreshes.
@@ -960,9 +1018,14 @@ impl SearchTopBar {
                     .unwrap_or(tag.name.as_str());
                 let (chip, text_widget) =
                     self.build_inline_tag_chip(initial, tag.color, Some(tag.id));
-                *self.active_inline_editor.borrow_mut() = Some((target, text_widget.downgrade()));
+                *self.active_inline_editor.borrow_mut() = Some(ActiveInlineEditor {
+                    target,
+                    chip: chip.downgrade(),
+                    text: text_widget.downgrade(),
+                });
                 self.tags_box.append(&chip);
                 restore_inline_focus(&text_widget, matching_saved);
+                self.scroll_active_inline_chip_into_view_deferred();
                 continue;
             }
 
@@ -986,10 +1049,14 @@ impl SearchTopBar {
                 .map(|s| s.text.as_str())
                 .unwrap_or(default_name.as_str());
             let (chip, text_widget) = self.build_inline_tag_chip(initial, draft_color, None);
-            *self.active_inline_editor.borrow_mut() = Some((target, text_widget.downgrade()));
+            *self.active_inline_editor.borrow_mut() = Some(ActiveInlineEditor {
+                target,
+                chip: chip.downgrade(),
+                text: text_widget.downgrade(),
+            });
             self.tags_box.append(&chip);
             restore_inline_focus(&text_widget, matching_saved);
-            self.scroll_tags_to_end_deferred();
+            self.scroll_active_inline_chip_into_view_deferred();
         }
 
         // Trailing `+` pill AddTagChip (44x32, transparent at rest, matching Kotlin/macOS/Windows)
@@ -1087,6 +1154,7 @@ impl SearchTopBar {
         );
         {
             let measure_weak = measure_label.downgrade();
+            let bar_weak = Rc::downgrade(self);
             text_widget.connect_changed(move |t| {
                 if let Some(lbl) = measure_weak.upgrade() {
                     let current = t.text();
@@ -1095,6 +1163,9 @@ impl SearchTopBar {
                     } else {
                         current.as_str()
                     });
+                }
+                if let Some(bar) = bar_weak.upgrade() {
+                    bar.scroll_active_inline_chip_into_view_deferred();
                 }
             });
         }
