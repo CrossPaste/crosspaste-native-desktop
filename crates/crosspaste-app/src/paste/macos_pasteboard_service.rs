@@ -351,10 +351,10 @@ impl MacosPasteboardService {
         self.pasteboard.running_app_names()
     }
 
-    /// Returns whether another application currently has a fullscreen window according to the
-    /// platform resolver, or `None` when unsupported by the active session.
-    pub fn is_fullscreen_active(&self) -> Option<bool> {
-        self.pasteboard.is_fullscreen_active()
+    /// Probes whether another application currently has a fullscreen window according to the
+    /// platform resolver, distinguishing transient IPC errors from unsupported sessions.
+    pub fn fullscreen_state(&self) -> crosspaste_platform::pasteboard::FullscreenState {
+        self.pasteboard.fullscreen_state()
     }
 
     /// Returns the `paste_id` matching the live system clipboard's `change_count`, or `None` if

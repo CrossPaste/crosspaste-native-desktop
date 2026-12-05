@@ -18,6 +18,8 @@ use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, InputFocus, Window};
 use x11rb::rust_connection::RustConnection;
 
+use crate::pasteboard::FullscreenState;
+
 use super::wayland_toplevel::WaylandToplevelMonitor;
 
 const IPC_IO_TIMEOUT: Duration = Duration::from_millis(500);
@@ -206,24 +208,45 @@ impl ActiveAppResolver {
         }
     }
 
-    /// Returns whether a non-CrossPaste Wayland fullscreen window is currently active, or `None`
-    /// when the active compositor does not expose fullscreen state.
-    pub fn is_wayland_fullscreen_active(&self, own_pid: u32, own_app_id: &str) -> Option<bool> {
+    /// Probes whether a non-CrossPaste Wayland fullscreen window is currently active,
+    /// distinguishing transient compositor IPC errors from sessions that do not expose
+    /// fullscreen state.
+    pub fn wayland_fullscreen_state(&self, own_pid: u32, own_app_id: &str) -> FullscreenState {
         match self {
             Self::Hyprland { socket_path } => {
-                query_hyprland_fullscreen_active(socket_path, own_pid, own_app_id)
+                match query_hyprland_fullscreen_active(socket_path, own_pid, own_app_id) {
+                    Some(true) => FullscreenState::Active,
+                    Some(false) => FullscreenState::Inactive,
+                    None => FullscreenState::TransientError,
+                }
             }
             Self::Sway { socket_path } => {
-                query_sway_fullscreen_active(socket_path, own_pid, own_app_id)
+                match query_sway_fullscreen_active(socket_path, own_pid, own_app_id) {
+                    Some(true) => FullscreenState::Active,
+                    Some(false) => FullscreenState::Inactive,
+                    None => FullscreenState::TransientError,
+                }
             }
-            Self::Niri { toplevel, .. } => toplevel.as_deref().and_then(|mon| {
-                mon.is_alive()
-                    .then(|| mon.has_fullscreen_window(Some(own_app_id)))
-            }),
-            Self::WaylandToplevel { monitor } => monitor
-                .is_alive()
-                .then(|| monitor.has_fullscreen_window(Some(own_app_id))),
-            Self::X11 { .. } => None,
+            Self::Niri { toplevel, .. } => match toplevel.as_deref() {
+                Some(mon) if mon.is_alive() => {
+                    if mon.has_fullscreen_window(Some(own_app_id)) {
+                        FullscreenState::Active
+                    } else {
+                        FullscreenState::Inactive
+                    }
+                }
+                _ => FullscreenState::Unsupported,
+            },
+            Self::WaylandToplevel { monitor } => {
+                if !monitor.is_alive() {
+                    FullscreenState::Unsupported
+                } else if monitor.has_fullscreen_window(Some(own_app_id)) {
+                    FullscreenState::Active
+                } else {
+                    FullscreenState::Inactive
+                }
+            }
+            Self::X11 { .. } => FullscreenState::Unsupported,
         }
     }
 }
@@ -508,38 +531,82 @@ fn collect_sway_running_apps(
     }
 }
 
-/// Returns whether a Sway `GET_TREE` JSON reply has another application's fullscreen window
-/// visible and active.
+/// Returns whether a Sway `GET_TREE` JSON reply has another application's fullscreen window or
+/// fullscreen container active.
+///
+/// Per Sway's `ipc-json.c`, `"workspace"` nodes always carry `"fullscreen_mode": 1` even when
+/// empty, while container-group fullscreen sets `"fullscreen_mode"` (`1` or `2`) on a `"con"` or
+/// `"floating_con"` ancestor of the focused leaf window.
 pub fn parse_sway_fullscreen_active(
     tree_json: &str,
     own_pid: u32,
     own_app_id: &str,
 ) -> Option<bool> {
     let root: Value = serde_json::from_str(tree_json).ok()?;
-    if let Some(focused) = find_sway_focused_node(&root) {
-        let fs = focused
-            .get("fullscreen_mode")
-            .and_then(Value::as_i64)
-            .is_some_and(|m| m != 0);
-        if fs {
-            let pid = focused.get("pid").and_then(Value::as_u64);
-            let name = sway_node_app_name(focused).unwrap_or_default();
-            return Some(!is_self_app(pid, &name, own_pid, own_app_id));
-        }
-        if sway_node_app_name(focused).is_some() {
-            return Some(false);
-        }
+    if let Some(focused_fs) = find_sway_focused_fullscreen(&root, false, own_pid, own_app_id) {
+        return Some(focused_fs);
     }
     Some(has_visible_sway_fullscreen(&root, own_pid, own_app_id))
 }
 
-fn has_visible_sway_fullscreen(node: &Value, own_pid: u32, own_app_id: &str) -> bool {
-    let fs = node
-        .get("fullscreen_mode")
+fn is_sway_window_container(node: &Value) -> bool {
+    match node.get("type").and_then(Value::as_str) {
+        Some("con" | "floating_con") => true,
+        Some(_) => false,
+        // Fallback for minimal synthetic trees that omit `type`.
+        None => sway_node_app_name(node).is_some(),
+    }
+}
+
+fn sway_node_has_fullscreen_mode(node: &Value) -> bool {
+    node.get("fullscreen_mode")
         .and_then(Value::as_i64)
-        .is_some_and(|m| m != 0);
-    let visible = node.get("visible").and_then(Value::as_bool) == Some(true);
-    if fs && visible {
+        .is_some_and(|m| m != 0)
+}
+
+fn find_sway_focused_fullscreen(
+    node: &Value,
+    ancestor_fullscreen: bool,
+    own_pid: u32,
+    own_app_id: &str,
+) -> Option<bool> {
+    let is_window_con = is_sway_window_container(node);
+    let node_pid = node.get("pid").and_then(Value::as_u64);
+    let node_name = sway_node_app_name(node);
+    let node_is_self = node_name
+        .as_deref()
+        .is_some_and(|name| is_self_app(node_pid, name, own_pid, own_app_id))
+        || node_pid.is_some_and(|p| p == u64::from(own_pid));
+
+    let next_ancestor_fs = ancestor_fullscreen
+        || (is_window_con && !node_is_self && sway_node_has_fullscreen_mode(node));
+
+    if node.get("focused").and_then(Value::as_bool) == Some(true) {
+        if !is_window_con || node_is_self {
+            return Some(false);
+        }
+        return Some(next_ancestor_fs);
+    }
+
+    for key in ["nodes", "floating_nodes"] {
+        if let Some(children) = node.get(key).and_then(Value::as_array) {
+            for child in children {
+                if let Some(result) =
+                    find_sway_focused_fullscreen(child, next_ancestor_fs, own_pid, own_app_id)
+                {
+                    return Some(result);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn has_visible_sway_fullscreen(node: &Value, own_pid: u32, own_app_id: &str) -> bool {
+    if is_sway_window_container(node)
+        && sway_node_has_fullscreen_mode(node)
+        && node.get("visible").and_then(Value::as_bool) == Some(true)
+    {
         let pid = node.get("pid").and_then(Value::as_u64);
         let name = sway_node_app_name(node).unwrap_or_default();
         if !is_self_app(pid, &name, own_pid, own_app_id) {
@@ -808,16 +875,20 @@ mod tests {
     #[test]
     fn parses_sway_tree_for_active_running_and_fullscreen() {
         let tree = r#"{
+            "type": "root",
             "focused": false,
             "nodes": [
                 {
+                    "type": "workspace",
                     "focused": false,
+                    "visible": true,
+                    "fullscreen_mode": 1,
                     "nodes": [
-                        { "focused": true, "visible": true, "fullscreen_mode": 1, "pid": 123, "app_id": "mpv" },
-                        { "focused": false, "visible": true, "fullscreen_mode": 0, "pid": 999, "app_id": "com.crosspaste.desktop" }
+                        { "type": "con", "focused": true, "visible": true, "fullscreen_mode": 1, "pid": 123, "app_id": "mpv" },
+                        { "type": "con", "focused": false, "visible": true, "fullscreen_mode": 0, "pid": 999, "app_id": "com.crosspaste.desktop" }
                     ],
                     "floating_nodes": [
-                        { "focused": false, "visible": true, "fullscreen_mode": 0, "pid": 456, "app_id": null, "window_properties": { "class": "Code" } }
+                        { "type": "floating_con", "focused": false, "visible": true, "fullscreen_mode": 0, "pid": 456, "app_id": null, "window_properties": { "class": "Code" } }
                     ]
                 }
             ]
@@ -832,12 +903,77 @@ mod tests {
             Some(true)
         );
 
-        // Background workspace fullscreen (`visible: false`) does not suppress when normal window focused.
-        let bg_fs = r#"{
+        // Empty Sway workspace carries `fullscreen_mode: 1` by spec -> must NOT report fullscreen.
+        let empty_ws = r#"{
+            "type": "root",
             "focused": false,
             "nodes": [
-                { "focused": false, "visible": false, "fullscreen_mode": 1, "pid": 123, "app_id": "mpv" },
-                { "focused": true, "visible": true, "fullscreen_mode": 0, "pid": 456, "app_id": "Alacritty" }
+                {
+                    "type": "output",
+                    "focused": false,
+                    "nodes": [
+                        { "type": "workspace", "focused": true, "visible": true, "fullscreen_mode": 1, "nodes": [] }
+                    ]
+                }
+            ]
+        }"#;
+        assert_eq!(
+            parse_sway_fullscreen_active(empty_ws, 999, "com.crosspaste.desktop"),
+            Some(false)
+        );
+
+        // Fullscreen parent container with non-fullscreen focused child window -> MUST report fullscreen.
+        let fs_parent_con = r#"{
+            "type": "root",
+            "focused": false,
+            "nodes": [
+                {
+                    "type": "workspace",
+                    "focused": false,
+                    "visible": true,
+                    "fullscreen_mode": 1,
+                    "nodes": [
+                        {
+                            "type": "con",
+                            "focused": false,
+                            "visible": true,
+                            "fullscreen_mode": 1,
+                            "nodes": [
+                                { "type": "con", "focused": true, "visible": true, "fullscreen_mode": 0, "pid": 777, "app_id": "firefox" }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        assert_eq!(
+            parse_sway_fullscreen_active(fs_parent_con, 999, "com.crosspaste.desktop"),
+            Some(true)
+        );
+
+        // Background workspace fullscreen (`visible: false`) does not suppress when normal window focused.
+        let bg_fs = r#"{
+            "type": "root",
+            "focused": false,
+            "nodes": [
+                {
+                    "type": "workspace",
+                    "focused": false,
+                    "visible": false,
+                    "fullscreen_mode": 1,
+                    "nodes": [
+                        { "type": "con", "focused": false, "visible": false, "fullscreen_mode": 1, "pid": 123, "app_id": "mpv" }
+                    ]
+                },
+                {
+                    "type": "workspace",
+                    "focused": false,
+                    "visible": true,
+                    "fullscreen_mode": 1,
+                    "nodes": [
+                        { "type": "con", "focused": true, "visible": true, "fullscreen_mode": 0, "pid": 456, "app_id": "Alacritty" }
+                    ]
+                }
             ]
         }"#;
         assert_eq!(
@@ -919,5 +1055,37 @@ mod tests {
             vec!["firefox".to_owned()]
         );
         server.join().unwrap();
+
+        // Hyprland transient IPC failures return `TransientError` and recover cleanly once IPC responds.
+        let hypr_sock = dir.path().join("hypr.sock");
+        let hypr_listener = UnixListener::bind(&hypr_sock).unwrap();
+        let hypr_server = std::thread::spawn(move || {
+            for attempt in 0..4 {
+                let (mut stream, _) = hypr_listener.accept().unwrap();
+                let mut req = [0u8; 32];
+                let _ = stream.read(&mut req);
+                if attempt < 3 {
+                    // Simulate invalid/aborted IPC reply.
+                    let _ = stream.write_all(b"invalid");
+                } else {
+                    let _ = stream.write_all(br#"{"class":"mpv","pid":42,"fullscreen":2}"#);
+                }
+            }
+        });
+
+        let hypr = ActiveAppResolver::Hyprland {
+            socket_path: hypr_sock,
+        };
+        for _ in 0..3 {
+            assert_eq!(
+                hypr.wayland_fullscreen_state(999, "com.crosspaste.desktop"),
+                FullscreenState::TransientError
+            );
+        }
+        assert_eq!(
+            hypr.wayland_fullscreen_state(999, "com.crosspaste.desktop"),
+            FullscreenState::Active
+        );
+        hypr_server.join().unwrap();
     }
 }

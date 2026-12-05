@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use tracing::{info, warn};
 use x11rb::protocol::xproto::Window;
 
-use crate::pasteboard::{ActiveApp, Pasteboard, PasteboardChange, PasteboardContents};
+use crate::pasteboard::{
+    ActiveApp, FullscreenState, Pasteboard, PasteboardChange, PasteboardContents,
+};
 
 use super::active_app::{ActiveAppResolver, LinuxActiveApp, is_wayland_session};
 use super::app_icon::resolve_app_icon_png;
@@ -300,9 +302,9 @@ impl Pasteboard for LinuxPasteboard {
             .list_running_apps(std::process::id(), "com.crosspaste.desktop")
     }
 
-    fn is_fullscreen_active(&self) -> Option<bool> {
+    fn fullscreen_state(&self) -> FullscreenState {
         self.active_app_resolver
-            .is_wayland_fullscreen_active(std::process::id(), "com.crosspaste.desktop")
+            .wayland_fullscreen_state(std::process::id(), "com.crosspaste.desktop")
     }
 
     fn write(&self, contents: &PasteboardContents, local_only: bool) -> Option<i64> {

@@ -44,6 +44,7 @@ pub use cli_tool::{
 pub use crosspaste_app::paste::DroppedPastePayload;
 pub use crosspaste_app::plugin::PluginEnableApproval;
 pub use crosspaste_app::{ServiceHostOptions, SingleInstanceBootstrap};
+pub use crosspaste_platform::pasteboard::FullscreenState;
 pub use devices::{
     AddDeviceOutcome, DeviceConnectState, DevicePlatformKind, DeviceVersionRelation,
     DevicesListener, DevicesService, DevicesSnapshot, DevicesSubscriptionHandle,

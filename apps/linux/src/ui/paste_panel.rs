@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crosspaste_ui_core::{
-    AppHost, NotificationMessageType, PasteCardViewModel, PasteKind, PastePanelButtonSize,
-    PasteWriteMode, ThemePalette, UiError,
+    AppHost, FullscreenState, NotificationMessageType, PasteCardViewModel, PasteKind,
+    PastePanelButtonSize, PasteWriteMode, ThemePalette, UiError,
 };
 use gtk4::cairo;
 use gtk4::gdk;
@@ -59,7 +59,7 @@ enum PanelAsyncEvent {
         result: Result<TailFetchResult, UiError>,
     },
     PasteFinished(PasteDispatchResult),
-    FullscreenChecked(Option<bool>),
+    FullscreenChecked(FullscreenState),
 }
 
 struct PanelEventQueue {
@@ -168,7 +168,6 @@ pub struct PastePanelController {
     // Fullscreen suppression polling timer (X11 `_NET_WM_STATE_FULLSCREEN` + Wayland toplevel/IPC, 500 ms)
     fullscreen_poll_source: RefCell<Option<glib::SourceId>>,
     fullscreen_check_in_flight: Arc<AtomicBool>,
-    wayland_fullscreen_none_streak: Cell<u8>,
     wayland_fullscreen_unsupported: Cell<bool>,
 }
 
@@ -212,7 +211,6 @@ impl PastePanelController {
             source_icon_cache: RefCell::new(HashMap::new()),
             fullscreen_poll_source: RefCell::new(None),
             fullscreen_check_in_flight: Arc::new(AtomicBool::new(false)),
-            wayland_fullscreen_none_streak: Cell::new(0),
             wayland_fullscreen_unsupported: Cell::new(false),
         });
 
@@ -811,7 +809,7 @@ impl PastePanelController {
                         let queue = ctrl.queue.clone();
                         let in_flight = ctrl.fullscreen_check_in_flight.clone();
                         std::thread::spawn(move || {
-                            let result = host.is_platform_fullscreen_active();
+                            let result = host.platform_fullscreen_state();
                             in_flight.store(false, Ordering::Release);
                             queue.push(PanelAsyncEvent::FullscreenChecked(result));
                             glib::MainContext::default()
@@ -1363,20 +1361,23 @@ impl PastePanelController {
                         );
                     }
                 },
-                PanelAsyncEvent::FullscreenChecked(Some(suppressed)) => {
-                    self.wayland_fullscreen_none_streak.set(0);
+                PanelAsyncEvent::FullscreenChecked(FullscreenState::Active) => {
                     if self.button_enabled.get() {
-                        self.apply_fullscreen_state(suppressed);
+                        self.apply_fullscreen_state(true);
                     }
                 }
-                PanelAsyncEvent::FullscreenChecked(None) => {
-                    let streak = self.wayland_fullscreen_none_streak.get().saturating_add(1);
-                    self.wayland_fullscreen_none_streak.set(streak);
-                    if streak >= 3 {
-                        self.wayland_fullscreen_unsupported.set(true);
-                        self.stop_fullscreen_polling();
+                PanelAsyncEvent::FullscreenChecked(FullscreenState::Inactive) => {
+                    if self.button_enabled.get() {
                         self.apply_fullscreen_state(false);
                     }
+                }
+                PanelAsyncEvent::FullscreenChecked(FullscreenState::TransientError) => {
+                    // Keep polling so temporary compositor IPC glitches recover automatically.
+                }
+                PanelAsyncEvent::FullscreenChecked(FullscreenState::Unsupported) => {
+                    self.wayland_fullscreen_unsupported.set(true);
+                    self.stop_fullscreen_polling();
+                    self.apply_fullscreen_state(false);
                 }
             }
         }

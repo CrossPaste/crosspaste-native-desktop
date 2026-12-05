@@ -506,10 +506,13 @@ fn has_extension_ci(path: &Path, expected: &str) -> bool {
 
 fn strip_icon_extension(name: &str) -> &str {
     for suffix in [".png", ".svg", ".svgz"] {
-        if name.len() > suffix.len()
-            && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        if let Some(split) = name.len().checked_sub(suffix.len())
+            && split > 0
+            && name
+                .get(split..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
         {
-            return &name[..name.len() - suffix.len()];
+            return &name[..split];
         }
     }
     name
@@ -748,5 +751,24 @@ mod tests {
             (SVG_ICON_RENDER_SIZE, SVG_ICON_RENDER_SIZE)
         );
         assert_eq!(decoded.get_pixel(64, 64).0, [0x10, 0xb9, 0x81, 0xff]);
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_icon_names_without_panicking() {
+        assert_eq!(strip_icon_extension("图标"), "图标");
+        assert_eq!(strip_icon_extension("图标.png"), "图标");
+        assert_eq!(strip_icon_extension("图标.SVGZ"), "图标");
+        assert_eq!(strip_icon_extension(".png"), ".png");
+
+        let dir = tempfile::tempdir().unwrap();
+        let share = dir.path().join("share");
+        let desktop = dir.path().join("utf8.desktop");
+        std::fs::write(&desktop, "[Desktop Entry]\nName=UTF8\nIcon=图标\n").unwrap();
+        let icon = share.join("icons/hicolor/scalable/apps/图标.svg");
+        std::fs::create_dir_all(icon.parent().unwrap()).unwrap();
+        std::fs::write(&icon, SAMPLE_SVG).unwrap();
+
+        let png = read_desktop_file_icon_png(&desktop, &[share]).expect("UTF-8 icon name");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }

@@ -943,10 +943,10 @@ impl AppHost {
             .unwrap_or_default()
     }
 
-    /// Returns whether another application currently owns a fullscreen window according to the
-    /// active platform resolver (e.g. Wayland foreign-toplevel / Hyprland / Sway), or `None` when
-    /// the current session does not expose fullscreen state through the platform resolver.
-    pub fn is_platform_fullscreen_active(&self) -> Option<bool> {
+    /// Probes whether another application currently owns a fullscreen window according to the
+    /// active platform resolver (e.g. Wayland foreign-toplevel / Hyprland / Sway), distinguishing
+    /// transient IPC errors from sessions that do not expose fullscreen state.
+    pub fn platform_fullscreen_state(&self) -> crosspaste_platform::pasteboard::FullscreenState {
         let pasteboard = {
             let guard = self
                 .service_host
@@ -957,7 +957,9 @@ impl AppHost {
                 .and_then(|host| host.app())
                 .and_then(|app| app.pasteboard_service().cloned())
         };
-        pasteboard.and_then(|service| service.is_fullscreen_active())
+        pasteboard
+            .map(|service| service.fullscreen_state())
+            .unwrap_or(crosspaste_platform::pasteboard::FullscreenState::Unsupported)
     }
 
     pub fn is_running(&self) -> bool {

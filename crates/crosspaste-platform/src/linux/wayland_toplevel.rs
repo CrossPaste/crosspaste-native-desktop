@@ -180,34 +180,23 @@ impl<Id: Eq + Hash> ToplevelStore<Id> {
         names.into_iter().collect()
     }
 
-    /// Returns `true` when another application's non-minimized fullscreen toplevel is active.
+    /// Returns `true` when another application's non-minimized fullscreen toplevel is currently
+    /// activated.
     ///
-    /// - If a non-excluded, non-minimized toplevel is both `fullscreen` and `activated` → `true`.
-    /// - Otherwise, if any non-minimized toplevel is `activated` and not `fullscreen` (for
-    ///   example, the user switched to another workspace/window or opened CrossPaste's own window)
-    ///   → `false`.
-    /// - Otherwise (no toplevel activated, e.g., pointer/focus briefly on a layer-shell surface)
-    ///   → `true` if any non-excluded, non-minimized toplevel is `fullscreen`.
+    /// Because `zwlr_foreign_toplevel_management_v1` does not expose workspace visibility, an
+    /// unactivated fullscreen toplevel may live on an inactive background workspace (for example
+    /// when switching to an empty workspace in Niri or wlroots compositors) and must not keep the
+    /// floating paste button hidden.
     pub fn has_fullscreen_window(&self, exclude_app_id: Option<&str>) -> bool {
-        let mut any_activated_non_fullscreen = false;
-        let mut any_non_excluded_fullscreen = false;
-
-        for committed in self.entries.values().filter_map(|e| e.committed.as_ref()) {
-            if committed.flags.minimized {
-                continue;
-            }
-            let excluded = is_excluded_app_id(&committed.app_id, exclude_app_id);
-            if committed.flags.fullscreen && !excluded {
-                if committed.flags.activated {
-                    return true;
-                }
-                any_non_excluded_fullscreen = true;
-            } else if committed.flags.activated {
-                any_activated_non_fullscreen = true;
-            }
-        }
-
-        !any_activated_non_fullscreen && any_non_excluded_fullscreen
+        self.entries
+            .values()
+            .filter_map(|e| e.committed.as_ref())
+            .any(|committed| {
+                !committed.flags.minimized
+                    && committed.flags.fullscreen
+                    && committed.flags.activated
+                    && !is_excluded_app_id(&committed.app_id, exclude_app_id)
+            })
     }
 }
 
@@ -607,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_detection_handles_activated_background_layer_and_self_exclusion() {
+    fn fullscreen_detection_handles_activated_background_workspace_and_self_exclusion() {
         let mut store = ToplevelStore::<u32>::new();
         // Fullscreen game is activated -> suppressed.
         store.on_toplevel(1);
@@ -616,21 +605,22 @@ mod tests {
         store.on_done(&1);
         assert!(store.has_fullscreen_window(Some("com.crosspaste.desktop")));
 
-        // Pointer moves to a non-focusable layer surface (no toplevel activated) -> still suppressed.
+        // User switches to an empty workspace (fullscreen window stays Fullscreen without
+        // Activated, and no other window is activated) -> must NOT keep button hidden.
         store.on_state(&1, &encode_states(&[3])); // Fullscreen only
         store.on_done(&1);
-        assert!(store.has_fullscreen_window(Some("com.crosspaste.desktop")));
+        assert!(!store.has_fullscreen_window(Some("com.crosspaste.desktop")));
 
-        // User switches to a normal window (or CrossPaste's own window) -> no longer suppressed.
+        // Another normal window is activated -> not suppressed.
         store.on_toplevel(2);
         store.on_app_id(&2, "Alacritty");
         store.on_state(&2, &encode_states(&[2])); // Activated
         store.on_done(&2);
         assert!(!store.has_fullscreen_window(Some("com.crosspaste.desktop")));
 
-        // Minimized fullscreen window does not suppress.
+        // Minimized fullscreen window does not suppress even if Activated flag is set.
         store.on_closed(&2);
-        store.on_state(&1, &encode_states(&[1, 3])); // Minimized + Fullscreen
+        store.on_state(&1, &encode_states(&[1, 2, 3])); // Minimized + Activated + Fullscreen
         store.on_done(&1);
         assert!(!store.has_fullscreen_window(Some("com.crosspaste.desktop")));
 
