@@ -2479,7 +2479,7 @@ impl ShellController {
 
         self.card_strip
             .set_trailing_loading(has_more && !items.is_empty());
-        self.card_strip.set_cards(handles);
+        self.card_strip.set_cards(handles, card_callbacks);
         self.refresh_empty_state();
     }
 
@@ -4123,6 +4123,9 @@ mod tests {
 
         // 3. Validate flush full-height cropped source icon canvas geometry inside GTK4 header.
         crate::ui::paste_card::assert_xvfb_source_icon_canvas_layout();
+
+        // 4. Validate scaled, translucent, static clipboard card drag preview paintable.
+        crate::ui::paste_card::assert_xvfb_card_drag_preview_paintable();
     }
 
     #[test]
