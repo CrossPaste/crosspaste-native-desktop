@@ -109,7 +109,7 @@ pub const fn portal_shortcut_description(action: ShortcutAction) -> &'static str
 ///
 /// Per the XDG GlobalShortcuts specification:
 /// - Modifiers use uppercase names: `CTRL`, `ALT`, `SHIFT`, `LOGO` (for Super/Meta).
-/// - Keys use XKB keysym names (`a`..`z`, `0`..`9`, `F1`..`F12`, `Escape`, `space`, ...).
+/// - Keys use XKB keysym names (`a`..`z`, `0`..`9`, `F1`..`F20`, `Escape`, `space`, ...).
 pub fn format_xdg_preferred_trigger(binding: &ShortcutBindingViewModel) -> Option<String> {
     if binding.action == ShortcutAction::Paste
         || binding.has_reserved_paste_conflict
@@ -199,6 +199,14 @@ fn xkb_keysym_name_for_key(vc_code: i32, label: &str) -> Option<String> {
         68 => Some("F10"),
         87 => Some("F11"),
         88 => Some("F12"),
+        91 => Some("F13"),
+        92 => Some("F14"),
+        93 => Some("F15"),
+        99 => Some("F16"),
+        100 => Some("F17"),
+        101 => Some("F18"),
+        102 => Some("F19"),
+        103 => Some("F20"),
         3655 => Some("Home"),
         3657 => Some("Page_Up"),
         3663 => Some("End"),
@@ -922,6 +930,42 @@ mod tests {
         let mut conflicting = ctrl_alt_v;
         conflicting.has_reserved_paste_conflict = true;
         assert_eq!(format_xdg_preferred_trigger(&conflicting), None);
+
+        // Standalone and modified F13..F20 function keys must map to XKB keysym names.
+        for (vc_code, name) in [
+            (91, "F13"),
+            (92, "F14"),
+            (93, "F15"),
+            (99, "F16"),
+            (100, "F17"),
+            (101, "F18"),
+            (102, "F19"),
+            (103, "F20"),
+        ] {
+            let bare_fn = ShortcutBindingViewModel {
+                action: ShortcutAction::ShowSearch,
+                keys: vec![key(vc_code, name, false)],
+                has_reserved_paste_conflict: false,
+            };
+            assert_eq!(
+                format_xdg_preferred_trigger(&bare_fn).as_deref(),
+                Some(name)
+            );
+        }
+
+        let modified_f20 = ShortcutBindingViewModel {
+            action: ShortcutAction::ToggleEncrypt,
+            keys: vec![
+                key(29, "Ctrl", true),
+                key(42, "Shift", true),
+                key(103, "F20", false),
+            ],
+            has_reserved_paste_conflict: false,
+        };
+        assert_eq!(
+            format_xdg_preferred_trigger(&modified_f20).as_deref(),
+            Some("CTRL+SHIFT+F20")
+        );
     }
 
     #[test]
