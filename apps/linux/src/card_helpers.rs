@@ -275,6 +275,66 @@ pub fn decide_title_edit(original_title: &str, edited_text: &str) -> TitleEditDe
     TitleEditDecision::Commit(trimmed.to_owned())
 }
 
+/// Linear scale applied to the dragged clipboard card ghost (15% smaller, matching Windows).
+pub const CARD_DRAG_PREVIEW_SCALE: f64 = 0.85;
+
+/// Translucency applied to the dragged clipboard card ghost so drop targets remain visible.
+pub const CARD_DRAG_PREVIEW_OPACITY: f64 = 0.70;
+
+/// Computes the scaled logical preview dimensions `(width, height)` for a dragged clipboard card.
+/// Returns `None` if either source dimension is non-positive.
+pub fn compute_card_drag_preview_size(card_width: i32, card_height: i32) -> Option<(i32, i32)> {
+    if card_width <= 0 || card_height <= 0 {
+        return None;
+    }
+    let width = (f64::from(card_width) * CARD_DRAG_PREVIEW_SCALE)
+        .round()
+        .max(1.0) as i32;
+    let height = (f64::from(card_height) * CARD_DRAG_PREVIEW_SCALE)
+        .round()
+        .max(1.0) as i32;
+    Some((width, height))
+}
+
+/// Computes the drag icon hotspot `(hot_x, hot_y)` inside the scaled preview so the shrunk
+/// card stays horizontally centered over the source card and moves by the exact pointer drag
+/// displacement from its centered resting position rather than jumping to the bottom-right.
+///
+/// The hotspot is clamped to `[0, preview_width] x [0, preview_height]` so grabs within the
+/// outer shrink margin keep the pointer attached to the preview surface.
+pub fn compute_card_drag_hotspot(
+    grab_x: Option<f64>,
+    grab_y: Option<f64>,
+    card_width: i32,
+    card_height: i32,
+    preview_width: i32,
+    preview_height: i32,
+) -> (i32, i32) {
+    if preview_width <= 0 || preview_height <= 0 {
+        return (0, 0);
+    }
+    let card_w = f64::from(card_width.max(1));
+    let card_h = f64::from(card_height.max(1));
+    let pw = f64::from(preview_width);
+    let ph = f64::from(preview_height);
+
+    let gx = grab_x
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, card_w))
+        .unwrap_or(card_w / 2.0);
+    let gy = grab_y
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, card_h))
+        .unwrap_or(card_h / 2.0);
+
+    let inset_x = (card_w - pw) / 2.0;
+    let inset_y = (card_h - ph) / 2.0;
+
+    let hot_x = (gx - inset_x).clamp(0.0, pw).round() as i32;
+    let hot_y = (gy - inset_y).clamp(0.0, ph).round() as i32;
+    (hot_x, hot_y)
+}
+
 /// Pure-Rust state machine for horizontal tag drag reordering (`SearchTagsView.kt`).
 ///
 /// Uses the center-crossed-center swap rule so swaps have hysteresis ≈ half a chip width
@@ -1182,6 +1242,70 @@ mod tests {
         assert_eq!(
             doc.paragraphs[2].runs[0].style.foreground_argb,
             Some(0xFFFF_0000u32 as i32)
+        );
+    }
+
+    #[test]
+    fn card_drag_preview_size_shrinks_by_fifteen_percent_and_rejects_empty() {
+        assert_eq!(compute_card_drag_preview_size(258, 258), Some((219, 219)));
+        assert_eq!(compute_card_drag_preview_size(252, 252), Some((214, 214)));
+        assert_eq!(compute_card_drag_preview_size(340, 340), Some((289, 289)));
+        assert_eq!(compute_card_drag_preview_size(1, 1), Some((1, 1)));
+        assert_eq!(compute_card_drag_preview_size(0, 258), None);
+        assert_eq!(compute_card_drag_preview_size(258, -10), None);
+    }
+
+    #[test]
+    fn card_drag_hotspot_centers_shrunk_preview_on_card_and_clamps_rim_grabs() {
+        let card_w = 258;
+        let card_h = 258;
+        let (pw, ph) = compute_card_drag_preview_size(card_w, card_h).expect("valid preview size");
+        assert_eq!((pw, ph), (219, 219));
+
+        // Grabbing anywhere inside the middle 85% keeps the shrunk preview horizontally centered
+        // over the source card and lifts it upward by the exact drag distance `dy`.
+        for (grab_x, grab_y) in [(129.0, 129.0), (60.0, 129.0), (195.0, 200.0), (80.0, 45.0)] {
+            let (hot_x, hot_y) =
+                compute_card_drag_hotspot(Some(grab_x), Some(grab_y), card_w, card_h, pw, ph);
+            let drag_up_dy = 30.0;
+            let cursor_x = grab_x;
+            let cursor_y = grab_y - drag_up_dy;
+            let preview_left = cursor_x - f64::from(hot_x);
+            let preview_top = cursor_y - f64::from(hot_y);
+            let preview_center_x = preview_left + f64::from(pw) / 2.0;
+            let preview_center_y = preview_top + f64::from(ph) / 2.0;
+            let card_center_x = f64::from(card_w) / 2.0;
+            let card_center_y = f64::from(card_h) / 2.0;
+
+            assert!(
+                (preview_center_x - card_center_x).abs() <= 0.5,
+                "grab ({grab_x}, {grab_y}) shifted preview center_x={preview_center_x} away from card center {card_center_x}"
+            );
+            assert!(
+                (preview_center_y - (card_center_y - drag_up_dy)).abs() <= 0.5,
+                "grab ({grab_x}, {grab_y}) shifted preview center_y={preview_center_y} away from expected {}",
+                card_center_y - drag_up_dy
+            );
+        }
+
+        // Fallback when grab coordinates are missing or non-finite centers on the preview.
+        assert_eq!(
+            compute_card_drag_hotspot(None, None, card_w, card_h, pw, ph),
+            (110, 110)
+        );
+        assert_eq!(
+            compute_card_drag_hotspot(Some(f64::NAN), Some(f64::INFINITY), card_w, card_h, pw, ph),
+            (110, 110)
+        );
+
+        // Grabs within the outer shrink rim stay clamped to preview bounds.
+        assert_eq!(
+            compute_card_drag_hotspot(Some(5.0), Some(5.0), card_w, card_h, pw, ph),
+            (0, 0)
+        );
+        assert_eq!(
+            compute_card_drag_hotspot(Some(255.0), Some(255.0), card_w, card_h, pw, ph),
+            (pw, ph)
         );
     }
 }

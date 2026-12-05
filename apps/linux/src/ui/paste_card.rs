@@ -17,6 +17,7 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
+use gtk4::subclass::prelude::*;
 
 use crate::card_helpers::{
     SmartImageDisplayStrategy, TitleEditDecision, compose_file_subtitle, decide_title_edit,
@@ -79,10 +80,13 @@ pub struct CardRenderContext<'a> {
 }
 
 /// Handle returned for each rendered card so the strip can cheaply toggle selection border,
-/// Top-9 badge visibility, and live sync progress without rebuilding the card widget tree.
+/// Top-9 badge visibility, live sync progress, and container-level hit-tested pointer/DnD
+/// interactions without rebuilding the card widget tree.
 pub struct RenderedCardHandle {
     pub paste_id: i64,
+    pub card: PasteCardViewModel,
     pub root: gtk4::Box,
+    pub inner_card: gtk4::Box,
     pub top9_badge: Option<gtk4::Label>,
     pub progress_fill: Option<gtk4::Box>,
     pub progress_track: Option<gtk4::Box>,
@@ -213,12 +217,11 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
     inner_card.append(&overlay);
     outer.append(&inner_card);
 
-    // Wire pointer interactions: single press (+ Shift multi-select), double-tap paste, right-click menu, Drag & Drop.
-    wire_card_interactions(&outer, card, ctx.callbacks);
-
     RenderedCardHandle {
         paste_id: card.id,
+        card: card.clone(),
         root: outer,
+        inner_card,
         top9_badge,
         progress_fill,
         progress_track,
@@ -228,82 +231,113 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
 }
 
 // ============================================================================
-// Card Shell Interactions (Tap / Shift-Tap / Double-Tap / Context Menu / DnD)
+// Card Drag Preview Paintable & Payload Helpers
 // ============================================================================
 
-fn wire_card_interactions(outer: &gtk4::Box, card: &PasteCardViewModel, callbacks: &CardCallbacks) {
-    let paste_id = card.id;
-    let kind = card.kind;
-    let is_loading = card.is_loading;
-    let is_ref_files = card.is_ref_files;
-    let is_remote = card.is_remote;
-    let primary_file_path = card.primary_file_path.clone();
+mod drag_preview_paintable_imp {
+    use std::cell::{Cell, RefCell};
 
-    // Primary button press / double-tap
-    {
-        let on_press = callbacks.on_press.clone();
-        let on_double = callbacks.on_double_tap.clone();
-        let click = gtk4::GestureClick::new();
-        click.set_button(1);
-        click.connect_pressed(move |gesture, n_press, _, _| {
-            let state = gesture.current_event_state();
-            let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
-            if n_press == 1 {
-                on_press(paste_id, shift);
-            } else if n_press == 2 && !shift {
-                on_double(paste_id, false);
-            }
-        });
-        outer.add_controller(click);
+    use gtk4::gdk;
+    use gtk4::gdk::subclass::prelude::*;
+    use gtk4::glib;
+    use gtk4::prelude::*;
+
+    #[derive(Default)]
+    pub(super) struct CardDragPreviewPaintable {
+        pub(super) inner: RefCell<Option<gdk::Paintable>>,
+        pub(super) width: Cell<i32>,
+        pub(super) height: Cell<i32>,
+        pub(super) opacity: Cell<f64>,
     }
 
-    // Secondary button (right-click) context menu (uses gesture.widget() to avoid reference cycle).
-    {
-        let cbs = callbacks.clone();
-        let primary_file_path = primary_file_path.clone();
-        let rclick = gtk4::GestureClick::new();
-        rclick.set_button(3);
-        rclick.connect_pressed(move |gesture, _, x, y| {
-            (cbs.on_press)(paste_id, false);
-            if let Some(anchor) = gesture.widget().and_downcast::<gtk4::Box>() {
-                show_paste_context_menu(
-                    &anchor,
-                    x,
-                    y,
-                    paste_id,
-                    kind,
-                    is_loading,
-                    is_ref_files,
-                    is_remote,
-                    primary_file_path.as_deref(),
-                    &cbs,
-                );
-            }
-        });
-        outer.add_controller(rclick);
+    #[glib::object_subclass]
+    impl ObjectSubclass for CardDragPreviewPaintable {
+        const NAME: &'static str = "CrossPasteCardDragPreviewPaintable";
+        type Type = super::CardDragPreviewPaintable;
+        type Interfaces = (gdk::Paintable,);
     }
 
-    // Drag & Drop source to external apps (loads full detail payload; uses source.widget() to avoid cycle).
-    if !card.is_loading {
-        let drag_source = gtk4::DragSource::new();
-        drag_source.set_actions(gdk::DragAction::COPY);
-        let drag_card = card.clone();
-        let get_detail = callbacks.get_paste_detail.clone();
-        drag_source.connect_prepare(move |_, _, _| {
-            let detail = get_detail(paste_id);
-            build_drag_content_provider(&drag_card, detail.as_ref())
-        });
-        drag_source.connect_drag_begin(move |source, _| {
-            if let Some(widget) = source.widget() {
-                let paintable = gtk4::WidgetPaintable::new(Some(&widget));
-                source.set_icon(Some(&paintable), 24, 24);
+    impl ObjectImpl for CardDragPreviewPaintable {}
+
+    impl PaintableImpl for CardDragPreviewPaintable {
+        fn flags(&self) -> gdk::PaintableFlags {
+            gdk::PaintableFlags::CONTENTS | gdk::PaintableFlags::SIZE
+        }
+
+        fn intrinsic_width(&self) -> i32 {
+            self.width.get()
+        }
+
+        fn intrinsic_height(&self) -> i32 {
+            self.height.get()
+        }
+
+        fn intrinsic_aspect_ratio(&self) -> f64 {
+            let w = self.width.get();
+            let h = self.height.get();
+            if w > 0 && h > 0 {
+                f64::from(w) / f64::from(h)
+            } else {
+                0.0
             }
-        });
-        outer.add_controller(drag_source);
+        }
+
+        fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
+            let Some(inner) = self.inner.borrow().clone() else {
+                return;
+            };
+            if width <= 0.0 || height <= 0.0 {
+                return;
+            }
+            let opacity = self.opacity.get().clamp(0.0, 1.0);
+            if let Some(gtk_snap) = snapshot.downcast_ref::<gtk4::Snapshot>() {
+                gtk_snap.push_opacity(opacity);
+                inner.snapshot(snapshot, width, height);
+                gtk_snap.pop();
+            } else {
+                inner.snapshot(snapshot, width, height);
+            }
+        }
     }
 }
 
-fn build_drag_content_provider(
+glib::wrapper! {
+    /// Static, scaled, semi-transparent `gdk::Paintable` wrapper for clipboard card DND previews.
+    ///
+    /// Wrapping `WidgetPaintable::current_image()` of `inner_card` keeps the drag ghost crisp on
+    /// HiDPI displays (vector `GskRenderNode` scaling), excludes the outer `.cp-selected` border
+    /// (matching Kotlin/macOS/Windows), reports the shrunk `(width, height)` as its intrinsic size
+    /// so `GtkDragIcon` allocates the exact shrunk surface, composites the whole card as a single
+    /// translucent group via `Snapshot::push_opacity`, and stays decoupled when the source card
+    /// dims via `.cp-dragging`.
+    struct CardDragPreviewPaintable(ObjectSubclass<drag_preview_paintable_imp::CardDragPreviewPaintable>)
+        @implements gdk::Paintable;
+}
+
+impl CardDragPreviewPaintable {
+    fn new(inner: gdk::Paintable, width: i32, height: i32, opacity: f64) -> Self {
+        let obj: Self = glib::Object::new();
+        let imp = obj.imp();
+        *imp.inner.borrow_mut() = Some(inner);
+        imp.width.set(width.max(1));
+        imp.height.set(height.max(1));
+        imp.opacity.set(opacity.clamp(0.0, 1.0));
+        obj
+    }
+}
+
+pub(super) fn build_card_drag_preview_paintable(
+    widget: &gtk4::Widget,
+    preview_width: i32,
+    preview_height: i32,
+    opacity: f64,
+) -> gdk::Paintable {
+    let snapshot_paintable = gtk4::WidgetPaintable::new(Some(widget)).current_image();
+    CardDragPreviewPaintable::new(snapshot_paintable, preview_width, preview_height, opacity)
+        .upcast()
+}
+
+pub(super) fn build_drag_content_provider(
     card: &PasteCardViewModel,
     detail: Option<&PasteDetailViewModel>,
 ) -> Option<gdk::ContentProvider> {
@@ -580,7 +614,7 @@ fn wrap_submenu_content(content: &gtk4::Box, item_count: usize) -> gtk4::Widget 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn show_paste_context_menu(
+pub(super) fn show_paste_context_menu(
     anchor: &gtk4::Box,
     x: f64,
     y: f64,
@@ -2509,6 +2543,125 @@ pub(super) fn assert_xvfb_source_icon_canvas_layout() {
     let (min_w, nat_w, _, _) = canvas.measure(gtk4::Orientation::Horizontal, -1);
     assert_eq!(min_w, expected_w);
     assert_eq!(nat_w, expected_w);
+}
+
+/// Validates under live Xvfb GTK4 that `CardDragPreviewPaintable` reports the shrunk intrinsic
+/// size, snapshots `inner_card` without the outer `.cp-selected` border at the configured
+/// translucency, and remains unaffected when `.cp-dragging` dims the source widget afterward.
+#[cfg(test)]
+pub(super) fn assert_xvfb_card_drag_preview_paintable() {
+    use crate::card_helpers::{CARD_DRAG_PREVIEW_OPACITY, compute_card_drag_preview_size};
+
+    let window = gtk4::Window::new();
+    window.set_default_size(258, 258);
+
+    let outer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    outer.add_css_class("cp-paste-card-outer");
+    outer.add_css_class("cp-selected");
+    outer.set_size_request(252, 252);
+    apply_inline_css(
+        &outer,
+        ".cp-paste-card-outer { min-width: 252px; min-height: 252px; border: 3px solid transparent; padding: 0; } \
+         .cp-paste-card-outer.cp-selected { border: 3px solid rgb(255, 0, 0); } \
+         .cp-paste-card-outer.cp-dragging { opacity: 0.45; transform: scale(0.96); }",
+    );
+
+    let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    inner.add_css_class("cp-paste-card");
+    inner.set_hexpand(true);
+    inner.set_vexpand(true);
+    apply_inline_css(
+        &inner,
+        ".cp-paste-card { background-color: rgb(64, 128, 255); }",
+    );
+    outer.append(&inner);
+
+    window.set_child(Some(&outer));
+    window.present();
+
+    let ctx = glib::MainContext::default();
+    for _ in 0..40 {
+        while ctx.iteration(false) {}
+        if inner.width() >= 252 && inner.height() >= 252 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let card_w = inner.width();
+    let card_h = inner.height();
+    assert!(
+        card_w > 0 && card_h > 0,
+        "expected realized inner card dimensions, got {card_w}x{card_h}"
+    );
+
+    let (preview_w, preview_h) =
+        compute_card_drag_preview_size(card_w, card_h).expect("preview size");
+    assert!(preview_w < card_w && preview_h < card_h);
+
+    let preview = build_card_drag_preview_paintable(
+        inner.upcast_ref::<gtk4::Widget>(),
+        preview_w,
+        preview_h,
+        CARD_DRAG_PREVIEW_OPACITY,
+    );
+    assert_eq!(preview.intrinsic_width(), preview_w);
+    assert_eq!(preview.intrinsic_height(), preview_h);
+    assert_eq!(
+        preview.flags(),
+        gdk::PaintableFlags::CONTENTS | gdk::PaintableFlags::SIZE
+    );
+
+    // Dim the source card afterward and ensure our static preview keeps its 70% opacity.
+    outer.add_css_class("cp-dragging");
+    while ctx.iteration(false) {}
+
+    let snap = gtk4::Snapshot::new();
+    preview.snapshot(&snap, f64::from(preview_w), f64::from(preview_h));
+    let node = snap
+        .to_node()
+        .expect("drag preview should emit a non-empty render node");
+
+    let renderer = gtk4::gsk::CairoRenderer::new();
+    renderer
+        .realize(None::<&gdk::Surface>)
+        .expect("realize CairoRenderer");
+    let bounds = gtk4::graphene::Rect::new(0.0, 0.0, preview_w as f32, preview_h as f32);
+    let texture = renderer.render_texture(&node, Some(&bounds));
+    assert_eq!(texture.width(), preview_w);
+    assert_eq!(texture.height(), preview_h);
+
+    let stride = (preview_w as usize) * 4;
+    let mut pixels = vec![0u8; stride * (preview_h as usize)];
+    texture.download(&mut pixels, stride);
+
+    // Sample the center pixel: premultiplied BGRA8 should be non-transparent (~70% alpha ≈ 178).
+    let cx = (preview_w as usize) / 2;
+    let cy = (preview_h as usize) / 2;
+    let offset = cy * stride + cx * 4;
+    let alpha = pixels[offset + 3];
+    let expected_alpha = (255.0 * CARD_DRAG_PREVIEW_OPACITY).round() as u8;
+    assert!(
+        alpha.abs_diff(expected_alpha) <= 4,
+        "expected ~{expected_alpha} alpha for {CARD_DRAG_PREVIEW_OPACITY} translucent preview, got {alpha}"
+    );
+    // Blue channel in BGRA8 should be non-zero (from rgb(64, 128, 255)).
+    assert!(
+        pixels[offset] > 100,
+        "expected non-empty rendered card pixels, got B={}",
+        pixels[offset]
+    );
+    // Edge pixel at (0, cy) must reflect `inner` (blue > red), NOT `outer`'s red selection border.
+    let edge_offset = cy * stride;
+    assert!(
+        pixels[edge_offset] > pixels[edge_offset + 2],
+        "drag preview edge should exclude outer selection border, got BGRA={:?}",
+        &pixels[edge_offset..edge_offset + 4]
+    );
+
+    renderer.unrealize();
+    window.close();
+    while ctx.iteration(false) {}
 }
 
 #[cfg(test)]
