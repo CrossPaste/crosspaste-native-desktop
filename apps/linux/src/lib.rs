@@ -6,6 +6,7 @@
 pub mod bubble_editor_model;
 pub mod card_helpers;
 pub mod color;
+pub mod crosspaste_glyph;
 pub mod history_store;
 pub mod icons;
 pub mod launch;

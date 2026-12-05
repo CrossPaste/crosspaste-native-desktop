@@ -313,7 +313,6 @@ pub struct MainWindowController {
     pub proxy_expanded: Cell<bool>,
     pub changelog_expanded: Cell<bool>,
     pub first_launch_completed: Cell<bool>,
-    pub about_logo_clicks: Cell<u8>,
     pub export_running: Cell<bool>,
     pub export_progress: Cell<f32>,
     pub import_running: Cell<bool>,
@@ -548,7 +547,6 @@ impl MainWindowController {
             proxy_expanded: Cell::new(false),
             changelog_expanded: Cell::new(false),
             first_launch_completed: Cell::new(false),
-            about_logo_clicks: Cell::new(0),
             export_running: Cell::new(false),
             export_progress: Cell::new(0.0),
             import_running: Cell::new(false),
@@ -3151,6 +3149,50 @@ pub(crate) mod tests {
                 .iter()
                 .any(|t| t.contains('5') || t.contains('4')),
             "QR expiry label should reflect updated countdown: {pairing_labels:?}"
+        );
+
+        // --- About: animated brand logo, social circles, heart icon, and no vertical scrollbar ---
+        ctrl.navigate_and_clear_stack(MainWindowRoute::About, None);
+        let logo_canvas: gtk4::DrawingArea = find_first_widget(ctrl.content_container.upcast_ref())
+            .expect("About page must render animated brand logo DrawingArea");
+        assert!(logo_canvas.has_css_class("cp-about-logo"));
+        assert_eq!(logo_canvas.content_width(), 64);
+        assert_eq!(logo_canvas.content_height(), 64);
+
+        let mut all_buttons: Vec<gtk4::Button> = Vec::new();
+        collect_widgets(ctrl.content_container.upcast_ref(), &mut all_buttons);
+        let social_count = all_buttons
+            .iter()
+            .filter(|b| b.has_css_class("cp-social-circle"))
+            .count();
+        assert_eq!(social_count, 3, "expected 3 About social circle buttons");
+        let about_row_count = all_buttons
+            .iter()
+            .filter(|b| b.has_css_class("cp-about-row"))
+            .count();
+        assert_eq!(
+            about_row_count, 5,
+            "expected 5 compact About navigation rows"
+        );
+
+        let mut all_images: Vec<gtk4::Image> = Vec::new();
+        collect_widgets(ctrl.content_container.upcast_ref(), &mut all_images);
+        assert!(
+            all_images
+                .iter()
+                .any(|img| img.has_css_class("cp-about-heart")),
+            "expected red heart Favorite icon in About footer"
+        );
+
+        let content_pane_height =
+            MainWindowMetrics::DEFAULT_HEIGHT - MainWindowMetrics::WINDOW_DECORATION_HEIGHT;
+        let (_min_h, nat_h, _, _) = ctrl.content_container.measure(
+            gtk4::Orientation::Vertical,
+            MainWindowMetrics::CONTENT_WIDTH,
+        );
+        assert!(
+            nat_h <= content_pane_height,
+            "About page natural height ({nat_h}px) must fit in {content_pane_height}px content pane without vertical scrollbar"
         );
 
         ctrl.window.destroy();

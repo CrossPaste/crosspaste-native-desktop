@@ -1151,6 +1151,12 @@ button.cp-setting-row.cp-setting-row-small {{
     padding: 6px 16px;
 }}
 
+.cp-setting-row.cp-about-row,
+button.cp-setting-row.cp-about-row {{
+    min-height: 48px;
+    padding: 6px 16px;
+}}
+
 button.cp-setting-row:hover {{
     background-image: none;
     background-color: alpha({on_surface}, 0.04);
@@ -1783,19 +1789,32 @@ button.cp-segmented-item.cp-active:hover {{
     color: {on_surface};
 }}
 
-.cp-social-circle {{
-    min-width: 40px;
-    min-height: 40px;
+button.cp-social-circle {{
+    min-width: 36px;
+    min-height: 36px;
     padding: 0;
     border-radius: 999px;
-    background-color: {surface_container};
+    background-image: none;
+    background-color: {card_bg};
     color: {on_surface_variant};
-    border: 1px solid {outline_variant};
+    border: 1px solid {card_border};
+    box-shadow: none;
+    outline: none;
+    transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }}
 
-.cp-social-circle:hover {{
+button.cp-social-circle:hover {{
+    background-image: none;
     background-color: {primary_container};
-    color: {on_primary_container};
+    border-color: alpha({primary}, 0.35);
+    color: {primary};
+}}
+
+button.cp-social-circle:active {{
+    background-image: none;
+    background-color: alpha({primary}, 0.20);
+    border-color: alpha({primary}, 0.45);
+    color: {primary};
 }}
 
 .cp-drop-overlay {{
@@ -1825,9 +1844,23 @@ button.cp-segmented-item.cp-active:hover {{
 }}
 
 .cp-about-title {{
-    font-size: 22px;
+    font-size: 21px;
     font-weight: 700;
     color: {on_surface};
+}}
+
+.cp-about-version {{
+    font-size: 12px;
+    color: {on_surface_variant};
+}}
+
+.cp-about-footer-text {{
+    font-size: 11px;
+    color: {on_surface_variant};
+}}
+
+.cp-about-heart {{
+    color: {error};
 }}
 
 .cp-muted {{

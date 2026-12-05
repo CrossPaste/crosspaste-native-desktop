@@ -5,6 +5,7 @@
 //! `SearchWindowKeys.kt`) and all 7 Paste Card types + `LOADING` shimmer/progress state 1:1,
 //! while remaining safe across X11, GNOME Wayland, and KDE Plasma Wayland.
 
+pub mod animated_logo;
 pub mod bubble_editor;
 pub mod card_strip;
 pub mod color_picker;

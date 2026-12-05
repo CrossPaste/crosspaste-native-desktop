@@ -22,12 +22,14 @@ use crate::main_window_model::{
     select_changelog_entries,
 };
 use crate::session::DisplayServer;
+use crate::ui::animated_logo::build_animated_crosspaste_logo;
 use crate::ui::icons::icon_image;
 use crate::ui::main_window::MainWindowController;
 use crate::ui::main_window::widgets::{
-    apply_inline_css, keycap_row, keycap_row_with_error, open_file_chooser, open_folder_chooser,
-    section_header, segmented_control, setting_list_item, setting_section_card,
-    setting_switch_item, show_confirm_dialog, status_pill, wire_entry_commit_on_activate_and_blur,
+    DIVIDER_INSET_NORMAL, SettingRowOptions, apply_inline_css, keycap_row, keycap_row_with_error,
+    open_file_chooser, open_folder_chooser, section_header, segmented_control, setting_list_item,
+    setting_list_item_with_options, setting_section_card, setting_switch_item, show_confirm_dialog,
+    status_pill, wire_entry_commit_on_activate_and_blur,
 };
 use crate::ui::paste_card::sanitize_for_gtk_label;
 
@@ -1601,11 +1603,15 @@ fn build_changelog_pango_markup(line: &str) -> String {
 }
 
 // ============================================================================
-// About Page (1:1 Kotlin AboutContentView.kt)
+// About Page (1:1 Kotlin AboutContentView.kt / macOS / Windows parity)
 // ============================================================================
 
 pub fn build_about_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
-    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    // Mirror macOS `AboutSettingsView` (`VStack(spacing: 0)`) and Windows `BuildAboutView`
+    // compact spacing so all sections (brand, resources, support, footer) fit cleanly inside
+    // the default 636 px content pane without vertical scrolling, while retaining the outer
+    // `PolicyType::Automatic` ScrolledWindow fallback for clamped short screens.
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     let palette = ctrl.palette.get();
     let settings = ctrl.settings.borrow().clone();
     let debug_mode = settings.as_ref().is_some_and(|s| s.enable_debug_mode);
@@ -1619,36 +1625,28 @@ pub fn build_about_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
         })
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
-    // Brand block
-    let brand = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    // Brand section
+    let brand = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     brand.set_halign(gtk4::Align::Center);
-    brand.set_margin_top(16);
-    brand.set_margin_bottom(8);
+    brand.set_margin_top(6);
+    brand.set_margin_bottom(12);
 
-    let logo_btn = gtk4::Button::new();
-    logo_btn.add_css_class("cp-main-icon-btn");
-    logo_btn.set_child(Some(&icon_image(CrossPasteIcon::AppLogo, 64)));
-    {
+    let on_debug_toggle: Rc<dyn Fn()> = {
         let c = ctrl.clone();
-        logo_btn.connect_clicked(move |_| {
-            let clicks = c.about_logo_clicks.get().saturating_add(1);
-            if clicks >= 5 {
-                c.about_logo_clicks.set(0);
-                let next_debug = !c
-                    .settings
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|s| s.enable_debug_mode);
-                c.update_settings_patch(SettingsPatch {
-                    enable_debug_mode: Some(next_debug),
-                    ..Default::default()
-                });
-            } else {
-                c.about_logo_clicks.set(clicks);
-            }
-        });
-    }
-    brand.append(&logo_btn);
+        Rc::new(move || {
+            let next_debug = !c
+                .settings
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| s.enable_debug_mode);
+            c.update_settings_patch(SettingsPatch {
+                enable_debug_mode: Some(next_debug),
+                ..Default::default()
+            });
+        })
+    };
+    let logo = build_animated_crosspaste_logo(palette.brand_gradient, 64, Some(on_debug_toggle));
+    brand.append(&logo);
 
     let name_lbl = gtk4::Label::new(Some(if debug_mode {
         "CrossPaste [Debug]"
@@ -1656,33 +1654,53 @@ pub fn build_about_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
         "CrossPaste"
     }));
     name_lbl.add_css_class("cp-about-title");
+    name_lbl.set_margin_top(8);
     brand.append(&name_lbl);
 
     let ver_lbl = gtk4::Label::new(Some(&format!("Version {version}")));
-    ver_lbl.add_css_class("cp-muted");
+    ver_lbl.add_css_class("cp-about-version");
+    ver_lbl.set_margin_top(2);
     brand.append(&ver_lbl);
 
-    // Social circles (GitHub, X, Website)
+    // Social circles (GitHub, X, Website) — sized & styled to match macOS/Windows.
     let social_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
     social_row.set_halign(gtk4::Align::Center);
-    social_row.set_margin_top(8);
+    social_row.set_margin_top(10);
 
     let web_url = CrossPasteWebUrl::web_url(&ctrl.locale_code.borrow(), "");
+    let official_website_label = ctrl.translate("official_website");
     let socials = [
         (
             CrossPasteIcon::BrandGithub,
+            18,
+            "GitHub".to_owned(),
             CrossPasteWebUrl::GITHUB_URL.to_owned(),
         ),
         (
             CrossPasteIcon::BrandX,
+            14,
+            "X".to_owned(),
             CrossPasteWebUrl::TWITTER_URL.to_owned(),
         ),
-        (CrossPasteIcon::Language, web_url.clone()),
+        (
+            CrossPasteIcon::Language,
+            18,
+            official_website_label.clone(),
+            web_url.clone(),
+        ),
     ];
-    for (ic, url) in socials {
+    for (ic, icon_px, label, url) in socials {
         let btn = gtk4::Button::new();
         btn.add_css_class("cp-social-circle");
-        btn.set_child(Some(&icon_image(ic, 18)));
+        btn.set_size_request(36, 36);
+        btn.set_halign(gtk4::Align::Center);
+        btn.set_valign(gtk4::Align::Center);
+        btn.set_tooltip_text(Some(&label));
+        btn.update_property(&[gtk4::accessible::Property::Label(&label)]);
+        let img = icon_image(ic, icon_px);
+        img.set_halign(gtk4::Align::Center);
+        img.set_valign(gtk4::Align::Center);
+        btn.set_child(Some(&img));
         let open_ext = ctrl.callbacks.on_open_external.clone();
         btn.connect_clicked(move |_| open_ext(&url));
         social_row.append(&btn);
@@ -1691,84 +1709,114 @@ pub fn build_about_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     root.append(&brand);
 
     // Resources section
-    root.append(&section_header(&ctrl.translate("resources"), 4, None));
+    let res_header = section_header(&ctrl.translate("resources"), 0, None);
+    res_header.set_margin_bottom(6);
+    root.append(&res_header);
+
     let open_web = ctrl.callbacks.on_open_external.clone();
     let web_url_c = web_url;
     let open_tut = ctrl.callbacks.on_open_external.clone();
     let tut_url = CrossPasteWebUrl::tutorial_url(&ctrl.locale_code.borrow());
     let c_cl = ctrl.clone();
     let res_rows = vec![
-        setting_list_item(
-            Some((CrossPasteIcon::Language, palette.icon_colors.blue)),
-            &ctrl.translate("official_website"),
-            Some(&ctrl.translate("official_website_desc")),
-            None,
-            true,
-            Some(Box::new(move || open_web(&web_url_c))),
+        about_nav_row(
+            CrossPasteIcon::Language,
+            palette.icon_colors.blue,
+            &official_website_label,
+            &ctrl.translate("official_website_desc"),
+            Box::new(move || open_web(&web_url_c)),
         ),
-        setting_list_item(
-            Some((CrossPasteIcon::School, palette.icon_colors.green)),
+        about_nav_row(
+            CrossPasteIcon::School,
+            palette.icon_colors.green,
             &ctrl.translate("getting_started"),
-            Some(&ctrl.translate("getting_started_desc")),
-            None,
-            true,
-            Some(Box::new(move || open_tut(&tut_url))),
+            &ctrl.translate("getting_started_desc"),
+            Box::new(move || open_tut(&tut_url)),
         ),
-        setting_list_item(
-            Some((CrossPasteIcon::AutoAwesome, palette.icon_colors.purple)),
+        about_nav_row(
+            CrossPasteIcon::AutoAwesome,
+            palette.icon_colors.purple,
             &ctrl.translate("change_log"),
-            Some(&ctrl.translate("change_log_desc")),
-            None,
-            true,
-            Some(Box::new(move || {
-                c_cl.navigate_and_clear_stack(MainWindowRoute::ChangeLog, None)
-            })),
+            &ctrl.translate("change_log_desc"),
+            Box::new(move || c_cl.navigate_and_clear_stack(MainWindowRoute::ChangeLog, None)),
         ),
     ];
-    root.append(&setting_section_card(res_rows, 50));
+    root.append(&setting_section_card(res_rows, DIVIDER_INSET_NORMAL));
 
     // Support section
-    root.append(&section_header(&ctrl.translate("support"), 12, None));
+    let sup_header = section_header(&ctrl.translate("support"), 12, None);
+    sup_header.set_margin_bottom(6);
+    root.append(&sup_header);
+
     let open_issue = ctrl.callbacks.on_open_external.clone();
     let open_mail = ctrl.callbacks.on_open_external.clone();
     let sup_rows = vec![
-        setting_list_item(
-            Some((CrossPasteIcon::Feedback, palette.icon_colors.amber)),
+        about_nav_row(
+            CrossPasteIcon::Feedback,
+            palette.icon_colors.amber,
             &ctrl.translate("feedback"),
-            Some(&ctrl.translate("feedback_desc")),
-            None,
-            true,
-            Some(Box::new(move || {
-                open_issue(CrossPasteWebUrl::ISSUE_TRACKER_URL)
-            })),
+            &ctrl.translate("feedback_desc"),
+            Box::new(move || open_issue(CrossPasteWebUrl::ISSUE_TRACKER_URL)),
         ),
-        setting_list_item(
-            Some((CrossPasteIcon::Mail, palette.icon_colors.cyan)),
+        about_nav_row(
+            CrossPasteIcon::Mail,
+            palette.icon_colors.cyan,
             &ctrl.translate("contact_us"),
-            Some(&ctrl.translate("contact_us_desc")),
-            None,
-            true,
-            Some(Box::new(move || {
-                open_mail(&CrossPasteWebUrl::support_mailto_url())
-            })),
+            &ctrl.translate("contact_us_desc"),
+            Box::new(move || open_mail(&CrossPasteWebUrl::support_mailto_url())),
         ),
     ];
-    root.append(&setting_section_card(sup_rows, 50));
+    root.append(&setting_section_card(sup_rows, DIVIDER_INSET_NORMAL));
 
     // Footer
     let footer = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     footer.set_halign(gtk4::Align::Center);
     footer.set_margin_top(12);
-    footer.set_margin_bottom(8);
-    let made = gtk4::Label::new(Some("Made with ♥ by CrossPaste Team"));
-    made.add_css_class("cp-muted");
+    footer.set_margin_bottom(0);
+
+    let made_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+    made_row.set_halign(gtk4::Align::Center);
+    made_row.set_valign(gtk4::Align::Center);
+
+    let made_prefix = gtk4::Label::new(Some("Made with"));
+    made_prefix.add_css_class("cp-about-footer-text");
+    let heart_icon = icon_image(CrossPasteIcon::Favorite, 12);
+    heart_icon.add_css_class("cp-about-heart");
+    heart_icon.set_valign(gtk4::Align::Center);
+    let made_suffix = gtk4::Label::new(Some("by CrossPaste Team"));
+    made_suffix.add_css_class("cp-about-footer-text");
+
+    made_row.append(&made_prefix);
+    made_row.append(&heart_icon);
+    made_row.append(&made_suffix);
+    footer.append(&made_row);
+
     let copy = gtk4::Label::new(Some("© 2024 Compile Future"));
-    copy.add_css_class("cp-muted");
-    footer.append(&made);
+    copy.add_css_class("cp-about-footer-text");
     footer.append(&copy);
     root.append(&footer);
 
     root.upcast()
+}
+
+fn about_nav_row(
+    icon: CrossPasteIcon,
+    icon_color: crosspaste_ui_core::IconColorPair,
+    title: &str,
+    subtitle: &str,
+    on_click: Box<dyn Fn()>,
+) -> gtk4::Widget {
+    let row = setting_list_item_with_options(
+        Some((icon, icon_color)),
+        title,
+        Some(subtitle),
+        None,
+        true,
+        SettingRowOptions::single_line_subtitle(),
+        Some(on_click),
+    );
+    row.add_css_class("cp-about-row");
+    row
 }
 
 // ============================================================================
