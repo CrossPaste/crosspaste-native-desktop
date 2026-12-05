@@ -601,12 +601,14 @@ impl SearchTopBar {
 
     pub fn close_popovers(&self) {
         self.close_type_menu();
-        if let Some(pop) = self
+        // Release the `RefMut` borrow BEFORE calling `popdown()`, which synchronously emits
+        // `closed` and re-borrows `open_tag_popover`.
+        let pop = self
             .open_tag_popover
             .borrow_mut()
             .take()
-            .and_then(|w| w.upgrade())
-        {
+            .and_then(|w| w.upgrade());
+        if let Some(pop) = pop {
             pop.popdown();
         }
     }
@@ -632,6 +634,23 @@ impl SearchTopBar {
             &self.cancel_cut_button,
             &self.settings_button,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_open_tag_context_menu(self: &Rc<Self>, tag_id: i64) -> bool {
+        let anchor = self.tag_chip_widgets.borrow().get(&tag_id).cloned();
+        let Some(anchor) = anchor else {
+            return false;
+        };
+        let color = self
+            .tags
+            .borrow()
+            .iter()
+            .find(|t| t.id == tag_id)
+            .map(|t| t.color)
+            .unwrap_or(DEFAULT_TAG_COLORS[0]);
+        self.show_tag_context_menu(&anchor, tag_id, color);
+        true
     }
 
     #[cfg(test)]
@@ -1427,12 +1446,14 @@ impl SearchTopBar {
     }
 
     fn show_tag_context_menu(self: &Rc<Self>, anchor: &gtk4::Box, tag_id: i64, current_color: i64) {
-        if let Some(prev) = self
+        // Release the `RefMut` borrow BEFORE calling `popdown()`, which synchronously emits
+        // `closed` and re-borrows `open_tag_popover`.
+        let prev = self
             .open_tag_popover
             .borrow_mut()
             .take()
-            .and_then(|w| w.upgrade())
-        {
+            .and_then(|w| w.upgrade());
+        if let Some(prev) = prev {
             prev.popdown();
         }
         let popover = gtk4::Popover::new();

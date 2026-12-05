@@ -385,23 +385,68 @@ impl HorizontalCardStrip {
     }
 
     pub fn close_context_menu(&self) {
-        if let Some(pop) = self
+        // Release the `RefMut` borrow BEFORE calling `popdown()`, which synchronously emits
+        // `closed` and re-borrows `open_context_popover`.
+        let pop = self
             .open_context_popover
             .borrow_mut()
             .take()
-            .and_then(|w| w.upgrade())
-        {
+            .and_then(|w| w.upgrade());
+        if let Some(pop) = pop {
             pop.popdown();
         }
     }
 
     fn clear_dragging_visual(&self) {
-        self.pending_drag.borrow_mut().take();
         if let Some(weak) = self.active_drag_widget.borrow_mut().take()
             && let Some(widget) = weak.upgrade()
         {
             widget.remove_css_class("cp-dragging");
         }
+    }
+
+    fn open_card_context_menu_for_index(self: &Rc<Self>, idx: usize, local_x: f64, local_y: f64) {
+        let Some(cbs) = self.card_callbacks.borrow().clone() else {
+            return;
+        };
+        let (anchor, card) = {
+            let handles = self.handles.borrow();
+            let Some(handle) = handles.get(idx) else {
+                return;
+            };
+            (handle.root.clone(), handle.card.clone())
+        };
+        (cbs.on_press)(card.id, false);
+        self.close_context_menu();
+        let popover = show_paste_context_menu(
+            &anchor,
+            local_x,
+            local_y,
+            card.id,
+            card.kind,
+            card.is_loading,
+            card.is_ref_files,
+            card.is_remote,
+            card.primary_file_path.as_deref(),
+            &cbs,
+        );
+        let pop_weak = popover.downgrade();
+        *self.open_context_popover.borrow_mut() = Some(pop_weak);
+        let strip_closed = Rc::downgrade(self);
+        popover.connect_closed(move |p| {
+            if let Some(s) = strip_closed.upgrade() {
+                let should_clear = s
+                    .open_context_popover
+                    .borrow()
+                    .as_ref()
+                    .and_then(glib::WeakRef::upgrade)
+                    .is_none_or(|cur| cur == *p);
+                if should_clear {
+                    s.open_context_popover.borrow_mut().take();
+                }
+                (s.callbacks.on_popover_closed)();
+            }
+        });
     }
 
     fn wire_card_strip_interactions(self: &Rc<Self>) {
@@ -460,47 +505,7 @@ impl HorizontalCardStrip {
                 let Some((idx, local_x, local_y)) = strip.hit_test_card(x, y) else {
                     return;
                 };
-                let Some(cbs) = strip.card_callbacks.borrow().clone() else {
-                    return;
-                };
-                let (anchor, card) = {
-                    let handles = strip.handles.borrow();
-                    let Some(handle) = handles.get(idx) else {
-                        return;
-                    };
-                    (handle.root.clone(), handle.card.clone())
-                };
-                (cbs.on_press)(card.id, false);
-                strip.close_context_menu();
-                let popover = show_paste_context_menu(
-                    &anchor,
-                    local_x,
-                    local_y,
-                    card.id,
-                    card.kind,
-                    card.is_loading,
-                    card.is_ref_files,
-                    card.is_remote,
-                    card.primary_file_path.as_deref(),
-                    &cbs,
-                );
-                let pop_weak = popover.downgrade();
-                *strip.open_context_popover.borrow_mut() = Some(pop_weak.clone());
-                let strip_closed = Rc::downgrade(&strip);
-                popover.connect_closed(move |p| {
-                    if let Some(s) = strip_closed.upgrade() {
-                        let should_clear = s
-                            .open_context_popover
-                            .borrow()
-                            .as_ref()
-                            .and_then(glib::WeakRef::upgrade)
-                            .is_none_or(|cur| cur == *p);
-                        if should_clear {
-                            s.open_context_popover.borrow_mut().take();
-                        }
-                        (s.callbacks.on_popover_closed)();
-                    }
-                });
+                strip.open_card_context_menu_for_index(idx, local_x, local_y);
             });
             self.cards_row.add_controller(rclick);
         }
@@ -1460,6 +1465,70 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
             min_h, m.window_height,
             "window minimum height should match configured height {target_h}"
         );
+    }
+
+    // 6. Regression: closing or replacing open card/tag context popovers must not re-entrantly
+    //    panic on `RefCell` when GTK synchronously emits `closed` during `popdown()`.
+    strip.open_card_context_menu_for_index(0, 12.0, 12.0);
+    while ctx.iteration(false) {}
+    assert!(
+        strip.has_open_popover(),
+        "card context popover should be tracked as open"
+    );
+    // Replace open card popover via a second right-click, then close explicitly (present/hide path).
+    strip.open_card_context_menu_for_index(0, 20.0, 20.0);
+    while ctx.iteration(false) {}
+    assert!(strip.has_open_popover());
+    strip.close_context_menu();
+    while ctx.iteration(false) {}
+    assert!(
+        !strip.has_open_popover(),
+        "card context popover should close cleanly without RefCell panic"
+    );
+
+    assert!(
+        top_bar.test_open_tag_context_menu(1),
+        "tag chip 1 should be present for context menu regression test"
+    );
+    while ctx.iteration(false) {}
+    assert!(
+        top_bar.has_open_popover(),
+        "tag context popover should be tracked as open"
+    );
+    // Replace open tag popover, then close all top-bar popovers explicitly.
+    assert!(top_bar.test_open_tag_context_menu(2));
+    while ctx.iteration(false) {}
+    assert!(top_bar.has_open_popover());
+    top_bar.close_popovers();
+    while ctx.iteration(false) {}
+    assert!(
+        !top_bar.has_open_popover(),
+        "tag context popover should close cleanly without RefCell panic"
+    );
+
+    // 7. Regression: `clear_dragging_visual()` called at the start of `drag-begin` must clear
+    //    only the stale `active_drag_widget` visual state and preserve `pending_drag` set by
+    //    `prepare` so preview snapshots and `is_drag_active()` focus-loss protection stay intact.
+    {
+        let card0 = &handles[0];
+        let card1 = &handles[1];
+        card0.root.add_css_class("cp-dragging");
+        *strip.active_drag_widget.borrow_mut() = Some(card0.root.downgrade());
+        *strip.pending_drag.borrow_mut() = Some(PendingCardDrag {
+            outer: card1.root.downgrade(),
+            inner_card: card1.inner_card.downgrade(),
+            local_x: 24.0,
+            local_y: 24.0,
+        });
+        assert!(strip.is_drag_active());
+        strip.clear_dragging_visual();
+        assert!(!card0.root.has_css_class("cp-dragging"));
+        assert!(!strip.is_drag_active());
+        assert!(
+            strip.pending_drag.borrow().is_some(),
+            "clear_dragging_visual must preserve pending_drag for drag-begin"
+        );
+        strip.pending_drag.borrow_mut().take();
     }
 
     drop(handles);
