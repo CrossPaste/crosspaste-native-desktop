@@ -218,22 +218,34 @@ const fn classify_portal_open_response(response_code: u32) -> PortalOpenOutcome 
 /// Opens a URL or local file/directory directly, using `org.freedesktop.portal.OpenURI`
 /// (`OpenURI` for web links, `OpenFile` for local files and directories) and keeping the D-Bus
 /// connection alive until `Request.Response` completes, falling back to `xdg-open` on failure.
+///
+/// Trims surrounding whitespace only for web URLs; local paths are passed verbatim so filenames
+/// or directories with leading/trailing spaces are never corrupted.
 pub fn open_external_target(target: &str) -> Result<(), String> {
-    let trimmed = target.trim();
-    if trimmed.is_empty() {
+    if target.is_empty() {
         return Err("Empty target".to_owned());
     }
+    let trimmed = target.trim();
+    if is_web_uri(trimmed) {
+        if try_open_via_portal(trimmed, PortalOpenKind::Uri) == PortalOpenOutcome::Handled {
+            return Ok(());
+        }
+        return spawn_xdg_open(trimmed);
+    }
+    if trimmed.is_empty() && !Path::new(target).exists() {
+        return Err("Empty target".to_owned());
+    }
+    open_local_path_raw(target)
+}
 
-    let kind = if is_web_uri(trimmed) {
-        PortalOpenKind::Uri
-    } else {
-        PortalOpenKind::FileOrDirectory
-    };
-    if try_open_via_portal(trimmed, kind) == PortalOpenOutcome::Handled {
+fn open_local_path_raw(path: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("Empty target".to_owned());
+    }
+    if try_open_via_portal(path, PortalOpenKind::FileOrDirectory) == PortalOpenOutcome::Handled {
         return Ok(());
     }
-
-    spawn_xdg_open(trimmed)
+    spawn_xdg_open(path)
 }
 
 /// Reveals `item_path` inside its containing directory in the file manager.
@@ -244,29 +256,29 @@ pub fn open_external_target(target: &str) -> Result<(), String> {
 ///
 /// When `item_path` itself is a symbolic link, `File::open` would dereference it so the portal
 /// would reveal the symlink target's directory instead of the copied batch's directory. In that
-/// case, open the symlink's own parent directory directly via `open_external_target` (`OpenFile`).
+/// case, open the symlink's own parent directory directly via `open_local_path_raw` (`OpenFile`),
+/// preserving any trailing spaces in directory names.
 pub fn reveal_in_file_manager(item_path: &str) -> Result<(), String> {
-    let trimmed = item_path.trim();
-    if trimmed.is_empty() {
+    if item_path.is_empty() {
         return Err("Empty target".to_owned());
     }
 
-    match resolve_reveal_strategy(Path::new(trimmed)) {
+    match resolve_reveal_strategy(Path::new(item_path)) {
         RevealStrategy::OpenParentDirectory(parent) => {
-            open_external_target(&parent.to_string_lossy())
+            open_local_path_raw(&parent.to_string_lossy())
         }
         RevealStrategy::RevealItem => {
-            if try_open_via_portal(trimmed, PortalOpenKind::RevealContainingDirectory)
+            if try_open_via_portal(item_path, PortalOpenKind::RevealContainingDirectory)
                 == PortalOpenOutcome::Handled
             {
                 return Ok(());
             }
 
-            let fallback_dir = Path::new(trimmed)
+            let fallback_dir = Path::new(item_path)
                 .parent()
                 .and_then(|p| p.to_str())
                 .filter(|s| !s.is_empty())
-                .unwrap_or(trimmed);
+                .unwrap_or(item_path);
             spawn_xdg_open(fallback_dir)
         }
     }
@@ -462,7 +474,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);
-        let batch_dir = base.join("batch");
+        let batch_dir = base.join("batch ");
         let target_dir = base.join("elsewhere");
         std::fs::create_dir_all(&batch_dir).unwrap();
         std::fs::create_dir_all(&target_dir).unwrap();
@@ -482,6 +494,7 @@ mod tests {
             resolve_reveal_strategy(&link),
             RevealStrategy::OpenParentDirectory(batch_dir.clone())
         );
+        assert!(batch_dir.to_string_lossy().ends_with("batch "));
 
         let _ = std::fs::remove_dir_all(&base);
     }
