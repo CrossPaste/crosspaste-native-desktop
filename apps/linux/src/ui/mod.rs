@@ -8,6 +8,7 @@
 pub mod bubble_editor;
 pub mod card_strip;
 pub mod color_picker;
+pub mod detail_dialog;
 pub mod icons;
 pub mod main_window;
 pub mod media_cache;
@@ -19,22 +20,21 @@ pub mod tray;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::process::Command;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crosspaste_ui_core::{
-    AppHost, DEFAULT_HISTORY_LIMIT, DEFAULT_NOTIFICATION_DURATION_MS, GUIDE_GITHUB_URL,
-    LayoutDirection, LocaleListener, LocaleSnapshot, LocaleSubscriptionHandle,
-    NotificationListener, NotificationMessageType, NotificationSubscriptionHandle,
-    PasteCardViewModel, PasteEditOutcome, PasteKind, PasteTagViewModel, PasteWriteMode,
-    PluginItemViewModel, PluginListSnapshot, PluginRunResult, PluginsListener,
-    PluginsSubscriptionHandle, SettingsListener, SettingsPatch, SettingsSnapshot,
-    SettingsSubscriptionHandle, ShortcutAction, ShortcutPasteKind, ShortcutsListener,
-    ShortcutsSnapshot, ShortcutsSubscriptionHandle, SyncProgressListener, SyncProgressSnapshot,
-    SyncProgressSubscriptionHandle, TextArg, ThemeMode, ThemePalette, UiError, UiNotification,
-    UpdateCheckEvaluation, default_shortcuts_snapshot, resolve_theme_palette, translate_for_locale,
+    AppHost, DEFAULT_HISTORY_LIMIT, DEFAULT_NOTIFICATION_DURATION_MS, LayoutDirection,
+    LocaleListener, LocaleSnapshot, LocaleSubscriptionHandle, NotificationListener,
+    NotificationMessageType, NotificationSubscriptionHandle, PasteCardViewModel, PasteEditOutcome,
+    PasteKind, PasteTagViewModel, PasteWriteMode, PluginItemViewModel, PluginListSnapshot,
+    PluginRunResult, PluginsListener, PluginsSubscriptionHandle, SettingsListener, SettingsPatch,
+    SettingsSnapshot, SettingsSubscriptionHandle, ShortcutAction, ShortcutPasteKind,
+    ShortcutsListener, ShortcutsSnapshot, ShortcutsSubscriptionHandle, SyncProgressListener,
+    SyncProgressSnapshot, SyncProgressSubscriptionHandle, TextArg, ThemeMode, ThemePalette,
+    UiError, UiNotification, UpdateCheckEvaluation, default_shortcuts_snapshot,
+    resolve_theme_palette, translate_for_locale,
 };
 use gtk4::gdk;
 use gtk4::gio;
@@ -56,6 +56,7 @@ use crate::ocr::{OcrFailure, extract_text_from_images};
 use crate::paste_action::{
     PasteActionController, PasteDispatchResult, PasteExecutionPlan, ShortcutPastePlan,
 };
+use crate::portal_settings::{self, PortalColorSchemeHandle};
 use crate::search_keys::{
     FocusZone, KeyPhase, LogicalKey, SearchKeyState, SearchKeyStroke, SearchWindowKeyAction,
     resolve_search_window_key,
@@ -66,6 +67,7 @@ use crate::source_icon_cropper::side_card_request_size;
 use crate::ui::bubble_editor::{BubbleEditorAnchor, BubbleEditorCallbacks, BubbleEditorWindow};
 use crate::ui::card_strip::{CardStripCallbacks, HorizontalCardStrip};
 use crate::ui::color_picker::open_color_picker_dialog;
+use crate::ui::detail_dialog::{PasteDetailCallbacks, PasteDetailInput, open_paste_detail_dialog};
 use crate::ui::main_window::{MainWindowCallbacks, MainWindowController};
 use crate::ui::media_cache::{MediaCache, MediaRequest, MediaResult, MediaWorker};
 use crate::ui::paste_card::{
@@ -154,6 +156,7 @@ enum UiEvent {
     HideSearchForAutoPaste,
     OcrFinished(Result<Option<OcrOutcome>, OcrFailure>),
     PluginFinished(Result<PluginRunResult, UiError>),
+    SystemDarkChanged(Option<bool>),
 }
 
 struct EventBridge {
@@ -253,9 +256,17 @@ fn drain_history_mailbox_on_main_thread() {
 /// `AlreadyRunning`, while headless-vs-GUI single-instance contention remains enforced by
 /// `crosspaste-app`'s `app.lock`.
 pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::ExitCode {
+    // Initialize GTK before constructing `gtk4::Application` so secondary instances open the
+    // default `GdkDisplay` prior to remote command-line forwarding; on GTK 4.8 this ensures
+    // `gtk_application_add_platform_data` forwards legacy X11 `DESKTOP_STARTUP_ID` (which GDK
+    // consumes from the environment during option parsing) to the primary instance.
+    let _ = gtk4::init();
+
     let app = gtk4::Application::builder()
         .application_id(APPLICATION_ID)
-        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .flags(
+            gio::ApplicationFlags::HANDLES_COMMAND_LINE | gio::ApplicationFlags::SEND_ENVIRONMENT,
+        )
         .build();
 
     let capabilities = Rc::new(capabilities);
@@ -276,7 +287,8 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
         let existing = ACTIVE_SHELL.with(|slot| slot.borrow().clone());
         if let Some(shell) = existing {
             if !options.start_minimized {
-                shell.reopen_window();
+                let activation_token = extract_activation_token(cmd_line);
+                shell.reopen_window_with_token(activation_token);
             } else {
                 info!("CrossPaste is already running in the background");
             }
@@ -312,6 +324,14 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
         glib::ExitCode::SUCCESS.into()
     });
 
+    // Support direct D-Bus `org.freedesktop.Application.Activate` invocations (e.g. `gapplication launch`).
+    app.connect_activate(|_| {
+        let existing = ACTIVE_SHELL.with(|slot| slot.borrow().clone());
+        if let Some(shell) = existing {
+            shell.reopen_window_with_token(None);
+        }
+    });
+
     // Handle SIGTERM / SIGINT cleanly on the GLib main loop so desktop session logout, systemd,
     // and package verification trigger graceful host shutdown (releasing `app.lock` and removing
     // `crosspaste.pid`) instead of abrupt default signal termination.
@@ -321,23 +341,26 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
         let slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
         let slot_for_cb = slot.clone();
         let src = glib::unix_signal_add_local(signum, move || {
-            slot_for_cb.borrow_mut().take();
             info!(
                 signal = signum,
-                "Received termination signal; shutting down CrossPaste cleanly"
+                "Received termination signal; attempting clean CrossPaste shutdown"
             );
-            let handled = ACTIVE_SHELL.with(|slot| {
+            let exited = ACTIVE_SHELL.with(|slot| {
                 if let Some(shell) = slot.borrow().as_ref().cloned() {
-                    shell.quit_application();
-                    true
+                    shell.quit_application()
                 } else {
-                    false
+                    app_for_sig.quit();
+                    true
                 }
             });
-            if !handled {
-                app_for_sig.quit();
+            if exited {
+                slot_for_cb.borrow_mut().take();
+                glib::ControlFlow::Break
+            } else {
+                // Keep the signal handler armed while storage migration is active so repeated
+                // SIGTERM/SIGINT signals cannot terminate the process mid-copy.
+                glib::ControlFlow::Continue
             }
-            glib::ControlFlow::Break
         });
         *slot.borrow_mut() = Some(src);
         signal_sources.push(slot);
@@ -386,6 +409,7 @@ struct ShellController {
     wayland_shortcuts_state: RefCell<WaylandShortcutsSnapshot>,
     wayland_suppression: Option<Arc<HotkeySuppression>>,
     network_monitor: RefCell<Option<LinuxNetworkWakeMonitor>>,
+    portal_color_scheme: RefCell<Option<PortalColorSchemeHandle>>,
     paste_panel: RefCell<Option<Rc<PastePanelController>>>,
     paste_controller: Arc<PasteActionController>,
     events: Arc<EventBridge>,
@@ -412,6 +436,7 @@ struct ShellController {
     font_family: RefCell<String>,
     theme_mode: Cell<ThemeMode>,
     is_system_dark: Cell<bool>,
+    portal_dark_override: Cell<Option<bool>>,
     palette: Cell<ThemePalette>,
     metrics: Cell<SearchWindowMetrics>,
     focused_zone: Cell<FocusZone>,
@@ -539,7 +564,15 @@ impl ShellController {
                 let w = shell_weak.clone();
                 Rc::new(move || {
                     if let Some(shell) = w.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-                        shell.open_external_target(GUIDE_GITHUB_URL);
+                        let locale = shell.locale_code.borrow().clone();
+                        shell.open_external_target(&CrossPasteWebUrl::tutorial_url(&locale));
+                        shell.top_bar.set_tutorial_visible(false);
+                        if let Some(host) = shell.lifecycle.active_host() {
+                            let _ = host.update_settings(SettingsPatch {
+                                show_tutorial: Some(false),
+                                ..Default::default()
+                            });
+                        }
                     }
                 })
             },
@@ -682,6 +715,14 @@ impl ShellController {
                     }
                 })
             },
+            on_clear_filters: {
+                let w = shell_weak.clone();
+                Rc::new(move || {
+                    if let Some(shell) = w.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
+                        shell.clear_all_search_filters();
+                    }
+                })
+            },
             translate: translate_fn,
         };
         let card_strip = HorizontalCardStrip::new(metrics, card_strip_callbacks);
@@ -747,6 +788,11 @@ impl ShellController {
             None => Arc::new(PasteActionController::new()),
         };
 
+        let events_for_portal_dark = events.clone();
+        let portal_color_scheme = PortalColorSchemeHandle::start(Box::new(move |is_dark| {
+            events_for_portal_dark.post(UiEvent::SystemDarkChanged(is_dark));
+        }));
+
         let controller = Rc::new(Self {
             app: app.clone(),
             window: window.clone(),
@@ -767,6 +813,7 @@ impl ShellController {
             wayland_shortcuts_state: RefCell::new(WaylandShortcutsSnapshot::default()),
             wayland_suppression,
             network_monitor: RefCell::new(None),
+            portal_color_scheme: RefCell::new(Some(portal_color_scheme)),
             paste_panel: RefCell::new(None),
             paste_controller,
             events,
@@ -789,6 +836,7 @@ impl ShellController {
             font_family: RefCell::new(String::new()),
             theme_mode: Cell::new(theme_mode),
             is_system_dark: Cell::new(is_system_dark),
+            portal_dark_override: Cell::new(None),
             palette: Cell::new(palette),
             metrics: Cell::new(metrics),
             focused_zone: Cell::new(FocusZone::SearchInput),
@@ -1002,14 +1050,16 @@ impl ShellController {
             self.window.add_controller(bubble_key);
         }
 
-        // System dark-theme change notification via GtkSettings.
+        // System dark-theme change notification via GtkSettings (used whenever XDG portal has
+        // no explicit dark/light preference).
         if let Some(gtk_settings) = gtk4::Settings::default() {
             let shell = self.clone();
-            gtk_settings.connect_gtk_application_prefer_dark_theme_notify(move |settings| {
-                shell
-                    .is_system_dark
-                    .set(settings.is_gtk_application_prefer_dark_theme());
-                shell.reapply_theme_and_metrics();
+            gtk_settings.connect_gtk_application_prefer_dark_theme_notify(move |_| {
+                shell.refresh_system_dark_preference();
+            });
+            let shell_theme = self.clone();
+            gtk_settings.connect_gtk_theme_name_notify(move |_| {
+                shell_theme.refresh_system_dark_preference();
             });
         }
 
@@ -1059,6 +1109,7 @@ impl ShellController {
         self.set_ctrl_held(false);
 
         // Kotlin parity: on window open, clear search query, reset scroll to index 0, select index 0.
+        self.top_bar.reset_composing();
         self.top_bar.set_search_text_silently("");
         self.top_bar.close_type_menu();
         self.top_bar.cancel_tag_editing();
@@ -1115,7 +1166,10 @@ impl ShellController {
         if self.capabilities.display_server != DisplayServer::X11 {
             return;
         }
-        let mon = active_monitor_geometry(DisplayServer::X11);
+        let mut mon = active_monitor_geometry(DisplayServer::X11);
+        if let Some(workarea) = x11_window::query_x11_workarea() {
+            mon = mon.intersect_x11_workarea(workarea);
+        }
         let metrics = self.metrics.get();
         let pid = std::process::id();
         let dock_once = move |win_weak: &glib::WeakRef<gtk4::ApplicationWindow>| {
@@ -1276,6 +1330,9 @@ impl ShellController {
         if let Some(mon) = self.network_monitor.borrow_mut().take() {
             mon.stop();
         }
+        if let Some(mut portal_theme) = self.portal_color_scheme.borrow_mut().take() {
+            portal_theme.shutdown();
+        }
         if let Some(src) = self.update_startup_source.borrow_mut().take() {
             src.remove();
         }
@@ -1321,20 +1378,24 @@ impl ShellController {
         }
     }
 
+    fn reopen_window_with_token(self: &Rc<Self>, activation_token: Option<String>) {
+        if let Some(token) = activation_token {
+            self.window.set_startup_id(&token);
+        }
+        self.reopen_window();
+        if self.capabilities.display_server == DisplayServer::X11 {
+            let pid = std::process::id();
+            glib::idle_add_local_once(move || {
+                x11_window::raise_x11_window("CrossPaste Search", pid, true);
+            });
+        }
+    }
+
     fn toggle_window(self: &Rc<Self>, activation_token: Option<String>) {
         if self.window.is_visible() {
             self.close_or_hide_window_returning_focus(true);
         } else {
-            if let Some(token) = activation_token {
-                self.window.set_startup_id(&token);
-            }
-            self.reopen_window();
-            if self.capabilities.display_server == DisplayServer::X11 {
-                let pid = std::process::id();
-                glib::idle_add_local_once(move || {
-                    x11_window::raise_x11_window("CrossPaste Search", pid, true);
-                });
-            }
+            self.reopen_window_with_token(activation_token);
         }
     }
 
@@ -1352,6 +1413,7 @@ impl ShellController {
         let prev = self.prev_target_window.borrow().clone();
         self.window_visible.set(false);
         self.set_ctrl_held(false);
+        self.top_bar.reset_composing();
         self.top_bar.close_type_menu();
         self.close_detail_dialog();
         self.detach_history();
@@ -1469,6 +1531,13 @@ impl ShellController {
             {
                 notif.set_body(Some(body));
             }
+            notif.set_icon(&gio::ThemedIcon::new(APPLICATION_ID));
+            let priority = match kind {
+                NotificationMessageType::Error => gio::NotificationPriority::Urgent,
+                NotificationMessageType::Warning => gio::NotificationPriority::High,
+                _ => gio::NotificationPriority::Normal,
+            };
+            notif.set_priority(priority);
             self.app.send_notification(Some(desktop_id), &notif);
         }
     }
@@ -1557,13 +1626,44 @@ impl ShellController {
         });
     }
 
-    fn quit_application(&self) {
+    fn refresh_system_dark_preference(self: &Rc<Self>) {
+        let next = self
+            .portal_dark_override
+            .get()
+            .unwrap_or_else(detect_gtk_dark_preference);
+        if self.is_system_dark.replace(next) != next {
+            self.reapply_theme_and_metrics();
+        }
+    }
+
+    fn is_storage_migrating(&self) -> bool {
+        self.main_window
+            .borrow()
+            .as_ref()
+            .is_some_and(|mw| mw.is_migrating.get())
+    }
+
+    /// Initiates clean application shutdown, returning `false` when blocked by an in-progress
+    /// storage migration so callers (such as Unix signal handlers) remain armed.
+    fn quit_application(&self) -> bool {
+        if self.is_storage_migrating() {
+            let msg = self.translate("storage_migration_title");
+            self.notify_visible_or_desktop(
+                "storage-migration-guard",
+                &msg,
+                Some(&self.translate("loading")),
+                NotificationMessageType::Warning,
+                3_000,
+            );
+            return false;
+        }
         self.window_visible.set(false);
         self.shutdown_system_services();
         self.shutdown_floating_windows();
         self.detach_all_subscriptions();
         self.hold_guard.borrow_mut().take();
         self.app.quit();
+        true
     }
 
     fn start_host(&self) {
@@ -1735,20 +1835,13 @@ impl ShellController {
                     let dur = notif
                         .duration_ms
                         .unwrap_or(DEFAULT_NOTIFICATION_DURATION_MS);
-                    self.show_toast(
+                    self.notify_visible_or_desktop(
+                        "crosspaste-core-notification",
                         &notif.title,
                         notif.message.as_deref(),
                         notif.message_type,
                         dur,
                     );
-                    if let Some(mw) = self.main_window.borrow().as_ref() {
-                        mw.show_toast(
-                            &notif.title,
-                            notif.message.as_deref(),
-                            notif.message_type,
-                            dur,
-                        );
-                    }
                 }
                 UiEvent::TagsLoaded(tags) => {
                     let active = self.store.borrow().tag_filter();
@@ -2031,6 +2124,10 @@ impl ShellController {
                         );
                     }
                 },
+                UiEvent::SystemDarkChanged(pref) => {
+                    self.portal_dark_override.set(pref);
+                    self.refresh_system_dark_preference();
+                }
             }
         }
     }
@@ -2497,17 +2594,53 @@ impl ShellController {
         let store = self.store.borrow();
         let is_empty = store.items().is_empty();
         if !is_empty {
-            self.card_strip.set_empty_state(false, "");
+            self.card_strip.set_empty_state(false, "", false);
             return;
         }
-        let msg = if let Some(err) = store.error_message() {
-            err.to_owned()
+        let has_active_filters = !store.search_text().trim().is_empty()
+            || !store.pending_search_text().trim().is_empty()
+            || store.kind_filter().is_some()
+            || store.tag_filter().is_some();
+        let (msg, show_clear) = if let Some(err) = store.error_message() {
+            (err.to_owned(), false)
         } else if store.is_loading() {
-            "Loading clipboard history…".to_owned()
+            (self.translate("loading"), false)
+        } else if has_active_filters {
+            (self.translate("no_matching_items"), true)
         } else {
-            self.translate("no_pasteboard_activity_detected_yet")
+            (self.translate("no_pasteboard_activity_detected_yet"), false)
         };
-        self.card_strip.set_empty_state(true, &msg);
+        self.card_strip.set_empty_state(true, &msg, show_clear);
+    }
+
+    fn clear_all_search_filters(self: &Rc<Self>) {
+        self.top_bar.reset_composing();
+        self.top_bar.set_search_text_silently("");
+        self.top_bar.set_active_kind(None);
+        let tags = self.tags.borrow().clone();
+        self.top_bar.set_tags(tags, None);
+        self.card_strip.clear_scroll_anchor();
+        {
+            let mut store = self.store.borrow_mut();
+            store.set_search_text(String::new());
+            store.set_kind_filter(None);
+            store.set_tag_filter(None);
+        }
+        self.card_strip.scroll_to_start();
+        self.refresh_empty_state();
+    }
+
+    fn is_card_title_editing(&self) -> bool {
+        // In GTK4, focusing a `GtkEntry` places keyboard focus on its internal `GtkText` child,
+        // while `cp-card-title-entry` sits on the parent `GtkEntry`. Walk up the ancestor chain.
+        let mut current = gtk4::prelude::GtkWindowExt::focus(&self.window);
+        while let Some(widget) = current {
+            if widget.has_css_class("cp-card-title-entry") {
+                return true;
+            }
+            current = widget.parent();
+        }
+        false
     }
 
     // ========================================================================
@@ -2559,6 +2692,14 @@ impl ShellController {
                 self.quit_application();
                 return glib::Propagation::Stop;
             }
+            // Do not hijack keys (including Escape, Tab, Ctrl+Y, Ctrl+1..9) while an inline card
+            // title editor or search-input IME composition is active.
+            if self.is_card_title_editing()
+                || (self.focused_zone.get() == FocusZone::SearchInput
+                    && self.top_bar.is_composing())
+            {
+                return glib::Propagation::Proceed;
+            }
             if ctrl && matches!(key, gdk::Key::y | gdk::Key::Y) {
                 if let Some(paste_id) = self.store.borrow().selected_id() {
                     self.open_detail_dialog(paste_id);
@@ -2592,8 +2733,9 @@ impl ShellController {
             }
         }
 
-        // Do not hijack keys while inline tag input or IME preedit is active.
-        if self.top_bar.is_tag_inline_editing()
+        // Do not hijack keys while inline tag input, inline card title edit, or IME preedit is active.
+        if self.is_card_title_editing()
+            || self.top_bar.is_tag_inline_editing()
             || (self.focused_zone.get() == FocusZone::SearchInput && self.top_bar.is_composing())
         {
             return glib::Propagation::Proceed;
@@ -2931,6 +3073,13 @@ impl ShellController {
                 });
             }
             ShortcutAction::HideWindow => {
+                // Never hide the Search Window mid-IME composition.
+                if self.window.is_visible()
+                    && self.focused_zone.get() == FocusZone::SearchInput
+                    && self.top_bar.is_composing()
+                {
+                    return;
+                }
                 // Match Kotlin `DesktopShortKeysAction.hideWindow`: one trigger closes one layer
                 // when Search Window has an open popup/inline editor/dialog; otherwise hide open
                 // CrossPaste windows (Search Window, Main Window when no modal is active, Paste Panel).
@@ -3349,7 +3498,14 @@ impl ShellController {
             }
             PasteKind::File | PasteKind::Image => {
                 if let Some(path) = card.primary_file_path.as_deref() {
-                    self.open_external_target(path);
+                    // For multi-file / multi-image cards, reveal the first file inside its
+                    // containing directory (Portal `OpenDirectory(file_fd)` / `xdg-open parent`),
+                    // matching macOS Finder / Windows Explorer.
+                    if card.file_count.unwrap_or(0) > 1 {
+                        self.reveal_in_file_manager(path);
+                    } else {
+                        self.open_external_target(path);
+                    }
                 } else {
                     self.show_toast(
                         &self.translate("file_not_found"),
@@ -3388,14 +3544,23 @@ impl ShellController {
     }
 
     fn open_external_target(&self, target: &str) {
-        if let Err(err) = Command::new("xdg-open").arg(target).spawn() {
-            self.show_toast(
-                &format!("Failed to open: {err}"),
-                None,
-                NotificationMessageType::Warning,
-                3_000,
-            );
-        }
+        let target_owned = target.to_owned();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            if let Err(err) = portal_settings::open_external_target(&target_owned) {
+                events.post(UiEvent::SimpleError(format!("Failed to open: {err}")));
+            }
+        });
+    }
+
+    fn reveal_in_file_manager(&self, item_path: &str) {
+        let path_owned = item_path.to_owned();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            if let Err(err) = portal_settings::reveal_in_file_manager(&path_owned) {
+                events.post(UiEvent::SimpleError(format!("Failed to open: {err}")));
+            }
+        });
     }
 
     fn open_color_picker(self: &Rc<Self>, paste_id: i64, initial_argb: i32) {
@@ -3549,82 +3714,110 @@ impl ShellController {
         self.close_detail_dialog();
         let dialog_id = self.next_dialog_id();
 
-        let dlg = gtk4::Window::builder()
-            .transient_for(&self.window)
-            .modal(false)
-            .title(detail.title.as_deref().unwrap_or("CrossPaste Detail"))
-            .default_width(520)
-            .default_height(380)
-            .build();
+        let relative_time = host
+            .format_relative_times(&[detail.created_at_ms])
+            .into_iter()
+            .next()
+            .map(|rt| rt.label);
+        let all_tags = self.tags.borrow().clone();
+        let palette = self.palette.get();
+        let scale_factor = self.window.scale_factor().max(1) as u32;
+        let icon_req_px = side_card_request_size(
+            (self.metrics.get().card_title_height.max(1) as u32).saturating_mul(scale_factor),
+        );
 
-        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-        body.set_margin_top(16);
-        body.set_margin_bottom(16);
-        body.set_margin_start(16);
-        body.set_margin_end(16);
+        let (cached_source_icon, cached_image) = {
+            let cache = self.media_cache.borrow();
+            let src_icon = detail
+                .source_icon_path
+                .as_deref()
+                .and_then(|p| cache.get_source_icon(p, icon_req_px));
+            let img = detail
+                .image_path
+                .as_deref()
+                .or_else(|| detail.file_paths.first().map(String::as_str))
+                .and_then(|p| cache.get_image(p).flatten().cloned());
+            (src_icon, img)
+        };
 
-        let text_content = detail
-            .full_text
-            .as_deref()
-            .or(detail.url.as_deref())
-            .map(|s| sanitize_for_gtk_label(s).into_owned())
-            .unwrap_or_else(|| detail.file_paths.join("\n"));
+        let shell_copy = Rc::downgrade(self);
+        let shell_paste = Rc::downgrade(self);
+        let shell_primary = Rc::downgrade(self);
+        let shell_del = Rc::downgrade(self);
+        let shell_tag = Rc::downgrade(self);
+        let shell_url = Rc::downgrade(self);
+        let shell_closed = Rc::downgrade(self);
+        let shell_tr = Rc::downgrade(self);
+        let shell_tra = Rc::downgrade(self);
 
-        let text_view = gtk4::TextView::new();
-        text_view.set_editable(false);
-        text_view.set_wrap_mode(gtk4::WrapMode::WordChar);
-        text_view.buffer().set_text(&text_content);
-
-        let scrolled = gtk4::ScrolledWindow::builder()
-            .hexpand(true)
-            .vexpand(true)
-            .child(&text_view)
-            .build();
-        body.append(&scrolled);
-
-        let close_btn = gtk4::Button::with_label("Close");
-        close_btn.set_halign(gtk4::Align::End);
-        let dlg_weak_btn = dlg.downgrade();
-        close_btn.connect_clicked(move |_| {
-            if let Some(d) = dlg_weak_btn.upgrade() {
-                d.close();
-            }
-        });
-        body.append(&close_btn);
-
-        // Esc closes the focused detail window cleanly.
-        {
-            let dlg_weak = dlg.downgrade();
-            let key_ctrl = gtk4::EventControllerKey::new();
-            key_ctrl.connect_key_pressed(move |_, k, _, _| {
-                if k == gdk::Key::Escape {
-                    if let Some(d) = dlg_weak.upgrade() {
-                        d.close();
-                    }
-                    glib::Propagation::Stop
-                } else {
-                    glib::Propagation::Proceed
+        let callbacks = PasteDetailCallbacks {
+            on_copy: Rc::new(move |id| {
+                if let Some(shell) = shell_copy.upgrade() {
+                    shell.spawn_copy_only(id);
                 }
-            });
-            dlg.add_controller(key_ctrl);
-        }
+            }),
+            on_paste: Rc::new(move |id| {
+                if let Some(shell) = shell_paste.upgrade() {
+                    shell.trigger_paste_ids(vec![id], PasteWriteMode::Default);
+                }
+            }),
+            on_paste_primary: Rc::new(move |id| {
+                if let Some(shell) = shell_primary.upgrade() {
+                    shell.trigger_paste_ids(vec![id], PasteWriteMode::PrimaryOnly);
+                }
+            }),
+            on_delete: Rc::new(move |id| {
+                if let Some(shell) = shell_del.upgrade() {
+                    shell.spawn_delete_paste(id);
+                }
+            }),
+            on_toggle_tag: Rc::new(move |pid, tid| {
+                if let Some(shell) = shell_tag.upgrade() {
+                    shell.spawn_toggle_paste_tag(pid, tid);
+                }
+            }),
+            on_open_url: Rc::new(move |url| {
+                if let Some(shell) = shell_url.upgrade() {
+                    shell.open_external_target(&url);
+                }
+            }),
+            on_closed: Rc::new(move || {
+                if let Some(shell) = shell_closed.upgrade()
+                    && let Ok(mut slot) = shell.detail_dialog.try_borrow_mut()
+                    && slot
+                        .as_ref()
+                        .is_some_and(|(cur_id, _)| *cur_id == dialog_id)
+                {
+                    slot.take();
+                }
+            }),
+            translate: Rc::new(move |key| {
+                shell_tr
+                    .upgrade()
+                    .map(|s| s.translate(key))
+                    .unwrap_or_else(|| key.to_owned())
+            }),
+            translate_arg: Rc::new(move |key, arg_name, arg_val| {
+                shell_tra
+                    .upgrade()
+                    .map(|s| s.translate_with_arg(key, arg_name, arg_val))
+                    .unwrap_or_else(|| key.to_owned())
+            }),
+        };
 
-        let shell_weak = Rc::downgrade(self);
-        dlg.connect_close_request(move |_| {
-            if let Some(shell) = shell_weak.upgrade()
-                && let Ok(mut slot) = shell.detail_dialog.try_borrow_mut()
-                && slot
-                    .as_ref()
-                    .is_some_and(|(cur_id, _)| *cur_id == dialog_id)
-            {
-                slot.take();
-            }
-            glib::Propagation::Proceed
-        });
-
-        dlg.set_child(Some(&body));
-        *self.detail_dialog.borrow_mut() = Some((dialog_id, dlg.clone()));
-        dlg.present();
+        let dlg = open_paste_detail_dialog(
+            &self.window,
+            PasteDetailInput {
+                detail: &detail,
+                palette,
+                relative_time: relative_time.as_deref(),
+                all_tags: &all_tags,
+                cached_source_icon: cached_source_icon.as_ref(),
+                cached_image: cached_image.as_ref(),
+            },
+            callbacks,
+        );
+        *self.detail_dialog.borrow_mut() = Some((dialog_id, dlg));
     }
 
     // ========================================================================
@@ -3692,6 +3885,50 @@ impl ShellController {
             translate_for_locale(&locale, key, &args)
         }
     }
+}
+
+fn lookup_platform_data_string(data: Option<&glib::Variant>, key: &str) -> Option<String> {
+    let dict = glib::VariantDict::new(data);
+    dict.lookup::<String>(key)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_activation_token_from_sources(
+    platform_data: Option<&glib::Variant>,
+    env_xdg_activation_token: Option<&str>,
+    env_desktop_startup_id: Option<&str>,
+) -> Option<String> {
+    // Prefer modern Wayland `XDG_ACTIVATION_TOKEN` / `activation-token` over legacy X11
+    // `DESKTOP_STARTUP_ID` / `desktop-startup-id` so GTK 4.8's platform_data startup ID never
+    // shadows a Wayland activation token delivered via `SEND_ENVIRONMENT`.
+    lookup_platform_data_string(platform_data, "activation-token")
+        .or_else(|| {
+            env_xdg_activation_token
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| lookup_platform_data_string(platform_data, "desktop-startup-id"))
+        .or_else(|| {
+            env_desktop_startup_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+fn extract_activation_token(cmd_line: &gio::ApplicationCommandLine) -> Option<String> {
+    let platform_data = cmd_line.platform_data();
+    let env_xdg = cmd_line.getenv("XDG_ACTIVATION_TOKEN");
+    let env_startup = cmd_line.getenv("DESKTOP_STARTUP_ID");
+    extract_activation_token_from_sources(
+        platform_data.as_ref(),
+        env_xdg.as_deref(),
+        env_startup.as_deref(),
+    )
 }
 
 fn detect_gtk_dark_preference() -> bool {
@@ -3886,5 +4123,41 @@ mod tests {
 
         // 3. Validate flush full-height cropped source icon canvas geometry inside GTK4 header.
         crate::ui::paste_card::assert_xvfb_source_icon_canvas_layout();
+    }
+
+    #[test]
+    fn extracts_activation_token_with_xdg_precedence_over_legacy_startup_id() {
+        let dict = glib::VariantDict::new(None);
+        dict.insert("desktop-startup-id", "startup-123");
+        let variant = dict.end();
+        assert_eq!(
+            extract_activation_token_from_sources(Some(&variant), None, None),
+            Some("startup-123".to_owned())
+        );
+
+        // Wayland `XDG_ACTIVATION_TOKEN` from SEND_ENVIRONMENT takes precedence over legacy
+        // `desktop-startup-id` in platform_data.
+        assert_eq!(
+            extract_activation_token_from_sources(Some(&variant), Some("wl-env-789"), None),
+            Some("wl-env-789".to_owned())
+        );
+
+        let dict2 = glib::VariantDict::new(None);
+        dict2.insert("activation-token", "xdg-token-456");
+        dict2.insert("desktop-startup-id", "fallback-789");
+        let variant2 = dict2.end();
+        assert_eq!(
+            extract_activation_token_from_sources(Some(&variant2), Some("wl-env-789"), None),
+            Some("xdg-token-456".to_owned())
+        );
+
+        assert_eq!(
+            extract_activation_token_from_sources(None, None, Some("legacy-env-000")),
+            Some("legacy-env-000".to_owned())
+        );
+        assert_eq!(
+            extract_activation_token_from_sources(None, None, None),
+            None
+        );
     }
 }

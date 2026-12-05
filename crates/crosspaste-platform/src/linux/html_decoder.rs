@@ -151,7 +151,13 @@ fn decode_utf32(bytes: &[u8], big_endian: bool) -> String {
 /// Scans the leading ASCII prefix for `<?xml ... encoding="...">` or `<meta ... charset=...>`.
 fn extract_declared_charset(bytes: &[u8]) -> Option<String> {
     let limit = bytes.len().min(DECLARATION_SCAN_LIMIT);
-    let head: String = bytes[..limit].iter().map(|&b| char::from(b)).collect();
+    // Keep the scanned prefix strictly ASCII (1 byte per char) by mapping non-ASCII bytes to
+    // spaces. XML/HTML tag names, attribute names, quotes, and IANA charset labels are all ASCII,
+    // and keeping 1:1 byte-to-char indices prevents UTF-8 char-boundary panics when slicing.
+    let head: String = bytes[..limit]
+        .iter()
+        .map(|&b| if b < 0x80 { b as char } else { ' ' })
+        .collect();
     let lower = head.to_ascii_lowercase();
 
     if let Some(enc) = find_xml_encoding(&head, &lower) {
@@ -278,5 +284,24 @@ mod tests {
         }
         assert_eq!(decode(&bytes, Some("utf-16le")), sample);
         assert_eq!(decode(&bytes, None), sample);
+    }
+
+    #[test]
+    fn meta_tag_followed_by_non_ascii_bytes_does_not_panic() {
+        // Construct payloads with `<meta` followed by multi-byte UTF-8 CJK/emoji text across
+        // every odd/even offset around the 256-byte scan window so any char-boundary slicing bug
+        // would immediately panic.
+        for pad in 0..8 {
+            let prefix = " ".repeat(pad);
+            let long_cjk = "中文测试🚀".repeat(80);
+            let html = format!("{prefix}<meta name=\"desc\" content=\"{long_cjk}\"><p>正文</p>");
+            assert_eq!(decode(html.as_bytes(), None), html);
+        }
+
+        let utf8_meta = format!(
+            "<meta name=\"title\" content=\"{}\" charset=\"utf-8\"><p>你好</p>",
+            "测试".repeat(20)
+        );
+        assert_eq!(decode(utf8_meta.as_bytes(), None), utf8_meta);
     }
 }

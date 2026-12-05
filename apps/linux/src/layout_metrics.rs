@@ -147,6 +147,38 @@ impl MonitorGeometry {
         )
     }
 
+    /// Intersects this monitor's logical bounds with an X11 `_NET_WORKAREA` rectangle (expressed in
+    /// device pixels) so bottom-docked windows sit above bottom panels/taskbars when present.
+    pub fn intersect_x11_workarea(self, workarea_device: (i32, i32, i32, i32)) -> Self {
+        let s = self.scale_factor.max(1);
+        let wx = workarea_device.0 / s;
+        let wy = workarea_device.1 / s;
+        let ww = workarea_device.2 / s;
+        let wh = workarea_device.3 / s;
+        if ww <= 0 || wh <= 0 {
+            return self;
+        }
+        let left = self.x.max(wx);
+        let top = self.y.max(wy);
+        let right = self.x.saturating_add(self.width).min(wx.saturating_add(ww));
+        let bottom = self
+            .y
+            .saturating_add(self.height)
+            .min(wy.saturating_add(wh));
+        let width = right.saturating_sub(left);
+        let height = bottom.saturating_sub(top);
+        if width <= 0 || height <= 0 {
+            return self;
+        }
+        Self {
+            x: left,
+            y: top,
+            width,
+            height,
+            scale_factor: s,
+        }
+    }
+
     /// Returns whether an X11 pointer `(px, py)` in device pixels lies inside this monitor.
     pub fn contains_device_point(self, px: i32, py: i32) -> bool {
         let (dx, dy, dw, dh) = self.device_rect();
@@ -339,5 +371,25 @@ mod tests {
             }
         );
         assert_eq!(min_clamped.y + min_clamped.height, 1600);
+    }
+
+    #[test]
+    fn intersect_x11_workarea_respects_bottom_taskbar_and_ignores_disjoint() {
+        let mon = MonitorGeometry {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1,
+        };
+        // 44px bottom panel: workarea is (0, 0, 1920, 1036).
+        let clamped = mon.intersect_x11_workarea((0, 0, 1920, 1036));
+        assert_eq!(clamped.height, 1036);
+        let bounds = clamped.bottom_docked_x11_bounds(SearchWindowMetrics::default(), 0);
+        assert_eq!(bounds.y + bounds.height, 1036);
+
+        // Disjoint workarea (e.g. another monitor) keeps original monitor unchanged.
+        let disjoint = mon.intersect_x11_workarea((1920, 0, 1920, 1080));
+        assert_eq!(disjoint, mon);
     }
 }

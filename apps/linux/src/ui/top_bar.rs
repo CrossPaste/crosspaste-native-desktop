@@ -52,6 +52,7 @@ pub struct SearchTopBar {
     enter_keycap: gtk4::Button,
     double_click_keycap: gtk4::Button,
     tutorial_button: gtk4::Button,
+    tutorial_label: gtk4::Label,
     type_filter_button: gtk4::Button,
     type_filter_icon: gtk4::Image,
     type_popover: gtk4::Popover,
@@ -67,6 +68,7 @@ pub struct SearchTopBar {
     // Interactive state
     search_debounce_source: RefCell<Option<glib::SourceId>>,
     is_composing: Cell<bool>,
+    pending_search_commit: Cell<bool>,
     suppress_search_signal: Cell<bool>,
     active_kind: Cell<Option<PasteKind>>,
     type_menu_highlight: Cell<Option<usize>>,
@@ -134,7 +136,8 @@ impl SearchTopBar {
         tutorial_button.set_visible(false);
         let tut_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         tut_box.append(&icon_image(CrossPasteIcon::School, 14));
-        tut_box.append(&gtk4::Label::new(Some("Guide")));
+        let tutorial_label = gtk4::Label::new(Some(&(callbacks.translate)("getting_started")));
+        tut_box.append(&tutorial_label);
         tutorial_button.set_child(Some(&tut_box));
         left_region.append(&tutorial_button);
 
@@ -244,6 +247,7 @@ impl SearchTopBar {
             enter_keycap: enter_keycap.clone(),
             double_click_keycap: double_click_keycap.clone(),
             tutorial_button: tutorial_button.clone(),
+            tutorial_label,
             type_filter_button: type_filter_button.clone(),
             type_filter_icon,
             type_popover: type_popover.clone(),
@@ -257,6 +261,7 @@ impl SearchTopBar {
             callbacks,
             search_debounce_source: RefCell::new(None),
             is_composing: Cell::new(false),
+            pending_search_commit: Cell::new(false),
             suppress_search_signal: Cell::new(false),
             active_kind: Cell::new(None),
             type_menu_highlight: Cell::new(None),
@@ -302,15 +307,15 @@ impl SearchTopBar {
                 }
                 let text = entry.text().to_string();
                 (bar.callbacks.on_search_changed)(text.clone());
-                if let Some(id) = bar.search_debounce_source.borrow_mut().take() {
-                    id.remove();
+                if bar.is_composing.get() {
+                    // Defer live search submission while an IME composition is active.
+                    bar.pending_search_commit.set(true);
+                    if let Some(id) = bar.search_debounce_source.borrow_mut().take() {
+                        id.remove();
+                    }
+                    return;
                 }
-                let bar_timer = bar.clone();
-                let source = glib::timeout_add_local_once(Duration::from_millis(150), move || {
-                    bar_timer.search_debounce_source.borrow_mut().take();
-                    (bar_timer.callbacks.on_search_committed)(text);
-                });
-                *bar.search_debounce_source.borrow_mut() = Some(source);
+                bar.schedule_debounced_search_commit(text);
             });
         }
         {
@@ -329,7 +334,12 @@ impl SearchTopBar {
                         .get(1)
                         .and_then(|v| v.get::<&str>().ok())
                         .unwrap_or("");
-                    bar.is_composing.set(!preedit.is_empty());
+                    let composing = !preedit.is_empty();
+                    let was_composing = bar.is_composing.replace(composing);
+                    if was_composing && !composing && bar.pending_search_commit.replace(false) {
+                        let text = bar.search_entry.text().to_string();
+                        bar.schedule_debounced_search_commit(text);
+                    }
                     None
                 });
             }
@@ -344,6 +354,7 @@ impl SearchTopBar {
             let bar_leave = self.clone();
             focus_ctrl.connect_leave(move |_| {
                 bar_leave.search_box.remove_css_class("cp-focused");
+                bar_leave.reset_composing();
             });
             self.search_entry.add_controller(focus_ctrl);
         }
@@ -566,11 +577,30 @@ impl SearchTopBar {
             .set_placeholder_text(Some(&(self.callbacks.translate)("search_clipboard")));
         self.double_click_keycap
             .set_label(&(self.callbacks.translate)("double_click"));
+        self.tutorial_label
+            .set_text(&(self.callbacks.translate)("getting_started"));
         self.cancel_cut_label
             .set_text(&(self.callbacks.translate)("cancel_cut"));
         self.settings_button
             .set_tooltip_text(Some(&(self.callbacks.translate)("settings")));
         self.rebuild_type_menu();
+    }
+
+    fn schedule_debounced_search_commit(self: &Rc<Self>, text: String) {
+        if let Some(id) = self.search_debounce_source.borrow_mut().take() {
+            id.remove();
+        }
+        let bar_timer = self.clone();
+        let source = glib::timeout_add_local_once(Duration::from_millis(150), move || {
+            bar_timer.search_debounce_source.borrow_mut().take();
+            (bar_timer.callbacks.on_search_committed)(text);
+        });
+        *self.search_debounce_source.borrow_mut() = Some(source);
+    }
+
+    pub fn reset_composing(&self) {
+        self.is_composing.set(false);
+        self.pending_search_commit.set(false);
     }
 
     pub fn set_active_kind(self: &Rc<Self>, kind: Option<PasteKind>) {

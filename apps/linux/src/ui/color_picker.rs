@@ -176,8 +176,23 @@ pub fn open_color_picker_dialog(
 
             let hex = color.to_rrggbbaa_hex();
             preview_hex_lbl.set_text(&hex);
-            let ink = color.composite_over(ArgbColor::WHITE).best_text_color();
-            preview_css.load_from_data(&format!("label {{ color: {}; }}", ink.to_css_rgba()));
+            let text_style = color.resolve_checkerboard_text_style(
+                ArgbColor::new(0xFF, 0xF2, 0xF2, 0xF2),
+                ArgbColor::new(0xFF, 0xCC, 0xCC, 0xCC),
+            );
+            let css = if let Some(pill) = text_style.backdrop_pill {
+                format!(
+                    "label {{ color: {}; background-color: {}; padding: 2px 8px; border-radius: 6px; }}",
+                    text_style.text.to_css_rgba(),
+                    pill.to_css_rgba()
+                )
+            } else {
+                format!(
+                    "label {{ color: {}; background-color: transparent; padding: 0; }}",
+                    text_style.text.to_css_rgba()
+                )
+            };
+            preview_css.load_from_data(&css);
 
             if update_entry {
                 suppress_entry.set(true);

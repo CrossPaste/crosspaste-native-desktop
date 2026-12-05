@@ -1,5 +1,7 @@
 //! Reusable Kotlin-parity Material 3 widget builders for the GTK4 Main Window.
 
+use std::rc::Rc;
+
 use crosspaste_ui_core::{
     DeviceConnectState, DevicePlatformKind, IconColorPair, ShortcutKeyViewModel,
 };
@@ -192,6 +194,16 @@ pub fn segmented_control(
 
 /// Builds a row of shortcut keycap pills (or an `unassigned` muted label when empty).
 pub fn keycap_row(keys: &[ShortcutKeyViewModel], unassigned_label: &str) -> gtk4::Box {
+    keycap_row_with_error(keys, unassigned_label, false)
+}
+
+/// Builds a row of shortcut keycap pills, tinting keycaps in error colors when `is_error` is true
+/// (e.g. X11 `GrabKey` registration conflict).
+pub fn keycap_row_with_error(
+    keys: &[ShortcutKeyViewModel],
+    unassigned_label: &str,
+    is_error: bool,
+) -> gtk4::Box {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     row.set_valign(gtk4::Align::Center);
 
@@ -203,10 +215,53 @@ pub fn keycap_row(keys: &[ShortcutKeyViewModel], unassigned_label: &str) -> gtk4
         for key in keys {
             let cap = gtk4::Label::new(Some(&sanitize_for_gtk_label(&key.label)));
             cap.add_css_class("cp-keycap");
+            if is_error {
+                cap.add_css_class("cp-keycap-error");
+            }
             row.append(&cap);
         }
     }
     row
+}
+
+/// Commits an editable text `Entry` both on `Enter` (`activate`) and when focus leaves,
+/// skipping duplicate commits when the text has not changed since the last committed value.
+pub fn wire_entry_commit_on_activate_and_blur(
+    entry: &gtk4::Entry,
+    initial_text: &str,
+    on_commit: Box<dyn Fn(String)>,
+) {
+    let last_committed = Rc::new(std::cell::RefCell::new(initial_text.trim().to_owned()));
+    let on_commit = Rc::new(on_commit);
+
+    let commit_if_changed = {
+        let last = last_committed.clone();
+        let cb = on_commit.clone();
+        Rc::new(move |entry: &gtk4::Entry, force: bool| {
+            let text = entry.text().trim().to_owned();
+            if !force && *last.borrow() == text {
+                return;
+            }
+            *last.borrow_mut() = text.clone();
+            cb(text);
+        })
+    };
+
+    {
+        let commit = commit_if_changed.clone();
+        entry.connect_activate(move |e| commit(e, true));
+    }
+    {
+        let commit = commit_if_changed;
+        let entry_weak = entry.downgrade();
+        let focus = gtk4::EventControllerFocus::new();
+        focus.connect_leave(move |_| {
+            if let Some(e) = entry_weak.upgrade() {
+                commit(&e, false);
+            }
+        });
+        entry.add_controller(focus);
+    }
 }
 
 /// Maps `DevicePlatformKind` to its bundled `CrossPasteIcon`.

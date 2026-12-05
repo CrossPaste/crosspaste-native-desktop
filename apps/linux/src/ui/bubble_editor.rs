@@ -605,8 +605,8 @@ fn build_text_editor_content(
     let pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     pill.add_css_class("cp-bubble-toolbar");
 
-    let undo_btn = make_toolbar_icon_button(CrossPasteIcon::Undo, "Undo");
-    let redo_btn = make_toolbar_icon_button(CrossPasteIcon::Redo, "Redo");
+    let undo_btn = make_toolbar_icon_button(CrossPasteIcon::Undo, &translate("undo"));
+    let redo_btn = make_toolbar_icon_button(CrossPasteIcon::Redo, &translate("redo"));
     let close_btn = make_toolbar_icon_button(CrossPasteIcon::Close, &translate("cancel"));
     pill.append(&undo_btn);
     pill.append(&redo_btn);
@@ -937,13 +937,19 @@ fn build_html_editor_content(
     let pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
     pill.add_css_class("cp-bubble-toolbar");
 
-    let bold_btn = make_toolbar_icon_button(CrossPasteIcon::FormatBold, "Bold (Ctrl+B)");
-    let italic_btn = make_toolbar_icon_button(CrossPasteIcon::FormatItalic, "Italic (Ctrl+I)");
-    let underline_btn =
-        make_toolbar_icon_button(CrossPasteIcon::FormatUnderlined, "Underline (Ctrl+U)");
-    let strike_btn = make_toolbar_icon_button(CrossPasteIcon::FormatStrikethrough, "Strikethrough");
-    let undo_btn = make_toolbar_icon_button(CrossPasteIcon::Undo, "Undo");
-    let redo_btn = make_toolbar_icon_button(CrossPasteIcon::Redo, "Redo");
+    let bold_btn = make_toolbar_icon_button(CrossPasteIcon::FormatBold, &translate("format_bold"));
+    let italic_btn =
+        make_toolbar_icon_button(CrossPasteIcon::FormatItalic, &translate("format_italic"));
+    let underline_btn = make_toolbar_icon_button(
+        CrossPasteIcon::FormatUnderlined,
+        &translate("format_underline"),
+    );
+    let strike_btn = make_toolbar_icon_button(
+        CrossPasteIcon::FormatStrikethrough,
+        &translate("format_strikethrough"),
+    );
+    let undo_btn = make_toolbar_icon_button(CrossPasteIcon::Undo, &translate("undo"));
+    let redo_btn = make_toolbar_icon_button(CrossPasteIcon::Redo, &translate("redo"));
     let close_btn = make_toolbar_icon_button(CrossPasteIcon::Close, &translate("cancel"));
 
     for btn in [

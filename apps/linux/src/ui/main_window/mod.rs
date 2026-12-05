@@ -309,6 +309,7 @@ pub struct MainWindowController {
     pub export_progress: Cell<f32>,
     pub import_running: Cell<bool>,
     pub import_progress: Cell<f32>,
+    pub is_migrating: Cell<bool>,
     pub last_import_result: RefCell<Option<ImportResult>>,
     pub initiator_modal: RefCell<Option<InitiatorPairingModalState>>,
     active_token_overlay: RefCell<Option<ActiveTokenOverlay>>,
@@ -498,6 +499,7 @@ impl MainWindowController {
             export_progress: Cell::new(0.0),
             import_running: Cell::new(false),
             import_progress: Cell::new(0.0),
+            is_migrating: Cell::new(false),
             last_import_result: RefCell::new(None),
             initiator_modal: RefCell::new(None),
             active_token_overlay: RefCell::new(None),
@@ -1505,24 +1507,31 @@ impl MainWindowController {
                         self.render_content();
                     }
                 }
-                MainEvent::MigrateFinished(res) => match res {
-                    Ok(()) => {
-                        if let Err(err) = crate::launch::relaunch_current_executable_after_exit() {
-                            tracing::warn!(
-                                "Storage migration succeeded but auto-relaunch failed: {err}"
+                MainEvent::MigrateFinished(res) => {
+                    self.is_migrating.set(false);
+                    match res {
+                        Ok(()) => {
+                            if let Err(err) =
+                                crate::launch::relaunch_current_executable_after_exit()
+                            {
+                                tracing::warn!(
+                                    "Storage migration succeeded but auto-relaunch failed: {err}"
+                                );
+                            }
+                            (self.callbacks.on_quit)();
+                        }
+                        Err(err) => {
+                            self.render_sidebar();
+                            self.render_content();
+                            self.show_toast(
+                                &self.translate("save_failed"),
+                                Some(&err.to_string()),
+                                NotificationMessageType::Error,
+                                4_500,
                             );
                         }
-                        (self.callbacks.on_quit)();
                     }
-                    Err(err) => {
-                        self.show_toast(
-                            &self.translate("save_failed"),
-                            Some(&err.to_string()),
-                            NotificationMessageType::Error,
-                            4_500,
-                        );
-                    }
-                },
+                }
                 MainEvent::ShortcutUpdated { result, .. } => match result {
                     Ok(ShortcutUpdateResult::Updated { snapshot }) => {
                         *self.shortcuts.borrow_mut() = snapshot;
@@ -1778,7 +1787,7 @@ impl MainWindowController {
             bottom_group.append(&btn);
         }
 
-        // Quit (error tint)
+        // Quit (error tint; disabled while storage migration is in progress)
         {
             let cb = self.callbacks.on_quit.clone();
             let btn = build_sidebar_button(
@@ -1790,6 +1799,7 @@ impl MainWindowController {
                 true,
                 Box::new(move || cb()),
             );
+            btn.set_sensitive(!self.is_migrating.get());
             bottom_group.append(&btn);
         }
 
@@ -2183,10 +2193,16 @@ impl MainWindowController {
         });
     }
 
-    pub fn spawn_migrate_storage(&self, target_path: String) {
+    pub fn spawn_migrate_storage(self: &Rc<Self>, target_path: String) {
+        if self.is_migrating.get() {
+            return;
+        }
         let Some(host) = self.lifecycle.active_host() else {
             return;
         };
+        self.is_migrating.set(true);
+        self.render_sidebar();
+        self.render_content();
         let events = self.events.clone();
         std::thread::spawn(move || {
             events.post(MainEvent::MigrateFinished(
