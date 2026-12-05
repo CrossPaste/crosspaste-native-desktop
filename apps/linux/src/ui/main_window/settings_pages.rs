@@ -6,8 +6,9 @@ use std::rc::Rc;
 
 use crosspaste_ui_core::{
     MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT, NotificationMessageType,
-    PastePanelButtonSize, SettingsPatch, ThemeMode, clean_time_options,
+    PastePanelButtonSize, SettingsPatch, StorageStatisticsViewModel, ThemeMode, clean_time_options,
 };
+use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
 
@@ -18,7 +19,6 @@ use crate::main_window_model::{
     encode_system_font_uri, font_display_name, format_sync_port, resolve_font_family_name,
 };
 use crate::ui::icons::icon_image;
-use crate::ui::main_window::MainWindowController;
 use crate::ui::main_window::widgets::{
     DIVIDER_INSET_COMPACT, DIVIDER_INSET_NORMAL, PopoverMenuOption, SettingRowOptions,
     apply_inline_css, circle_remove_button, compact_checkbox_row, open_file_chooser_in_dir,
@@ -27,6 +27,7 @@ use crate::ui::main_window::widgets::{
     setting_list_item_with_options, setting_popover_nav_row, setting_section_card,
     setting_switch_item, setting_switch_item_with_options, show_confirm_dialog, theme_mode_slider,
 };
+use crate::ui::main_window::{MainWindowController, clear_box};
 use crate::ui::paste_card::sanitize_for_gtk_label;
 
 // ============================================================================
@@ -1069,7 +1070,6 @@ pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
             None,
             1,
             "MB",
-            false,
             true,
             Rc::new(move |v| {
                 c.update_settings_patch(SettingsPatch {
@@ -1294,6 +1294,82 @@ pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
 // + `DesktopStoragePathManager.kt`)
 // ============================================================================
 
+type StorageStatSlotPair = (glib::WeakRef<gtk4::Box>, glib::WeakRef<gtk4::Box>);
+
+/// Weak widget handles for the mounted Storage Statistics table so periodic 5s refreshes and
+/// `All`/`Tagged` filter toggles update only the statistics cells in place without rebuilding
+/// the rest of the `StorageSettings` page (preserving focused counter inputs and open popovers).
+#[derive(Clone)]
+pub struct ActiveStorageStatsTable {
+    all_btn: glib::WeakRef<gtk4::Button>,
+    tagged_btn: glib::WeakRef<gtk4::Button>,
+    slots: [StorageStatSlotPair; 8],
+}
+
+impl ActiveStorageStatsTable {
+    pub fn set_tagged_only(&self, tagged_only: bool) -> bool {
+        let (Some(all_btn), Some(tagged_btn)) = (self.all_btn.upgrade(), self.tagged_btn.upgrade())
+        else {
+            return false;
+        };
+        if tagged_only {
+            all_btn.remove_css_class("cp-active");
+            tagged_btn.add_css_class("cp-active");
+        } else {
+            all_btn.add_css_class("cp-active");
+            tagged_btn.remove_css_class("cp-active");
+        }
+        true
+    }
+
+    pub fn update_stats(&self, stats: Option<&StorageStatisticsViewModel>) -> bool {
+        let values: [Option<(i64, &str)>; 8] = match stats {
+            Some(s) => [
+                Some((s.paste_count, s.paste_size_formatted.as_str())),
+                Some((s.text_count, s.text_size_formatted.as_str())),
+                Some((s.color_count, s.color_size_formatted.as_str())),
+                Some((s.url_count, s.url_size_formatted.as_str())),
+                Some((s.html_count, s.html_size_formatted.as_str())),
+                Some((s.rtf_count, s.rtf_size_formatted.as_str())),
+                Some((s.image_count, s.image_size_formatted.as_str())),
+                Some((s.file_count, s.file_size_formatted.as_str())),
+            ],
+            None => [None; 8],
+        };
+
+        for ((count_weak, size_weak), entry) in self.slots.iter().zip(values) {
+            let (Some(count_slot), Some(size_slot)) = (count_weak.upgrade(), size_weak.upgrade())
+            else {
+                return false;
+            };
+            let count_text = entry.map(|(c, _)| c.to_string());
+            let size_text = entry.map(|(_, sz)| sanitize_for_gtk_label(sz));
+            render_storage_stat_slot(&count_slot, count_text.as_deref());
+            render_storage_stat_slot(&size_slot, size_text.as_deref());
+        }
+        true
+    }
+}
+
+fn render_storage_stat_slot(slot: &gtk4::Box, text: Option<&str>) {
+    clear_box(slot);
+    if let Some(value) = text {
+        let lbl = gtk4::Label::new(Some(value));
+        lbl.add_css_class("cp-stat-value-lbl");
+        lbl.set_xalign(1.0);
+        lbl.set_halign(gtk4::Align::Fill);
+        lbl.set_hexpand(true);
+        slot.append(&lbl);
+    } else {
+        let sp = gtk4::Spinner::new();
+        sp.set_size_request(14, 14);
+        sp.set_halign(gtk4::Align::End);
+        sp.set_hexpand(true);
+        sp.start();
+        slot.append(&sp);
+    }
+}
+
 pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
@@ -1302,24 +1378,46 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
     };
 
     // 1. Storage Statistics (with All / Tagged segmented toggle in header)
-    let filter_labels = vec![ctrl.translate("all"), ctrl.translate("tagged")];
     let tagged_only = ctrl.storage_stats_tagged_only.get();
-    let filter_toggle = {
+    let filter_toggle = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+    filter_toggle.add_css_class("cp-segmented");
+    filter_toggle.set_valign(gtk4::Align::Center);
+
+    let all_btn = gtk4::Button::with_label(&sanitize_for_gtk_label(&ctrl.translate("all")));
+    all_btn.add_css_class("cp-segmented-item");
+    if !tagged_only {
+        all_btn.add_css_class("cp-active");
+    }
+    {
         let c = ctrl.clone();
-        segmented_control(
-            &filter_labels,
-            usize::from(tagged_only),
-            Rc::new(move |idx| {
-                c.set_storage_stats_tagged_only(idx == 1);
-            }),
-        )
-    };
+        all_btn.connect_clicked(move |_| c.set_storage_stats_tagged_only(false));
+    }
+
+    let tagged_btn = gtk4::Button::with_label(&sanitize_for_gtk_label(&ctrl.translate("tagged")));
+    tagged_btn.add_css_class("cp-segmented-item");
+    if tagged_only {
+        tagged_btn.add_css_class("cp-active");
+    }
+    {
+        let c = ctrl.clone();
+        tagged_btn.connect_clicked(move |_| c.set_storage_stats_tagged_only(true));
+    }
+
+    filter_toggle.append(&all_btn);
+    filter_toggle.append(&tagged_btn);
+
     root.append(&section_header(
         &ctrl.translate("storage_statistics"),
         0,
         Some(filter_toggle.upcast_ref()),
     ));
-    root.append(&build_storage_statistics_card(ctrl));
+    let (stats_card, slots) = build_storage_statistics_card(ctrl);
+    ctrl.register_storage_stats_table(ActiveStorageStatsTable {
+        all_btn: all_btn.downgrade(),
+        tagged_btn: tagged_btn.downgrade(),
+        slots,
+    });
+    root.append(&stats_card);
 
     // 2. Storage Directory (`DesktopStoragePathManager.kt`)
     root.append(&section_header(
@@ -1412,7 +1510,6 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
             Some(64),
             1,
             "MB",
-            false,
             true,
             Rc::new(move |v| {
                 c.update_settings_patch(SettingsPatch {
@@ -1430,7 +1527,6 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
             None,
             1,
             "MB",
-            false,
             true,
             Rc::new(move |v| {
                 c.update_settings_patch(SettingsPatch {
@@ -1640,7 +1736,6 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
                 1,
                 "MB",
                 true,
-                true,
                 Rc::new(move |v| {
                     c.update_settings_patch(SettingsPatch {
                         max_storage_mib: Some(v),
@@ -1667,7 +1762,6 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
                 1,
                 "%",
                 true,
-                true,
                 Rc::new(move |v| {
                     c.update_settings_patch(SettingsPatch {
                         cleanup_percentage: Some(v as i32),
@@ -1691,7 +1785,9 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
     root.upcast()
 }
 
-fn build_storage_statistics_card(ctrl: &Rc<MainWindowController>) -> gtk4::Box {
+fn build_storage_statistics_card(
+    ctrl: &Rc<MainWindowController>,
+) -> (gtk4::Box, [StorageStatSlotPair; 8]) {
     let palette = ctrl.palette.get();
     let stats = ctrl.storage_stats.borrow().clone();
 
@@ -1797,6 +1893,8 @@ fn build_storage_statistics_card(ctrl: &Rc<MainWindowController>) -> gtk4::Box {
         },
     ];
 
+    let mut slot_refs: Vec<StorageStatSlotPair> = Vec::with_capacity(8);
+
     for (idx, stat) in rows.into_iter().enumerate() {
         let StorageStatRow {
             key,
@@ -1833,21 +1931,8 @@ fn build_storage_statistics_card(ctrl: &Rc<MainWindowController>) -> gtk4::Box {
         count_slot.set_hexpand(false);
         count_slot.set_halign(gtk4::Align::Fill);
         count_slot.set_valign(gtk4::Align::Center);
-        if let Some(count) = count_opt {
-            let lbl = gtk4::Label::new(Some(&count.to_string()));
-            lbl.add_css_class("cp-stat-value-lbl");
-            lbl.set_xalign(1.0);
-            lbl.set_halign(gtk4::Align::Fill);
-            lbl.set_hexpand(true);
-            count_slot.append(&lbl);
-        } else {
-            let sp = gtk4::Spinner::new();
-            sp.set_size_request(14, 14);
-            sp.set_halign(gtk4::Align::End);
-            sp.set_hexpand(true);
-            sp.start();
-            count_slot.append(&sp);
-        }
+        let count_text = count_opt.map(|c| c.to_string());
+        render_storage_stat_slot(&count_slot, count_text.as_deref());
         row.append(&count_slot);
 
         let size_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -1855,22 +1940,11 @@ fn build_storage_statistics_card(ctrl: &Rc<MainWindowController>) -> gtk4::Box {
         size_slot.set_hexpand(false);
         size_slot.set_halign(gtk4::Align::Fill);
         size_slot.set_valign(gtk4::Align::Center);
-        if let Some(size) = size_opt {
-            let lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(&size)));
-            lbl.add_css_class("cp-stat-value-lbl");
-            lbl.set_xalign(1.0);
-            lbl.set_halign(gtk4::Align::Fill);
-            lbl.set_hexpand(true);
-            size_slot.append(&lbl);
-        } else {
-            let sp = gtk4::Spinner::new();
-            sp.set_size_request(14, 14);
-            sp.set_halign(gtk4::Align::End);
-            sp.set_hexpand(true);
-            sp.start();
-            size_slot.append(&sp);
-        }
+        let size_text = size_opt.as_deref().map(sanitize_for_gtk_label);
+        render_storage_stat_slot(&size_slot, size_text.as_deref());
         row.append(&size_slot);
+
+        slot_refs.push((count_slot.downgrade(), size_slot.downgrade()));
 
         card.append(&row);
         if idx < 7 {
@@ -1907,5 +1981,8 @@ fn build_storage_statistics_card(ctrl: &Rc<MainWindowController>) -> gtk4::Box {
         None,
     ));
 
-    card
+    let slots: [StorageStatSlotPair; 8] = slot_refs
+        .try_into()
+        .expect("storage statistics card always has 8 rows");
+    (card, slots)
 }

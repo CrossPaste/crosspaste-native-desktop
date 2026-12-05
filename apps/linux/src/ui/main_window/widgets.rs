@@ -389,7 +389,12 @@ pub fn theme_mode_slider(
 }
 
 /// Builds the unified bordered `[- | value unit | +]` counter matching Kotlin `Counter.kt`
-/// and macOS `CrossPasteCounterControl` (`36 px` tall).
+/// and macOS `CrossPasteCounterControl` (`34 px` tall).
+///
+/// Text edits validate the draft in place and refresh the `-`/`+` sensitivity immediately without
+/// triggering async settings writes mid-keystroke (preventing multi-digit input interruption).
+/// Persistence commits on `-`/`+` clicks, `Enter`, or focus leave. All widget handles captured by
+/// signal closures use `WeakRef` so destroyed counters drop cleanly without reference cycles.
 #[allow(clippy::too_many_arguments)]
 pub fn setting_counter_control(
     value: i64,
@@ -397,7 +402,6 @@ pub fn setting_counter_control(
     max: Option<i64>,
     step: i64,
     unit: &str,
-    commit_on_submit_only: bool,
     enabled: bool,
     on_change: Rc<dyn Fn(i64)>,
 ) -> gtk4::Box {
@@ -412,11 +416,13 @@ pub fn setting_counter_control(
     let dec_btn = gtk4::Button::new();
     dec_btn.add_css_class("cp-counter-btn");
     dec_btn.set_size_request(30, 32);
+    dec_btn.set_focus_on_click(false);
     dec_btn.set_child(Some(&icon_image(CrossPasteIcon::Remove, 15)));
 
     let inc_btn = gtk4::Button::new();
     inc_btn.add_css_class("cp-counter-btn");
     inc_btn.set_size_request(30, 32);
+    inc_btn.set_focus_on_click(false);
     inc_btn.set_child(Some(&icon_image(CrossPasteIcon::Add, 15)));
 
     let entry = gtk4::Entry::new();
@@ -428,11 +434,15 @@ pub fn setting_counter_control(
     entry.set_sensitive(enabled);
 
     let update_step_buttons = {
-        let dec = dec_btn.clone();
-        let inc = inc_btn.clone();
+        let dec_weak = dec_btn.downgrade();
+        let inc_weak = inc_btn.downgrade();
         Rc::new(move |val: i64| {
-            dec.set_sensitive(enabled && counter_stepped_value(val, -step, min, max).is_some());
-            inc.set_sensitive(enabled && counter_stepped_value(val, step, min, max).is_some());
+            if let Some(dec) = dec_weak.upgrade() {
+                dec.set_sensitive(enabled && counter_stepped_value(val, -step, min, max).is_some());
+            }
+            if let Some(inc) = inc_weak.upgrade() {
+                inc.set_sensitive(enabled && counter_stepped_value(val, step, min, max).is_some());
+            }
         })
     };
     update_step_buttons(value);
@@ -440,15 +450,17 @@ pub fn setting_counter_control(
     let commit = {
         let cur = current.clone();
         let upd = updating.clone();
-        let ent = entry.clone();
+        let ent_weak = entry.downgrade();
         let refresh_btns = update_step_buttons.clone();
-        let cb = on_change.clone();
+        let cb = on_change;
         Rc::new(move |next: i64| {
             let prev = cur.get();
             cur.set(next);
             upd.set(true);
             let next_str = next.to_string();
-            if ent.text().as_str() != next_str {
+            if let Some(ent) = ent_weak.upgrade()
+                && ent.text().as_str() != next_str
+            {
                 ent.set_text(&next_str);
             }
             upd.set(false);
@@ -461,14 +473,13 @@ pub fn setting_counter_control(
 
     {
         let cur = current.clone();
-        let ent = entry.clone();
+        let ent_weak = entry.downgrade();
         let commit_fn = commit.clone();
         dec_btn.connect_clicked(move |_| {
-            let base = if commit_on_submit_only {
-                counter_parse_value(&ent.text(), min, max).unwrap_or_else(|| cur.get())
-            } else {
-                cur.get()
-            };
+            let base = ent_weak
+                .upgrade()
+                .and_then(|ent| counter_parse_value(&ent.text(), min, max))
+                .unwrap_or_else(|| cur.get());
             if let Some(next) = counter_stepped_value(base, -step, min, max) {
                 commit_fn(next);
             }
@@ -476,49 +487,47 @@ pub fn setting_counter_control(
     }
     {
         let cur = current.clone();
-        let ent = entry.clone();
+        let ent_weak = entry.downgrade();
         let commit_fn = commit.clone();
         inc_btn.connect_clicked(move |_| {
-            let base = if commit_on_submit_only {
-                counter_parse_value(&ent.text(), min, max).unwrap_or_else(|| cur.get())
-            } else {
-                cur.get()
-            };
+            let base = ent_weak
+                .upgrade()
+                .and_then(|ent| counter_parse_value(&ent.text(), min, max))
+                .unwrap_or_else(|| cur.get());
             if let Some(next) = counter_stepped_value(base, step, min, max) {
                 commit_fn(next);
             }
         });
     }
 
-    // Live editing validation + Enter / blur normalization
-    if !commit_on_submit_only {
+    // Refresh `-`/`+` sensitivity as the user types a valid draft without writing partial prefixes.
+    {
         let upd = updating.clone();
         let cur = current.clone();
-        let commit_fn = commit.clone();
+        let refresh_btns = update_step_buttons.clone();
         entry.connect_changed(move |e| {
             if upd.get() {
                 return;
             }
-            let text = e.text();
-            if let Some(parsed) = counter_parse_value(&text, min, max)
-                && parsed != cur.get()
-            {
-                commit_fn(parsed);
-            }
+            let base = counter_parse_value(&e.text(), min, max).unwrap_or_else(|| cur.get());
+            refresh_btns(base);
         });
     }
 
     let normalize_on_commit = {
         let cur = current.clone();
         let upd = updating.clone();
+        let refresh_btns = update_step_buttons;
         let commit_fn = commit;
         Rc::new(move |e: &gtk4::Entry| {
             if let Some(parsed) = counter_parse_value(&e.text(), min, max) {
                 commit_fn(parsed);
             } else {
+                let fallback = cur.get();
                 upd.set(true);
-                e.set_text(&cur.get().to_string());
+                e.set_text(&fallback.to_string());
                 upd.set(false);
+                refresh_btns(fallback);
             }
         })
     };
@@ -1152,4 +1161,100 @@ pub fn open_file_chooser_in_dir(
         keep_alive.borrow_mut().take();
     });
     chooser.show();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_counter_parts(container: &gtk4::Box) -> (gtk4::Button, gtk4::Entry, gtk4::Button) {
+        let dec = container
+            .first_child()
+            .and_then(|w| w.downcast::<gtk4::Button>().ok())
+            .expect("first child should be decrement button");
+        let inc = container
+            .last_child()
+            .and_then(|w| w.downcast::<gtk4::Button>().ok())
+            .expect("last child should be increment button");
+        let value_box = dec
+            .next_sibling()
+            .and_then(|w| w.next_sibling())
+            .and_then(|w| w.downcast::<gtk4::Box>().ok())
+            .expect("middle child should be value_box");
+        let entry = value_box
+            .first_child()
+            .and_then(|w| w.downcast::<gtk4::Entry>().ok())
+            .expect("value_box first child should be Entry");
+        (dec, entry, inc)
+    }
+
+    #[test]
+    #[ignore = "requires live GTK4 display (run under Xvfb)"]
+    fn xvfb_setting_counter_control_drafts_commit_and_drops_cleanly() {
+        gtk4::init().expect("GTK4 should initialize under Xvfb");
+
+        // 1. Multi-digit typing does not trigger intermediate writes until activate/step.
+        let committed = Rc::new(std::cell::RefCell::new(Vec::<i64>::new()));
+        let committed_cb = committed.clone();
+        let counter = setting_counter_control(
+            10,
+            10,
+            Some(50),
+            1,
+            "%",
+            true,
+            Rc::new(move |v| committed_cb.borrow_mut().push(v)),
+        );
+        let (dec, entry, inc) = find_counter_parts(&counter);
+
+        assert!(
+            !dec.is_sensitive(),
+            "decrement should be disabled at min=10"
+        );
+        assert!(inc.is_sensitive(), "increment should be enabled at 10<50");
+
+        // Typing a valid prefix/draft ("3" -> "30") must NOT invoke on_change mid-keystroke.
+        entry.set_text("3");
+        assert!(committed.borrow().is_empty());
+        assert!(!dec.is_sensitive(), "invalid draft < min keeps min state");
+
+        entry.set_text("30");
+        assert!(
+            committed.borrow().is_empty(),
+            "typing 30 must not write before submit"
+        );
+        assert!(
+            dec.is_sensitive(),
+            "typing valid draft 30 must immediately enable decrement button"
+        );
+
+        // Clicking `-` steps from the valid draft (30 -> 29) and commits once.
+        dec.emit_clicked();
+        assert_eq!(entry.text().as_str(), "29");
+        assert_eq!(*committed.borrow(), vec![29]);
+
+        // Submitting a new multi-digit value via activate commits once.
+        entry.set_text("42");
+        assert_eq!(*committed.borrow(), vec![29]);
+        entry.emit_activate();
+        assert_eq!(entry.text().as_str(), "42");
+        assert_eq!(*committed.borrow(), vec![29, 42]);
+
+        // Invalid draft reverts on activate without calling on_change.
+        entry.set_text("999");
+        entry.emit_activate();
+        assert_eq!(entry.text().as_str(), "42");
+        assert_eq!(*committed.borrow(), vec![29, 42]);
+
+        // 2. WeakRef cycle check: removing and dropping all strong handles frees child widgets.
+        let dec_weak = dec.downgrade();
+        let entry_weak = entry.downgrade();
+        let inc_weak = inc.downgrade();
+        let container_weak = counter.downgrade();
+        drop((dec, entry, inc, counter));
+        assert!(container_weak.upgrade().is_none(), "counter box leaked");
+        assert!(dec_weak.upgrade().is_none(), "decrement button leaked");
+        assert!(entry_weak.upgrade().is_none(), "counter entry leaked");
+        assert!(inc_weak.upgrade().is_none(), "increment button leaked");
+    }
 }

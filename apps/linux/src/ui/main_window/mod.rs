@@ -43,7 +43,7 @@ use crate::lifecycle::AppLifecycleController;
 use crate::main_window_model::{
     CrossPasteWebUrl, MainWindowDropAction, MainWindowMetrics, MainWindowRoute, MainWindowRouter,
     MainWindowTrigger, classify_dropped_paths, effective_usable_logical_height,
-    should_wake_on_pairing_code_seq,
+    should_apply_storage_stats_response, should_wake_on_pairing_code_seq,
 };
 use crate::session::DisplayServer;
 use crate::ui::icons::icon_image;
@@ -71,7 +71,11 @@ pub enum MainEvent {
     Shortcuts(ShortcutsSnapshot),
     SavedNotifications(NotificationCenterSnapshot),
     Plugins(PluginListSnapshot),
-    StorageStats(Box<Result<StorageStatisticsViewModel, UiError>>),
+    StorageStats {
+        request_id: u64,
+        tagged_only: bool,
+        result: Box<Result<StorageStatisticsViewModel, UiError>>,
+    },
     ClearUntaggedFinished(Result<u64, UiError>),
     ExportProgress(f32),
     ExportFinished(Result<ExportResult, UiError>),
@@ -293,6 +297,9 @@ pub struct MainWindowController {
     pub plugins: RefCell<Option<PluginListSnapshot>>,
     pub storage_stats: RefCell<Option<StorageStatisticsViewModel>>,
     pub storage_stats_tagged_only: Cell<bool>,
+    storage_stats_request_id: Cell<u64>,
+    active_storage_stats_table: RefCell<Option<settings_pages::ActiveStorageStatsTable>>,
+    pub active_pairing_code_view: RefCell<Option<devices_pages::ActivePairingCodeView>>,
     pub cli_status: RefCell<Option<CliToolStatus>>,
     pub ocr_env: RefCell<Option<crate::ocr::LinuxOcrEnvironment>>,
     pub cli_installing: Cell<bool>,
@@ -525,6 +532,9 @@ impl MainWindowController {
             plugins: RefCell::new(None),
             storage_stats: RefCell::new(None),
             storage_stats_tagged_only: Cell::new(false),
+            storage_stats_request_id: Cell::new(0),
+            active_storage_stats_table: RefCell::new(None),
+            active_pairing_code_view: RefCell::new(None),
             cli_status: RefCell::new(None),
             ocr_env: RefCell::new(None),
             cli_installing: Cell::new(false),
@@ -908,10 +918,39 @@ impl MainWindowController {
         }
     }
 
+    pub fn register_storage_stats_table(&self, table: settings_pages::ActiveStorageStatsTable) {
+        *self.active_storage_stats_table.borrow_mut() = Some(table);
+    }
+
+    pub fn register_pairing_code_view(&self, view: devices_pages::ActivePairingCodeView) {
+        *self.active_pairing_code_view.borrow_mut() = Some(view);
+    }
+
+    fn refresh_storage_stats_table(&self) -> bool {
+        let table = self.active_storage_stats_table.borrow().clone();
+        if let Some(table) = table {
+            let stats = self.storage_stats.borrow();
+            let updated = table.update_stats(stats.as_ref());
+            drop(stats);
+            if updated {
+                return true;
+            }
+            self.active_storage_stats_table.borrow_mut().take();
+        }
+        false
+    }
+
     pub fn set_storage_stats_tagged_only(self: &Rc<Self>, tagged_only: bool) {
         if self.storage_stats_tagged_only.replace(tagged_only) != tagged_only {
             *self.storage_stats.borrow_mut() = None;
-            self.render_content();
+            let updated_in_place = {
+                let table = self.active_storage_stats_table.borrow().clone();
+                table.is_some_and(|t| t.set_tagged_only(tagged_only) && t.update_stats(None))
+            };
+            if !updated_in_place {
+                self.active_storage_stats_table.borrow_mut().take();
+                self.render_content();
+            }
             self.spawn_load_storage_stats();
         }
     }
@@ -1272,7 +1311,7 @@ impl MainWindowController {
                 return glib::ControlFlow::Break;
             }
             if on_pairing {
-                ctrl.render_content();
+                devices_pages::refresh_pairing_code_countdown(&ctrl);
             }
             if has_modal {
                 ctrl.refresh_token_overlay_countdown();
@@ -1315,12 +1354,24 @@ impl MainWindowController {
                         self.render_content();
                     }
                 }
-                MainEvent::StorageStats(res) => {
-                    if let Ok(stats) = *res {
+                MainEvent::StorageStats {
+                    request_id,
+                    tagged_only,
+                    result,
+                } => {
+                    if !should_apply_storage_stats_response(
+                        self.storage_stats_request_id.get(),
+                        self.storage_stats_tagged_only.get(),
+                        request_id,
+                        tagged_only,
+                    ) {
+                        continue;
+                    }
+                    if let Ok(stats) = *result {
                         *self.storage_stats.borrow_mut() = Some(stats);
                         if self.router.borrow().current_route() == MainWindowRoute::StorageSettings
                         {
-                            self.render_content();
+                            self.refresh_storage_stats_table();
                         }
                     }
                 }
@@ -1677,18 +1728,28 @@ impl MainWindowController {
                     != Some(s.session_id.as_str())
         });
 
+        let prev_pairing_state = self
+            .devices
+            .borrow()
+            .as_ref()
+            .map(|d| (d.qr_code_payload.clone(), d.acceptance_locked));
+        let next_pairing_state = (snapshot.qr_code_payload.clone(), snapshot.acceptance_locked);
+
         *self.devices.borrow_mut() = Some(snapshot);
 
         // Remote `/sync/showPairingCode` wakeup: open Main Window with `MainWindowTrigger::System`
         // so we do NOT falsely re-arm the local acceptance window.
+        let mut routed = false;
         if should_wake_on_pairing_code_seq(prev_seq, next_seq) {
             self.show_route(
                 MainWindowRoute::PairingCode,
                 MainWindowTrigger::System,
                 None,
             );
+            routed = true;
         } else if has_incoming_acceptor && !self.window.is_visible() {
             self.show_route(MainWindowRoute::Devices, MainWindowTrigger::System, None);
+            routed = true;
         }
 
         if has_incoming_acceptor {
@@ -1696,13 +1757,23 @@ impl MainWindowController {
         }
         self.render_token_overlay();
 
+        if routed {
+            return;
+        }
+
         let route = self.router.borrow().current_route();
-        if matches!(
+        if route == MainWindowRoute::PairingCode {
+            if prev_pairing_state.as_ref() == Some(&next_pairing_state)
+                && devices_pages::refresh_pairing_code_countdown(self)
+            {
+                return;
+            }
+            self.render_content();
+        } else if matches!(
             route,
             MainWindowRoute::Devices
                 | MainWindowRoute::DeviceDetail
                 | MainWindowRoute::NearbyDeviceDetail
-                | MainWindowRoute::PairingCode
                 | MainWindowRoute::NetworkSettings
         ) {
             self.render_content();
@@ -2031,6 +2102,8 @@ impl MainWindowController {
     }
 
     pub fn render_content(self: &Rc<Self>) {
+        self.active_storage_stats_table.borrow_mut().take();
+        self.active_pairing_code_view.borrow_mut().take();
         clear_box(&self.content_container);
 
         let route = self.router.borrow().current_route();
@@ -2285,15 +2358,19 @@ impl MainWindowController {
     }
 
     pub fn spawn_load_storage_stats(&self) {
+        let request_id = self.storage_stats_request_id.get().wrapping_add(1);
+        self.storage_stats_request_id.set(request_id);
         let Some(host) = self.lifecycle.active_host() else {
             return;
         };
         let tagged_only = self.storage_stats_tagged_only.get();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            events.post(MainEvent::StorageStats(Box::new(
-                host.get_storage_statistics(tagged_only),
-            )));
+            events.post(MainEvent::StorageStats {
+                request_id,
+                tagged_only,
+                result: Box::new(host.get_storage_statistics(tagged_only)),
+            });
         });
     }
 
@@ -2708,4 +2785,256 @@ fn active_monitor_usable_height(display_server: DisplayServer) -> i32 {
         None
     };
     effective_usable_logical_height(active_mon, x11_workarea)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crosspaste_ui_core::{
+        DevicePlatformKind, DevicesSnapshot, LocalDeviceViewModel, PastePanelButtonSize,
+        SettingsSnapshot, ThemeMode, theme_palette,
+    };
+
+    fn dummy_settings_snapshot() -> SettingsSnapshot {
+        SettingsSnapshot {
+            revision: 1,
+            app_version: "3.0.0".to_owned(),
+            language_code: Some("en".to_owned()),
+            font: String::new(),
+            theme_mode: ThemeMode::System,
+            enable_auto_start_up: false,
+            auto_download_update: false,
+            enable_debug_mode: false,
+            search_window_height: 320,
+            search_window_cover_taskbar: false,
+            show_dock_icon: true,
+            show_paste_panel_button: true,
+            paste_panel_button_size: PastePanelButtonSize::Normal,
+            enable_pasteboard_listening: true,
+            paste_primary_type_only: false,
+            legacy_software_compatibility: false,
+            enable_url_preview: true,
+            enable_sound_effect: true,
+            source_exclusions: Vec::new(),
+            source_exclusion_patterns: Vec::new(),
+            max_non_file_paste_size_mib: 16,
+            max_backup_file_size_mib: 64,
+            large_file_destination_path: String::new(),
+            resolved_large_file_destination_path: "/tmp".to_owned(),
+            port: 13135,
+            enable_discovery: true,
+            use_network_interfaces: Vec::new(),
+            unresolved_legacy_network_interfaces: Vec::new(),
+            enable_encrypt_sync: true,
+            enable_clipboard_relay: false,
+            enable_auto_paste_pull: true,
+            enable_auto_pull_write_clipboard: false,
+            enable_remote_show_pairing_code: true,
+            enable_sync_text: true,
+            enable_sync_url: true,
+            enable_sync_html: true,
+            enable_sync_rtf: true,
+            enable_sync_image: true,
+            enable_sync_file: true,
+            enable_sync_color: true,
+            enabled_sync_file_size_limit: true,
+            max_sync_file_size_mib: 128,
+            use_default_storage_path: true,
+            storage_path: String::new(),
+            effective_storage_path: "/tmp/crosspaste".to_owned(),
+            enable_expiration_cleanup: true,
+            image_clean_time_index: 0,
+            file_clean_time_index: 0,
+            enable_threshold_cleanup: true,
+            max_storage_mib: 1024,
+            cleanup_percentage: 20,
+            show_tutorial: false,
+            last_seen_changelog_version: "3.0.0".to_owned(),
+            show_changelog_badge: false,
+            ocr_language: String::new(),
+            use_manual_proxy: false,
+            proxy_type: String::new(),
+            proxy_host: String::new(),
+            proxy_port: String::new(),
+            show_install_cli_prompt: false,
+            enable_mcp_server: false,
+            mcp_server_port: 13130,
+            linux_remote_desktop_restore_token: String::new(),
+        }
+    }
+
+    fn dummy_devices_snapshot(qr_expires_at: i64, acceptance_open_until: i64) -> DevicesSnapshot {
+        DevicesSnapshot {
+            revision: 1,
+            local_device: LocalDeviceViewModel {
+                app_instance_id: "local".to_owned(),
+                device_name: "Linux".to_owned(),
+                user_name: "tester".to_owned(),
+                app_version: "3.0.0".to_owned(),
+                device_id: "dev-1".to_owned(),
+                platform_kind: DevicePlatformKind::Linux,
+                platform_display_name: "Linux".to_owned(),
+                platform_version: "6.0".to_owned(),
+                arch: "x86_64".to_owned(),
+                port: 13135,
+            },
+            online_devices: Vec::new(),
+            offline_devices: Vec::new(),
+            nearby_devices: Vec::new(),
+            blocked_devices: Vec::new(),
+            searching_nearby: false,
+            unverified_device: None,
+            pairing_sessions: Vec::new(),
+            acceptance_open_until,
+            acceptance_locked: false,
+            show_pairing_code_seq: 0,
+            qr_code_payload: Some("crosspaste://test-payload".to_owned()),
+            qr_code_expires_at: qr_expires_at,
+        }
+    }
+
+    fn dummy_callbacks() -> MainWindowCallbacks {
+        MainWindowCallbacks {
+            on_quit: Rc::new(|| {}),
+            on_hidden: Rc::new(|| {}),
+            on_open_external: Rc::new(|_| {}),
+            on_preview_search_height: Rc::new(|_| {}),
+            on_end_preview_search_height: Rc::new(|| {}),
+            on_check_for_updates: Rc::new(|| {}),
+            on_set_hotkeys_paused: Rc::new(|_| {}),
+            on_configure_wayland_shortcuts: Rc::new(|| false),
+        }
+    }
+
+    fn find_first_widget<T: IsA<gtk4::Widget>>(root: &gtk4::Widget) -> Option<T> {
+        if let Ok(found) = root.clone().downcast::<T>() {
+            return Some(found);
+        }
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            if let Some(found) = find_first_widget::<T>(&c) {
+                return Some(found);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+
+    fn collect_label_texts(root: &gtk4::Widget, out: &mut Vec<String>) {
+        if let Ok(lbl) = root.clone().downcast::<gtk4::Label>() {
+            out.push(lbl.text().to_string());
+        }
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            collect_label_texts(&c, out);
+            child = c.next_sibling();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires live GTK4 display (run under Xvfb)"]
+    fn xvfb_storage_stats_and_pairing_countdown_update_in_place() {
+        gtk4::init().expect("GTK4 should initialize under Xvfb");
+
+        let app = gtk4::Application::builder()
+            .application_id("com.crosspaste.linux.test.mainwindow")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE)
+            .expect("register test gtk4::Application");
+        let lifecycle = Arc::new(AppLifecycleController::<AppHost>::new());
+        let ctrl = MainWindowController::new(
+            &app,
+            DisplayServer::X11,
+            lifecycle,
+            theme_palette(false),
+            "en".to_owned(),
+            dummy_callbacks(),
+        );
+        *ctrl.settings.borrow_mut() = Some(dummy_settings_snapshot());
+
+        // --- StorageSettings: in-place refresh + stale-response rejection ---
+        ctrl.navigate_and_clear_stack(MainWindowRoute::StorageSettings, None);
+        let counter_entry: gtk4::Entry =
+            find_first_widget(ctrl.content_container.upcast_ref()).expect("counter entry mounted");
+        let entry_weak = counter_entry.downgrade();
+        counter_entry.set_text("32");
+
+        // Switch to Tagged -> request_id becomes 1, tagged_only becomes true
+        ctrl.set_storage_stats_tagged_only(true);
+        assert!(
+            entry_weak.upgrade().is_some(),
+            "All/Tagged toggle must preserve counter entry in place"
+        );
+        assert_eq!(counter_entry.text().as_str(), "32");
+
+        let req_id = ctrl.storage_stats_request_id.get();
+        // Post a stale All response (old request_id + wrong filter) followed by matching Tagged response
+        ctrl.events.post(MainEvent::StorageStats {
+            request_id: req_id.wrapping_sub(1),
+            tagged_only: false,
+            result: Box::new(Ok(StorageStatisticsViewModel {
+                paste_count: 999,
+                paste_size_formatted: "999 MB".to_owned(),
+                ..Default::default()
+            })),
+        });
+        ctrl.drain_events();
+        assert!(
+            ctrl.storage_stats.borrow().is_none(),
+            "stale All response must be ignored"
+        );
+
+        ctrl.events.post(MainEvent::StorageStats {
+            request_id: req_id,
+            tagged_only: true,
+            result: Box::new(Ok(StorageStatisticsViewModel {
+                paste_count: 7,
+                paste_size_formatted: "1.2 MB".to_owned(),
+                ..Default::default()
+            })),
+        });
+        ctrl.drain_events();
+
+        assert!(
+            entry_weak.upgrade().is_some(),
+            "StorageStats arrival must update table in place without destroying counter entry"
+        );
+        assert_eq!(counter_entry.text().as_str(), "32");
+        let mut labels = Vec::new();
+        collect_label_texts(ctrl.content_container.upcast_ref(), &mut labels);
+        assert!(labels.iter().any(|t| t == "7"));
+        assert!(labels.iter().any(|t| t == "1.2 MB"));
+        assert!(!labels.iter().any(|t| t == "999 MB"));
+
+        // --- PairingCode: 1s countdown updates in place without rebuilding switch ---
+        let now = now_epoch_ms();
+        *ctrl.devices.borrow_mut() = Some(dummy_devices_snapshot(now + 30_000, now + 60_000));
+        ctrl.navigate_and_clear_stack(MainWindowRoute::PairingCode, None);
+
+        let switch_widget: gtk4::Switch =
+            find_first_widget(ctrl.content_container.upcast_ref()).expect("remote pairing switch");
+        let switch_weak = switch_widget.downgrade();
+
+        // Advance expiry timestamps and trigger the 1s countdown refresh
+        if let Some(snap) = ctrl.devices.borrow_mut().as_mut() {
+            snap.qr_code_expires_at = now + 5_000;
+            snap.acceptance_open_until = now + 10_000;
+        }
+        assert!(devices_pages::refresh_pairing_code_countdown(&ctrl));
+        assert!(
+            switch_weak.upgrade().is_some(),
+            "1s countdown refresh must preserve remote pairing switch instance"
+        );
+        let mut pairing_labels = Vec::new();
+        collect_label_texts(ctrl.content_container.upcast_ref(), &mut pairing_labels);
+        assert!(
+            pairing_labels
+                .iter()
+                .any(|t| t.contains('5') || t.contains('4')),
+            "QR expiry label should reflect updated countdown: {pairing_labels:?}"
+        );
+
+        ctrl.window.destroy();
+    }
 }

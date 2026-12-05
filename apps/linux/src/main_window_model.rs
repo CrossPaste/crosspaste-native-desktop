@@ -1001,6 +1001,17 @@ pub fn counter_parse_value(raw: &str, min: i64, max: Option<i64>) -> Option<i64>
     Some(parsed)
 }
 
+/// Returns `true` only when an asynchronous storage-statistics response belongs to the latest
+/// request and still matches the active `All` / `Tagged` filter.
+pub const fn should_apply_storage_stats_response(
+    latest_request_id: u64,
+    current_tagged_only: bool,
+    response_request_id: u64,
+    response_tagged_only: bool,
+) -> bool {
+    response_request_id == latest_request_id && response_tagged_only == current_tagged_only
+}
+
 /// Computes the updated `(use_network_interfaces, enable_discovery)` pair when toggling one
 /// network interface checkbox (1:1 with Kotlin `NetworkSettingsContentView.kt`).
 pub fn compute_network_interface_toggle(
@@ -1375,5 +1386,17 @@ mod tests {
         assert_eq!(counter_parse_value("65", 1, Some(64)), None);
         assert_eq!(counter_parse_value("32", 1, Some(64)), Some(32));
         assert_eq!(counter_parse_value("256", 256, None), Some(256));
+    }
+
+    #[test]
+    fn storage_stats_response_guard_rejects_stale_and_mismatched_filters() {
+        assert!(should_apply_storage_stats_response(3, true, 3, true));
+        assert!(should_apply_storage_stats_response(3, false, 3, false));
+        // Late response from an earlier request with the opposite filter
+        assert!(!should_apply_storage_stats_response(3, true, 2, false));
+        // Late response from an earlier request even if the filter was toggled back
+        assert!(!should_apply_storage_stats_response(3, false, 1, false));
+        // Mismatched filter even with matching id
+        assert!(!should_apply_storage_stats_response(3, true, 3, false));
     }
 }

@@ -628,6 +628,74 @@ pub fn build_nearby_device_detail_page(
     root.upcast()
 }
 
+/// Weak widget handles for the mounted `PairingCode` page so the 1s countdown timer updates
+/// expiry labels and acceptance-window visibility in place without rebuilding the page or
+/// clearing keyboard focus on the `allow_remote_show_pairing_code` switch.
+#[derive(Clone)]
+pub struct ActivePairingCodeView {
+    qr_expiry_label: glib::WeakRef<gtk4::Label>,
+    acceptance_banner: glib::WeakRef<gtk4::Box>,
+    acceptance_expiry_label: glib::WeakRef<gtk4::Label>,
+}
+
+impl ActivePairingCodeView {
+    fn apply_countdown(
+        &self,
+        ctrl: &MainWindowController,
+        snapshot: Option<&crosspaste_ui_core::DevicesSnapshot>,
+        now_ms: i64,
+    ) -> bool {
+        let (Some(qr_lbl), Some(acc_banner), Some(acc_lbl)) = (
+            self.qr_expiry_label.upgrade(),
+            self.acceptance_banner.upgrade(),
+            self.acceptance_expiry_label.upgrade(),
+        ) else {
+            return false;
+        };
+
+        if let Some(snap) = snapshot
+            && snap.qr_code_expires_at > now_ms
+        {
+            let secs = ((snap.qr_code_expires_at - now_ms + 999) / 1000).max(0);
+            qr_lbl.set_text(&ctrl.translate_arg("qr_expiry_info", "seconds", &secs.to_string()));
+            qr_lbl.set_visible(true);
+        } else {
+            qr_lbl.set_visible(false);
+        }
+
+        if let Some(snap) = snapshot
+            && !snap.acceptance_locked
+            && snap.acceptance_open_until > now_ms
+        {
+            let secs = ((snap.acceptance_open_until - now_ms + 999) / 1000).max(0);
+            acc_lbl.set_text(&ctrl.translate_arg(
+                "pairing_v3_expires_in",
+                "seconds",
+                &secs.to_string(),
+            ));
+            acc_banner.set_visible(true);
+        } else {
+            acc_banner.set_visible(false);
+        }
+
+        true
+    }
+}
+
+/// Refreshes the mounted `PairingCode` expiry labels and acceptance banner in place.
+pub fn refresh_pairing_code_countdown(ctrl: &MainWindowController) -> bool {
+    let view = ctrl.active_pairing_code_view.borrow().clone();
+    if let Some(view) = view {
+        let snapshot = ctrl.devices.borrow();
+        if view.apply_countdown(ctrl, snapshot.as_ref(), now_epoch_ms()) {
+            return true;
+        }
+        drop(snapshot);
+        ctrl.active_pairing_code_view.borrow_mut().take();
+    }
+    false
+}
+
 pub fn build_pairing_code_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
     let palette = ctrl.palette.get();
@@ -691,18 +759,9 @@ pub fn build_pairing_code_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
     }
     inner.append(&qr_frame);
 
-    if let Some(snap) = &snapshot
-        && snap.qr_code_expires_at > now_ms
-    {
-        let secs = ((snap.qr_code_expires_at - now_ms + 999) / 1000).max(0);
-        let expiry = gtk4::Label::new(Some(&ctrl.translate_arg(
-            "qr_expiry_info",
-            "seconds",
-            &secs.to_string(),
-        )));
-        expiry.add_css_class("cp-muted");
-        inner.append(&expiry);
-    }
+    let qr_expiry_label = gtk4::Label::new(None);
+    qr_expiry_label.add_css_class("cp-muted");
+    inner.append(&qr_expiry_label);
 
     let sec_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     sec_row.set_halign(gtk4::Align::Center);
@@ -718,43 +777,47 @@ pub fn build_pairing_code_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
     card.append(&inner);
     root.append(&card);
 
-    // Acceptance window status / lock warning
-    if let Some(snap) = &snapshot {
-        if snap.acceptance_locked {
-            let warn_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-            warn_box.add_css_class("cp-alert-card-error");
-            let lbl = gtk4::Label::new(Some(&ctrl.translate("pairing_v3_window_locked")));
-            lbl.set_wrap(true);
-            lbl.set_xalign(0.0);
-            warn_box.append(&lbl);
-            root.append(&warn_box);
-        } else if snap.acceptance_open_until > now_ms {
-            let secs = ((snap.acceptance_open_until - now_ms + 999) / 1000).max(0);
-            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-            row.add_css_class("cp-alert-card-info");
-            let lbl = gtk4::Label::new(Some(&ctrl.translate_arg(
-                "pairing_v3_expires_in",
-                "seconds",
-                &secs.to_string(),
-            )));
-            lbl.set_hexpand(true);
-            lbl.set_xalign(0.0);
-            row.append(&lbl);
-
-            let renew_btn = gtk4::Button::with_label(&ctrl.translate("refresh"));
-            renew_btn.add_css_class("cp-tonal-btn");
-            let host = ctrl.lifecycle.active_host();
-            renew_btn.connect_clicked(move |_| {
-                if let Some(h) = host.clone() {
-                    std::thread::spawn(move || {
-                        let _ = h.pairing_v3_renew_acceptance_window();
-                    });
-                }
-            });
-            row.append(&renew_btn);
-            root.append(&row);
-        }
+    // Acceptance window lock warning (rebuilt only when `acceptance_locked` toggles)
+    if let Some(snap) = &snapshot
+        && snap.acceptance_locked
+    {
+        let warn_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        warn_box.add_css_class("cp-alert-card-error");
+        let lbl = gtk4::Label::new(Some(&ctrl.translate("pairing_v3_window_locked")));
+        lbl.set_wrap(true);
+        lbl.set_xalign(0.0);
+        warn_box.append(&lbl);
+        root.append(&warn_box);
     }
+
+    // Acceptance window active countdown banner (updated in place by the 1s timer)
+    let acceptance_banner = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    acceptance_banner.add_css_class("cp-alert-card-info");
+    let acceptance_expiry_label = gtk4::Label::new(None);
+    acceptance_expiry_label.set_hexpand(true);
+    acceptance_expiry_label.set_xalign(0.0);
+    acceptance_banner.append(&acceptance_expiry_label);
+
+    let renew_btn = gtk4::Button::with_label(&ctrl.translate("refresh"));
+    renew_btn.add_css_class("cp-tonal-btn");
+    let host = ctrl.lifecycle.active_host();
+    renew_btn.connect_clicked(move |_| {
+        if let Some(h) = host.clone() {
+            std::thread::spawn(move || {
+                let _ = h.pairing_v3_renew_acceptance_window();
+            });
+        }
+    });
+    acceptance_banner.append(&renew_btn);
+    root.append(&acceptance_banner);
+
+    let active_view = ActivePairingCodeView {
+        qr_expiry_label: qr_expiry_label.downgrade(),
+        acceptance_banner: acceptance_banner.downgrade(),
+        acceptance_expiry_label: acceptance_expiry_label.downgrade(),
+    };
+    active_view.apply_countdown(ctrl, snapshot.as_ref(), now_ms);
+    ctrl.register_pairing_code_view(active_view);
 
     // Allow remote devices to open the pairing screen (matches Kotlin/macOS/Windows PairingCode)
     if let Some(settings) = ctrl.settings.borrow().clone() {
