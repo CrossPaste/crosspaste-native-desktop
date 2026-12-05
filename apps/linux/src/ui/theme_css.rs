@@ -416,6 +416,11 @@ scrolledwindow.cp-card-strip scrollbar.horizontal trough {{
     border: 3px solid {important};
 }}
 
+.cp-paste-card-outer.cp-dragging {{
+    opacity: 0.45;
+    transform: scale(0.96);
+}}
+
 .cp-paste-card {{
     border-radius: 8px;
     background-color: {paste_bg};
