@@ -16,6 +16,9 @@ use crate::card_helpers::{
 };
 use crate::icons::CrossPasteIcon;
 use crate::layout_metrics::SearchWindowMetrics;
+use crate::ui::horizontal_scrollbar::{
+    HorizontalStripScrollbar, handle_vertical_wheel_as_horizontal,
+};
 use crate::ui::icons::icon_image;
 use crate::ui::paste_card::{
     CardCallbacks, RenderedCardHandle, build_card_drag_preview_paintable,
@@ -48,6 +51,7 @@ pub struct HorizontalCardStrip {
     empty_label: gtk4::Label,
     clear_filters_button: gtk4::Button,
     to_start_button: gtk4::Button,
+    scrollbar: Rc<HorizontalStripScrollbar>,
     callbacks: CardStripCallbacks,
 
     metrics: Cell<SearchWindowMetrics>,
@@ -59,9 +63,6 @@ pub struct HorizontalCardStrip {
     pending_scroll_anchor: RefCell<Option<(i64, f64)>>,
     scroll_restore_scheduled: Cell<bool>,
 }
-
-/// Total vertical border thickness of `.cp-paste-card-outer` (3px top + 3px bottom).
-const CARD_OUTER_BORDER_PX: i32 = 6;
 
 /// Pins a `gtk4::ScrolledWindow`'s min and max content height to `height` without
 /// violating GTK4's `min_content_height <= max_content_height` invariant when growing
@@ -82,18 +83,18 @@ impl HorizontalCardStrip {
         let root = gtk4::Overlay::new();
         root.set_hexpand(true);
         root.set_vexpand(true);
-        root.set_margin_bottom((metrics.padding - CARD_OUTER_BORDER_PX).max(0));
 
         let cards_row = gtk4::Box::new(gtk4::Orientation::Horizontal, metrics.padding);
         cards_row.set_margin_start(metrics.padding);
         cards_row.set_margin_end(metrics.padding);
-        cards_row.set_valign(gtk4::Align::Center);
-        cards_row.set_vexpand(true);
+        cards_row.set_valign(gtk4::Align::Start);
+        cards_row.set_vexpand(false);
 
         let trailing_spinner_slot = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         trailing_spinner_slot.set_size_request(metrics.card_size, metrics.card_size);
+        trailing_spinner_slot.set_margin_end(metrics.padding);
         trailing_spinner_slot.set_halign(gtk4::Align::Center);
-        trailing_spinner_slot.set_valign(gtk4::Align::Center);
+        trailing_spinner_slot.set_valign(gtk4::Align::Start);
         let spinner = gtk4::Spinner::new();
         spinner.set_size_request(32, 32);
         spinner.set_halign(gtk4::Align::Center);
@@ -103,17 +104,22 @@ impl HorizontalCardStrip {
         trailing_spinner_slot.append(&spinner);
         trailing_spinner_slot.set_visible(false);
 
+        // Place the 16 px bottom padding *inside* the scroll content (matching macOS
+        // `HistoryPanelView.swift` and Windows `MainWindow.xaml`) so the custom horizontal
+        // scrollbar docks flush at the bottom of the Search Window inside that 16 px strip
+        // without overlapping the square cards.
         let strip_inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        strip_inner.set_valign(gtk4::Align::Center);
+        strip_inner.set_valign(gtk4::Align::Start);
+        strip_inner.set_margin_bottom(metrics.padding);
         strip_inner.append(&cards_row);
         strip_inner.append(&trailing_spinner_slot);
 
-        // `PolicyType::External` hides the vertical scrollbar while preventing child minimum
-        // height from propagating up to the Search Window; `min/max_content_height` pins the
-        // viewport strictly to the single-row card height.
-        let strip_h = metrics.card_size + CARD_OUTER_BORDER_PX;
+        // `PolicyType::External` on both axes suppresses GTK4's theme-dependent native scrollbars
+        // while keeping wheel/touchpad/programmatic horizontal scrolling intact and preventing
+        // child minimum heights from inflating the Search Window.
+        let strip_h = metrics.card_size + metrics.padding;
         let scrolled = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Automatic)
+            .hscrollbar_policy(gtk4::PolicyType::External)
             .vscrollbar_policy(gtk4::PolicyType::External)
             .propagate_natural_height(false)
             .overlay_scrolling(true)
@@ -126,10 +132,12 @@ impl HorizontalCardStrip {
         scrolled.add_css_class("cp-card-strip");
         root.set_child(Some(&scrolled));
 
-        // Empty state overlay (`PasteEmptyScreenView.kt`)
+        // Empty state overlay (`PasteEmptyScreenView.kt`), offset up by the 16 px bottom padding
+        // to match macOS and Windows centering.
         let empty_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         empty_box.set_halign(gtk4::Align::Center);
         empty_box.set_valign(gtk4::Align::Center);
+        empty_box.set_margin_bottom(metrics.padding);
         empty_box.set_can_target(false);
         let empty_label = gtk4::Label::new(Some(&(callbacks.translate)(
             "no_pasteboard_activity_detected_yet",
@@ -154,19 +162,26 @@ impl HorizontalCardStrip {
 
         empty_box.set_visible(false);
         root.add_overlay(&empty_box);
+        root.set_measure_overlay(&empty_box, false);
 
-        // `ToStartView`: 36x36 circular button at bottom-end (padding end=32, bottom=16 inside bottom-padded strip).
+        // Bottom-docked overlay horizontal scrollbar (1:1 with macOS & Windows, native GtkScrollbar).
+        let scrollbar = HorizontalStripScrollbar::new(&scrolled);
+        root.add_overlay(&scrollbar.widget);
+        root.set_measure_overlay(&scrollbar.widget, false);
+
+        // `ToStartView`: 36x36 circular button at bottom-end (margin end=32, bottom=32+16=48 from window bottom).
         let to_start_button = gtk4::Button::new();
         to_start_button.add_css_class("cp-to-start-btn");
-        to_start_button.set_child(Some(&icon_image(CrossPasteIcon::ArrowLeftAlt, 24)));
+        to_start_button.set_child(Some(&icon_image(CrossPasteIcon::ArrowLeftAlt, 20)));
         to_start_button.set_tooltip_text(Some(&(callbacks.translate)("scroll_to_top")));
         to_start_button.set_focusable(false);
         to_start_button.set_halign(gtk4::Align::End);
         to_start_button.set_valign(gtk4::Align::End);
         to_start_button.set_margin_end(32);
-        to_start_button.set_margin_bottom(16);
+        to_start_button.set_margin_bottom(32 + metrics.padding);
         to_start_button.set_visible(false);
         root.add_overlay(&to_start_button);
+        root.set_measure_overlay(&to_start_button, false);
 
         let strip = Rc::new(Self {
             root,
@@ -177,6 +192,7 @@ impl HorizontalCardStrip {
             empty_label,
             clear_filters_button,
             to_start_button: to_start_button.clone(),
+            scrollbar,
             callbacks,
             metrics: Cell::new(metrics),
             handles: RefCell::new(Vec::new()),
@@ -192,21 +208,13 @@ impl HorizontalCardStrip {
 
         // Mouse vertical scroll wheel -> horizontal scroll (`dy * 50.0`), preserving native horizontal gestures.
         {
-            let scrolled_ref = scrolled.clone();
+            let hadj = scrolled.hadjustment();
             let scroll_ctrl = gtk4::EventControllerScroll::new(
                 gtk4::EventControllerScrollFlags::VERTICAL
                     | gtk4::EventControllerScrollFlags::HORIZONTAL,
             );
             scroll_ctrl.connect_scroll(move |_, dx, dy| {
-                if dy.abs() > 0.0 && dx.abs() < 0.01 {
-                    let hadj = scrolled_ref.hadjustment();
-                    let max_val = (hadj.upper() - hadj.page_size()).max(0.0);
-                    let next = (hadj.value() + dy * 50.0).clamp(0.0, max_val);
-                    hadj.set_value(next);
-                    glib::Propagation::Stop
-                } else {
-                    glib::Propagation::Proceed
-                }
+                handle_vertical_wheel_as_horizontal(&hadj, dx, dy)
             });
             scrolled.add_controller(scroll_ctrl);
         }
@@ -232,10 +240,15 @@ impl HorizontalCardStrip {
 
     pub fn update_metrics(&self, metrics: SearchWindowMetrics) {
         self.metrics.set(metrics);
-        let strip_h = metrics.card_size + CARD_OUTER_BORDER_PX;
+        let strip_h = metrics.card_size + metrics.padding;
         set_fixed_content_height(&self.scrolled, strip_h);
         self.trailing_spinner_slot
             .set_size_request(metrics.card_size, metrics.card_size);
+        self.scrollbar.sync_from_adjustment(false);
+    }
+
+    pub fn reset_scrollbar_visibility(&self) {
+        self.scrollbar.reset_visibility();
     }
 
     pub fn refresh_translations(&self) {
@@ -251,6 +264,9 @@ impl HorizontalCardStrip {
             .set_visible(visible && show_clear_filters);
         self.empty_box.set_can_target(visible && show_clear_filters);
         self.empty_box.set_visible(visible);
+        if visible {
+            self.scrollbar.reset_visibility();
+        }
     }
 
     pub fn set_trailing_loading(&self, visible: bool) {
@@ -720,4 +736,451 @@ impl HorizontalCardStrip {
 
         (self.callbacks.on_scrolled)();
     }
+}
+
+/// Validates under live Xvfb GTK4 that the Search Window matches macOS/Windows geometry 1:1:
+/// - Top bar measures and allocates exact `64 px` height
+/// - Card strip fills the remaining `card_size + 16` height flush to the window bottom
+/// - Selected and unselected paste cards allocate strictly `card_size x card_size` (`252 x 252`)
+/// - Card bottom sits `16 px` above the window bottom, with `16 px` leading & inter-card gaps
+/// - Custom horizontal scrollbar docks flush to the window bottom (`10 px` hit area) inside the
+///   `16 px` bottom padding strip and reveals on scroll
+/// - `ToStart` button is `36 x 36`, inset `32 px` from trailing edge and `48 px` from bottom
+#[cfg(test)]
+pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
+    use std::time::Duration;
+
+    use crosspaste_ui_core::{PasteCardViewModel, PasteKind, theme_palette};
+
+    use crate::ui::horizontal_scrollbar::HorizontalScrollbarMetrics;
+    use crate::ui::paste_card::{CardCallbacks, CardRenderContext, build_paste_card};
+    use crate::ui::theme_css::build_search_window_css;
+    use crate::ui::top_bar::{SearchTopBar, TopBarCallbacks};
+
+    let palette = theme_palette(false);
+    let metrics = SearchWindowMetrics::default();
+    let provider = gtk4::CssProvider::new();
+    provider.load_from_data(&build_search_window_css(&palette, metrics, ""));
+    let display = gdk::Display::default().expect("default display");
+    gtk4::style_context_add_provider_for_display(
+        &display,
+        &provider,
+        gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+
+    let translate: Rc<dyn Fn(&str) -> String> = Rc::new(|k| k.to_owned());
+    let top_bar = SearchTopBar::new(
+        palette,
+        TopBarCallbacks {
+            on_quick_paste: Rc::new(|| {}),
+            on_tutorial_click: Rc::new(|| {}),
+            on_search_changed: Rc::new(|_| {}),
+            on_search_committed: Rc::new(|_| {}),
+            on_search_activate: Rc::new(|| {}),
+            on_select_type: Rc::new(|_| {}),
+            on_toggle_tag: Rc::new(|_| {}),
+            on_create_tag: Rc::new(|_, _| {}),
+            on_rename_tag: Rc::new(|_, _| {}),
+            on_update_tag_color: Rc::new(|_, _| {}),
+            on_delete_tag: Rc::new(|_| {}),
+            on_reorder_tags: Rc::new(|_| {}),
+            on_cancel_cut: Rc::new(|| {}),
+            on_open_settings: Rc::new(|| {}),
+            on_focus_zone_changed: Rc::new(|_| {}),
+            translate: translate.clone(),
+        },
+    );
+    let strip = HorizontalCardStrip::new(
+        metrics,
+        CardStripCallbacks {
+            on_need_load_more: Rc::new(|| {}),
+            on_scrolled: Rc::new(|| {}),
+            on_clear_filters: Rc::new(|| {}),
+            translate: translate.clone(),
+        },
+    );
+    top_bar.set_cancel_cut_visible(true);
+
+    let card_callbacks = CardCallbacks {
+        on_press: Rc::new(|_, _| {}),
+        on_double_tap: Rc::new(|_, _| {}),
+        on_copy: Rc::new(|_| {}),
+        on_cut: Rc::new(|_| {}),
+        on_edit: Rc::new(|_| {}),
+        on_open: Rc::new(|_| {}),
+        on_extract_text: Rc::new(|_| {}),
+        on_run_plugin: Rc::new(|_, _, _| {}),
+        on_delete: Rc::new(|_| {}),
+        on_rename_title: Rc::new(|_, _| {}),
+        on_toggle_paste_tag: Rc::new(|_, _| {}),
+        on_sync_to_device: Rc::new(|_, _| {}),
+        get_paste_detail: Rc::new(|_| None),
+        get_paste_tags: Rc::new(|_| Vec::new()),
+        get_all_tags: Rc::new(Vec::new),
+        get_connected_devices: Rc::new(Vec::new),
+        get_runnable_plugins: Rc::new(|_| Vec::new()),
+        translate: translate.clone(),
+        translate_arg: Rc::new(|k, _, _| k.to_owned()),
+    };
+
+    let visible_flag = Rc::new(Cell::new(true));
+    let mut handles = Vec::new();
+    for i in 0..8i64 {
+        let card = PasteCardViewModel {
+            id: i + 1,
+            created_at_ms: 1_700_000_000_000,
+            kind: PasteKind::Text,
+            preview: format!("Sample clipboard card #{i}"),
+            title: Some(format!("Card {}", i + 1)),
+            source_app: None,
+            source_icon_path: None,
+            thumbnail_path: None,
+            color_argb: None,
+            file_count: None,
+            char_count: Some(24),
+            url_title: None,
+            url_raw: None,
+            primary_file_name: None,
+            primary_file_path: None,
+            external_folder_name: None,
+            is_ref_files: false,
+            image_width: None,
+            image_height: None,
+            rich_background_argb: None,
+            rich_preview_html: None,
+            rich_preview_rtf: None,
+            size_bytes: 24,
+            favorite: false,
+            is_remote: false,
+            is_loading: false,
+        };
+        let render_ctx = CardRenderContext {
+            card: &card,
+            index: i as usize,
+            is_selected: i == 0,
+            show_top9: false,
+            window_visible: visible_flag.clone(),
+            metrics,
+            palette,
+            relative_time_text: Some("just now"),
+            sync_progress: None,
+            cached_image: None,
+            cached_source_icon: None,
+            cached_file_meta: None,
+            cached_video_thumb: None,
+            callbacks: &card_callbacks,
+        };
+        handles.push(build_paste_card(&render_ctx));
+    }
+    strip.set_cards(handles, card_callbacks);
+    strip.to_start_button.set_visible(true);
+
+    let content_col = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    content_col.append(&top_bar.root);
+    content_col.append(&strip.root);
+
+    let window = gtk4::Window::builder()
+        .title("CrossPaste Search Layout Test")
+        .default_width(1280)
+        .default_height(metrics.window_height)
+        .decorated(false)
+        .resizable(false)
+        .child(&content_col)
+        .build();
+    window.add_css_class("cp-search-window");
+    window.present();
+
+    let ctx = glib::MainContext::default();
+    for _ in 0..50 {
+        while ctx.iteration(false) {}
+        if window.height() == metrics.window_height
+            && strip.scrollbar.widget.width() >= 1200
+            && strip.scrolled.hadjustment().upper() > strip.scrolled.hadjustment().page_size()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 1. Window & top bar exact heights (332px window = 64px top bar + 268px card strip),
+    //    plus exact top bar button allocations (32x32 icon triggers and 20px Cancel Cut pill).
+    let (win_min_h, _, _, _) = window.measure(gtk4::Orientation::Vertical, -1);
+    assert_eq!(win_min_h, metrics.window_height);
+    assert_eq!(window.height(), metrics.window_height);
+    assert_eq!(top_bar.root.height(), metrics.top_bar_height);
+    let (type_filter_btn, cancel_cut_btn, settings_btn) = top_bar.test_buttons();
+    let tf_bounds = type_filter_btn
+        .compute_bounds(&content_col)
+        .expect("type filter button bounds");
+    assert_eq!(tf_bounds.width().round() as i32, 32);
+    assert_eq!(tf_bounds.height().round() as i32, 32);
+    let cc_bounds = cancel_cut_btn
+        .compute_bounds(&content_col)
+        .expect("cancel cut button bounds");
+    assert_eq!(cc_bounds.height().round() as i32, 20);
+    let st_bounds = settings_btn
+        .compute_bounds(&content_col)
+        .expect("settings button bounds");
+    assert_eq!(st_bounds.width().round() as i32, 32);
+    assert_eq!(st_bounds.height().round() as i32, 32);
+    assert_eq!(
+        strip.root.height(),
+        metrics.card_size + metrics.padding,
+        "card strip root must span full remaining height down to window bottom"
+    );
+    assert_eq!(strip.root.margin_bottom(), 0);
+
+    // 2. Both selected (index 0) and unselected (index 1) cards are strictly card_size x card_size,
+    //    flush below the 64px top bar, with exact 16px leading, inter-card, and bottom padding.
+    let handles = strip.handles.borrow();
+    let b0 = handles[0]
+        .root
+        .compute_bounds(&content_col)
+        .expect("card 0 bounds");
+    let b1 = handles[1]
+        .root
+        .compute_bounds(&content_col)
+        .expect("card 1 bounds");
+    assert_eq!(b0.width().round() as i32, metrics.card_size);
+    assert_eq!(b0.height().round() as i32, metrics.card_size);
+    assert_eq!(b1.width().round() as i32, metrics.card_size);
+    assert_eq!(b1.height().round() as i32, metrics.card_size);
+    assert_eq!(b0.x().round() as i32, metrics.padding);
+    assert_eq!(b0.y().round() as i32, metrics.top_bar_height);
+    assert_eq!(b1.y().round() as i32, metrics.top_bar_height);
+    assert_eq!(
+        (b1.x() - (b0.x() + b0.width())).round() as i32,
+        metrics.padding,
+        "inter-card horizontal gap must be exact 16px"
+    );
+    assert_eq!(
+        metrics.window_height - (b0.y() + b0.height()).round() as i32,
+        metrics.padding,
+        "selected card bottom padding must be exact 16px"
+    );
+    assert_eq!(
+        metrics.window_height - (b1.y() + b1.height()).round() as i32,
+        metrics.padding,
+        "unselected card bottom padding must be exact 16px"
+    );
+
+    // 3. Bottom horizontal scrollbar is a native GtkScrollbar (preserving AccessibleRole::Scrollbar
+    //    and GTK 4.14 GtkAccessibleRange), docks flush to window bottom inside the 16px bottom
+    //    strip, never overlaps cards, starts hidden at rest, and reveals when scrolled.
+    assert_eq!(
+        strip.scrollbar.widget.accessible_role(),
+        gtk4::AccessibleRole::Scrollbar
+    );
+    let sb_bounds = strip
+        .scrollbar
+        .widget
+        .compute_bounds(&content_col)
+        .expect("scrollbar bounds");
+    assert_eq!(
+        sb_bounds.height().round() as i32,
+        HorizontalScrollbarMetrics::HIT_AREA_HEIGHT
+    );
+    assert_eq!(
+        (sb_bounds.y() + sb_bounds.height()).round() as i32,
+        metrics.window_height,
+        "scrollbar hit strip must sit flush against window bottom"
+    );
+    assert!(
+        sb_bounds.y() >= b0.y() + b0.height(),
+        "scrollbar must sit strictly below cards inside the 16px bottom padding"
+    );
+    assert!(!strip.scrollbar.widget.has_css_class("cp-visible"));
+    assert!(strip.scrollbar.widget.is_visible());
+    assert!(strip.scrollbar.widget.can_target());
+
+    // 3b. Inject real X11 vertical (button 5) and horizontal (button 7) wheel events directly
+    //     onto the bottom 10px scrollbar strip to ensure neither scroll axis is swallowed.
+    if let Some(win_bounds) = crate::x11_window::query_x11_window_bounds(
+        "CrossPaste Search Layout Test",
+        std::process::id(),
+    ) && let Ok((conn, screen_num)) = x11rb::connect(None)
+    {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
+        };
+        use x11rb::protocol::xtest::fake_input;
+
+        let root_win = conn.setup().roots[screen_num].root;
+        let target_x =
+            (win_bounds.x + (sb_bounds.x() + sb_bounds.width() / 2.0).round() as i32) as i16;
+        let target_y =
+            (win_bounds.y + (sb_bounds.y() + sb_bounds.height() / 2.0).round() as i32) as i16;
+        let _ = fake_input(
+            &conn,
+            MOTION_NOTIFY_EVENT,
+            0,
+            0,
+            root_win,
+            target_x,
+            target_y,
+            0,
+        );
+        let _ = conn.flush();
+        for _ in 0..10 {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let before_vert = strip.scrolled.hadjustment().value();
+        let _ = fake_input(
+            &conn,
+            BUTTON_PRESS_EVENT,
+            5,
+            0,
+            root_win,
+            target_x,
+            target_y,
+            0,
+        );
+        let _ = fake_input(
+            &conn,
+            BUTTON_RELEASE_EVENT,
+            5,
+            0,
+            root_win,
+            target_x,
+            target_y,
+            0,
+        );
+        let _ = conn.flush();
+        for _ in 0..20 {
+            while ctx.iteration(false) {}
+            if strip.scrolled.hadjustment().value() > before_vert + 10.0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let after_vert = strip.scrolled.hadjustment().value();
+        assert!(
+            after_vert > before_vert + 10.0,
+            "vertical wheel over bottom scrollbar strip must scroll horizontally (before={before_vert}, after={after_vert})"
+        );
+        assert!(
+            strip.scrollbar.widget.has_css_class("cp-visible"),
+            "scrollbar should reveal on wheel scroll"
+        );
+
+        let _ = fake_input(
+            &conn,
+            BUTTON_PRESS_EVENT,
+            7,
+            0,
+            root_win,
+            target_x,
+            target_y,
+            0,
+        );
+        let _ = fake_input(
+            &conn,
+            BUTTON_RELEASE_EVENT,
+            7,
+            0,
+            root_win,
+            target_x,
+            target_y,
+            0,
+        );
+        let _ = conn.flush();
+        for _ in 0..20 {
+            while ctx.iteration(false) {}
+            if strip.scrolled.hadjustment().value() > after_vert + 10.0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let after_horiz = strip.scrolled.hadjustment().value();
+        assert!(
+            after_horiz > after_vert + 10.0,
+            "horizontal wheel over bottom scrollbar strip must scroll horizontally (before={after_vert}, after={after_horiz})"
+        );
+    } else {
+        panic!("expected live X11 window bounds and XTEST connection under Xvfb");
+    }
+
+    // 3c. Verify GTK 4.8+ resolves `gdk_scroll_event_get_unit` at runtime, and continuous smooth
+    //     horizontal scroll (dx = 4.0 without a discrete wheel event) moves by pixel scale (~4 px),
+    //     never amplified by discrete wheel step (~472 px).
+    if gtk4::minor_version() >= 8 {
+        assert!(
+            crate::ui::horizontal_scrollbar::has_runtime_scroll_unit_symbol(),
+            "GTK 4.8+ must resolve gdk_scroll_event_get_unit via RTLD_DEFAULT"
+        );
+    }
+    let before_smooth = strip.scrolled.hadjustment().value();
+    let scroll_ctrl = strip
+        .scrollbar
+        .scroll_ctrl
+        .borrow()
+        .clone()
+        .expect("scrollbar scroll controller");
+    let handled = scroll_ctrl.emit_by_name::<bool>("scroll", &[&4.0_f64, &0.0_f64]);
+    while ctx.iteration(false) {}
+    let after_smooth = strip.scrolled.hadjustment().value();
+    assert!(handled, "continuous horizontal scroll should be handled");
+    assert!(
+        (after_smooth - before_smooth - 4.0).abs() < 0.5,
+        "continuous dx=4.0 should scroll ~4px, got delta={}",
+        after_smooth - before_smooth
+    );
+
+    strip.scrolled.hadjustment().set_value(120.0);
+    while ctx.iteration(false) {}
+    assert!(
+        strip.scrollbar.widget.has_css_class("cp-visible"),
+        "scrollbar should reveal when horizontal scroll offset changes"
+    );
+
+    // 4. ToStart button is 36x36, 32px from trailing edge and 48px (32+16) from window bottom.
+    // (`set_value(120.0)` above triggered `on_scroll_changed`, which hid `to_start_button` since
+    // offset 120px is less than 3 screens; re-show it and flush one layout pass to measure.)
+    strip.to_start_button.set_visible(true);
+    for _ in 0..20 {
+        while ctx.iteration(false) {}
+        if strip.to_start_button.width() > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ts_bounds = strip
+        .to_start_button
+        .compute_bounds(&content_col)
+        .expect("to_start bounds");
+    assert_eq!(ts_bounds.width().round() as i32, 36);
+    assert_eq!(ts_bounds.height().round() as i32, 36);
+    assert_eq!(
+        content_col.width() - (ts_bounds.x() + ts_bounds.width()).round() as i32,
+        32
+    );
+    assert_eq!(
+        metrics.window_height - (ts_bounds.y() + ts_bounds.height()).round() as i32,
+        32 + metrics.padding
+    );
+
+    // 5. Verify shrinking to minimum height (250px) and growing to maximum height (420px)
+    //    keep exact window min heights without inflation.
+    for target_h in [250u32, 420u32] {
+        let m = SearchWindowMetrics::from_height(target_h);
+        provider.load_from_data(&build_search_window_css(&palette, m, ""));
+        strip.update_metrics(m);
+        for handle in handles.iter() {
+            handle.root.set_size_request(m.card_size, m.card_size);
+        }
+        while ctx.iteration(false) {}
+        let (min_h, _, _, _) = window.measure(gtk4::Orientation::Vertical, -1);
+        assert_eq!(
+            min_h, m.window_height,
+            "window minimum height should match configured height {target_h}"
+        );
+    }
+
+    drop(handles);
+    window.close();
+    gtk4::style_context_remove_provider_for_display(&display, &provider);
+    while ctx.iteration(false) {}
 }

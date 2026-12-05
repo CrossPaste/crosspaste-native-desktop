@@ -154,7 +154,7 @@ impl SearchTopBar {
         search_box.set_margin_top(12);
         search_box.set_margin_bottom(12);
 
-        let search_icon = icon_image(CrossPasteIcon::Search, 18);
+        let search_icon = icon_image(CrossPasteIcon::Search, 20);
         search_icon.add_css_class("cp-search-icon");
         search_box.append(&search_icon);
 
@@ -165,10 +165,11 @@ impl SearchTopBar {
         search_box.append(&search_entry);
 
         // Trailing Type Filter button + non-focusable Popover
-        let type_filter_icon = icon_image(CrossPasteIcon::Category, 18);
+        let type_filter_icon = icon_image(CrossPasteIcon::Category, 20);
         let type_filter_button = gtk4::Button::new();
         type_filter_button.add_css_class("cp-icon-trigger");
         type_filter_button.set_child(Some(&type_filter_icon));
+        type_filter_button.set_valign(gtk4::Align::Center);
         type_filter_button.set_margin_start(4);
         type_filter_button.set_margin_end(6);
         type_filter_button.set_focusable(false);
@@ -214,11 +215,13 @@ impl SearchTopBar {
         // Optional Cancel Cut pill (20px height, radius 4)
         let cancel_cut_button = gtk4::Button::new();
         cancel_cut_button.add_css_class("cp-cancel-cut-pill");
+        cancel_cut_button.set_valign(gtk4::Align::Center);
         cancel_cut_button.set_focusable(false);
         cancel_cut_button.set_margin_start(14);
         cancel_cut_button.set_margin_end(14);
         cancel_cut_button.set_visible(false);
         let cut_content = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        cut_content.set_valign(gtk4::Align::Center);
         cut_content.append(&icon_image(CrossPasteIcon::Undo, 14));
         let cancel_cut_label = gtk4::Label::new(Some(&(callbacks.translate)("cancel_cut")));
         cut_content.append(&cancel_cut_label);
@@ -228,6 +231,7 @@ impl SearchTopBar {
         // Settings button
         let settings_button = gtk4::Button::new();
         settings_button.add_css_class("cp-icon-trigger");
+        settings_button.set_valign(gtk4::Align::Center);
         settings_button.set_child(Some(&icon_image(CrossPasteIcon::Settings, 20)));
         settings_button.set_tooltip_text(Some(&(callbacks.translate)("settings")));
         settings_button.set_margin_start(14);
@@ -544,6 +548,15 @@ impl SearchTopBar {
         self.search_entry.set_text(text);
         self.search_entry.set_position(-1);
         self.suppress_search_signal.set(false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_buttons(&self) -> (&gtk4::Button, &gtk4::Button, &gtk4::Button) {
+        (
+            &self.type_filter_button,
+            &self.cancel_cut_button,
+            &self.settings_button,
+        )
     }
 
     pub fn update_palette(self: &Rc<Self>, palette: ThemePalette) {

@@ -135,15 +135,22 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
     let card = ctx.card;
     let metrics = ctx.metrics;
 
-    // Outer frame carries the 3px `importantColor` selection ring so border never shifts inner layout.
+    // Outer frame is strictly `card_size x card_size` (matching macOS `PasteCardRowView` and
+    // Windows `PasteCardControl`). The 3px selection stroke is rendered by a non-measured overlay
+    // flush with the card's 10px rounded corners so selection never inflates card bounds or shifts
+    // layout, while `inner_card` stays borderless for clean drag-preview snapshots.
     let outer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     outer.add_css_class("cp-paste-card-outer");
     outer.set_size_request(metrics.card_size, metrics.card_size);
-    outer.set_valign(gtk4::Align::Center);
+    outer.set_valign(gtk4::Align::Start);
     outer.set_halign(gtk4::Align::Start);
     if ctx.is_selected {
         outer.add_css_class("cp-selected");
     }
+
+    let card_overlay = gtk4::Overlay::new();
+    card_overlay.set_hexpand(true);
+    card_overlay.set_vexpand(true);
 
     let inner_card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     inner_card.add_css_class("cp-paste-card");
@@ -198,6 +205,21 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
         overlay.set_clip_overlay(&card_col, true);
     }
 
+    inner_card.append(&overlay);
+    card_overlay.set_child(Some(&inner_card));
+
+    // Flush inset border/selection ring overlay sharing the exact `card_size x card_size` bounds
+    // (1px subtle border at rest, 3px `importantColor` when `.cp-selected` is set on `outer`).
+    let selection_ring = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    selection_ring.add_css_class("cp-card-selection-ring");
+    selection_ring.set_hexpand(true);
+    selection_ring.set_vexpand(true);
+    selection_ring.set_halign(gtk4::Align::Fill);
+    selection_ring.set_valign(gtk4::Align::Fill);
+    selection_ring.set_can_target(false);
+    card_overlay.add_overlay(&selection_ring);
+    card_overlay.set_measure_overlay(&selection_ring, false);
+
     // Top-9 quick paste badge (`#1..#9`, bottom-left overlay, 20x16, padding start=16 bottom=8).
     let top9_badge = if ctx.index < 9 {
         let badge = gtk4::Label::new(Some(&format!("#{}", ctx.index + 1)));
@@ -208,14 +230,14 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
         badge.set_margin_bottom(8);
         badge.set_visible(ctx.show_top9);
         badge.set_can_target(false);
-        overlay.add_overlay(&badge);
+        card_overlay.add_overlay(&badge);
+        card_overlay.set_measure_overlay(&badge, false);
         Some(badge)
     } else {
         None
     };
 
-    inner_card.append(&overlay);
-    outer.append(&inner_card);
+    outer.append(&card_overlay);
 
     RenderedCardHandle {
         paste_id: card.id,
@@ -2553,7 +2575,7 @@ pub(super) fn assert_xvfb_card_drag_preview_paintable() {
     use crate::card_helpers::{CARD_DRAG_PREVIEW_OPACITY, compute_card_drag_preview_size};
 
     let window = gtk4::Window::new();
-    window.set_default_size(258, 258);
+    window.set_default_size(252, 252);
 
     let outer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     outer.add_css_class("cp-paste-card-outer");
@@ -2561,10 +2583,13 @@ pub(super) fn assert_xvfb_card_drag_preview_paintable() {
     outer.set_size_request(252, 252);
     apply_inline_css(
         &outer,
-        ".cp-paste-card-outer { min-width: 252px; min-height: 252px; border: 3px solid transparent; padding: 0; } \
-         .cp-paste-card-outer.cp-selected { border: 3px solid rgb(255, 0, 0); } \
+        ".cp-paste-card-outer { min-width: 252px; min-height: 252px; border: none; padding: 0; } \
          .cp-paste-card-outer.cp-dragging { opacity: 0.45; transform: scale(0.96); }",
     );
+
+    let card_overlay = gtk4::Overlay::new();
+    card_overlay.set_hexpand(true);
+    card_overlay.set_vexpand(true);
 
     let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     inner.add_css_class("cp-paste-card");
@@ -2572,9 +2597,22 @@ pub(super) fn assert_xvfb_card_drag_preview_paintable() {
     inner.set_vexpand(true);
     apply_inline_css(
         &inner,
-        ".cp-paste-card { background-color: rgb(64, 128, 255); }",
+        ".cp-paste-card { background-color: rgb(64, 128, 255); border: none; }",
     );
-    outer.append(&inner);
+    card_overlay.set_child(Some(&inner));
+
+    let ring = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    ring.add_css_class("cp-card-selection-ring");
+    ring.set_halign(gtk4::Align::Fill);
+    ring.set_valign(gtk4::Align::Fill);
+    ring.set_can_target(false);
+    apply_inline_css(
+        &ring,
+        ".cp-card-selection-ring { border: 3px solid rgb(255, 0, 0); background: transparent; }",
+    );
+    card_overlay.add_overlay(&ring);
+    card_overlay.set_measure_overlay(&ring, false);
+    outer.append(&card_overlay);
 
     window.set_child(Some(&outer));
     window.present();
@@ -2587,6 +2625,9 @@ pub(super) fn assert_xvfb_card_drag_preview_paintable() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+
+    assert_eq!(outer.width(), 252);
+    assert_eq!(outer.height(), 252);
 
     let card_w = inner.width();
     let card_h = inner.height();
