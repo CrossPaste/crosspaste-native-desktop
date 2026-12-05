@@ -158,6 +158,90 @@ impl ArgbColor {
         )
     }
 
+    /// Interpolates two sRGB ARGB colors in the Oklab color space, matching Jetpack Compose's
+    /// `androidx.compose.ui.graphics.lerp(start, stop, fraction)` and macOS/Windows `TagChipPalette.lerpArgb`.
+    pub fn lerp_oklab(self, stop: Self, fraction: f64) -> Self {
+        fn srgb_to_linear(channel: f64) -> f64 {
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn linear_to_srgb(channel: f64) -> f64 {
+            let clamped = channel.clamp(0.0, 1.0);
+            if clamped <= 0.0031308 {
+                12.92 * clamped
+            } else {
+                1.055 * clamped.powf(1.0 / 2.4) - 0.055
+            }
+        }
+        fn srgb_to_oklab(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+            let lr = srgb_to_linear(r);
+            let lg = srgb_to_linear(g);
+            let lb = srgb_to_linear(b);
+
+            let l = 0.412_221_470_8 * lr + 0.536_332_536_3 * lg + 0.051_445_992_9 * lb;
+            let m = 0.211_903_498_2 * lr + 0.680_699_545_1 * lg + 0.107_396_956_6 * lb;
+            let s = 0.088_302_461_9 * lr + 0.281_718_837_6 * lg + 0.629_978_700_5 * lb;
+
+            let l_cube = l.cbrt();
+            let m_cube = m.cbrt();
+            let s_cube = s.cbrt();
+
+            let ok_l =
+                0.210_454_255_3 * l_cube + 0.793_617_785_0 * m_cube - 0.004_072_046_8 * s_cube;
+            let ok_a =
+                1.977_998_495_1 * l_cube - 2.428_592_205_0 * m_cube + 0.450_593_709_9 * s_cube;
+            let ok_b =
+                0.025_904_037_1 * l_cube + 0.782_771_766_2 * m_cube - 0.808_675_766_0 * s_cube;
+            (ok_l, ok_a, ok_b)
+        }
+        fn oklab_to_srgb(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
+            let l_cube = l + 0.396_337_777_4 * a + 0.215_803_757_3 * b;
+            let m_cube = l - 0.105_561_345_8 * a - 0.063_854_172_8 * b;
+            let s_cube = l - 0.089_484_177_5 * a - 1.291_485_548_0 * b;
+
+            let l_lin = l_cube * l_cube * l_cube;
+            let m_lin = m_cube * m_cube * m_cube;
+            let s_lin = s_cube * s_cube * s_cube;
+
+            let lr = 4.076_741_662_1 * l_lin - 3.307_711_591_3 * m_lin + 0.230_969_929_2 * s_lin;
+            let lg = -1.268_438_004_6 * l_lin + 2.609_757_401_1 * m_lin - 0.341_319_396_5 * s_lin;
+            let lb = -0.004_196_086_3 * l_lin - 0.703_418_614_7 * m_lin + 1.707_614_701_0 * s_lin;
+            (linear_to_srgb(lr), linear_to_srgb(lg), linear_to_srgb(lb))
+        }
+
+        let t = fraction.clamp(0.0, 1.0);
+        let sa = f64::from(self.a) / 255.0;
+        let ea = f64::from(stop.a) / 255.0;
+
+        let (sl, sa_lab, sb_lab) = srgb_to_oklab(
+            f64::from(self.r) / 255.0,
+            f64::from(self.g) / 255.0,
+            f64::from(self.b) / 255.0,
+        );
+        let (el, ea_lab, eb_lab) = srgb_to_oklab(
+            f64::from(stop.r) / 255.0,
+            f64::from(stop.g) / 255.0,
+            f64::from(stop.b) / 255.0,
+        );
+
+        let (r, g, b) = oklab_to_srgb(
+            sl + (el - sl) * t,
+            sa_lab + (ea_lab - sa_lab) * t,
+            sb_lab + (eb_lab - sb_lab) * t,
+        );
+        let alpha = sa + (ea - sa) * t;
+
+        Self::new(
+            (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        )
+    }
+
     /// Relative sRGB luminance matching WCAG 2.0 / Compose `Color.luminance()`.
     pub fn luminance(self) -> f32 {
         fn linearize(channel: u8) -> f64 {

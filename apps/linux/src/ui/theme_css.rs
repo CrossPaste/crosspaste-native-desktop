@@ -328,56 +328,102 @@ popover.cp-type-popover button.cp-type-menu-row.cp-type-highlight {{
     border-color: {primary};
 }}
 
-/* Tag bar (32px chip height, 44x32 add pill, matching macOS and Windows) */
+/* Tag bar (32px chip height, 44x32 transparent add pill, matching Kotlin EditableTagChip.kt, macOS, and Windows) */
 .cp-tag-chip {{
-    min-height: 30px;
+    min-height: 32px;
     padding: 0 12px;
     border-radius: 999px;
+    background-image: none;
     background-color: {surface_bright};
     color: {on_surface};
-    border: 1px solid {outline_variant};
+    border: none;
     font-size: 12px;
-    font-weight: 500;
+    font-weight: 600;
+    transition: background-color 120ms ease, box-shadow 120ms ease;
 }}
 
-.cp-tag-chip:hover {{
-    background-color: alpha({primary}, 0.12);
-}}
-
-.cp-tag-chip.cp-active {{
-    background-color: {primary_container};
-    color: {on_primary_container};
-    border-color: {primary};
+.cp-tag-chip.cp-kb-ring {{
+    border-radius: 999px;
+    outline: 2px solid {primary};
+    outline-offset: 1px;
 }}
 
 .cp-tag-chip.cp-dragging {{
     background-color: {surface_highest};
-    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.25);
+    transform: scale(1.05);
 }}
 
-.cp-tag-add-btn {{
-    min-width: 42px;
-    min-height: 30px;
+.cp-tag-chip.cp-tag-editing {{
+    padding: 0 8px 0 12px;
+}}
+
+button.cp-tag-add-btn {{
+    min-width: 44px;
+    min-height: 32px;
     padding: 0;
     border-radius: 999px;
-    background-color: {surface_bright};
+    background-image: none;
+    background-color: transparent;
     color: {primary};
-    border: 1px solid {outline_variant};
+    border: none;
+    box-shadow: none;
+    transition: background-color 120ms ease;
 }}
 
-.cp-tag-add-btn:hover {{
-    background-color: {primary_container};
+button.cp-tag-add-btn:hover {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.08);
 }}
 
-entry.cp-tag-inline-entry {{
-    min-height: 29px;
-    min-width: 80px;
-    padding: 0 8px;
+button.cp-tag-add-btn:active {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.14);
+}}
+
+button.cp-tag-add-btn.cp-kb-ring {{
     border-radius: 999px;
-    background-color: {surface_bright};
-    color: {on_surface};
-    border: 1.5px solid {primary};
+    outline: 2px solid {primary};
+    outline-offset: 0px;
+}}
+
+.cp-tag-inline-measure {{
+    min-width: 24px;
+    min-height: 18px;
+    padding-right: 6px;
     font-size: 12px;
+    font-weight: 600;
+}}
+
+text.cp-tag-inline-text {{
+    min-width: 0;
+    min-height: 18px;
+    padding: 0;
+    margin: 0;
+    border: none;
+    outline: none;
+    box-shadow: none;
+    background-image: none;
+    background-color: transparent;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+button.cp-tag-inline-close {{
+    min-width: 16px;
+    min-height: 16px;
+    padding: 0;
+    margin: 0;
+    border-radius: 999px;
+    border: none;
+    outline: none;
+    box-shadow: none;
+    background-image: none;
+    background-color: transparent;
+}}
+
+button.cp-tag-inline-close:hover {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.10);
 }}
 
 /* Cancel Cut pill (exact 20px height, 4px radius) */
@@ -1654,6 +1700,24 @@ mod tests {
             );
             assert!(css.contains("background-image: none;"));
             assert!(css.contains("popover.cp-type-popover, popover.cp-context-popover"));
+        }
+    }
+
+    #[test]
+    fn tag_bar_css_matches_editable_tag_chip_and_transparent_add_pill() {
+        for is_dark in [false, true] {
+            let css = build_search_window_css(
+                &theme_palette(is_dark),
+                SearchWindowMetrics::default(),
+                "",
+            );
+            assert!(css.contains(".cp-tag-chip"));
+            assert!(css.contains(".cp-tag-chip.cp-tag-editing"));
+            assert!(css.contains("button.cp-tag-add-btn"));
+            assert!(css.contains(".cp-tag-inline-measure"));
+            assert!(css.contains("text.cp-tag-inline-text"));
+            assert!(css.contains("button.cp-tag-inline-close"));
+            assert!(!css.contains("entry.cp-tag-inline-entry"));
         }
     }
 }

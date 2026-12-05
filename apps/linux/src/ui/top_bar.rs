@@ -15,8 +15,8 @@ use crate::card_helpers::TagDragReorderState;
 use crate::color::ArgbColor;
 use crate::icons::CrossPasteIcon;
 use crate::layout_metrics::{
-    DEFAULT_TAG_COLORS, TOP_BAR_HEIGHT, TYPE_FILTER_CHOICES, next_default_tag_color,
-    paste_kind_i18n_key,
+    DEFAULT_TAG_COLORS, TOP_BAR_HEIGHT, TYPE_FILTER_CHOICES, TagChipPalette,
+    default_tag_color_for_next_sort_order, paste_kind_i18n_key,
 };
 use crate::search_keys::FocusZone;
 use crate::ui::icons::icon_image;
@@ -76,7 +76,7 @@ pub struct SearchTopBar {
     active_tag_id: Cell<Option<i64>>,
     highlighted_tag_index: Cell<usize>,
     editing_tag_id: Cell<Option<i64>>,
-    creating_new_tag: Cell<bool>,
+    draft_new_tag_color: Cell<Option<i64>>,
     active_inline_edit_finished: RefCell<Option<Rc<Cell<bool>>>>,
     tag_chip_widgets: RefCell<HashMap<i64, gtk4::Box>>,
     drag_state: RefCell<TagDragReorderState>,
@@ -201,6 +201,8 @@ impl SearchTopBar {
         tags_box.set_valign(gtk4::Align::Center);
         tags_box.set_margin_start(4);
         tags_box.set_margin_end(4);
+        tags_box.set_margin_top(4);
+        tags_box.set_margin_bottom(4);
 
         let tags_scrolled = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::External)
@@ -209,7 +211,7 @@ impl SearchTopBar {
             .vexpand(false)
             .child(&tags_box)
             .build();
-        tags_scrolled.set_min_content_height(36);
+        tags_scrolled.set_min_content_height(40);
         right_region.append(&tags_scrolled);
 
         // Optional Cancel Cut pill (20px height, radius 4)
@@ -273,7 +275,7 @@ impl SearchTopBar {
             active_tag_id: Cell::new(None),
             highlighted_tag_index: Cell::new(0),
             editing_tag_id: Cell::new(None),
-            creating_new_tag: Cell::new(false),
+            draft_new_tag_color: Cell::new(None),
             active_inline_edit_finished: RefCell::new(None),
             tag_chip_widgets: RefCell::new(HashMap::new()),
             drag_state: RefCell::new(TagDragReorderState::new(Vec::new())),
@@ -537,7 +539,7 @@ impl SearchTopBar {
     }
 
     pub fn is_tag_inline_editing(&self) -> bool {
-        self.editing_tag_id.get().is_some() || self.creating_new_tag.get()
+        self.editing_tag_id.get().is_some() || self.draft_new_tag_color.get().is_some()
     }
 
     pub fn set_search_text_silently(&self, text: &str) {
@@ -559,9 +561,15 @@ impl SearchTopBar {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_tags_box(&self) -> &gtk4::Box {
+        &self.tags_box
+    }
+
     pub fn update_palette(self: &Rc<Self>, palette: ThemePalette) {
         self.palette.set(palette);
         self.rebuild_type_menu();
+        self.rebuild_tags();
     }
 
     pub fn set_prev_app_name(&self, app_name: Option<&str>) {
@@ -789,12 +797,12 @@ impl SearchTopBar {
     }
 
     pub fn cancel_tag_editing(self: &Rc<Self>) {
-        // Mark any active inline edit as finished BEFORE removing the focused Entry so GTK's
+        // Mark any active inline edit as finished BEFORE removing the focused input so GTK's
         // resulting `focus-leave` signal does not commit cancelled text to SQLite.
         if let Some(finished) = self.active_inline_edit_finished.borrow_mut().take() {
             finished.set(true);
         }
-        if self.editing_tag_id.take().is_some() || self.creating_new_tag.replace(false) {
+        if self.editing_tag_id.take().is_some() || self.draft_new_tag_color.take().is_some() {
             self.rebuild_tags();
         }
     }
@@ -832,12 +840,37 @@ impl SearchTopBar {
     }
 
     pub fn start_create_tag(self: &Rc<Self>) {
+        let max_sort = self
+            .tags
+            .borrow()
+            .iter()
+            .map(|t| t.sort_order)
+            .max()
+            .unwrap_or(0);
+        let color = default_tag_color_for_next_sort_order(max_sort);
         self.editing_tag_id.set(None);
-        self.creating_new_tag.set(true);
+        self.draft_new_tag_color.set(Some(color));
         self.rebuild_tags();
     }
 
+    fn scroll_tags_to_end_deferred(&self) {
+        let scrolled_weak = self.tags_scrolled.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(scrolled) = scrolled_weak.upgrade() {
+                let hadj = scrolled.hadjustment();
+                let max_val = (hadj.upper() - hadj.page_size()).max(0.0);
+                hadj.set_value(max_val);
+            }
+        });
+    }
+
     fn rebuild_tags(self: &Rc<Self>) {
+        // Prevent tearing down a previously mounted inline editor from firing a spurious
+        // `focus-leave` commit during theme or list refreshes.
+        if let Some(finished) = self.active_inline_edit_finished.borrow_mut().take() {
+            finished.set(true);
+        }
+
         while let Some(child) = self.tags_box.first_child() {
             self.tags_box.remove(&child);
         }
@@ -862,10 +895,11 @@ impl SearchTopBar {
 
         for (idx, tag) in ordered_tags.iter().enumerate() {
             if editing_id == Some(tag.id) {
-                let entry = self.build_inline_tag_entry(&tag.name, Some(tag.id));
-                self.tags_box.append(&entry);
-                entry.grab_focus();
-                entry.select_region(0, -1);
+                let (chip, text_widget) =
+                    self.build_inline_tag_chip(&tag.name, tag.color, Some(tag.id));
+                self.tags_box.append(&chip);
+                text_widget.grab_focus();
+                text_widget.select_region(0, -1);
                 continue;
             }
 
@@ -881,17 +915,20 @@ impl SearchTopBar {
             self.tags_box.append(&chip);
         }
 
-        if self.creating_new_tag.get() {
+        if let Some(draft_color) = self.draft_new_tag_color.get() {
             let default_name = (self.callbacks.translate)("unnamed");
-            let entry = self.build_inline_tag_entry(&default_name, None);
-            self.tags_box.append(&entry);
-            entry.grab_focus();
-            entry.select_region(0, -1);
+            let (chip, text_widget) = self.build_inline_tag_chip(&default_name, draft_color, None);
+            self.tags_box.append(&chip);
+            text_widget.grab_focus();
+            text_widget.select_region(0, -1);
+            self.scroll_tags_to_end_deferred();
         }
 
-        // Trailing `+` circular AddTagChip (32px height)
+        // Trailing `+` pill AddTagChip (44x32, transparent at rest, matching Kotlin/macOS/Windows)
         let add_btn = gtk4::Button::new();
+        add_btn.add_css_class("flat");
         add_btn.add_css_class("cp-tag-add-btn");
+        add_btn.set_valign(gtk4::Align::Center);
         add_btn.set_focusable(false);
         add_btn.set_child(Some(&icon_image(CrossPasteIcon::Add, 16)));
         if is_tag_bar_focused && highlight_idx == ordered_tags.len() {
@@ -906,54 +943,159 @@ impl SearchTopBar {
         self.tags_box.append(&add_btn);
     }
 
-    fn build_inline_tag_entry(
+    fn build_inline_tag_chip(
         self: &Rc<Self>,
         initial: &str,
+        tag_color: i64,
         existing_tag_id: Option<i64>,
-    ) -> gtk4::Entry {
-        let entry = gtk4::Entry::new();
-        entry.add_css_class("cp-tag-inline-entry");
-        entry.set_text(initial);
-        entry.set_width_chars((initial.chars().count().clamp(6, 18)) as i32);
+    ) -> (gtk4::Box, gtk4::Text) {
+        let theme_palette = self.palette.get();
+        let chip_palette = TagChipPalette::resolve(
+            tag_color,
+            theme_palette.is_dark,
+            theme_palette.scheme.surface,
+        );
+        let accent_css = chip_palette.accent.to_css_rgba();
+        let content_css = chip_palette.content.to_css_rgba();
+        let container_css = chip_palette.container.to_css_rgba();
+        let close_icon_css = chip_palette.close_icon.to_css_rgba();
+        let selection_bg_css = chip_palette.accent.with_alpha(0.30).to_css_rgba();
+
+        let chip = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        chip.add_css_class("cp-tag-chip");
+        chip.add_css_class("cp-tag-editing");
+        chip.set_valign(gtk4::Align::Center);
+        apply_inline_css(
+            &chip,
+            &format!(
+                "box.cp-tag-chip.cp-tag-editing, box.cp-tag-chip.cp-tag-editing:hover {{ \
+                 background-image: none; background-color: {container_css}; color: {content_css}; \
+                 box-shadow: inset 0 0 0 2px {accent_css}, 0 1px 0 0 {accent_css}; }}"
+            ),
+        );
+
+        // Leading 8x8 accent dot
+        let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        dot.set_size_request(8, 8);
+        dot.set_valign(gtk4::Align::Center);
+        apply_inline_css(
+            &dot,
+            &format!(
+                "box {{ border-radius: 999px; background-image: none; background-color: {accent_css}; }}"
+            ),
+        );
+        chip.append(&dot);
+
+        // Compact content-sized input host matching Kotlin `BasicTextField(IntrinsicSize.Min)` /
+        // macOS `EditableTagChipView` / Windows `BuildInlineTagEditor`: an invisible Label drives
+        // the pill width (`min-width: 24px`, capped at 18 chars) while the chromeless `gtk4::Text`
+        // overlays it without imposing GTK's large default Entry width.
+        let measure_label = gtk4::Label::new(Some(if initial.is_empty() { " " } else { initial }));
+        measure_label.add_css_class("cp-tag-inline-measure");
+        measure_label.set_halign(gtk4::Align::Start);
+        measure_label.set_valign(gtk4::Align::Center);
+        measure_label.set_single_line_mode(true);
+        measure_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        measure_label.set_max_width_chars(18);
+        measure_label.set_opacity(0.0);
+        measure_label.set_can_target(false);
+        measure_label.set_focusable(false);
+
+        let text_widget = gtk4::Text::new();
+        text_widget.add_css_class("cp-tag-inline-text");
+        text_widget.set_text(initial);
+        text_widget.set_width_chars(0);
+        text_widget.set_max_width_chars(0);
+        text_widget.set_propagate_text_width(false);
+        text_widget.set_hexpand(true);
+        text_widget.set_halign(gtk4::Align::Fill);
+        text_widget.set_valign(gtk4::Align::Center);
+        apply_inline_css(
+            &text_widget,
+            &format!(
+                "text.cp-tag-inline-text {{ color: {content_css}; caret-color: {content_css}; }} \
+                 text.cp-tag-inline-text > selection {{ background-color: {selection_bg_css}; color: {content_css}; }}"
+            ),
+        );
+        {
+            let measure_weak = measure_label.downgrade();
+            text_widget.connect_changed(move |t| {
+                if let Some(lbl) = measure_weak.upgrade() {
+                    let current = t.text();
+                    lbl.set_text(if current.is_empty() {
+                        " "
+                    } else {
+                        current.as_str()
+                    });
+                }
+            });
+        }
+
+        let input_overlay = gtk4::Overlay::new();
+        input_overlay.set_valign(gtk4::Align::Center);
+        input_overlay.set_child(Some(&measure_label));
+        input_overlay.add_overlay(&text_widget);
+        chip.append(&input_overlay);
 
         let committed = Rc::new(Cell::new(false));
         *self.active_inline_edit_finished.borrow_mut() = Some(committed.clone());
         let commit = {
             let bar = self.clone();
-            let entry_weak = entry.downgrade();
+            let text_weak = text_widget.downgrade();
             let committed_ref = committed.clone();
             Rc::new(move |cancel: bool| {
                 if committed_ref.replace(true) {
                     return;
                 }
                 bar.active_inline_edit_finished.borrow_mut().take();
-                let text = entry_weak
+                let text = text_weak
                     .upgrade()
                     .map(|e| e.text().trim().to_owned())
                     .unwrap_or_default();
                 bar.editing_tag_id.set(None);
-                bar.creating_new_tag.set(false);
+                bar.draft_new_tag_color.set(None);
                 if !cancel && !text.is_empty() {
                     if let Some(tag_id) = existing_tag_id {
                         (bar.callbacks.on_rename_tag)(tag_id, text);
                     } else {
-                        let color = next_default_tag_color(bar.tags.borrow().len());
-                        (bar.callbacks.on_create_tag)(text, color);
+                        (bar.callbacks.on_create_tag)(text, tag_color);
                     }
                 }
                 bar.rebuild_tags();
             })
         };
 
+        // Trailing Close icon button (14px icon inside 16x16 hit target, tinted `palette.close_icon`),
+        // matching Kotlin `EditableTagChip.kt`, macOS `EditableTagChipView`, and Windows `BuildInlineTagEditor`.
+        let close_icon = icon_image(CrossPasteIcon::Close, 14);
+        apply_inline_css(
+            &close_icon,
+            &format!("image {{ color: {close_icon_css}; }}"),
+        );
+        let close_btn = gtk4::Button::new();
+        close_btn.add_css_class("flat");
+        close_btn.add_css_class("cp-tag-inline-close");
+        close_btn.set_valign(gtk4::Align::Center);
+        close_btn.set_halign(gtk4::Align::Center);
+        close_btn.set_focusable(false);
+        close_btn.set_focus_on_click(false);
+        close_btn.set_tooltip_text(Some("Done"));
+        close_btn.set_child(Some(&close_icon));
+        {
+            let commit_close = commit.clone();
+            close_btn.connect_clicked(move |_| commit_close(false));
+        }
+        chip.append(&close_btn);
+
         {
             let commit_enter = commit.clone();
-            entry.connect_activate(move |_| commit_enter(false));
+            text_widget.connect_activate(move |_| commit_enter(false));
         }
         {
             let commit_blur = commit.clone();
             let focus = gtk4::EventControllerFocus::new();
             focus.connect_leave(move |_| commit_blur(false));
-            entry.add_controller(focus);
+            text_widget.add_controller(focus);
         }
         {
             let commit_esc = commit;
@@ -966,10 +1108,10 @@ impl SearchTopBar {
                     glib::Propagation::Proceed
                 }
             });
-            entry.add_controller(key);
+            text_widget.add_controller(key);
         }
 
-        entry
+        (chip, text_widget)
     }
 
     fn build_tag_chip(
@@ -979,6 +1121,20 @@ impl SearchTopBar {
         is_highlighted: bool,
         is_dragging: bool,
     ) -> gtk4::Box {
+        let theme_palette = self.palette.get();
+        let chip_palette = TagChipPalette::resolve(
+            tag.color,
+            theme_palette.is_dark,
+            theme_palette.scheme.surface,
+        );
+        let accent_css = chip_palette.accent.to_css_rgba();
+        let content_css = chip_palette.content.to_css_rgba();
+        let container_css = chip_palette.container.to_css_rgba();
+        let selected_container_css = chip_palette.selected_container.to_css_rgba();
+        let rest_border_css = chip_palette.rest_border.to_css_rgba();
+        let dragging_bg_css =
+            ArgbColor::from_u32(theme_palette.scheme.surface_container_highest).to_css_rgba();
+
         let chip = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         chip.add_css_class("cp-tag-chip");
         chip.set_valign(gtk4::Align::Center);
@@ -991,16 +1147,40 @@ impl SearchTopBar {
         if is_dragging {
             chip.add_css_class("cp-dragging");
         }
+        apply_inline_css(
+            &chip,
+            &format!(
+                "box.cp-tag-chip {{ \
+                    background-image: none; \
+                    background-color: {container_css}; \
+                    color: {content_css}; \
+                    box-shadow: inset 0 0 0 1px {rest_border_css}; \
+                 }} \
+                 box.cp-tag-chip:hover {{ \
+                    background-color: {container_css}; \
+                    box-shadow: inset 0 0 0 1.5px {accent_css}, 0 1px 0 0 {accent_css}; \
+                 }} \
+                 box.cp-tag-chip.cp-active, box.cp-tag-chip.cp-active:hover {{ \
+                    background-color: {selected_container_css}; \
+                    color: {content_css}; \
+                    box-shadow: inset 0 0 0 2px {accent_css}, 0 1px 0 0 {accent_css}; \
+                 }} \
+                 box.cp-tag-chip.cp-dragging, box.cp-tag-chip.cp-dragging:hover {{ \
+                    background-color: {dragging_bg_css}; \
+                    color: {content_css}; \
+                    box-shadow: inset 0 0 0 1px {rest_border_css}, 0 2px 4px rgba(0, 0, 0, 0.22); \
+                 }}"
+            ),
+        );
 
         // Colored dot
         let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         dot.set_size_request(8, 8);
         dot.set_valign(gtk4::Align::Center);
-        let dot_css = ArgbColor::from_argb_i64(tag.color).to_css_rgba();
         apply_inline_css(
             &dot,
             &format!(
-                "box {{ border-radius: 999px; background-image: none; background-color: {dot_css}; }}"
+                "box {{ border-radius: 999px; background-image: none; background-color: {accent_css}; }}"
             ),
         );
         chip.append(&dot);
@@ -1008,6 +1188,7 @@ impl SearchTopBar {
         let label = gtk4::Label::new(Some(&tag.name));
         label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         label.set_max_width_chars(16);
+        apply_inline_css(&label, &format!("label {{ color: {content_css}; }}"));
         chip.append(&label);
 
         let tag_id = tag.id;
@@ -1024,7 +1205,7 @@ impl SearchTopBar {
                 }
                 if n_press >= 2 {
                     bar.editing_tag_id.set(Some(tag_id));
-                    bar.creating_new_tag.set(false);
+                    bar.draft_new_tag_color.set(None);
                     bar.rebuild_tags();
                 } else {
                     (bar.callbacks.on_toggle_tag)(tag_id);
@@ -1117,7 +1298,7 @@ impl SearchTopBar {
                 }
                 if let Some(bar) = bar_weak.upgrade() {
                     bar.editing_tag_id.set(Some(tag_id));
-                    bar.creating_new_tag.set(false);
+                    bar.draft_new_tag_color.set(None);
                     bar.rebuild_tags();
                 }
             });

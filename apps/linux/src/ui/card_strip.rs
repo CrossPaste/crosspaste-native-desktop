@@ -752,10 +752,14 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
 
     use crosspaste_ui_core::{PasteCardViewModel, PasteKind, theme_palette};
 
+    use crate::layout_metrics::{
+        TAG_ADD_CHIP_MIN_WIDTH, TAG_CHIP_HEIGHT, default_tag_color_for_next_sort_order,
+    };
     use crate::ui::horizontal_scrollbar::HorizontalScrollbarMetrics;
     use crate::ui::paste_card::{CardCallbacks, CardRenderContext, build_paste_card};
     use crate::ui::theme_css::build_search_window_css;
     use crate::ui::top_bar::{SearchTopBar, TopBarCallbacks};
+    use crosspaste_ui_core::PasteTagViewModel;
 
     let palette = theme_palette(false);
     let metrics = SearchWindowMetrics::default();
@@ -768,6 +772,8 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
 
+    let created_tags: Rc<RefCell<Vec<(String, i64)>>> = Rc::new(RefCell::new(Vec::new()));
+    let created_tags_cb = created_tags.clone();
     let translate: Rc<dyn Fn(&str) -> String> = Rc::new(|k| k.to_owned());
     let top_bar = SearchTopBar::new(
         palette,
@@ -779,7 +785,9 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
             on_search_activate: Rc::new(|| {}),
             on_select_type: Rc::new(|_| {}),
             on_toggle_tag: Rc::new(|_| {}),
-            on_create_tag: Rc::new(|_, _| {}),
+            on_create_tag: Rc::new(move |name, color| {
+                created_tags_cb.borrow_mut().push((name, color));
+            }),
             on_rename_tag: Rc::new(|_, _| {}),
             on_update_tag_color: Rc::new(|_, _| {}),
             on_delete_tag: Rc::new(|_| {}),
@@ -923,6 +931,97 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         .expect("settings button bounds");
     assert_eq!(st_bounds.width().round() as i32, 32);
     assert_eq!(st_bounds.height().round() as i32, 32);
+
+    // 1b. Tag chips & inline tag editor match macOS/Windows/Kotlin dimensions, compact initial
+    //     width, and trailing close icon button.
+    top_bar.set_tags(
+        vec![PasteTagViewModel {
+            id: 1,
+            name: "Work".to_owned(),
+            color: 0xFF00_7AFF,
+            sort_order: 2,
+        }],
+        Some(1),
+    );
+    top_bar.start_create_tag();
+    for _ in 0..20 {
+        while ctx.iteration(false) {}
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let tags_box = top_bar.test_tags_box();
+    let tag_chip_widget = tags_box.first_child().expect("first tag chip");
+    let inline_chip_widget = tag_chip_widget.next_sibling().expect("inline new tag chip");
+    let add_btn_widget = inline_chip_widget
+        .next_sibling()
+        .expect("trailing add tag button");
+
+    let (_, chip_nat_h, _, _) = tag_chip_widget.measure(gtk4::Orientation::Vertical, -1);
+    assert_eq!(chip_nat_h, TAG_CHIP_HEIGHT);
+
+    let (_, add_nat_w, _, _) = add_btn_widget.measure(gtk4::Orientation::Horizontal, -1);
+    let (_, add_nat_h, _, _) = add_btn_widget.measure(gtk4::Orientation::Vertical, -1);
+    assert_eq!(add_nat_w, TAG_ADD_CHIP_MIN_WIDTH);
+    assert_eq!(add_nat_h, TAG_CHIP_HEIGHT);
+
+    assert!(inline_chip_widget.has_css_class("cp-tag-editing"));
+    let (_, inline_nat_w, _, _) = inline_chip_widget.measure(gtk4::Orientation::Horizontal, -1);
+    let (_, inline_nat_h, _, _) = inline_chip_widget.measure(gtk4::Orientation::Vertical, -1);
+    assert_eq!(inline_nat_h, TAG_CHIP_HEIGHT);
+    assert!(
+        inline_nat_w < 130,
+        "initial inline tag chip for 'unnamed' must stay compact (< 130px), got {inline_nat_w}px"
+    );
+
+    let inline_box = inline_chip_widget
+        .downcast::<gtk4::Box>()
+        .expect("inline tag chip is a Box");
+    let dot_child = inline_box.first_child().expect("leading dot");
+    let overlay_child = dot_child
+        .next_sibling()
+        .expect("input overlay")
+        .downcast::<gtk4::Overlay>()
+        .expect("input host is an Overlay");
+    let text_child = overlay_child
+        .first_child()
+        .and_then(|c| c.next_sibling())
+        .expect("overlay text widget")
+        .downcast::<gtk4::Text>()
+        .expect("overlay child is a Text");
+    // Typing a long name grows the pill cleanly while remaining bounded by max_width_chars.
+    text_child.set_text("A very long tag name exceeding eighteen characters");
+    let (_, long_nat_w, _, _) = inline_box.measure(gtk4::Orientation::Horizontal, -1);
+    assert!(
+        long_nat_w > inline_nat_w && long_nat_w < 240,
+        "long inline tag width should grow smoothly and stay capped: initial={inline_nat_w}px, long={long_nat_w}px"
+    );
+    text_child.set_text("unnamed");
+
+    let close_btn_child = overlay_child
+        .next_sibling()
+        .expect("trailing close button")
+        .downcast::<gtk4::Button>()
+        .expect("trailing close widget is a Button");
+    let (_, close_nat_w, _, _) = close_btn_child.measure(gtk4::Orientation::Horizontal, -1);
+    let (_, close_nat_h, _, _) = close_btn_child.measure(gtk4::Orientation::Vertical, -1);
+    assert_eq!(close_nat_w, 16);
+    assert_eq!(close_nat_h, 16);
+    assert!(close_btn_child.has_css_class("cp-tag-inline-close"));
+    assert!(!close_btn_child.is_focusable());
+    close_btn_child.emit_clicked();
+    while ctx.iteration(false) {}
+    assert!(!top_bar.is_tag_inline_editing());
+    assert_eq!(
+        created_tags.borrow().as_slice(),
+        &[(
+            "unnamed".to_owned(),
+            default_tag_color_for_next_sort_order(2)
+        )]
+    );
+
+    // Live theme switch updates tag chips cleanly.
+    top_bar.update_palette(theme_palette(true));
+    top_bar.update_palette(palette);
     assert_eq!(
         strip.root.height(),
         metrics.card_size + metrics.padding,
