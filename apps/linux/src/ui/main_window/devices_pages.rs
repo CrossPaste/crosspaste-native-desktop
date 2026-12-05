@@ -756,6 +756,27 @@ pub fn build_pairing_code_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
         }
     }
 
+    // Allow remote devices to open the pairing screen (matches Kotlin/macOS/Windows PairingCode)
+    if let Some(settings) = ctrl.settings.borrow().clone() {
+        let c = ctrl.clone();
+        root.append(&setting_section_card(
+            vec![setting_switch_item(
+                None,
+                &ctrl.translate("allow_remote_show_pairing_code"),
+                None,
+                settings.enable_remote_show_pairing_code,
+                true,
+                Box::new(move |v| {
+                    c.update_settings_patch(crosspaste_ui_core::SettingsPatch {
+                        enable_remote_show_pairing_code: Some(v),
+                        ..Default::default()
+                    });
+                }),
+            )],
+            0,
+        ));
+    }
+
     root.upcast()
 }
 

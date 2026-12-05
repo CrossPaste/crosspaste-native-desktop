@@ -10,8 +10,14 @@ use gtk4::prelude::*;
 
 use crate::color::format_css_u32;
 use crate::icons::CrossPasteIcon;
+use crate::main_window_model::{counter_parse_value, counter_stepped_value};
 use crate::ui::icons::icon_image;
 use crate::ui::paste_card::sanitize_for_gtk_label;
+
+/// Standard divider inset aligning with row text after a normal `36 px` icon badge (`16 + 36 + 14 = 66`, rounded to `64`).
+pub const DIVIDER_INSET_NORMAL: i32 = 64;
+/// Compact divider inset used in Storage statistics table (`CrossPasteUISize.xxxLarge`).
+pub const DIVIDER_INSET_COMPACT: i32 = 36;
 
 /// Attaches a tiny per-widget CSS snippet at application priority.
 pub fn apply_inline_css(widget: &impl IsA<gtk4::Widget>, css: &str) {
@@ -27,9 +33,9 @@ pub fn apply_inline_css(widget: &impl IsA<gtk4::Widget>, css: &str) {
 pub fn section_header(title: &str, top_margin: i32, trailing: Option<&gtk4::Widget>) -> gtk4::Box {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     row.set_margin_top(top_margin);
-    row.set_margin_bottom(4);
-    row.set_margin_start(4);
-    row.set_margin_end(4);
+    row.set_margin_bottom(2);
+    row.set_margin_start(8);
+    row.set_margin_end(8);
     row.set_valign(gtk4::Align::Center);
 
     let lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(title)));
@@ -52,38 +58,122 @@ pub fn setting_section_card(rows: Vec<gtk4::Widget>, divider_start_margin: i32) 
 
     for (idx, child) in rows.into_iter().enumerate() {
         if idx > 0 {
-            let sep = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-            sep.add_css_class("cp-row-divider");
-            sep.set_margin_start(divider_start_margin);
-            card.append(&sep);
+            card.append(&row_divider(divider_start_margin));
         }
         card.append(&child);
     }
     card
 }
 
+/// Builds a `1 px` horizontal divider with optional leading inset.
+pub fn row_divider(start_margin: i32) -> gtk4::Box {
+    let sep = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    sep.add_css_class("cp-row-divider");
+    sep.set_margin_start(start_margin);
+    sep
+}
+
 /// Builds a rounded colored square badge around a shared `CrossPasteIcon` (`IconData` parity).
 pub fn icon_badge(icon: CrossPasteIcon, colors: IconColorPair) -> gtk4::Box {
+    icon_badge_sized(icon, colors, false)
+}
+
+/// Builds a rounded colored square badge sized for normal (`36×36`, glyph `18`, radius `10`)
+/// or compact (`32×32`, glyph `16`, radius `8`) setting rows, matching Kotlin `IconData.IconContent`.
+pub fn icon_badge_sized(icon: CrossPasteIcon, colors: IconColorPair, is_small: bool) -> gtk4::Box {
+    let (badge_px, glyph_px, radius_px) = if is_small { (32, 16, 8) } else { (36, 18, 10) };
+
     let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     badge.add_css_class("cp-icon-badge");
-    badge.set_halign(gtk4::Align::Center);
+    if is_small {
+        badge.add_css_class("cp-icon-badge-small");
+    }
+    badge.set_hexpand(false);
+    badge.set_vexpand(false);
+    badge.set_halign(gtk4::Align::Start);
     badge.set_valign(gtk4::Align::Center);
-    badge.set_size_request(28, 28);
+    badge.set_size_request(badge_px, badge_px);
 
     let bg = format_css_u32(colors.bg_color);
     let fg = format_css_u32(colors.color);
     apply_inline_css(
         &badge,
-        &format!("box.cp-icon-badge {{ background-color: {bg}; color: {fg}; }}"),
+        &format!(
+            "box.cp-icon-badge {{ background-color: {bg}; color: {fg}; border-radius: {radius_px}px; }}"
+        ),
     );
 
-    let img = icon_image(icon, 16);
+    let img = icon_image(icon, glyph_px);
     img.set_halign(gtk4::Align::Center);
     img.set_valign(gtk4::Align::Center);
     img.set_hexpand(true);
     img.set_vexpand(true);
     badge.append(&img);
     badge
+}
+
+/// Options controlling row density and text truncation for [`setting_list_item_with_options`].
+#[derive(Debug, Clone, Copy)]
+pub struct SettingRowOptions {
+    pub is_small: bool,
+    pub title_max_lines: i32,
+    pub title_ellipsize: pango::EllipsizeMode,
+    pub subtitle_max_lines: i32,
+    pub subtitle_ellipsize: pango::EllipsizeMode,
+}
+
+impl Default for SettingRowOptions {
+    fn default() -> Self {
+        Self {
+            is_small: false,
+            title_max_lines: 1,
+            title_ellipsize: pango::EllipsizeMode::End,
+            subtitle_max_lines: 2,
+            subtitle_ellipsize: pango::EllipsizeMode::End,
+        }
+    }
+}
+
+impl SettingRowOptions {
+    pub const fn small() -> Self {
+        Self {
+            is_small: true,
+            title_max_lines: 1,
+            title_ellipsize: pango::EllipsizeMode::End,
+            subtitle_max_lines: 1,
+            subtitle_ellipsize: pango::EllipsizeMode::End,
+        }
+    }
+
+    pub const fn single_line_subtitle() -> Self {
+        Self {
+            is_small: false,
+            title_max_lines: 1,
+            title_ellipsize: pango::EllipsizeMode::End,
+            subtitle_max_lines: 1,
+            subtitle_ellipsize: pango::EllipsizeMode::End,
+        }
+    }
+
+    pub const fn path_title() -> Self {
+        Self {
+            is_small: false,
+            title_max_lines: 2,
+            title_ellipsize: pango::EllipsizeMode::Middle,
+            subtitle_max_lines: 1,
+            subtitle_ellipsize: pango::EllipsizeMode::End,
+        }
+    }
+
+    pub const fn path_subtitle() -> Self {
+        Self {
+            is_small: false,
+            title_max_lines: 1,
+            title_ellipsize: pango::EllipsizeMode::End,
+            subtitle_max_lines: 2,
+            subtitle_ellipsize: pango::EllipsizeMode::Middle,
+        }
+    }
 }
 
 /// Builds a standard `SettingListItem` row (clickable if `on_click` is `Some`).
@@ -95,31 +185,76 @@ pub fn setting_list_item(
     show_chevron: bool,
     on_click: Option<Box<dyn Fn()>>,
 ) -> gtk4::Widget {
-    let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    setting_list_item_with_options(
+        icon,
+        title,
+        subtitle,
+        trailing,
+        show_chevron,
+        SettingRowOptions::default(),
+        on_click,
+    )
+}
+
+/// Builds a `SettingListItem` row with explicit density and truncation options.
+pub fn setting_list_item_with_options(
+    icon: Option<(CrossPasteIcon, IconColorPair)>,
+    title: &str,
+    subtitle: Option<&str>,
+    trailing: Option<gtk4::Widget>,
+    show_chevron: bool,
+    opts: SettingRowOptions,
+    on_click: Option<Box<dyn Fn()>>,
+) -> gtk4::Widget {
+    let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+    inner.set_hexpand(true);
+    inner.set_halign(gtk4::Align::Fill);
     inner.set_valign(gtk4::Align::Center);
 
     if let Some((ic, col)) = icon {
-        inner.append(&icon_badge(ic, col));
+        inner.append(&icon_badge_sized(ic, col, opts.is_small));
     }
 
     let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     text_col.set_hexpand(true);
+    text_col.set_halign(gtk4::Align::Fill);
     text_col.set_valign(gtk4::Align::Center);
 
-    let title_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(title)));
+    let title_clean = sanitize_for_gtk_label(title);
+    let title_lbl = gtk4::Label::new(Some(&title_clean));
     title_lbl.add_css_class("cp-row-title");
+    title_lbl.set_halign(gtk4::Align::Fill);
     title_lbl.set_xalign(0.0);
-    title_lbl.set_ellipsize(pango::EllipsizeMode::End);
+    title_lbl.set_hexpand(true);
+    title_lbl.set_ellipsize(opts.title_ellipsize);
+    if opts.title_max_lines > 1 {
+        title_lbl.set_wrap(true);
+        title_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+        title_lbl.set_lines(opts.title_max_lines);
+        title_lbl.set_tooltip_text(Some(&title_clean));
+    } else {
+        title_lbl.set_single_line_mode(true);
+    }
     text_col.append(&title_lbl);
 
     if let Some(sub) = subtitle
         && !sub.is_empty()
     {
-        let sub_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(sub)));
+        let sub_clean = sanitize_for_gtk_label(sub);
+        let sub_lbl = gtk4::Label::new(Some(&sub_clean));
         sub_lbl.add_css_class("cp-row-subtitle");
+        sub_lbl.set_halign(gtk4::Align::Fill);
         sub_lbl.set_xalign(0.0);
-        sub_lbl.set_wrap(true);
-        sub_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+        sub_lbl.set_hexpand(true);
+        sub_lbl.set_ellipsize(opts.subtitle_ellipsize);
+        if opts.subtitle_max_lines > 1 {
+            sub_lbl.set_wrap(true);
+            sub_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+            sub_lbl.set_lines(opts.subtitle_max_lines);
+        } else {
+            sub_lbl.set_single_line_mode(true);
+        }
+        sub_lbl.set_tooltip_text(Some(&sub_clean));
         text_col.append(&sub_lbl);
     }
 
@@ -131,7 +266,7 @@ pub fn setting_list_item(
     }
 
     if show_chevron {
-        let chev = icon_image(CrossPasteIcon::ChevronRight, 16);
+        let chev = icon_image(CrossPasteIcon::ChevronRight, 20);
         chev.add_css_class("cp-muted");
         inner.append(&chev);
     }
@@ -139,16 +274,24 @@ pub fn setting_list_item(
     if let Some(cb) = on_click {
         let btn = gtk4::Button::new();
         btn.add_css_class("cp-setting-row");
+        if opts.is_small {
+            btn.add_css_class("cp-setting-row-small");
+        }
+        btn.set_hexpand(true);
         btn.set_child(Some(&inner));
         btn.connect_clicked(move |_| cb());
         btn.upcast()
     } else {
         inner.add_css_class("cp-setting-row");
+        if opts.is_small {
+            inner.add_css_class("cp-setting-row-small");
+        }
         inner.upcast()
     }
 }
 
-/// Builds a Kotlin-parity `SettingListSwitchItem`.
+/// Builds a Kotlin-parity `SettingListSwitchItem` where clicking anywhere on the row toggles
+/// the switch (matching Kotlin `Settings.desktop.kt`, macOS `SettingSwitchRow`, and Windows).
 pub fn setting_switch_item(
     icon: Option<(CrossPasteIcon, IconColorPair)>,
     title: &str,
@@ -157,16 +300,530 @@ pub fn setting_switch_item(
     sensitive: bool,
     on_toggle: Box<dyn Fn(bool)>,
 ) -> gtk4::Widget {
+    setting_switch_item_with_options(
+        icon,
+        title,
+        subtitle,
+        checked,
+        sensitive,
+        SettingRowOptions::default(),
+        on_toggle,
+    )
+}
+
+/// Builds a `SettingListSwitchItem` with explicit row density and subtitle truncation options.
+pub fn setting_switch_item_with_options(
+    icon: Option<(CrossPasteIcon, IconColorPair)>,
+    title: &str,
+    subtitle: Option<&str>,
+    checked: bool,
+    sensitive: bool,
+    opts: SettingRowOptions,
+    on_toggle: Box<dyn Fn(bool)>,
+) -> gtk4::Widget {
     let sw = gtk4::Switch::new();
+    sw.add_css_class("cp-setting-switch");
+    if opts.is_small {
+        sw.add_css_class("cp-setting-switch-small");
+    }
     sw.set_active(checked);
     sw.set_sensitive(sensitive);
     sw.set_valign(gtk4::Align::Center);
-    sw.connect_state_set(move |_, state| {
-        on_toggle(state);
-        gtk4::glib::Propagation::Proceed
+    // The enclosing row button owns pointer & keyboard activation so the row and switch never
+    // double-fire (identical to Kotlin `Settings.desktop.kt` `onCheckedChange = null`).
+    sw.set_can_target(false);
+    sw.set_focusable(false);
+
+    let state_cell = std::rc::Rc::new(std::cell::Cell::new(checked));
+    let sw_for_cb = sw.clone();
+    let row = setting_list_item_with_options(
+        icon,
+        title,
+        subtitle,
+        Some(sw.upcast()),
+        false,
+        opts,
+        Some(Box::new(move || {
+            let next = !state_cell.get();
+            state_cell.set(next);
+            sw_for_cb.set_active(next);
+            on_toggle(next);
+        })),
+    );
+    row.set_sensitive(sensitive);
+    row
+}
+
+/// Builds the 3-position icon capsule theme selector (`Light` / `System` / `Dark`) matching
+/// Kotlin `ThemeSettingItem.kt` and macOS `ThemeModeSlider` (`142 × 32 px`).
+pub fn theme_mode_slider(
+    selected_index: usize,
+    tooltips: [&str; 3],
+    on_select: Rc<dyn Fn(usize)>,
+) -> gtk4::Box {
+    let track = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    track.add_css_class("cp-theme-slider");
+    track.set_valign(gtk4::Align::Center);
+
+    let icons = [
+        CrossPasteIcon::LightMode,
+        CrossPasteIcon::Routine,
+        CrossPasteIcon::DarkMode,
+    ];
+
+    for (idx, (ic, tip)) in icons.into_iter().zip(tooltips).enumerate() {
+        let btn = gtk4::Button::new();
+        btn.add_css_class("cp-theme-slider-btn");
+        if idx == selected_index {
+            btn.add_css_class("cp-active");
+        }
+        btn.set_size_request(46, 28);
+        btn.set_tooltip_text(Some(tip));
+        btn.set_child(Some(&icon_image(ic, 18)));
+        let cb = on_select.clone();
+        btn.connect_clicked(move |_| cb(idx));
+        track.append(&btn);
+    }
+
+    track
+}
+
+/// Builds the unified bordered `[- | value unit | +]` counter matching Kotlin `Counter.kt`
+/// and macOS `CrossPasteCounterControl` (`36 px` tall).
+#[allow(clippy::too_many_arguments)]
+pub fn setting_counter_control(
+    value: i64,
+    min: i64,
+    max: Option<i64>,
+    step: i64,
+    unit: &str,
+    commit_on_submit_only: bool,
+    enabled: bool,
+    on_change: Rc<dyn Fn(i64)>,
+) -> gtk4::Box {
+    let container = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    container.add_css_class("cp-counter");
+    container.set_valign(gtk4::Align::Center);
+    container.set_overflow(gtk4::Overflow::Hidden);
+
+    let current = Rc::new(std::cell::Cell::new(value));
+    let updating = Rc::new(std::cell::Cell::new(false));
+
+    let dec_btn = gtk4::Button::new();
+    dec_btn.add_css_class("cp-counter-btn");
+    dec_btn.set_size_request(30, 32);
+    dec_btn.set_child(Some(&icon_image(CrossPasteIcon::Remove, 15)));
+
+    let inc_btn = gtk4::Button::new();
+    inc_btn.add_css_class("cp-counter-btn");
+    inc_btn.set_size_request(30, 32);
+    inc_btn.set_child(Some(&icon_image(CrossPasteIcon::Add, 15)));
+
+    let entry = gtk4::Entry::new();
+    entry.add_css_class("cp-counter-entry");
+    entry.set_text(&value.to_string());
+    entry.set_width_chars(if unit.is_empty() { 4 } else { 3 });
+    entry.set_max_width_chars(5);
+    gtk4::prelude::EditableExt::set_alignment(&entry, if unit.is_empty() { 0.5 } else { 1.0 });
+    entry.set_sensitive(enabled);
+
+    let update_step_buttons = {
+        let dec = dec_btn.clone();
+        let inc = inc_btn.clone();
+        Rc::new(move |val: i64| {
+            dec.set_sensitive(enabled && counter_stepped_value(val, -step, min, max).is_some());
+            inc.set_sensitive(enabled && counter_stepped_value(val, step, min, max).is_some());
+        })
+    };
+    update_step_buttons(value);
+
+    let commit = {
+        let cur = current.clone();
+        let upd = updating.clone();
+        let ent = entry.clone();
+        let refresh_btns = update_step_buttons.clone();
+        let cb = on_change.clone();
+        Rc::new(move |next: i64| {
+            let prev = cur.get();
+            cur.set(next);
+            upd.set(true);
+            let next_str = next.to_string();
+            if ent.text().as_str() != next_str {
+                ent.set_text(&next_str);
+            }
+            upd.set(false);
+            refresh_btns(next);
+            if next != prev {
+                cb(next);
+            }
+        })
+    };
+
+    {
+        let cur = current.clone();
+        let ent = entry.clone();
+        let commit_fn = commit.clone();
+        dec_btn.connect_clicked(move |_| {
+            let base = if commit_on_submit_only {
+                counter_parse_value(&ent.text(), min, max).unwrap_or_else(|| cur.get())
+            } else {
+                cur.get()
+            };
+            if let Some(next) = counter_stepped_value(base, -step, min, max) {
+                commit_fn(next);
+            }
+        });
+    }
+    {
+        let cur = current.clone();
+        let ent = entry.clone();
+        let commit_fn = commit.clone();
+        inc_btn.connect_clicked(move |_| {
+            let base = if commit_on_submit_only {
+                counter_parse_value(&ent.text(), min, max).unwrap_or_else(|| cur.get())
+            } else {
+                cur.get()
+            };
+            if let Some(next) = counter_stepped_value(base, step, min, max) {
+                commit_fn(next);
+            }
+        });
+    }
+
+    // Live editing validation + Enter / blur normalization
+    if !commit_on_submit_only {
+        let upd = updating.clone();
+        let cur = current.clone();
+        let commit_fn = commit.clone();
+        entry.connect_changed(move |e| {
+            if upd.get() {
+                return;
+            }
+            let text = e.text();
+            if let Some(parsed) = counter_parse_value(&text, min, max)
+                && parsed != cur.get()
+            {
+                commit_fn(parsed);
+            }
+        });
+    }
+
+    let normalize_on_commit = {
+        let cur = current.clone();
+        let upd = updating.clone();
+        let commit_fn = commit;
+        Rc::new(move |e: &gtk4::Entry| {
+            if let Some(parsed) = counter_parse_value(&e.text(), min, max) {
+                commit_fn(parsed);
+            } else {
+                upd.set(true);
+                e.set_text(&cur.get().to_string());
+                upd.set(false);
+            }
+        })
+    };
+    {
+        let norm = normalize_on_commit.clone();
+        entry.connect_activate(move |e| norm(e));
+    }
+    {
+        let norm = normalize_on_commit;
+        let ent_weak = entry.downgrade();
+        let focus = gtk4::EventControllerFocus::new();
+        focus.connect_leave(move |_| {
+            if let Some(e) = ent_weak.upgrade() {
+                norm(&e);
+            }
+        });
+        entry.add_controller(focus);
+    }
+
+    let vsep1 = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    vsep1.add_css_class("cp-counter-divider");
+    let vsep2 = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    vsep2.add_css_class("cp-counter-divider");
+
+    let value_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+    value_box.add_css_class("cp-counter-value-box");
+    value_box.set_valign(gtk4::Align::Center);
+    value_box.set_halign(gtk4::Align::Center);
+    value_box.set_size_request(56, -1);
+    value_box.append(&entry);
+    if !unit.is_empty() {
+        let unit_lbl = gtk4::Label::new(Some(unit));
+        unit_lbl.add_css_class("cp-counter-unit");
+        value_box.append(&unit_lbl);
+    }
+
+    container.append(&dec_btn);
+    container.append(&vsep1);
+    container.append(&value_box);
+    container.append(&vsep2);
+    container.append(&inc_btn);
+    container
+}
+
+/// An option inside a themed settings selection popover (`Language`, `Font`, `Retention Period`).
+#[derive(Debug, Clone)]
+pub struct PopoverMenuOption {
+    pub label: String,
+    pub selected: bool,
+    pub font_family: Option<String>,
+}
+
+/// Attaches a themed `gtk4::Popover` option list to `anchor_container` and returns a closure
+/// that opens the popover cleanly (with scroll support when `scrollable` is true).
+pub fn attach_option_popover(
+    anchor_container: &gtk4::Box,
+    options: Vec<PopoverMenuOption>,
+    scrollable: bool,
+    popover_width: i32,
+    on_select: Rc<dyn Fn(usize)>,
+) -> Rc<dyn Fn()> {
+    let popover = gtk4::Popover::new();
+    popover.add_css_class("cp-setting-popover");
+    popover.set_has_arrow(false);
+    popover.set_autohide(true);
+    popover.set_position(gtk4::PositionType::Bottom);
+    popover.set_halign(gtk4::Align::End);
+    popover.set_parent(anchor_container);
+
+    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    list_box.set_size_request(popover_width, -1);
+
+    for (idx, opt) in options.into_iter().enumerate() {
+        let item_btn = gtk4::Button::new();
+        item_btn.add_css_class("cp-popover-option");
+        if opt.selected {
+            item_btn.add_css_class("cp-active");
+        }
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        row.set_valign(gtk4::Align::Center);
+
+        let lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(&opt.label)));
+        lbl.set_xalign(0.0);
+        lbl.set_hexpand(true);
+        lbl.set_ellipsize(pango::EllipsizeMode::End);
+        if let Some(ref fam) = opt.font_family {
+            let escaped = fam.replace('\\', "\\\\").replace('"', "\\\"");
+            apply_inline_css(&lbl, &format!("label {{ font-family: \"{escaped}\"; }}"));
+        }
+        row.append(&lbl);
+
+        if opt.selected {
+            let check = icon_image(CrossPasteIcon::Check, 14);
+            check.add_css_class("cp-popover-check");
+            row.append(&check);
+        }
+
+        item_btn.set_child(Some(&row));
+        let pop_weak = popover.downgrade();
+        let cb = on_select.clone();
+        item_btn.connect_clicked(move |_| {
+            if let Some(p) = pop_weak.upgrade() {
+                p.popdown();
+            }
+            cb(idx);
+        });
+        list_box.append(&item_btn);
+    }
+
+    if scrollable {
+        let scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .max_content_height(260)
+            .propagate_natural_height(true)
+            .build();
+        scroll.set_child(Some(&list_box));
+        popover.set_child(Some(&scroll));
+    } else {
+        popover.set_child(Some(&list_box));
+    }
+
+    let pop_cleanup = popover.downgrade();
+    anchor_container.connect_destroy(move |_| {
+        if let Some(p) = pop_cleanup.upgrade() {
+            p.unparent();
+        }
     });
 
-    setting_list_item(icon, title, subtitle, Some(sw.upcast()), false, None)
+    let pop_open = popover.downgrade();
+    Rc::new(move || {
+        if let Some(p) = pop_open.upgrade() {
+            p.popup();
+        }
+    })
+}
+
+/// Builds a clickable navigation-style row that opens a themed `gtk4::Popover` menu anchored
+/// to the trailing side (used for `Language` and `Font` settings rows).
+#[allow(clippy::too_many_arguments)]
+pub fn setting_popover_nav_row(
+    icon: Option<(CrossPasteIcon, IconColorPair)>,
+    title: &str,
+    subtitle: Option<&str>,
+    trailing_value: Option<&str>,
+    options: Vec<PopoverMenuOption>,
+    scrollable: bool,
+    popover_width: i32,
+    on_select: Rc<dyn Fn(usize)>,
+) -> gtk4::Widget {
+    // Keep the popover parented to the outer `wrapper` (sibling of the row `Button`, never a
+    // descendant) so pointer clicks inside the popover never interact with the enclosing Button.
+    let wrapper = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    wrapper.set_hexpand(true);
+
+    let trailing_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    trailing_box.set_valign(gtk4::Align::Center);
+    if let Some(val) = trailing_value {
+        let val_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(val)));
+        val_lbl.add_css_class("cp-row-trailing-value");
+        val_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        val_lbl.set_max_width_chars(18);
+        val_lbl.set_single_line_mode(true);
+        trailing_box.append(&val_lbl);
+    }
+    let chev = icon_image(CrossPasteIcon::ChevronRight, 20);
+    chev.add_css_class("cp-muted");
+    trailing_box.append(&chev);
+
+    let open_popover =
+        attach_option_popover(&wrapper, options, scrollable, popover_width, on_select);
+
+    let row = setting_list_item_with_options(
+        icon,
+        title,
+        subtitle,
+        Some(trailing_box.upcast()),
+        false,
+        SettingRowOptions::default(),
+        Some(Box::new(move || open_popover())),
+    );
+    wrapper.append(&row);
+    wrapper.upcast()
+}
+
+/// Builds a compact tonal dropdown trigger button with a themed `gtk4::Popover` menu
+/// (matches Kotlin `FilledDropdown` and macOS `StorageDropdownRow`).
+pub fn setting_dropdown_button(
+    options: &[String],
+    selected_index: usize,
+    on_select: Rc<dyn Fn(usize)>,
+) -> gtk4::Box {
+    let host = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    host.set_valign(gtk4::Align::Center);
+
+    let current_text = options
+        .get(selected_index)
+        .map(String::as_str)
+        .unwrap_or("");
+    let trigger = gtk4::Button::new();
+    trigger.add_css_class("cp-dropdown-trigger");
+
+    let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    inner.set_valign(gtk4::Align::Center);
+    let lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(current_text)));
+    lbl.set_single_line_mode(true);
+    inner.append(&lbl);
+    inner.append(&icon_image(CrossPasteIcon::ExpandMore, 16));
+    trigger.set_child(Some(&inner));
+
+    let menu_opts: Vec<PopoverMenuOption> = options
+        .iter()
+        .enumerate()
+        .map(|(i, label)| PopoverMenuOption {
+            label: label.clone(),
+            selected: i == selected_index,
+            font_family: None,
+        })
+        .collect();
+
+    let open_popover = attach_option_popover(&host, menu_opts, false, 150, on_select);
+    trigger.connect_clicked(move |_| open_popover());
+
+    host.append(&trigger);
+    host
+}
+
+/// Builds a compact checkbox row matching Kotlin `SettingCheckboxView.kt` & macOS
+/// `NetworkInterfaceCheckboxRow`: leading `16×16` checkbox + interface name + optional
+/// `Virtual` badge + trailing monospace `IP/CIDR`.
+pub fn compact_checkbox_row(
+    name: &str,
+    is_virtual: bool,
+    virtual_label: &str,
+    cidr_text: &str,
+    checked: bool,
+    on_toggle: Box<dyn Fn(bool)>,
+) -> gtk4::Widget {
+    let btn = gtk4::Button::new();
+    btn.add_css_class("cp-setting-row");
+    btn.add_css_class("cp-setting-row-small");
+    btn.set_hexpand(true);
+
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    row.set_hexpand(true);
+    row.set_valign(gtk4::Align::Center);
+
+    let checkbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    checkbox.add_css_class("cp-compact-checkbox");
+    checkbox.set_hexpand(false);
+    checkbox.set_vexpand(false);
+    if checked {
+        checkbox.add_css_class("cp-checked");
+        let check_ic = icon_image(CrossPasteIcon::Check, 12);
+        check_ic.set_halign(gtk4::Align::Center);
+        check_ic.set_valign(gtk4::Align::Center);
+        check_ic.set_hexpand(true);
+        check_ic.set_vexpand(true);
+        checkbox.append(&check_ic);
+    }
+    checkbox.set_size_request(16, 16);
+    checkbox.set_halign(gtk4::Align::Start);
+    checkbox.set_valign(gtk4::Align::Center);
+    row.append(&checkbox);
+
+    let name_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(name)));
+    name_lbl.add_css_class("cp-row-title");
+    name_lbl.set_xalign(0.0);
+    name_lbl.set_single_line_mode(true);
+    name_lbl.set_ellipsize(pango::EllipsizeMode::End);
+    row.append(&name_lbl);
+
+    if is_virtual {
+        let badge = gtk4::Label::new(Some(&sanitize_for_gtk_label(virtual_label)));
+        badge.add_css_class("cp-virtual-badge");
+        badge.set_valign(gtk4::Align::Center);
+        row.append(&badge);
+    }
+
+    let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    row.append(&spacer);
+
+    let cidr_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(cidr_text)));
+    cidr_lbl.add_css_class("cp-row-trailing-mono");
+    cidr_lbl.set_single_line_mode(true);
+    row.append(&cidr_lbl);
+
+    btn.set_child(Some(&row));
+    let next_state = !checked;
+    btn.connect_clicked(move |_| on_toggle(next_state));
+    btn.upcast()
+}
+
+/// Builds a `28×28` circular `errorContainer` remove button matching Kotlin `SourceControlContentView`
+/// & macOS `SourceRemovalButton`.
+pub fn circle_remove_button(tooltip: &str, on_click: Box<dyn Fn()>) -> gtk4::Button {
+    let btn = gtk4::Button::new();
+    btn.add_css_class("cp-remove-circle-btn");
+    btn.set_size_request(28, 28);
+    btn.set_valign(gtk4::Align::Center);
+    btn.set_tooltip_text(Some(tooltip));
+    btn.set_child(Some(&icon_image(CrossPasteIcon::Remove, 16)));
+    btn.connect_clicked(move |_| on_click());
+    btn
 }
 
 /// Builds a horizontal segmented pill control matching Kotlin `SegmentedControlSettingsRow`.

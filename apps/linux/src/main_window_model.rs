@@ -940,6 +940,67 @@ pub fn format_css_font_family(font: &str) -> Option<String> {
     Some(format!("\"{escaped}\", sans-serif"))
 }
 
+/// Encodes a system font family name into Kotlin's persisted `system:<encoded>` URI format.
+/// Empty or `"System"` / `"Default"` values normalize to an empty string (system default).
+pub fn encode_system_font_uri(family: &str) -> String {
+    let trimmed = family.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("system")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
+        return String::new();
+    }
+    format!("system:{}", percent_encode_query(trimmed))
+}
+
+/// Formats a persisted `font` configuration value for display in the Appearance Font row.
+pub fn font_display_name(raw: &str, system_label: &str) -> String {
+    resolve_font_family_name(raw).unwrap_or_else(|| system_label.to_owned())
+}
+
+/// Formats the sync listener port matching Kotlin `NetworkSettingsContentView.kt`:
+/// `port == 0` displays `unknown_label`, otherwise the decimal port number.
+pub fn format_sync_port(port: u16, unknown_label: &str) -> String {
+    if port == 0 {
+        unknown_label.to_owned()
+    } else {
+        port.to_string()
+    }
+}
+
+/// Pure numeric stepping & draft parsing rules matching Kotlin `Counter.kt` and macOS
+/// `CounterControlLogic`.
+pub fn counter_stepped_value(current: i64, delta: i64, min: i64, max: Option<i64>) -> Option<i64> {
+    let next = current.checked_add(delta)?;
+    if next < min {
+        return None;
+    }
+    if let Some(upper) = max
+        && next > upper
+    {
+        return None;
+    }
+    Some(next)
+}
+
+/// Parses an ASCII-digit integer string within `[min, max]` for `Counter` inputs.
+pub fn counter_parse_value(raw: &str, min: i64, max: Option<i64>) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parsed: i64 = trimmed.parse().ok()?;
+    if parsed < min {
+        return None;
+    }
+    if let Some(upper) = max
+        && parsed > upper
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
 /// Computes the updated `(use_network_interfaces, enable_discovery)` pair when toggling one
 /// network interface checkbox (1:1 with Kotlin `NetworkSettingsContentView.kt`).
 pub fn compute_network_interface_toggle(
@@ -1275,5 +1336,44 @@ mod tests {
         let (ifaces4, disc4) = compute_discovery_toggle(&["eth0".into()], false);
         assert!(ifaces4.is_empty());
         assert!(!disc4);
+    }
+
+    #[test]
+    fn system_font_uri_and_display_name_round_trip() {
+        assert_eq!(encode_system_font_uri(""), "");
+        assert_eq!(encode_system_font_uri("System"), "");
+        assert_eq!(encode_system_font_uri("default"), "");
+        assert_eq!(
+            encode_system_font_uri("Noto Sans CJK SC"),
+            "system:Noto%20Sans%20CJK%20SC"
+        );
+        assert_eq!(
+            resolve_font_family_name(&encode_system_font_uri("Noto Sans CJK SC")),
+            Some("Noto Sans CJK SC".into())
+        );
+        assert_eq!(font_display_name("", "System"), "System");
+        assert_eq!(
+            font_display_name("system:DejaVu%20Sans", "System"),
+            "DejaVu Sans"
+        );
+    }
+
+    #[test]
+    fn sync_port_and_counter_bounds_match_kotlin() {
+        assert_eq!(format_sync_port(0, "Unknown"), "Unknown");
+        assert_eq!(format_sync_port(13135, "Unknown"), "13135");
+
+        assert_eq!(counter_stepped_value(1, -1, 1, Some(64)), None);
+        assert_eq!(counter_stepped_value(1, 1, 1, Some(64)), Some(2));
+        assert_eq!(counter_stepped_value(64, 1, 1, Some(64)), None);
+        assert_eq!(counter_stepped_value(0, -1, 0, None), None);
+        assert_eq!(counter_stepped_value(0, 1, 0, None), Some(1));
+
+        assert_eq!(counter_parse_value("", 1, Some(64)), None);
+        assert_eq!(counter_parse_value("-5", 0, None), None);
+        assert_eq!(counter_parse_value("0", 1, Some(64)), None);
+        assert_eq!(counter_parse_value("65", 1, Some(64)), None);
+        assert_eq!(counter_parse_value("32", 1, Some(64)), Some(32));
+        assert_eq!(counter_parse_value("256", 256, None), Some(256));
     }
 }

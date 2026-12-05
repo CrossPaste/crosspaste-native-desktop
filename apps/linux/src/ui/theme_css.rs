@@ -65,6 +65,8 @@ pub fn build_search_window_css(
     let on_secondary_container = format_css_u32(palette.scheme.on_secondary_container);
     let primary_container = format_css_u32(palette.scheme.primary_container);
     let on_primary_container = format_css_u32(palette.scheme.on_primary_container);
+    let surface = format_css_u32(palette.scheme.surface);
+    let outline = format_css_u32(palette.scheme.outline);
     let outline_variant = format_css_u32(palette.scheme.outline_variant);
     let error = format_css_u32(palette.scheme.error);
     let on_error = format_css_u32(palette.scheme.on_error);
@@ -142,7 +144,7 @@ pub fn build_search_window_css(
                 "window.cp-search-window, window.cp-main-window, window.cp-bubble-window, \
                  window.cp-paste-panel-window, window.cp-paste-panel-menu-window, \
                  window.cp-color-picker-dialog, popover.cp-type-popover, \
-                 popover.cp-context-popover {{\n    font-family: {fam};\n}}\n"
+                 popover.cp-context-popover, popover.cp-setting-popover {{\n    font-family: {fam};\n}}\n"
             )
         })
         .unwrap_or_default();
@@ -200,18 +202,22 @@ window.cp-search-window {{
     font-size: 12px;
 }}
 
-.cp-tutorial-btn {{
+button.cp-tutorial-btn {{
     min-height: 28px;
     padding: 2px 10px;
     border-radius: 6px;
+    background-image: none;
     background-color: {primary_container};
     color: {on_primary_container};
     font-size: 12px;
     font-weight: 600;
     border: none;
+    box-shadow: none;
+    outline: none;
 }}
 
-.cp-tutorial-btn:hover {{
+button.cp-tutorial-btn:hover {{
+    background-image: none;
     background-color: {primary};
     color: {on_primary};
 }}
@@ -908,11 +914,39 @@ popover.cp-context-popover button.cp-tag-swatch-btn:focus-visible {{
 window.cp-main-window {{
     background-color: {content_bg};
     color: {on_surface};
+    border-radius: 0;
+}}
+
+.cp-main-outline {{
+    border: 1px solid {card_border};
+    background-color: transparent;
 }}
 
 .cp-main-sidebar {{
     background-color: {sidebar_bg};
     color: {on_surface_variant};
+}}
+
+.cp-main-sidebar-drag {{
+    background-color: {sidebar_bg};
+}}
+
+.cp-main-sidebar-scroll,
+.cp-main-content-scroll {{
+    background-color: transparent;
+}}
+
+.cp-main-sidebar-scroll > scrollbar slider,
+.cp-main-content-scroll > scrollbar slider {{
+    min-width: 5px;
+    min-height: 24px;
+    border-radius: 3px;
+    background-color: {scrollbar_unhover};
+}}
+
+.cp-main-sidebar-scroll > scrollbar:hover slider,
+.cp-main-content-scroll > scrollbar:hover slider {{
+    background-color: {scrollbar_hover};
 }}
 
 .cp-main-divider {{
@@ -928,86 +962,146 @@ window.cp-main-window {{
 .cp-main-decoration {{
     min-height: 64px;
     background-color: {content_bg};
-    padding: 0 12px 0 16px;
+    padding: 0 0 0 16px;
 }}
 
-.cp-main-back-btn {{
-    min-height: 40px;
-    padding: 4px 10px 4px 4px;
+button.cp-main-back-btn {{
+    min-height: 48px;
+    min-width: 0;
+    padding: 0 16px 0 0;
     border-radius: 8px;
-    background: transparent;
+    background-image: none;
+    background-color: transparent;
     border: none;
     box-shadow: none;
+    outline: none;
     color: {on_surface};
+    transition: background-color 140ms ease, padding-left 140ms ease;
 }}
 
-.cp-main-back-btn:hover {{
-    background-color: alpha({on_surface}, 0.10);
+button.cp-main-back-btn:hover {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.14);
+    padding-left: 8px;
 }}
 
 .cp-main-title {{
     color: {on_surface};
-    font-size: 20px;
-    font-weight: 600;
+    font-size: 22px;
+    font-weight: 500;
 }}
 
-.cp-main-icon-btn {{
+button.cp-main-icon-btn {{
     min-width: 32px;
     min-height: 32px;
-    padding: 4px;
-    border-radius: 8px;
-    background: transparent;
+    padding: 0;
+    border-radius: 6px;
+    background-image: none;
+    background-color: transparent;
     border: none;
     box-shadow: none;
-    color: {on_surface_variant};
-}}
-
-.cp-main-icon-btn:hover {{
-    background-color: alpha({on_surface}, 0.08);
+    outline: none;
     color: {on_surface};
+    transition: background-color 120ms ease, color 120ms ease;
 }}
 
-.cp-main-icon-btn.cp-active {{
+button.cp-main-icon-btn:hover {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.08);
+}}
+
+button.cp-main-icon-btn:disabled {{
+    opacity: 0.42;
+}}
+
+button.cp-main-icon-btn.cp-active {{
+    background-image: none;
     background-color: {primary_container};
     color: {on_primary_container};
 }}
 
-.cp-sidebar-item {{
-    min-height: 36px;
-    padding: 0 12px;
-    border-radius: 8px;
-    background: transparent;
+button.cp-main-icon-btn.cp-pin-active {{
+    color: {primary};
+}}
+
+button.cp-main-close-btn {{
+    min-width: 48px;
+    min-height: 64px;
+    padding: 0;
+    margin: 0;
+    border-radius: 0;
+    background-image: none;
+    background-color: transparent;
     border: none;
     box-shadow: none;
+    outline: none;
+    color: {on_surface};
+    transition: background-color 140ms ease, color 140ms ease;
+}}
+
+button.cp-main-close-btn:hover {{
+    background-image: none;
+    background-color: {error};
+    color: {on_error};
+}}
+
+button.cp-main-close-btn:active {{
+    background-image: none;
+    background-color: alpha({error}, 0.85);
+    color: {on_error};
+}}
+
+.cp-notif-badge-dot {{
+    min-width: 7px;
+    min-height: 7px;
+    border-radius: 999px;
+    background-color: {primary};
+}}
+
+button.cp-sidebar-item {{
+    min-height: 36px;
+    min-width: 0;
+    padding: 0 12px;
+    border-radius: 8px;
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
     color: {on_surface_variant};
     font-size: 14px;
     font-weight: 400;
+    transition: background-color 120ms ease;
 }}
 
-.cp-sidebar-item.cp-compact {{
+button.cp-sidebar-item.cp-compact {{
     min-height: 34px;
     font-size: 13px;
 }}
 
-.cp-sidebar-item:hover {{
+button.cp-sidebar-item:hover {{
+    background-image: none;
     background-color: alpha({on_surface}, 0.06);
 }}
 
-.cp-sidebar-item.cp-active {{
+button.cp-sidebar-item.cp-active,
+button.cp-sidebar-item.cp-active:hover {{
+    background-image: none;
     background-color: {primary_container};
     color: {on_primary_container};
     font-weight: 500;
 }}
 
-.cp-sidebar-item.cp-quit {{
+button.cp-sidebar-item.cp-quit {{
     color: {error};
 }}
 
-.cp-sidebar-item.cp-quit:hover {{
+button.cp-sidebar-item.cp-quit:hover {{
+    background-image: none;
     background-color: alpha({error}, 0.10);
 }}
 
-.cp-sidebar-item.cp-warning {{
+button.cp-sidebar-item.cp-warning {{
     color: {warning_color};
 }}
 
@@ -1026,28 +1120,51 @@ window.cp-main-window {{
 
 .cp-section-header {{
     color: {section_title};
-    font-size: 12px;
+    font-size: 14px;
     font-weight: 600;
 }}
 
 .cp-setting-card {{
     background-color: {card_bg};
     border: 1px solid {card_border};
-    border-radius: 12px;
+    border-radius: 16px;
 }}
 
-.cp-setting-row {{
-    min-height: 44px;
-    padding: 8px 12px;
-    background: transparent;
+.cp-setting-row,
+button.cp-setting-row {{
+    min-height: 40px;
+    min-width: 0;
+    padding: 10px 16px;
+    background-image: none;
+    background-color: transparent;
     border: none;
     box-shadow: none;
+    outline: none;
     border-radius: 0;
     color: {on_surface};
+    transition: background-color 110ms ease;
+}}
+
+.cp-setting-row.cp-setting-row-small,
+button.cp-setting-row.cp-setting-row-small {{
+    min-height: 32px;
+    padding: 6px 16px;
 }}
 
 button.cp-setting-row:hover {{
+    background-image: none;
     background-color: alpha({on_surface}, 0.04);
+}}
+
+button.cp-setting-row:active {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.08);
+}}
+
+button.cp-setting-row:focus-visible {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.06);
+    outline: none;
 }}
 
 .cp-row-divider {{
@@ -1057,13 +1174,13 @@ button.cp-setting-row:hover {{
 
 .cp-row-title {{
     color: {on_surface};
-    font-size: 13px;
-    font-weight: 500;
+    font-size: 14px;
+    font-weight: 400;
 }}
 
 .cp-row-subtitle {{
     color: {on_surface_variant};
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 400;
 }}
 
@@ -1071,98 +1188,500 @@ button.cp-setting-row:hover {{
     color: {error};
 }}
 
-.cp-icon-badge {{
-    min-width: 28px;
-    min-height: 28px;
-    border-radius: 7px;
+.cp-row-trailing-value {{
+    color: {on_surface_variant};
+    font-size: 14px;
+    font-weight: 400;
 }}
 
-.cp-primary-btn {{
-    min-height: 32px;
-    padding: 4px 14px;
-    border-radius: 8px;
-    background-color: {primary};
-    color: {on_primary};
-    border: none;
+.cp-row-trailing-mono {{
+    color: {on_surface_variant};
+    font-family: monospace;
     font-size: 13px;
-    font-weight: 600;
+    font-weight: 400;
 }}
 
-.cp-primary-btn:hover {{
-    background-color: alpha({primary}, 0.88);
+.cp-icon-badge {{
+    min-width: 36px;
+    min-height: 36px;
+    border-radius: 10px;
 }}
 
-.cp-tonal-btn {{
-    min-height: 30px;
-    padding: 4px 12px;
+.cp-icon-badge.cp-icon-badge-small {{
+    min-width: 32px;
+    min-height: 32px;
     border-radius: 8px;
-    background-color: {surface_container_high};
-    color: {on_surface};
-    border: 1px solid {outline_variant};
-    font-size: 12px;
-    font-weight: 500;
 }}
 
-.cp-tonal-btn:hover {{
-    background-color: {primary_container};
-    color: {on_primary_container};
+/* Material 3 themed GTK Switch inside Main Window settings */
+switch.cp-setting-switch {{
+    min-width: 44px;
+    min-height: 24px;
+    padding: 2px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {surface_container_high};
+    border: 1.5px solid {outline};
+    box-shadow: none;
+    outline: none;
+    color: transparent;
+    font-size: 0;
+    transition: background-color 140ms ease, border-color 140ms ease;
+}}
+
+switch.cp-setting-switch.cp-setting-switch-small {{
+    min-width: 38px;
+    min-height: 22px;
+}}
+
+switch.cp-setting-switch:checked {{
+    background-image: none;
+    background-color: {primary};
     border-color: {primary};
 }}
 
-.cp-text-btn {{
-    min-height: 28px;
-    padding: 2px 8px;
-    border-radius: 6px;
-    background: transparent;
-    color: {primary};
+switch.cp-setting-switch > slider {{
+    min-width: 16px;
+    min-height: 16px;
+    margin: 1px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {outline};
     border: none;
     box-shadow: none;
-    font-size: 12px;
+    transition: background-color 140ms ease;
+}}
+
+switch.cp-setting-switch.cp-setting-switch-small > slider {{
+    min-width: 14px;
+    min-height: 14px;
+}}
+
+switch.cp-setting-switch:checked > slider {{
+    background-image: none;
+    background-color: {on_primary};
+}}
+
+switch.cp-setting-switch:disabled {{
+    opacity: 0.42;
+}}
+
+/* 3-position icon capsule ThemeModeSlider (142 x 32 px) */
+.cp-theme-slider {{
+    background-color: {surface_highest};
+    border-radius: 999px;
+    padding: 2px;
+    min-height: 32px;
+}}
+
+button.cp-theme-slider-btn {{
+    min-width: 46px;
+    min-height: 28px;
+    padding: 0;
+    margin: 0;
+    border-radius: 999px;
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    color: {on_surface_variant};
+    transition: background-color 150ms ease, color 150ms ease;
+}}
+
+button.cp-theme-slider-btn:hover {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.06);
+}}
+
+button.cp-theme-slider-btn.cp-active,
+button.cp-theme-slider-btn.cp-active:hover {{
+    background-image: none;
+    background-color: {primary};
+    color: {on_primary};
+}}
+
+/* Appearance Search Window height slider */
+scale.cp-height-slider {{
+    padding: 4px 0;
+}}
+
+scale.cp-height-slider > trough {{
+    min-height: 4px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {surface_highest};
+    border: none;
+    box-shadow: none;
+}}
+
+scale.cp-height-slider > trough > highlight {{
+    min-width: 0;
+    min-height: 4px;
+    margin: 0;
+    padding: 0;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {primary};
+    border: none;
+}}
+
+scale.cp-height-slider > trough > slider {{
+    min-width: 16px;
+    min-height: 16px;
+    margin: -6px 0;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {primary};
+    border: 2px solid {on_primary};
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+}}
+
+scale.cp-height-slider > trough > slider:hover {{
+    box-shadow: 0 0 0 4px alpha({primary}, 0.18);
+}}
+
+/* Unified bordered Counter (`[- | value unit | +]`, 34px height) */
+.cp-counter {{
+    min-height: 34px;
+    border-radius: 8px;
+    background-color: {surface};
+    border: 1px solid {outline_variant};
+}}
+
+button.cp-counter-btn {{
+    min-width: 30px;
+    min-height: 32px;
+    padding: 0;
+    margin: 0;
+    border-radius: 0;
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    color: {on_surface_variant};
+}}
+
+button.cp-counter-btn:hover {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.06);
+    color: {on_surface};
+}}
+
+button.cp-counter-btn:disabled {{
+    opacity: 0.35;
+}}
+
+.cp-counter-divider {{
+    min-width: 1px;
+    background-color: {outline_variant};
+}}
+
+.cp-counter-value-box {{
+    padding: 0 6px;
+}}
+
+entry.cp-counter-entry {{
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    padding: 0;
+    min-height: 26px;
+    min-width: 20px;
+    color: {on_surface};
+    font-family: monospace;
+    font-size: 13px;
+    font-weight: 500;
+}}
+
+.cp-counter-unit {{
+    color: {on_surface};
+    font-size: 13px;
+    font-weight: 500;
+}}
+
+/* Settings Popover Dropdowns (Language, Font, Retention Period) */
+popover.cp-setting-popover {{
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+}}
+
+popover.cp-setting-popover > contents {{
+    background-image: none;
+    background-color: {menu_bg};
+    color: {on_surface};
+    border-radius: 10px;
+    padding: 5px;
+    border: 1px solid {menu_border};
+    box-shadow: {menu_shadow};
+}}
+
+popover.cp-setting-popover button.cp-popover-option {{
+    min-height: 32px;
+    min-width: 0;
+    padding: 0 10px;
+    border-radius: 6px;
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    color: {on_surface};
+    font-size: 13px;
+    font-weight: 400;
+    transition: background-color 110ms ease;
+}}
+
+popover.cp-setting-popover button.cp-popover-option:hover {{
+    background-image: none;
+    background-color: {menu_hover_bg};
+}}
+
+popover.cp-setting-popover button.cp-popover-option.cp-active,
+popover.cp-setting-popover button.cp-popover-option.cp-active:hover {{
+    background-image: none;
+    background-color: {secondary_container};
+    color: {on_secondary_container};
     font-weight: 600;
 }}
 
-.cp-text-btn:hover {{
-    background-color: alpha({primary}, 0.10);
+button.cp-dropdown-trigger {{
+    min-height: 32px;
+    padding: 0 10px 0 12px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {secondary_container};
+    color: {on_secondary_container};
+    border: none;
+    box-shadow: none;
+    outline: none;
+    font-size: 12px;
+    font-weight: 600;
+    transition: background-color 120ms ease;
 }}
 
-.cp-destructive-btn {{
-    min-height: 30px;
-    padding: 4px 12px;
-    border-radius: 8px;
+button.cp-dropdown-trigger:hover {{
+    background-image: none;
+    background-color: {primary_container};
+    color: {on_primary_container};
+}}
+
+/* Compact Checkbox & Virtual Badge (Network Interfaces) */
+.cp-compact-checkbox {{
+    min-width: 16px;
+    min-height: 16px;
+    border-radius: 4px;
+    border: 1.5px solid {outline};
+    background-color: transparent;
+}}
+
+.cp-compact-checkbox.cp-checked {{
+    background-color: {primary};
+    border-color: {primary};
+    color: {on_primary};
+}}
+
+.cp-virtual-badge {{
+    padding: 2px 8px;
+    border-radius: 999px;
+    background-color: {secondary_container};
+    color: {on_secondary_container};
+    border: 1px solid {outline_variant};
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+/* Circular remove button (Source Control) */
+button.cp-remove-circle-btn {{
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+    border-radius: 999px;
+    background-image: none;
     background-color: {error_bg};
     color: {error_fg};
-    border: 1px solid alpha({error}, 0.35);
-    font-size: 12px;
-    font-weight: 600;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    transition: background-color 120ms ease, color 120ms ease;
 }}
 
-.cp-destructive-btn:hover {{
+button.cp-remove-circle-btn:hover {{
+    background-image: none;
     background-color: {error};
     color: {on_error};
 }}
 
-.cp-segmented {{
-    background-color: {surface_container};
-    border: 1px solid {outline_variant};
+/* Settings Entry */
+entry.cp-setting-entry {{
+    min-height: 34px;
+    padding: 0 10px;
     border-radius: 8px;
-    padding: 2px;
+    background-image: none;
+    background-color: {surface};
+    color: {on_surface};
+    border: 1px solid {outline_variant};
+    box-shadow: none;
+    outline: none;
+    font-size: 13px;
 }}
 
-.cp-segmented-item {{
-    min-height: 26px;
-    padding: 2px 10px;
-    border-radius: 6px;
-    background: transparent;
-    border: none;
-    box-shadow: none;
-    color: {on_surface_variant};
-    font-size: 12px;
+entry.cp-setting-entry:focus-within {{
+    border-color: {primary};
+}}
+
+/* Storage Statistics Table */
+.cp-stat-table-row {{
+    min-height: 48px;
+    padding: 0 16px;
+}}
+
+.cp-stat-header-lbl {{
+    color: {on_surface};
+    font-size: 13px;
+    font-weight: 600;
+}}
+
+.cp-stat-type-lbl {{
+    color: {on_surface};
+    font-size: 14px;
     font-weight: 500;
 }}
 
-.cp-segmented-item.cp-active {{
+.cp-stat-value-lbl {{
+    color: {on_surface_variant};
+    font-family: monospace;
+    font-size: 13px;
+    font-weight: 400;
+}}
+
+/* Pill / Action Buttons */
+button.cp-primary-btn {{
+    min-height: 32px;
+    padding: 0 14px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {primary};
+    color: {on_primary};
+    border: none;
+    box-shadow: none;
+    outline: none;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+button.cp-primary-btn:hover {{
+    background-image: none;
+    background-color: alpha({primary}, 0.88);
+}}
+
+button.cp-primary-btn:disabled {{
+    opacity: 0.42;
+}}
+
+button.cp-tonal-btn {{
+    min-height: 30px;
+    padding: 0 12px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {secondary_container};
+    color: {on_secondary_container};
+    border: none;
+    box-shadow: none;
+    outline: none;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+button.cp-tonal-btn:hover {{
+    background-image: none;
     background-color: {primary_container};
     color: {on_primary_container};
+}}
+
+button.cp-tonal-btn:disabled {{
+    opacity: 0.42;
+}}
+
+button.cp-text-btn {{
+    min-height: 30px;
+    padding: 0 10px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: transparent;
+    color: {primary};
+    border: none;
+    box-shadow: none;
+    outline: none;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+button.cp-text-btn:hover {{
+    background-image: none;
+    background-color: alpha({primary}, 0.10);
+}}
+
+button.cp-destructive-btn {{
+    min-height: 30px;
+    padding: 0 12px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {error};
+    color: {on_error};
+    border: none;
+    box-shadow: none;
+    outline: none;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+button.cp-destructive-btn:hover {{
+    background-image: none;
+    background-color: alpha({error}, 0.86);
+}}
+
+button.cp-destructive-btn:disabled {{
+    opacity: 0.42;
+}}
+
+.cp-segmented {{
+    background-color: {surface_highest};
+    border: none;
+    border-radius: 999px;
+    padding: 2px;
+}}
+
+button.cp-segmented-item {{
+    min-height: 26px;
+    min-width: 0;
+    padding: 0 12px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    color: {on_surface_variant};
+    font-size: 12px;
+    font-weight: 500;
+    transition: background-color 120ms ease, color 120ms ease;
+}}
+
+button.cp-segmented-item:hover {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.06);
+}}
+
+button.cp-segmented-item.cp-active,
+button.cp-segmented-item.cp-active:hover {{
+    background-image: none;
+    background-color: {primary};
+    color: {on_primary};
     font-weight: 600;
 }}
 
@@ -1718,6 +2237,30 @@ mod tests {
             assert!(css.contains("text.cp-tag-inline-text"));
             assert!(css.contains("button.cp-tag-inline-close"));
             assert!(!css.contains("entry.cp-tag-inline-entry"));
+        }
+    }
+
+    #[test]
+    fn main_window_undecorated_and_settings_css_rules_present() {
+        for is_dark in [false, true] {
+            let css = build_search_window_css(
+                &theme_palette(is_dark),
+                SearchWindowMetrics::default(),
+                "Inter",
+            );
+            assert!(css.contains(".cp-main-outline"));
+            assert!(css.contains(".cp-main-sidebar-drag"));
+            assert!(css.contains("button.cp-main-close-btn"));
+            assert!(css.contains("min-width: 48px;"));
+            assert!(css.contains("min-height: 64px;"));
+            assert!(css.contains("button.cp-tutorial-btn"));
+            assert!(css.contains(".cp-theme-slider"));
+            assert!(css.contains(".cp-counter"));
+            assert!(css.contains("popover.cp-setting-popover"));
+            assert!(css.contains("switch.cp-setting-switch"));
+            assert!(css.contains("scale.cp-height-slider > trough > highlight"));
+            assert!(css.contains(".cp-compact-checkbox"));
+            assert!(css.contains("button.cp-remove-circle-btn"));
         }
     }
 }
