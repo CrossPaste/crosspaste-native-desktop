@@ -16,6 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
+use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 
@@ -47,26 +48,87 @@ impl HorizontalScrollbarMetrics {
     }
 }
 
-/// Translates both vertical-only mouse wheel (`dy * 50.0`, matching `card_strip.rs`) and
-/// horizontal wheel/trackpad scroll (`dx * page_size^(2/3)`, matching GTK4's internal
-/// `GtkScrolledWindow` delta formula) on the standalone overlay scrollbar into `hadj` updates.
-pub fn handle_scrollbar_scroll(hadj: &gtk4::Adjustment, dx: f64, dy: f64) -> glib::Propagation {
+/// Distinguishes discrete mouse-wheel clicks from continuous/smooth scroll input (e.g. touchpad
+/// gestures) so continuous pixel deltas are never amplified by discrete wheel-step multipliers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollDeltaKind {
+    /// Discrete wheel click (`Up`/`Down`/`Left`/`Right`) where `1.0` equals one wheel notch.
+    DiscreteWheel,
+    /// Continuous/smooth displacement (`Smooth` or synthetic signal) already in pixel-scale units.
+    Continuous,
+}
+
+fn classify_scroll_event(ctrl: &gtk4::EventControllerScroll) -> ScrollDeltaKind {
+    let Some(event) = ctrl.current_event() else {
+        return ScrollDeltaKind::Continuous;
+    };
+    let Ok(scroll) = event.downcast::<gdk::ScrollEvent>() else {
+        return ScrollDeltaKind::Continuous;
+    };
+    match scroll.direction() {
+        gdk::ScrollDirection::Up
+        | gdk::ScrollDirection::Down
+        | gdk::ScrollDirection::Left
+        | gdk::ScrollDirection::Right => ScrollDeltaKind::DiscreteWheel,
+        _ => ScrollDeltaKind::Continuous,
+    }
+}
+
+/// Computes the horizontal adjustment delta for a scroll event on the bottom overlay scrollbar:
+///
+/// - Discrete vertical wheel (`Up`/`Down`): `dy * 50.0` (matching `card_strip.rs`).
+/// - Discrete horizontal wheel (`Left`/`Right`): `dx * page_size^(2/3)` (matching GTK4's
+///   `_gtk_scrolled_window_get_wheel_delta`).
+/// - Continuous/smooth input (touchpad swipe or synthetic smooth scroll): applies the delta
+///   directly in pixel units (`1.0x`) so small gestures never jump across multiple cards.
+pub fn compute_scrollbar_scroll_delta(
+    kind: ScrollDeltaKind,
+    page_size: f64,
+    dx: f64,
+    dy: f64,
+) -> Option<f64> {
+    match kind {
+        ScrollDeltaKind::DiscreteWheel => {
+            if dy.abs() > 0.0 && dx.abs() < 0.01 {
+                Some(dy * VERTICAL_WHEEL_SCROLL_STEP_PX)
+            } else if dx.abs() > 0.0 {
+                let step = page_size.max(1.0).powf(2.0 / 3.0);
+                Some(dx * step)
+            } else {
+                None
+            }
+        }
+        ScrollDeltaKind::Continuous => {
+            if dx.abs() > 0.0 {
+                Some(dx)
+            } else if dy.abs() > 0.0 {
+                Some(dy)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Translates scroll events on the standalone overlay scrollbar into `hadj` updates while
+/// preserving separate scaling for discrete mouse wheel ticks vs. continuous touchpad input.
+pub fn handle_scrollbar_scroll(
+    ctrl: &gtk4::EventControllerScroll,
+    hadj: &gtk4::Adjustment,
+    dx: f64,
+    dy: f64,
+) -> glib::Propagation {
     let max_val = (hadj.upper() - hadj.page_size()).max(0.0);
     if max_val <= 0.0 {
         return glib::Propagation::Proceed;
     }
-    if dy.abs() > 0.0 && dx.abs() < 0.01 {
-        let next = (hadj.value() + dy * VERTICAL_WHEEL_SCROLL_STEP_PX).clamp(0.0, max_val);
-        hadj.set_value(next);
-        glib::Propagation::Stop
-    } else if dx.abs() > 0.0 {
-        let step = hadj.page_size().max(1.0).powf(2.0 / 3.0);
-        let next = (hadj.value() + dx * step).clamp(0.0, max_val);
-        hadj.set_value(next);
-        glib::Propagation::Stop
-    } else {
-        glib::Propagation::Proceed
-    }
+    let kind = classify_scroll_event(ctrl);
+    let Some(delta) = compute_scrollbar_scroll_delta(kind, hadj.page_size(), dx, dy) else {
+        return glib::Propagation::Proceed;
+    };
+    let next = (hadj.value() + delta).clamp(0.0, max_val);
+    hadj.set_value(next);
+    glib::Propagation::Stop
 }
 
 /// Translates a vertical-only mouse wheel event `(dx, dy)` into horizontal scroll on `hadj`,
@@ -90,6 +152,8 @@ pub fn handle_vertical_wheel_as_horizontal(
 /// Bottom-docked overlay horizontal scrollbar bound to a `gtk4::ScrolledWindow`'s `hadjustment`.
 pub struct HorizontalStripScrollbar {
     pub widget: gtk4::Scrollbar,
+    #[cfg(test)]
+    pub(crate) scroll_ctrl: RefCell<Option<gtk4::EventControllerScroll>>,
     adjustment: gtk4::Adjustment,
     is_scrollable: Cell<bool>,
     last_content_offset_x: Cell<f64>,
@@ -116,6 +180,8 @@ impl HorizontalStripScrollbar {
 
         let bar = Rc::new(Self {
             widget: widget.clone(),
+            #[cfg(test)]
+            scroll_ctrl: RefCell::new(None),
             adjustment,
             is_scrollable: Cell::new(false),
             last_content_offset_x: Cell::new(0.0),
@@ -178,7 +244,8 @@ impl HorizontalStripScrollbar {
 
     fn wire(self: &Rc<Self>) {
         // Translate both vertical and horizontal wheel/trackpad scroll events on the bottom 10 px
-        // overlay scrollbar strip into `hadjustment` updates so neither scroll axis is swallowed.
+        // overlay scrollbar strip into `hadjustment` updates so neither scroll axis is swallowed,
+        // while keeping continuous touchpad deltas in pixel units rather than wheel-notch steps.
         {
             let hadj = self.adjustment.clone();
             let scroll_ctrl = gtk4::EventControllerScroll::new(
@@ -186,7 +253,12 @@ impl HorizontalStripScrollbar {
                     | gtk4::EventControllerScrollFlags::HORIZONTAL,
             );
             scroll_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
-            scroll_ctrl.connect_scroll(move |_, dx, dy| handle_scrollbar_scroll(&hadj, dx, dy));
+            scroll_ctrl
+                .connect_scroll(move |ctrl, dx, dy| handle_scrollbar_scroll(ctrl, &hadj, dx, dy));
+            #[cfg(test)]
+            {
+                *self.scroll_ctrl.borrow_mut() = Some(scroll_ctrl.clone());
+            }
             self.widget.add_controller(scroll_ctrl);
         }
 
@@ -374,5 +446,33 @@ mod tests {
         assert_eq!(HorizontalScrollbarMetrics::HIT_AREA_HEIGHT, 10);
         assert_eq!(HorizontalScrollbarMetrics::BOTTOM_INSET, 2);
         assert_eq!(HorizontalScrollbarMetrics::HORIZONTAL_INSET, 4);
+    }
+
+    #[test]
+    fn discrete_and_continuous_scroll_deltas_do_not_amplify_touchpad_swipes() {
+        // Discrete vertical wheel tick uses 50 px step.
+        assert_eq!(
+            compute_scrollbar_scroll_delta(ScrollDeltaKind::DiscreteWheel, 1280.0, 0.0, 1.0),
+            Some(50.0)
+        );
+        // Discrete horizontal wheel tick uses GTK4's page_size^(2/3) (~117.85 px at 1280 px).
+        let horiz_wheel =
+            compute_scrollbar_scroll_delta(ScrollDeltaKind::DiscreteWheel, 1280.0, 1.0, 0.0)
+                .expect("discrete horizontal delta");
+        assert!((horiz_wheel - 1280.0_f64.powf(2.0 / 3.0)).abs() < 1e-6);
+
+        // Continuous touchpad horizontal delta of 4 px stays 4 px (never 4 * 118 = 472 px).
+        assert_eq!(
+            compute_scrollbar_scroll_delta(ScrollDeltaKind::Continuous, 1280.0, 4.0, 0.0),
+            Some(4.0)
+        );
+        assert_eq!(
+            compute_scrollbar_scroll_delta(ScrollDeltaKind::Continuous, 1280.0, 0.0, 4.0),
+            Some(4.0)
+        );
+        assert_eq!(
+            compute_scrollbar_scroll_delta(ScrollDeltaKind::Continuous, 1280.0, 0.0, 0.0),
+            None
+        );
     }
 }

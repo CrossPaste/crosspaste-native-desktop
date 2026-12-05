@@ -1103,6 +1103,25 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         panic!("expected live X11 window bounds and XTEST connection under Xvfb");
     }
 
+    // 3c. Continuous smooth horizontal scroll (dx = 4.0 without a discrete wheel event) must
+    //     move by pixel scale (~4 px), never amplified by discrete wheel step (~472 px).
+    let before_smooth = strip.scrolled.hadjustment().value();
+    let scroll_ctrl = strip
+        .scrollbar
+        .scroll_ctrl
+        .borrow()
+        .clone()
+        .expect("scrollbar scroll controller");
+    let handled = scroll_ctrl.emit_by_name::<bool>("scroll", &[&4.0_f64, &0.0_f64]);
+    while ctx.iteration(false) {}
+    let after_smooth = strip.scrolled.hadjustment().value();
+    assert!(handled, "continuous horizontal scroll should be handled");
+    assert!(
+        (after_smooth - before_smooth - 4.0).abs() < 0.5,
+        "continuous dx=4.0 should scroll ~4px, got delta={}",
+        after_smooth - before_smooth
+    );
+
     strip.scrolled.hadjustment().set_value(120.0);
     while ctx.iteration(false) {}
     assert!(
