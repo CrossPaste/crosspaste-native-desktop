@@ -14,10 +14,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use gtk4::gdk;
 use gtk4::glib;
+use gtk4::glib::translate::ToGlibPtr;
 use gtk4::prelude::*;
 
 /// Idle scrollbar thumb opacity matching macOS `HorizontalStripScrollbar.swift` and Windows
@@ -48,39 +50,92 @@ impl HorizontalScrollbarMetrics {
     }
 }
 
-/// Distinguishes discrete mouse-wheel clicks from continuous/smooth scroll input (e.g. touchpad
-/// gestures) so continuous pixel deltas are never amplified by discrete wheel-step multipliers.
+const GDK_SCROLL_UNIT_WHEEL: libc::c_int = 0;
+const GDK_SCROLL_UNIT_SURFACE: libc::c_int = 1;
+
+type GdkScrollEventGetUnitFn = unsafe extern "C" fn(*const libc::c_void) -> libc::c_int;
+
+/// Resolves GTK 4.8+'s `gdk_scroll_event_get_unit` at runtime so `apps/linux` keeps its
+/// `gdk4` `v4_6` link baseline while still accurately distinguishing `GDK_SCROLL_UNIT_WHEEL`
+/// (X11 XInput2 touchpads & high-res wheels) from `GDK_SCROLL_UNIT_SURFACE` (Wayland touchpads)
+/// on GTK 4.8+.
+fn resolve_gdk_scroll_event_get_unit() -> Option<GdkScrollEventGetUnitFn> {
+    static SYMBOL: OnceLock<Option<GdkScrollEventGetUnitFn>> = OnceLock::new();
+    *SYMBOL.get_or_init(|| unsafe {
+        let ptr = libc::dlsym(libc::RTLD_DEFAULT, c"gdk_scroll_event_get_unit".as_ptr());
+        if ptr.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<
+                *mut libc::c_void,
+                GdkScrollEventGetUnitFn,
+            >(ptr))
+        }
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn has_runtime_scroll_unit_symbol() -> bool {
+    resolve_gdk_scroll_event_get_unit().is_some()
+}
+
+fn scroll_event_unit(scroll: &gdk::ScrollEvent) -> Option<libc::c_int> {
+    let get_unit = resolve_gdk_scroll_event_get_unit()?;
+    let raw_ptr: *mut gdk::ffi::GdkScrollEvent = scroll.to_glib_none().0;
+    // SAFETY: `raw_ptr` is a live `GdkScrollEvent*` (`GdkEvent*`) for the duration of this call,
+    // and `get_unit` was resolved from `libgtk-4`'s `gdk_scroll_event_get_unit` symbol.
+    Some(unsafe { get_unit(raw_ptr.cast()) })
+}
+
+/// Distinguishes wheel-unit scroll events from surface-pixel scroll events so X11 XInput2
+/// `Smooth + WHEEL` events keep full wheel-step scaling while Wayland `Smooth + SURFACE` touchpad
+/// pixel deltas are never amplified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollDeltaKind {
-    /// Discrete wheel click (`Up`/`Down`/`Left`/`Right`) where `1.0` equals one wheel notch.
-    DiscreteWheel,
-    /// Continuous/smooth displacement (`Smooth` or synthetic signal) already in pixel-scale units.
-    Continuous,
+    /// Wheel-notch units (`GDK_SCROLL_UNIT_WHEEL` or discrete `Up`/`Down`/`Left`/`Right` clicks).
+    Wheel,
+    /// Continuous surface-pixel displacement (`GDK_SCROLL_UNIT_SURFACE` or synthetic `scroll`
+    /// signal without a backing `GdkEvent`).
+    Surface,
+}
+
+fn classify_scroll_event_from_parts(
+    direction: gdk::ScrollDirection,
+    unit: Option<libc::c_int>,
+) -> ScrollDeltaKind {
+    match direction {
+        gdk::ScrollDirection::Up
+        | gdk::ScrollDirection::Down
+        | gdk::ScrollDirection::Left
+        | gdk::ScrollDirection::Right => ScrollDeltaKind::Wheel,
+        gdk::ScrollDirection::Smooth => match unit {
+            Some(GDK_SCROLL_UNIT_SURFACE) => ScrollDeltaKind::Surface,
+            // `GDK_SCROLL_UNIT_WHEEL` on GTK 4.8+ (X11 XInput2 touchpads & high-res wheels) and
+            // GTK < 4.8 fallback (`None`, before `GDK_SCROLL_UNIT_SURFACE` existed).
+            Some(GDK_SCROLL_UNIT_WHEEL) | None => ScrollDeltaKind::Wheel,
+            _ => ScrollDeltaKind::Surface,
+        },
+        _ => ScrollDeltaKind::Surface,
+    }
 }
 
 fn classify_scroll_event(ctrl: &gtk4::EventControllerScroll) -> ScrollDeltaKind {
     let Some(event) = ctrl.current_event() else {
-        return ScrollDeltaKind::Continuous;
+        return ScrollDeltaKind::Surface;
     };
     let Ok(scroll) = event.downcast::<gdk::ScrollEvent>() else {
-        return ScrollDeltaKind::Continuous;
+        return ScrollDeltaKind::Surface;
     };
-    match scroll.direction() {
-        gdk::ScrollDirection::Up
-        | gdk::ScrollDirection::Down
-        | gdk::ScrollDirection::Left
-        | gdk::ScrollDirection::Right => ScrollDeltaKind::DiscreteWheel,
-        _ => ScrollDeltaKind::Continuous,
-    }
+    classify_scroll_event_from_parts(scroll.direction(), scroll_event_unit(&scroll))
 }
 
 /// Computes the horizontal adjustment delta for a scroll event on the bottom overlay scrollbar:
 ///
-/// - Discrete vertical wheel (`Up`/`Down`): `dy * 50.0` (matching `card_strip.rs`).
-/// - Discrete horizontal wheel (`Left`/`Right`): `dx * page_size^(2/3)` (matching GTK4's
+/// - Wheel-unit vertical scroll (`Wheel`, `dy != 0`, `dx ≈ 0`): `dy * 50.0` (matching `card_strip.rs`).
+/// - Wheel-unit horizontal scroll (`Wheel`, `dx != 0`): `dx * page_size^(2/3)` (matching GTK4's
 ///   `_gtk_scrolled_window_get_wheel_delta`).
-/// - Continuous/smooth input (touchpad swipe or synthetic smooth scroll): applies the delta
-///   directly in pixel units (`1.0x`) so small gestures never jump across multiple cards.
+/// - Surface-pixel input (`Surface`, e.g. Wayland touchpad or synthetic smooth scroll): applies
+///   the delta directly in pixel units (`1.0x`) so small gestures never jump across multiple cards.
 pub fn compute_scrollbar_scroll_delta(
     kind: ScrollDeltaKind,
     page_size: f64,
@@ -88,7 +143,7 @@ pub fn compute_scrollbar_scroll_delta(
     dy: f64,
 ) -> Option<f64> {
     match kind {
-        ScrollDeltaKind::DiscreteWheel => {
+        ScrollDeltaKind::Wheel => {
             if dy.abs() > 0.0 && dx.abs() < 0.01 {
                 Some(dy * VERTICAL_WHEEL_SCROLL_STEP_PX)
             } else if dx.abs() > 0.0 {
@@ -98,7 +153,7 @@ pub fn compute_scrollbar_scroll_delta(
                 None
             }
         }
-        ScrollDeltaKind::Continuous => {
+        ScrollDeltaKind::Surface => {
             if dx.abs() > 0.0 {
                 Some(dx)
             } else if dy.abs() > 0.0 {
@@ -449,29 +504,63 @@ mod tests {
     }
 
     #[test]
-    fn discrete_and_continuous_scroll_deltas_do_not_amplify_touchpad_swipes() {
-        // Discrete vertical wheel tick uses 50 px step.
+    fn wheel_and_surface_scroll_units_map_correctly_for_x11_xi2_and_wayland() {
+        // Discrete directions always classify as wheel units.
+        for dir in [
+            gdk::ScrollDirection::Up,
+            gdk::ScrollDirection::Down,
+            gdk::ScrollDirection::Left,
+            gdk::ScrollDirection::Right,
+        ] {
+            assert_eq!(
+                classify_scroll_event_from_parts(dir, Some(GDK_SCROLL_UNIT_SURFACE)),
+                ScrollDeltaKind::Wheel
+            );
+        }
+
+        // Smooth + WHEEL (X11 XInput2 touchpad / Wayland high-res wheel) and GTK < 4.8 fallback
+        // (`None`) keep wheel-step scaling.
         assert_eq!(
-            compute_scrollbar_scroll_delta(ScrollDeltaKind::DiscreteWheel, 1280.0, 0.0, 1.0),
+            classify_scroll_event_from_parts(
+                gdk::ScrollDirection::Smooth,
+                Some(GDK_SCROLL_UNIT_WHEEL),
+            ),
+            ScrollDeltaKind::Wheel
+        );
+        assert_eq!(
+            classify_scroll_event_from_parts(gdk::ScrollDirection::Smooth, None),
+            ScrollDeltaKind::Wheel
+        );
+
+        // Smooth + SURFACE (Wayland touchpad pixels) stays 1:1 pixel scaling.
+        assert_eq!(
+            classify_scroll_event_from_parts(
+                gdk::ScrollDirection::Smooth,
+                Some(GDK_SCROLL_UNIT_SURFACE),
+            ),
+            ScrollDeltaKind::Surface
+        );
+
+        // Wheel vertical tick uses 50 px step; wheel horizontal tick uses page_size^(2/3).
+        assert_eq!(
+            compute_scrollbar_scroll_delta(ScrollDeltaKind::Wheel, 1280.0, 0.0, 1.0),
             Some(50.0)
         );
-        // Discrete horizontal wheel tick uses GTK4's page_size^(2/3) (~117.85 px at 1280 px).
-        let horiz_wheel =
-            compute_scrollbar_scroll_delta(ScrollDeltaKind::DiscreteWheel, 1280.0, 1.0, 0.0)
-                .expect("discrete horizontal delta");
+        let horiz_wheel = compute_scrollbar_scroll_delta(ScrollDeltaKind::Wheel, 1280.0, 1.0, 0.0)
+            .expect("wheel horizontal delta");
         assert!((horiz_wheel - 1280.0_f64.powf(2.0 / 3.0)).abs() < 1e-6);
 
-        // Continuous touchpad horizontal delta of 4 px stays 4 px (never 4 * 118 = 472 px).
+        // Surface pixel delta of 4 px stays 4 px (never 4 * 118 = 472 px).
         assert_eq!(
-            compute_scrollbar_scroll_delta(ScrollDeltaKind::Continuous, 1280.0, 4.0, 0.0),
+            compute_scrollbar_scroll_delta(ScrollDeltaKind::Surface, 1280.0, 4.0, 0.0),
             Some(4.0)
         );
         assert_eq!(
-            compute_scrollbar_scroll_delta(ScrollDeltaKind::Continuous, 1280.0, 0.0, 4.0),
+            compute_scrollbar_scroll_delta(ScrollDeltaKind::Surface, 1280.0, 0.0, 4.0),
             Some(4.0)
         );
         assert_eq!(
-            compute_scrollbar_scroll_delta(ScrollDeltaKind::Continuous, 1280.0, 0.0, 0.0),
+            compute_scrollbar_scroll_delta(ScrollDeltaKind::Surface, 1280.0, 0.0, 0.0),
             None
         );
     }

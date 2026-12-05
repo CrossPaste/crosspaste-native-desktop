@@ -1103,8 +1103,15 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         panic!("expected live X11 window bounds and XTEST connection under Xvfb");
     }
 
-    // 3c. Continuous smooth horizontal scroll (dx = 4.0 without a discrete wheel event) must
-    //     move by pixel scale (~4 px), never amplified by discrete wheel step (~472 px).
+    // 3c. Verify GTK 4.8+ resolves `gdk_scroll_event_get_unit` at runtime, and continuous smooth
+    //     horizontal scroll (dx = 4.0 without a discrete wheel event) moves by pixel scale (~4 px),
+    //     never amplified by discrete wheel step (~472 px).
+    if gtk4::minor_version() >= 8 {
+        assert!(
+            crate::ui::horizontal_scrollbar::has_runtime_scroll_unit_symbol(),
+            "GTK 4.8+ must resolve gdk_scroll_event_get_unit via RTLD_DEFAULT"
+        );
+    }
     let before_smooth = strip.scrolled.hadjustment().value();
     let scroll_ctrl = strip
         .scrollbar
