@@ -1,27 +1,36 @@
 //! XDG Desktop Portal helpers for system color-scheme (`org.freedesktop.portal.Settings`)
-//! and safe external URI/path launching (`org.freedesktop.portal.OpenURI` + `xdg-open --`).
+//! and safe external URI/path launching (`org.freedesktop.portal.OpenURI` + `xdg-open`).
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use tracing::{debug, info, warn};
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+use crate::wayland_portal::{PortalError, portal_request, register_portal_app_id};
 
 const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const SETTINGS_IFACE: &str = "org.freedesktop.portal.Settings";
+const OPEN_URI_IFACE: &str = "org.freedesktop.portal.OpenURI";
 const APPEARANCE_NAMESPACE: &str = "org.freedesktop.appearance";
 const COLOR_SCHEME_KEY: &str = "color-scheme";
+
+/// Allow interactive portal app-chooser dialogs enough time for the user to respond.
+const OPEN_PORTAL_TIMEOUT: Duration = Duration::from_secs(60);
+
+static NEXT_OPEN_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// Freedesktop `org.freedesktop.appearance.color-scheme` preference value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortalColorScheme {
-    /// 0: No preference (caller should keep GTK settings fallback).
+    /// 0: No preference (caller should fall back to GTK settings).
     NoPreference,
     /// 1: Prefer dark appearance.
     PreferDark,
@@ -69,10 +78,10 @@ impl PortalColorSchemeHandle {
     /// Starts a background D-Bus watcher for `org.freedesktop.portal.Settings`
     /// (`org.freedesktop.appearance` / `color-scheme`).
     ///
-    /// Invokes `on_change(is_dark)` with the initial portal preference (if explicit dark/light)
-    /// and on every subsequent `SettingChanged` signal. Silently no-ops when D-Bus or
-    /// `xdg-desktop-portal` is unavailable.
-    pub fn start(on_change: Box<dyn Fn(bool) + Send + Sync>) -> Self {
+    /// Invokes `on_change(pref)` with `Some(true)` (prefer dark), `Some(false)` (prefer light),
+    /// or `None` (no preference -> fall back to GTK settings) on startup and on every subsequent
+    /// `SettingChanged` signal. Silently no-ops when D-Bus or `xdg-desktop-portal` is unavailable.
+    pub fn start(on_change: Box<dyn Fn(Option<bool>) + Send + Sync>) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_for_thread = stop_flag.clone();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
@@ -123,7 +132,7 @@ impl Drop for PortalColorSchemeHandle {
 async fn run_color_scheme_monitor(
     stop_flag: Arc<AtomicBool>,
     mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
-    on_change: Box<dyn Fn(bool) + Send + Sync>,
+    on_change: Box<dyn Fn(Option<bool>) + Send + Sync>,
 ) -> zbus::Result<()> {
     let conn = zbus::Connection::session().await?;
     let proxy = zbus::Proxy::new(&conn, PORTAL_DEST, PORTAL_PATH, SETTINGS_IFACE).await?;
@@ -145,13 +154,10 @@ async fn run_color_scheme_monitor(
 
     if let Some(val) = initial
         && let Some(raw) = extract_u32_variant(&Value::from(val))
-        && let Some(is_dark) = PortalColorScheme::from_u32(raw).as_dark_preference()
     {
-        info!(
-            is_dark,
-            "Initial system color-scheme loaded from XDG portal"
-        );
-        on_change(is_dark);
+        let pref = PortalColorScheme::from_u32(raw).as_dark_preference();
+        info!(?pref, "Initial system color-scheme loaded from XDG portal");
+        on_change(pref);
     }
 
     loop {
@@ -168,10 +174,10 @@ async fn run_color_scheme_monitor(
                     && ns == APPEARANCE_NAMESPACE
                     && key == COLOR_SCHEME_KEY
                     && let Some(raw) = extract_u32_variant(&Value::from(value))
-                    && let Some(is_dark) = PortalColorScheme::from_u32(raw).as_dark_preference()
                 {
-                    info!(is_dark, "XDG portal system color-scheme changed");
-                    on_change(is_dark);
+                    let pref = PortalColorScheme::from_u32(raw).as_dark_preference();
+                    info!(?pref, "XDG portal system color-scheme changed");
+                    on_change(pref);
                 }
             }
         }
@@ -180,23 +186,83 @@ async fn run_color_scheme_monitor(
     Ok(())
 }
 
-/// Opens a URL or local file/directory safely, using `org.freedesktop.portal.OpenURI` when
-/// available (so Wayland compositors focus the launched app cleanly) and falling back to
-/// `xdg-open -- <target>` (preventing leading `-` filenames from being parsed as options).
+/// Selected `org.freedesktop.portal.OpenURI` method for an external open request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortalOpenKind {
+    /// `OpenURI` for `http(s)://` / `mailto:` links.
+    Uri,
+    /// `OpenFile` for opening a local file OR directory directly.
+    FileOrDirectory,
+    /// `OpenDirectory` for revealing an item inside its containing folder in the file manager.
+    RevealContainingDirectory,
+}
+
+/// Interprets an `org.freedesktop.portal.Request.Response` status code.
+///
+/// - `0`: success -> handled (do not fall back)
+/// - `1`: user cancelled interactive dialog -> handled (respect cancellation, do not fall back)
+/// - `>= 2`: portal error -> fall back to `xdg-open`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortalOpenOutcome {
+    Handled,
+    Fallback,
+}
+
+const fn classify_portal_open_response(response_code: u32) -> PortalOpenOutcome {
+    match response_code {
+        0 | 1 => PortalOpenOutcome::Handled,
+        _ => PortalOpenOutcome::Fallback,
+    }
+}
+
+/// Opens a URL or local file/directory directly, using `org.freedesktop.portal.OpenURI`
+/// (`OpenURI` for web links, `OpenFile` for local files and directories) and keeping the D-Bus
+/// connection alive until `Request.Response` completes, falling back to `xdg-open` on failure.
 pub fn open_external_target(target: &str) -> Result<(), String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return Err("Empty target".to_owned());
     }
 
-    // Attempt `xdg-open -- <target>` directly when no D-Bus session is active or as fast fallback
-    // if portal OpenURI is unavailable. Run OpenURI only for `http(s)://`/`mailto:` or existing
-    // local files/directories so we never stall on missing paths.
-    if try_open_via_portal(trimmed) {
+    let kind = if is_web_uri(trimmed) {
+        PortalOpenKind::Uri
+    } else {
+        PortalOpenKind::FileOrDirectory
+    };
+    if try_open_via_portal(trimmed, kind) == PortalOpenOutcome::Handled {
         return Ok(());
     }
 
-    let xdg_target = normalize_xdg_open_arg(trimmed);
+    spawn_xdg_open(trimmed)
+}
+
+/// Reveals `item_path` inside its containing directory in the file manager.
+///
+/// Uses `org.freedesktop.portal.OpenURI.OpenDirectory` with `item_path`'s FD (which highlights
+/// the item inside its parent folder per the portal spec) and falls back to opening the parent
+/// directory via `xdg-open` if the portal is unavailable or fails.
+pub fn reveal_in_file_manager(item_path: &str) -> Result<(), String> {
+    let trimmed = item_path.trim();
+    if trimmed.is_empty() {
+        return Err("Empty target".to_owned());
+    }
+
+    if try_open_via_portal(trimmed, PortalOpenKind::RevealContainingDirectory)
+        == PortalOpenOutcome::Handled
+    {
+        return Ok(());
+    }
+
+    let fallback_dir = Path::new(trimmed)
+        .parent()
+        .and_then(|p| p.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    spawn_xdg_open(fallback_dir)
+}
+
+fn spawn_xdg_open(target: &str) -> Result<(), String> {
+    let xdg_target = normalize_xdg_open_arg(target);
     Command::new("xdg-open")
         .arg(&xdg_target)
         .spawn()
@@ -219,70 +285,94 @@ fn is_web_uri(target: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
 }
 
-fn try_open_via_portal(target: &str) -> bool {
+fn try_open_via_portal(target: &str, kind: PortalOpenKind) -> PortalOpenOutcome {
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
-        return false;
+        return PortalOpenOutcome::Fallback;
     }
     let target_owned = target.to_owned();
-    let is_uri = is_web_uri(&target_owned);
-    let path = Path::new(&target_owned);
-    if !is_uri && !path.exists() {
-        return false;
+    if kind != PortalOpenKind::Uri && !Path::new(&target_owned).exists() {
+        return PortalOpenOutcome::Fallback;
     }
 
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     else {
-        return false;
+        return PortalOpenOutcome::Fallback;
     };
 
     rt.block_on(async move {
         let Ok(conn) = zbus::Connection::session().await else {
-            return false;
+            return PortalOpenOutcome::Fallback;
         };
-        let Ok(proxy) = zbus::Proxy::new(
-            &conn,
-            PORTAL_DEST,
-            PORTAL_PATH,
-            "org.freedesktop.portal.OpenURI",
-        )
-        .await
+        let Some(unique_name) = conn.unique_name().map(|n| n.as_str().to_owned()) else {
+            return PortalOpenOutcome::Fallback;
+        };
+        register_portal_app_id(&conn).await;
+
+        let Ok(proxy) = zbus::Proxy::new(&conn, PORTAL_DEST, PORTAL_PATH, OPEN_URI_IFACE).await
         else {
-            return false;
+            return PortalOpenOutcome::Fallback;
         };
 
-        let options: HashMap<&str, Value<'_>> = HashMap::new();
-        if is_uri {
-            match proxy
-                .call::<_, _, zbus::zvariant::OwnedObjectPath>(
-                    "OpenURI",
-                    &("", target_owned.as_str(), options),
-                )
-                .await
-            {
-                Ok(_) => true,
-                Err(err) => {
-                    warn!("OpenURI portal failed for URL, falling back to xdg-open: {err}");
-                    false
+        let seq = NEXT_OPEN_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let token = format!("crosspaste_open_{}_{}", std::process::id(), seq);
+
+        let res = portal_request(
+            &conn,
+            &unique_name,
+            &token,
+            OPEN_PORTAL_TIMEOUT,
+            None,
+            |handle_token| async move {
+                let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+                options.insert("handle_token", Value::from(handle_token.as_str()));
+
+                match kind {
+                    PortalOpenKind::Uri => proxy
+                        .call::<_, _, OwnedObjectPath>(
+                            "OpenURI",
+                            &("", target_owned.as_str(), options),
+                        )
+                        .await
+                        .map_err(|err| PortalError::Unavailable(err.to_string())),
+                    PortalOpenKind::FileOrDirectory | PortalOpenKind::RevealContainingDirectory => {
+                        let file = std::fs::File::open(&target_owned)
+                            .map_err(|err| PortalError::Unavailable(err.to_string()))?;
+                        let fd = zbus::zvariant::Fd::from(&file);
+                        let method = match kind {
+                            PortalOpenKind::FileOrDirectory => "OpenFile",
+                            PortalOpenKind::RevealContainingDirectory => "OpenDirectory",
+                            PortalOpenKind::Uri => unreachable!(),
+                        };
+                        proxy
+                            .call::<_, _, OwnedObjectPath>(method, &("", fd, options))
+                            .await
+                            .map_err(|err| PortalError::Unavailable(err.to_string()))
+                    }
                 }
+            },
+        )
+        .await;
+
+        match res {
+            Ok((code, _)) => {
+                let outcome = classify_portal_open_response(code);
+                if outcome == PortalOpenOutcome::Fallback {
+                    warn!(
+                        code,
+                        ?kind,
+                        "OpenURI portal returned error response; falling back to xdg-open"
+                    );
+                }
+                outcome
             }
-        } else {
-            let Ok(file) = std::fs::File::open(&target_owned) else {
-                return false;
-            };
-            let is_dir = file.metadata().map(|m| m.is_dir()).unwrap_or(false);
-            let fd = zbus::zvariant::Fd::from(&file);
-            let method = if is_dir { "OpenDirectory" } else { "OpenFile" };
-            match proxy
-                .call::<_, _, zbus::zvariant::OwnedObjectPath>(method, &("", fd, options))
-                .await
-            {
-                Ok(_) => true,
-                Err(err) => {
-                    warn!("OpenURI portal {method} failed, falling back to xdg-open: {err}");
-                    false
-                }
+            Err(err) => {
+                warn!(
+                    ?kind,
+                    "OpenURI portal request failed ({err}); falling back to xdg-open"
+                );
+                PortalOpenOutcome::Fallback
             }
         }
     })
@@ -325,6 +415,17 @@ mod tests {
         assert_eq!(
             normalize_xdg_open_arg("https://crosspaste.com"),
             "https://crosspaste.com"
+        );
+    }
+
+    #[test]
+    fn classifies_portal_open_response_codes() {
+        assert_eq!(classify_portal_open_response(0), PortalOpenOutcome::Handled);
+        // Response 1 = user cancelled app chooser; do not re-launch with xdg-open.
+        assert_eq!(classify_portal_open_response(1), PortalOpenOutcome::Handled);
+        assert_eq!(
+            classify_portal_open_response(2),
+            PortalOpenOutcome::Fallback
         );
     }
 }

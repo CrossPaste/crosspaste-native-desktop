@@ -471,7 +471,7 @@ fn frame_to_cairo_surface(frame: DecodedRgbaFrame) -> Option<CachedSourceIconSur
     })
 }
 
-fn frame_to_texture(frame: DecodedRgbaFrame) -> gdk::Texture {
+pub(crate) fn frame_to_texture(frame: DecodedRgbaFrame) -> gdk::Texture {
     let bytes = glib::Bytes::from_owned(frame.pixels);
     gdk::MemoryTexture::new(
         frame.width,
@@ -483,7 +483,7 @@ fn frame_to_texture(frame: DecodedRgbaFrame) -> gdk::Texture {
     .upcast::<gdk::Texture>()
 }
 
-fn decode_card_image(
+pub(crate) fn decode_card_image(
     path: &Path,
     target_w: u32,
     target_h: u32,

@@ -25,7 +25,9 @@ use crate::color::ArgbColor;
 use crate::icons::CrossPasteIcon;
 use crate::ui::icons::icon_image;
 use crate::ui::main_window::widgets::apply_inline_css;
-use crate::ui::media_cache::{CachedCardImage, CachedSourceIcon};
+use crate::ui::media_cache::{
+    CachedCardImage, CachedSourceIcon, decode_card_image, frame_to_texture,
+};
 use crate::ui::paste_card::{build_checkerboard_canvas, sanitize_for_gtk_label};
 
 const DETAIL_WINDOW_WIDTH: i32 = 600;
@@ -377,45 +379,92 @@ fn build_image_detail_body(
     vbox.set_hexpand(true);
     vbox.set_vexpand(true);
 
-    // Resolve image frames from cache or synchronously from disk (for items scrolled out of cache).
-    let frames: Vec<(gdk::Texture, Duration)> = if let Some(cached) = cached_image
-        && !cached.frames.is_empty()
-    {
-        cached.frames.clone()
-    } else if let Some(path) = detail
+    let fallback_path = detail
         .image_path
         .as_deref()
         .or_else(|| detail.file_paths.first().map(String::as_str))
+        .map(std::path::PathBuf::from);
+
+    if let Some(cached) = cached_image
+        && !cached.frames.is_empty()
     {
-        load_detail_image_frames(Path::new(path))
-    } else {
-        Vec::new()
-    };
-
-    if !frames.is_empty() {
-        let preview_overlay = gtk4::Overlay::new();
-        preview_overlay.add_css_class("cp-detail-body-scroll");
-        preview_overlay.set_overflow(gtk4::Overflow::Hidden);
-        preview_overlay.set_hexpand(true);
-        preview_overlay.set_vexpand(true);
-
-        let checker = build_checkerboard_canvas();
-        preview_overlay.set_child(Some(&checker));
-
-        let picture = gtk4::Picture::new();
-        picture.set_can_shrink(true);
-        picture.set_keep_aspect_ratio(true);
-        picture.set_hexpand(true);
-        picture.set_vexpand(true);
-        picture.set_halign(gtk4::Align::Fill);
-        picture.set_valign(gtk4::Align::Fill);
-        picture.set_paintable(Some(&frames[0].0));
-        preview_overlay.add_overlay(&picture);
+        let (preview_overlay, picture) = build_image_preview_surface();
+        picture.set_paintable(Some(&cached.frames[0].0));
         vbox.append(&preview_overlay);
 
-        if frames.len() > 1 {
-            start_detail_animation(&picture, frames, anim_timer_slot, dlg);
+        if cached.frames.len() > 1 {
+            start_detail_animation(&picture, cached.frames.clone(), anim_timer_slot, dlg);
         }
+    } else if let Some(path) = fallback_path {
+        let (preview_overlay, picture) = build_image_preview_surface();
+        let spinner = gtk4::Spinner::new();
+        spinner.set_size_request(32, 32);
+        spinner.set_halign(gtk4::Align::Center);
+        spinner.set_valign(gtk4::Align::Center);
+        spinner.start();
+        preview_overlay.add_overlay(&spinner);
+        vbox.append(&preview_overlay);
+
+        // Decode off the GTK main thread using `media_cache::decode_card_image`, which streams
+        // animated GIF/WebP frames one-by-one with downscaling, frame caps, and total-byte budgets
+        // (falling back to the first frame if budgets are exceeded).
+        let scale_factor = dlg.scale_factor().max(1) as u32;
+        let target_w = (DETAIL_WINDOW_WIDTH as u32).saturating_mul(scale_factor);
+        let target_h = (DETAIL_WINDOW_HEIGHT as u32).saturating_mul(scale_factor);
+
+        let dlg_weak = dlg.downgrade();
+        let pic_weak = picture.downgrade();
+        let overlay_weak = preview_overlay.downgrade();
+        let spinner_weak = spinner.downgrade();
+        let timer_slot = anim_timer_slot.clone();
+        let not_found_text = (callbacks.translate)("file_not_found");
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let decoded = decode_card_image(&path, target_w, target_h, true);
+            let _ = tx.send(decoded);
+        });
+        glib::MainContext::default().spawn_local(async move {
+            let Ok(decoded) = rx.await else {
+                return;
+            };
+            let (Some(win), Some(pic), Some(overlay)) = (
+                dlg_weak.upgrade(),
+                pic_weak.upgrade(),
+                overlay_weak.upgrade(),
+            ) else {
+                return;
+            };
+            if let Some(sp) = spinner_weak.upgrade() {
+                sp.stop();
+                overlay.remove_overlay(&sp);
+            }
+            if !win.is_visible() {
+                return;
+            }
+            if let Some(img) = decoded
+                && !img.frames.is_empty()
+            {
+                let frames: Vec<(gdk::Texture, Duration)> = img
+                    .frames
+                    .into_iter()
+                    .map(|f| {
+                        let delay = f.delay;
+                        (frame_to_texture(f), delay)
+                    })
+                    .collect();
+                pic.set_paintable(Some(&frames[0].0));
+                if frames.len() > 1 {
+                    start_detail_animation(&pic, frames, &timer_slot, &win);
+                }
+            } else {
+                let empty = gtk4::Label::new(Some(&not_found_text));
+                empty.add_css_class("cp-muted");
+                empty.set_halign(gtk4::Align::Center);
+                empty.set_valign(gtk4::Align::Center);
+                overlay.add_overlay(&empty);
+            }
+        });
     } else {
         let empty = gtk4::Label::new(Some(&(callbacks.translate)("file_not_found")));
         empty.add_css_class("cp-muted");
@@ -432,6 +481,28 @@ fn build_image_detail_body(
     }
 
     vbox.upcast()
+}
+
+fn build_image_preview_surface() -> (gtk4::Overlay, gtk4::Picture) {
+    let preview_overlay = gtk4::Overlay::new();
+    preview_overlay.add_css_class("cp-detail-body-scroll");
+    preview_overlay.set_overflow(gtk4::Overflow::Hidden);
+    preview_overlay.set_hexpand(true);
+    preview_overlay.set_vexpand(true);
+
+    let checker = build_checkerboard_canvas();
+    preview_overlay.set_child(Some(&checker));
+
+    let picture = gtk4::Picture::new();
+    picture.set_can_shrink(true);
+    picture.set_keep_aspect_ratio(true);
+    picture.set_hexpand(true);
+    picture.set_vexpand(true);
+    picture.set_halign(gtk4::Align::Fill);
+    picture.set_valign(gtk4::Align::Fill);
+    preview_overlay.add_overlay(&picture);
+
+    (preview_overlay, picture)
 }
 
 fn start_detail_animation(
@@ -478,83 +549,6 @@ fn start_detail_animation(
         idx,
         timer_slot.clone(),
     );
-}
-
-fn load_detail_image_frames(path: &Path) -> Vec<(gdk::Texture, Duration)> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    let lower_ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    if matches!(lower_ext.as_deref(), Some("gif"))
-        && let Ok(decoder) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes))
-    {
-        use image::AnimationDecoder;
-        if let Ok(raw_frames) = decoder.into_frames().collect_frames()
-            && raw_frames.len() > 1
-        {
-            return raw_frames
-                .into_iter()
-                .take(120)
-                .map(|frame| {
-                    let (num, den) = frame.delay().numer_denom_ms();
-                    let ms = if den == 0 {
-                        100
-                    } else {
-                        (u64::from(num) / u64::from(den)).max(MIN_ANIMATION_FRAME_MS)
-                    };
-                    let rgba = frame.into_buffer();
-                    let (w, h) = rgba.dimensions();
-                    let tex = rgba_to_texture(w, h, rgba.into_raw());
-                    (tex, Duration::from_millis(ms))
-                })
-                .collect();
-        }
-    }
-    if matches!(lower_ext.as_deref(), Some("webp"))
-        && let Ok(decoder) = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes))
-        && decoder.has_animation()
-    {
-        use image::AnimationDecoder;
-        if let Ok(raw_frames) = decoder.into_frames().collect_frames()
-            && raw_frames.len() > 1
-        {
-            return raw_frames
-                .into_iter()
-                .take(120)
-                .map(|frame| {
-                    let (num, den) = frame.delay().numer_denom_ms();
-                    let ms = if den == 0 {
-                        100
-                    } else {
-                        (u64::from(num) / u64::from(den)).max(MIN_ANIMATION_FRAME_MS)
-                    };
-                    let rgba = frame.into_buffer();
-                    let (w, h) = rgba.dimensions();
-                    let tex = rgba_to_texture(w, h, rgba.into_raw());
-                    (tex, Duration::from_millis(ms))
-                })
-                .collect();
-        }
-    }
-    if let Ok(tex) = gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)) {
-        return vec![(tex, Duration::from_millis(100))];
-    }
-    Vec::new()
-}
-
-fn rgba_to_texture(width: u32, height: u32, pixels: Vec<u8>) -> gdk::Texture {
-    let stride = (width as usize).saturating_mul(4);
-    gdk::MemoryTexture::new(
-        width as i32,
-        height as i32,
-        gdk::MemoryFormat::R8g8b8a8,
-        &glib::Bytes::from_owned(pixels),
-        stride,
-    )
-    .upcast()
 }
 
 fn build_file_detail_body(

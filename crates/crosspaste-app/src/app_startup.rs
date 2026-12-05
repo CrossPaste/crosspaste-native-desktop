@@ -548,22 +548,21 @@ impl LinuxAppStartUpService {
     }
 
     pub fn make_auto_start_up(&self) {
-        let content =
-            render_linux_autostart_desktop(&self.executable_path, self.appimage_extract_and_run);
-        if let Ok(existing) = fs::read_to_string(&self.desktop_file_path) {
-            if existing == content {
+        let content = if let Ok(existing) = fs::read_to_string(&self.desktop_file_path) {
+            let Some(refreshed) = refresh_linux_autostart_desktop(
+                &existing,
+                &self.executable_path,
+                self.appimage_extract_and_run,
+            ) else {
+                return;
+            };
+            if refreshed == existing {
                 return;
             }
-            // Refresh stale CrossPaste-managed entries (e.g. Kotlin -> native 3.0.0 upgrade or a
-            // relocated AppImage/tarball) while leaving unrelated manual overrides intact.
-            let is_crosspaste_entry = existing.contains("[Desktop Entry]")
-                && existing
-                    .lines()
-                    .any(|line| line.trim() == format!("Name={APP_NAME}"));
-            if !is_crosspaste_entry {
-                return;
-            }
-        }
+            refreshed
+        } else {
+            render_linux_autostart_desktop(&self.executable_path, self.appimage_extract_and_run)
+        };
         tracing::info!(
             path = %self.desktop_file_path.display(),
             "Make Linux auto startup"
@@ -683,7 +682,7 @@ pub fn resolve_linux_persistent_executable(
 
 const APPIMAGE_EXTRACT_AND_RUN_ARG: &str = "--appimage-extract-and-run";
 
-fn render_linux_autostart_desktop(
+fn render_linux_autostart_exec_value(
     executable_path: &Path,
     appimage_extract_and_run: bool,
 ) -> String {
@@ -693,7 +692,14 @@ fn render_linux_autostart_desktop(
     } else {
         format!("{exe_arg} {MINIMIZE_ARG}")
     };
-    let exec_value = escape_desktop_entry_string(&exec_cmd);
+    escape_desktop_entry_string(&exec_cmd)
+}
+
+fn render_linux_autostart_desktop(
+    executable_path: &Path,
+    appimage_extract_and_run: bool,
+) -> String {
+    let exec_value = render_linux_autostart_exec_value(executable_path, appimage_extract_and_run);
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
@@ -706,6 +712,83 @@ fn render_linux_autostart_desktop(
          X-MATE-Autostart-Delay=10\n\
          X-KDE-autostart-after=panel"
     )
+}
+
+/// Refreshes only app-managed keys (`Exec` and legacy semicolon-less `Categories=Utility`) inside
+/// an existing CrossPaste `[Desktop Entry]` autostart file, preserving desktop-environment or user
+/// keys such as `Hidden=true` and `X-GNOME-Autostart-enabled=false`.
+///
+/// Returns `None` when `existing` is not a CrossPaste-managed desktop entry so unrelated custom
+/// files are left untouched.
+fn refresh_linux_autostart_desktop(
+    existing: &str,
+    executable_path: &Path,
+    appimage_extract_and_run: bool,
+) -> Option<String> {
+    let expected_name = format!("Name={APP_NAME}");
+    let mut in_desktop_entry = false;
+    let mut saw_desktop_entry = false;
+    let mut is_crosspaste_name = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_desktop_entry = trimmed == "[Desktop Entry]";
+            if in_desktop_entry {
+                saw_desktop_entry = true;
+            }
+            continue;
+        }
+        if in_desktop_entry && trimmed == expected_name {
+            is_crosspaste_name = true;
+        }
+    }
+    if !saw_desktop_entry || !is_crosspaste_name {
+        return None;
+    }
+
+    let exec_line = format!(
+        "Exec={}",
+        render_linux_autostart_exec_value(executable_path, appimage_extract_and_run)
+    );
+    let mut in_group = false;
+    let mut saw_exec = false;
+    let mut out_lines: Vec<String> = Vec::new();
+
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_group && !saw_exec {
+                out_lines.push(exec_line.clone());
+                saw_exec = true;
+            }
+            in_group = trimmed == "[Desktop Entry]";
+            out_lines.push(line.to_owned());
+            continue;
+        }
+        if in_group {
+            if trimmed.starts_with("Exec=") {
+                if !saw_exec {
+                    out_lines.push(exec_line.clone());
+                    saw_exec = true;
+                }
+                continue;
+            }
+            if trimmed == "Categories=Utility" {
+                out_lines.push("Categories=Utility;".to_owned());
+                continue;
+            }
+        }
+        out_lines.push(line.to_owned());
+    }
+    if in_group && !saw_exec {
+        out_lines.push(exec_line);
+    }
+
+    let mut refreshed = out_lines.join("\n");
+    if existing.ends_with('\n') {
+        refreshed.push('\n');
+    }
+    Some(refreshed)
 }
 
 /// Formats an executable path for the `Exec` command-line layer of the freedesktop Desktop Entry
@@ -1292,16 +1375,30 @@ X-KDE-autostart-after=panel";
             expected
         );
 
-        // Refreshes stale CrossPaste-managed entries (e.g. Kotlin upgrade or moved AppImage).
+        // Refreshes stale CrossPaste-managed entries (e.g. Kotlin upgrade or moved AppImage)
+        // while preserving desktop-environment disable flags (`Hidden=true`,
+        // `X-GNOME-Autostart-enabled=false`).
         fs::write(
             service.desktop_file_path(),
-            "[Desktop Entry]\nType=Application\nName=CrossPaste\nExec=/usr/lib/crosspaste/bin/CrossPaste --minimize\n",
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=CrossPaste\n\
+             Exec=/usr/lib/crosspaste/bin/CrossPaste --minimize\n\
+             Categories=Utility\n\
+             Hidden=true\n\
+             X-GNOME-Autostart-enabled=false\n",
         )
         .unwrap();
         service.make_auto_start_up();
         assert_eq!(
             fs::read_to_string(service.desktop_file_path()).unwrap(),
-            expected
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=CrossPaste\n\
+             Exec=/opt/crosspaste/bin/crosspaste-linux --minimize\n\
+             Categories=Utility;\n\
+             Hidden=true\n\
+             X-GNOME-Autostart-enabled=false\n"
         );
 
         // Does not overwrite unrelated custom files.
