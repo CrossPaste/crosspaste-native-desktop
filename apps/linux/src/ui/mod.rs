@@ -2479,7 +2479,7 @@ impl ShellController {
 
         self.card_strip
             .set_trailing_loading(has_more && !items.is_empty());
-        self.card_strip.set_cards(handles);
+        self.card_strip.set_cards(handles, card_callbacks);
         self.refresh_empty_state();
     }
 
