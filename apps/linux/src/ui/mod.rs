@@ -23,7 +23,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crosspaste_ui_core::{
     AppHost, DEFAULT_HISTORY_LIMIT, DEFAULT_NOTIFICATION_DURATION_MS, LayoutDirection,
@@ -41,7 +41,7 @@ use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::history_store::{
     HistoryStore, LoadMoreAction, TailFetchRequest, TailFetchResult, execute_tail_fetch,
@@ -115,6 +115,55 @@ impl RestoreTokenStore for LifecycleRestoreTokenStore {
 
 const APPLICATION_ID: &str = "com.crosspaste.desktop";
 const CUT_UNDO_DELAY_MS: i64 = 60_000;
+/// Grace period after presenting the Search Window before an unresolved startup focus loss
+/// can dismiss it (matches Kotlin `SearchWindow.kt` `1000 ms`, cleared early as soon as the
+/// Search Window actually receives focus).
+const SEARCH_FOCUS_STARTUP_GRACE_MS: u64 = 1_000;
+/// Window after a focus-loss auto-hide during which a tray left-click `ToggleWindow` is treated
+/// as completing the dismiss click rather than immediately reopening the Search Window (matches
+/// Windows `TrayDeactivateSuppressWindowMs = 350`).
+const TRAY_TOGGLE_SUPPRESS_AFTER_BLUR_MS: u64 = 350;
+
+/// Snapshot of Search Window state evaluated when deciding whether focus loss should auto-hide
+/// the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SearchFocusLossContext {
+    session_matches: bool,
+    window_visible: bool,
+    window_is_active: bool,
+    ignore_focus_loss: bool,
+    is_height_preview: bool,
+    keep_alive_when_hidden: bool,
+    has_detail_dialog: bool,
+    has_bubble_editor: bool,
+    has_open_popover: bool,
+    is_card_drag_active: bool,
+    is_tag_drag_active: bool,
+}
+
+fn should_dismiss_search_window_on_focus_loss(ctx: SearchFocusLossContext) -> bool {
+    ctx.session_matches
+        && ctx.window_visible
+        && !ctx.window_is_active
+        && !ctx.ignore_focus_loss
+        && !ctx.is_height_preview
+        && ctx.keep_alive_when_hidden
+        && !ctx.has_detail_dialog
+        && !ctx.has_bubble_editor
+        && !ctx.has_open_popover
+        && !ctx.is_card_drag_active
+        && !ctx.is_tag_drag_active
+}
+
+fn should_suppress_tray_toggle_after_focus_loss(
+    last_focus_loss_hide_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    last_focus_loss_hide_at.is_some_and(|hidden_at| {
+        now.saturating_duration_since(hidden_at)
+            <= Duration::from_millis(TRAY_TOGGLE_SUPPRESS_AFTER_BLUR_MS)
+    })
+}
 
 struct OcrOutcome {
     written_to_clipboard: bool,
@@ -445,6 +494,12 @@ struct ShellController {
     pending_cut_paste_id: Cell<Option<i64>>,
     cut_expire_source: RefCell<Option<glib::SourceId>>,
     window_visible: Rc<Cell<bool>>,
+    focus_session_id: Cell<u64>,
+    ignore_focus_loss: Cell<bool>,
+    gained_focus_in_session: Cell<bool>,
+    focus_loss_check_scheduled: Cell<bool>,
+    focus_grace_source: RefCell<Option<glib::SourceId>>,
+    last_focus_loss_hide_at: Cell<Option<Instant>>,
     shown_limited_capture_toast: Cell<bool>,
     start_minimized: bool,
     main_window: RefCell<Option<Rc<MainWindowController>>>,
@@ -693,6 +748,17 @@ impl ShellController {
                     }
                 })
             },
+            on_popover_closed: {
+                let w = shell_weak.clone();
+                Rc::new(move || {
+                    if let Some(shell) = w.borrow().as_ref().and_then(std::rc::Weak::upgrade)
+                        && shell.window_visible.get()
+                        && !shell.window.is_active()
+                    {
+                        shell.on_search_window_focus_lost();
+                    }
+                })
+            },
             translate: translate_fn.clone(),
         };
 
@@ -721,6 +787,17 @@ impl ShellController {
                 Rc::new(move || {
                     if let Some(shell) = w.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
                         shell.clear_all_search_filters();
+                    }
+                })
+            },
+            on_popover_closed: {
+                let w = shell_weak.clone();
+                Rc::new(move || {
+                    if let Some(shell) = w.borrow().as_ref().and_then(std::rc::Weak::upgrade)
+                        && shell.window_visible.get()
+                        && !shell.window.is_active()
+                    {
+                        shell.on_search_window_focus_lost();
                     }
                 })
             },
@@ -845,6 +922,12 @@ impl ShellController {
             pending_cut_paste_id: Cell::new(None),
             cut_expire_source: RefCell::new(None),
             window_visible: Rc::new(Cell::new(!start_minimized)),
+            focus_session_id: Cell::new(0),
+            ignore_focus_loss: Cell::new(false),
+            gained_focus_in_session: Cell::new(false),
+            focus_loss_check_scheduled: Cell::new(false),
+            focus_grace_source: RefCell::new(None),
+            last_focus_loss_hide_at: Cell::new(None),
             shown_limited_capture_toast: Cell::new(false),
             start_minimized,
             main_window: RefCell::new(None),
@@ -1084,12 +1167,36 @@ impl ShellController {
             });
         }
 
+        // Auto-hide Search Window when keyboard/window focus leaves to another application or the
+        // desktop (matches Kotlin `SearchWindow.kt`, macOS `FloatingPanelController.swift`, and
+        // Windows `MainWindow.xaml.cs`).
+        {
+            let shell = self.clone();
+            self.window.connect_is_active_notify(move |w| {
+                let active = w.is_active();
+                debug!(
+                    active,
+                    visible = shell.window_visible.get(),
+                    "Search Window is-active changed"
+                );
+                if active {
+                    shell.on_search_window_focus_gained();
+                } else {
+                    shell.set_ctrl_held(false);
+                    shell.on_search_window_focus_lost();
+                }
+            });
+        }
+
         // Window close request: detach live subscriptions, hide if tray/background-held or Main Window/Paste Panel is open, else quit.
         {
             let shell = self.clone();
             self.window.connect_close_request(move |_| {
                 shell.window_visible.set(false);
+                shell.reset_focus_session();
                 shell.set_ctrl_held(false);
+                shell.top_bar.close_popovers();
+                shell.card_strip.close_context_menu();
                 shell.close_detail_dialog();
                 shell.detach_history();
                 let keep_alive = shell.should_keep_alive_when_search_hides();
@@ -1103,16 +1210,150 @@ impl ShellController {
         }
     }
 
+    fn begin_focus_session(&self) -> u64 {
+        if let Some(src) = self.focus_grace_source.borrow_mut().take() {
+            src.remove();
+        }
+        let next_id = self.focus_session_id.get().wrapping_add(1).max(1);
+        self.focus_session_id.set(next_id);
+        self.ignore_focus_loss.set(true);
+        self.gained_focus_in_session.set(false);
+        self.focus_loss_check_scheduled.set(false);
+        self.last_focus_loss_hide_at.set(None);
+        next_id
+    }
+
+    fn reset_focus_session(&self) {
+        if let Some(src) = self.focus_grace_source.borrow_mut().take() {
+            src.remove();
+        }
+        let next_id = self.focus_session_id.get().wrapping_add(1).max(1);
+        self.focus_session_id.set(next_id);
+        self.ignore_focus_loss.set(false);
+        self.gained_focus_in_session.set(false);
+        self.focus_loss_check_scheduled.set(false);
+        self.last_focus_loss_hide_at.set(None);
+    }
+
+    fn arm_focus_grace_timer(self: &Rc<Self>, session_id: u64) {
+        if self.window.is_active() {
+            self.on_search_window_focus_gained();
+            return;
+        }
+        let shell_weak = Rc::downgrade(self);
+        let src = glib::timeout_add_local_once(
+            Duration::from_millis(SEARCH_FOCUS_STARTUP_GRACE_MS),
+            move || {
+                let Some(shell) = shell_weak.upgrade() else {
+                    return;
+                };
+                if shell.focus_session_id.get() != session_id {
+                    return;
+                }
+                shell.focus_grace_source.borrow_mut().take();
+                shell.ignore_focus_loss.set(false);
+                if shell.gained_focus_in_session.get() && !shell.window.is_active() {
+                    shell.schedule_focus_loss_check(session_id);
+                }
+            },
+        );
+        *self.focus_grace_source.borrow_mut() = Some(src);
+    }
+
+    fn on_search_window_focus_gained(&self) {
+        if !self.window_visible.get() || self.height_preview_override.get().is_some() {
+            return;
+        }
+        self.gained_focus_in_session.set(true);
+        self.ignore_focus_loss.set(false);
+        if let Some(src) = self.focus_grace_source.borrow_mut().take() {
+            src.remove();
+        }
+    }
+
+    fn on_search_window_focus_lost(self: &Rc<Self>) {
+        if !self.window_visible.get() || self.ignore_focus_loss.get() {
+            return;
+        }
+        let session_id = self.focus_session_id.get();
+        self.schedule_focus_loss_check(session_id);
+    }
+
+    fn schedule_focus_loss_check(self: &Rc<Self>, session_id: u64) {
+        if self.focus_loss_check_scheduled.replace(true) {
+            return;
+        }
+        let shell_weak = Rc::downgrade(self);
+        // Defer one main-loop turn so queued GTK/GDK focus transitions (e.g. opening a child
+        // dialog, popover, or transient WM focus bounce) settle before deciding to hide.
+        glib::idle_add_local_once(move || {
+            let Some(shell) = shell_weak.upgrade() else {
+                return;
+            };
+            shell.focus_loss_check_scheduled.set(false);
+            let ctx = SearchFocusLossContext {
+                session_matches: shell.focus_session_id.get() == session_id,
+                window_visible: shell.window_visible.get() && shell.window.is_visible(),
+                window_is_active: shell.window.is_active(),
+                ignore_focus_loss: shell.ignore_focus_loss.get(),
+                is_height_preview: shell.height_preview_override.get().is_some(),
+                keep_alive_when_hidden: shell.should_keep_alive_when_search_hides(),
+                has_detail_dialog: shell.detail_dialog.borrow().is_some(),
+                has_bubble_editor: shell.bubble_editor.borrow().is_some(),
+                has_open_popover: shell.top_bar.has_open_popover()
+                    || shell.card_strip.has_open_popover(),
+                is_card_drag_active: shell.card_strip.is_drag_active(),
+                is_tag_drag_active: shell.top_bar.is_tag_drag_active(),
+            };
+            let should_dismiss = should_dismiss_search_window_on_focus_loss(ctx);
+            debug!(
+                ?ctx,
+                should_dismiss, "Evaluated Search Window focus-loss auto-hide"
+            );
+            if should_dismiss {
+                shell.close_or_hide_window();
+                shell.last_focus_loss_hide_at.set(Some(Instant::now()));
+            }
+        });
+    }
+
+    fn restore_focus_after_child_dialog_closed(self: &Rc<Self>) {
+        let shell_weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(shell) = shell_weak.upgrade() else {
+                return;
+            };
+            if !shell.window_visible.get()
+                || !shell.window.is_visible()
+                || shell.height_preview_override.get().is_some()
+                || shell.detail_dialog.borrow().is_some()
+                || shell.bubble_editor.borrow().is_some()
+            {
+                return;
+            }
+            if !shell.window.is_active() {
+                let session_id = shell.begin_focus_session();
+                shell.window.present();
+                if shell.capabilities.display_server == DisplayServer::X11 {
+                    x11_window::raise_x11_window("CrossPaste Search", std::process::id(), true);
+                }
+                shell.arm_focus_grace_timer(session_id);
+            }
+        });
+    }
+
     fn present(self: &Rc<Self>) {
         self.capture_prev_target_window();
         self.apply_window_size();
         self.window_visible.set(true);
+        let focus_session_id = self.begin_focus_session();
         self.set_ctrl_held(false);
 
         // Kotlin parity: on window open, clear search query, reset scroll to index 0, select index 0.
         self.top_bar.reset_composing();
         self.top_bar.set_search_text_silently("");
-        self.top_bar.close_type_menu();
+        self.top_bar.close_popovers();
+        self.card_strip.close_context_menu();
         self.top_bar.cancel_tag_editing();
         self.store.borrow_mut().reset_for_window_open();
         self.card_strip.scroll_to_start();
@@ -1127,6 +1368,7 @@ impl ShellController {
         self.window.present();
         self.schedule_x11_bottom_dock();
         self.set_focus_zone(FocusZone::SearchInput, false);
+        self.arm_focus_grace_timer(focus_session_id);
 
         if !self.capabilities.background_capture.is_available()
             && !self.shown_limited_capture_toast.replace(true)
@@ -1341,6 +1583,7 @@ impl ShellController {
         if let Some(src) = self.update_periodic_source.borrow_mut().take() {
             src.remove();
         }
+        self.reset_focus_session();
     }
 
     fn capture_prev_target_window(&self) {
@@ -1414,9 +1657,11 @@ impl ShellController {
     fn close_or_hide_window_returning_focus(&self, return_focus: bool) {
         let prev = self.prev_target_window.borrow().clone();
         self.window_visible.set(false);
+        self.reset_focus_session();
         self.set_ctrl_held(false);
         self.top_bar.reset_composing();
-        self.top_bar.close_type_menu();
+        self.top_bar.close_popovers();
+        self.card_strip.close_context_menu();
         self.close_detail_dialog();
         self.detach_history();
         let keep_alive = self.should_keep_alive_when_search_hides();
@@ -1921,7 +2166,17 @@ impl ShellController {
                 }
                 UiEvent::Tray(action) => match action {
                     tray::TrayAction::ToggleWindow { activation_token } => {
-                        self.toggle_window(activation_token);
+                        if !self.window.is_visible()
+                            && should_suppress_tray_toggle_after_focus_loss(
+                                self.last_focus_loss_hide_at.get(),
+                                Instant::now(),
+                            )
+                        {
+                            self.last_focus_loss_hide_at.set(None);
+                        } else {
+                            self.last_focus_loss_hide_at.set(None);
+                            self.toggle_window(activation_token);
+                        }
                     }
                     tray::TrayAction::OpenWindow { activation_token } => {
                         if let Some(token) = activation_token {
@@ -3597,11 +3852,13 @@ impl ShellController {
 
         let shell_closed = Rc::downgrade(self);
         let on_closed: Rc<dyn Fn(u64)> = Rc::new(move |dlg_id| {
-            if let Some(shell) = shell_closed.upgrade()
-                && let Ok(mut slot) = shell.detail_dialog.try_borrow_mut()
-                && slot.as_ref().is_some_and(|(cur_id, _)| *cur_id == dlg_id)
-            {
-                slot.take();
+            if let Some(shell) = shell_closed.upgrade() {
+                if let Ok(mut slot) = shell.detail_dialog.try_borrow_mut()
+                    && slot.as_ref().is_some_and(|(cur_id, _)| *cur_id == dlg_id)
+                {
+                    slot.take();
+                }
+                shell.restore_focus_after_child_dialog_closed();
             }
         });
 
@@ -3644,6 +3901,7 @@ impl ShellController {
         let events_rich = self.events.clone();
         let host_rich = host.clone();
         let shell_closed = Rc::downgrade(self);
+        let shell_external = Rc::downgrade(self);
         let shell_tr = Rc::downgrade(self);
 
         let callbacks = BubbleEditorCallbacks {
@@ -3677,6 +3935,31 @@ impl ShellController {
                         slot.take();
                     }
                     shell.modal_barrier.set_visible(false);
+                    shell.restore_focus_after_child_dialog_closed();
+                }
+            }),
+            on_focus_lost_to_external: Rc::new(move |dlg_id| {
+                let Some(shell) = shell_external.upgrade() else {
+                    return;
+                };
+                let matches_active_bubble = shell
+                    .bubble_editor
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|b| b.dialog_id == dlg_id);
+                let main_window_active = shell
+                    .main_window
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|mw| mw.window.is_active());
+                if matches_active_bubble
+                    && shell.window_visible.get()
+                    && !shell.window.is_active()
+                    && !main_window_active
+                    && shell.should_keep_alive_when_search_hides()
+                {
+                    shell.close_or_hide_window();
+                    shell.last_focus_loss_hide_at.set(Some(Instant::now()));
                 }
             }),
             translate: Rc::new(move |key| {
@@ -3784,13 +4067,15 @@ impl ShellController {
                 }
             }),
             on_closed: Rc::new(move || {
-                if let Some(shell) = shell_closed.upgrade()
-                    && let Ok(mut slot) = shell.detail_dialog.try_borrow_mut()
-                    && slot
-                        .as_ref()
-                        .is_some_and(|(cur_id, _)| *cur_id == dialog_id)
-                {
-                    slot.take();
+                if let Some(shell) = shell_closed.upgrade() {
+                    if let Ok(mut slot) = shell.detail_dialog.try_borrow_mut()
+                        && slot
+                            .as_ref()
+                            .is_some_and(|(cur_id, _)| *cur_id == dialog_id)
+                    {
+                        slot.take();
+                    }
+                    shell.restore_focus_after_child_dialog_closed();
                 }
             }),
             translate: Rc::new(move |key| {
@@ -4132,6 +4417,118 @@ mod tests {
         // 5. Validate Search Window layout geometry: 64px top bar, exact card_size square cards,
         //    16px bottom padding, bottom-docked overlay scrollbar, and 48px ToStart bottom offset.
         crate::ui::card_strip::assert_xvfb_search_window_layout_and_scrollbar();
+
+        // 6. Validate GTK4 focus-loss dismissal signals and popover guard on a live Xvfb display.
+        assert_xvfb_search_window_focus_loss_and_popover_guard();
+    }
+
+    fn assert_xvfb_search_window_focus_loss_and_popover_guard() {
+        let pump = |ms: u64| {
+            let ctx = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < deadline {
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+        };
+
+        let search_win = gtk4::Window::builder()
+            .title("CrossPaste Focus Test Search")
+            .default_width(320)
+            .default_height(160)
+            .build();
+        let anchor_btn = gtk4::Button::with_label("Filter");
+        let popover = gtk4::Popover::new();
+        popover.set_autohide(true);
+        popover.set_parent(&anchor_btn);
+        popover.set_child(Some(&gtk4::Label::new(Some("Option"))));
+        search_win.set_child(Some(&anchor_btn));
+
+        let ignore_focus_loss = Rc::new(Cell::new(true));
+        let dismissed = Rc::new(Cell::new(false));
+        {
+            let ignore = ignore_focus_loss.clone();
+            let dismissed_cb = dismissed.clone();
+            let pop_weak = popover.downgrade();
+            search_win.connect_is_active_notify(move |w| {
+                if w.is_active() {
+                    ignore.set(false);
+                    return;
+                }
+                if ignore.get() {
+                    return;
+                }
+                let w_weak = w.downgrade();
+                let ignore_idle = ignore.clone();
+                let dismissed_idle = dismissed_cb.clone();
+                let pop_idle = pop_weak.clone();
+                glib::idle_add_local_once(move || {
+                    let Some(win) = w_weak.upgrade() else {
+                        return;
+                    };
+                    let ctx = SearchFocusLossContext {
+                        session_matches: true,
+                        window_visible: win.is_visible(),
+                        window_is_active: win.is_active(),
+                        ignore_focus_loss: ignore_idle.get(),
+                        is_height_preview: false,
+                        keep_alive_when_hidden: true,
+                        has_detail_dialog: false,
+                        has_bubble_editor: false,
+                        has_open_popover: pop_idle.upgrade().is_some_and(|p| p.is_visible()),
+                        is_card_drag_active: false,
+                        is_tag_drag_active: false,
+                    };
+                    if should_dismiss_search_window_on_focus_loss(ctx) {
+                        dismissed_idle.set(true);
+                        win.set_visible(false);
+                    }
+                });
+            });
+        }
+
+        search_win.present();
+        pump(150);
+
+        // Opening a child popover inside the Search Window must never trigger focus-loss dismiss.
+        popover.popup();
+        pump(100);
+        assert!(popover.is_visible(), "popover should be visible");
+        assert!(
+            !dismissed.get() && search_win.is_visible(),
+            "opening a child popover must not dismiss the Search Window"
+        );
+        popover.popdown();
+        pump(100);
+        assert!(!popover.is_visible(), "popover should close cleanly");
+
+        // Under bare Xvfb (without a WM), verify the external-window activation path if the
+        // display granted initial activation; otherwise ensure the window stayed visible.
+        if !ignore_focus_loss.get() {
+            let other_win = gtk4::Window::builder()
+                .title("External Browser")
+                .default_width(320)
+                .default_height(160)
+                .build();
+            other_win.present();
+            pump(150);
+            if !search_win.is_active() {
+                assert!(
+                    dismissed.get() && !search_win.is_visible(),
+                    "losing active focus to another window must auto-hide the Search Window"
+                );
+            }
+            other_win.close();
+        }
+
+        popover.unparent();
+        search_win.close();
+        pump(50);
     }
 
     #[test]
@@ -4168,5 +4565,111 @@ mod tests {
             extract_activation_token_from_sources(None, None, None),
             None
         );
+    }
+
+    #[test]
+    fn focus_loss_dismiss_policy_enforces_all_guards() {
+        let base = SearchFocusLossContext {
+            session_matches: true,
+            window_visible: true,
+            window_is_active: false,
+            ignore_focus_loss: false,
+            is_height_preview: false,
+            keep_alive_when_hidden: true,
+            has_detail_dialog: false,
+            has_bubble_editor: false,
+            has_open_popover: false,
+            is_card_drag_active: false,
+            is_tag_drag_active: false,
+        };
+        assert!(should_dismiss_search_window_on_focus_loss(base));
+
+        // Each guard independently suppresses auto-hide.
+        assert!(!should_dismiss_search_window_on_focus_loss(
+            SearchFocusLossContext {
+                session_matches: false,
+                ..base
+            }
+        ));
+        assert!(!should_dismiss_search_window_on_focus_loss(
+            SearchFocusLossContext {
+                window_visible: false,
+                ..base
+            }
+        ));
+        assert!(!should_dismiss_search_window_on_focus_loss(
+            SearchFocusLossContext {
+                window_is_active: true,
+                ..base
+            }
+        ));
+        assert!(!should_dismiss_search_window_on_focus_loss(
+            SearchFocusLossContext {
+                ignore_focus_loss: true,
+                ..base
+            }
+        ));
+        assert!(!should_dismiss_search_window_on_focus_loss(
+            SearchFocusLossContext {
+                is_height_preview: true,
+                ..base
+            }
+        ));
+        assert!(!should_dismiss_search_window_on_focus_loss(
+            SearchFocusLossContext {
+                keep_alive_when_hidden: false,
+                ..base
+            }
+        ));
+        assert!(!should_dismiss_search_window_on_focus_loss(
+            SearchFocusLossContext {
+                has_detail_dialog: true,
+                ..base
+            }
+        ));
+        assert!(!should_dismiss_search_window_on_focus_loss(
+            SearchFocusLossContext {
+                has_bubble_editor: true,
+                ..base
+            }
+        ));
+        assert!(!should_dismiss_search_window_on_focus_loss(
+            SearchFocusLossContext {
+                has_open_popover: true,
+                ..base
+            }
+        ));
+        assert!(!should_dismiss_search_window_on_focus_loss(
+            SearchFocusLossContext {
+                is_card_drag_active: true,
+                ..base
+            }
+        ));
+        assert!(!should_dismiss_search_window_on_focus_loss(
+            SearchFocusLossContext {
+                is_tag_drag_active: true,
+                ..base
+            }
+        ));
+    }
+
+    #[test]
+    fn tray_toggle_suppression_prevents_immediate_reopen_after_blur_hide() {
+        let hidden_at = Instant::now();
+        assert!(!should_suppress_tray_toggle_after_focus_loss(
+            None, hidden_at
+        ));
+        assert!(should_suppress_tray_toggle_after_focus_loss(
+            Some(hidden_at),
+            hidden_at + Duration::from_millis(50),
+        ));
+        assert!(should_suppress_tray_toggle_after_focus_loss(
+            Some(hidden_at),
+            hidden_at + Duration::from_millis(TRAY_TOGGLE_SUPPRESS_AFTER_BLUR_MS),
+        ));
+        assert!(!should_suppress_tray_toggle_after_focus_loss(
+            Some(hidden_at),
+            hidden_at + Duration::from_millis(TRAY_TOGGLE_SUPPRESS_AFTER_BLUR_MS + 1),
+        ));
     }
 }

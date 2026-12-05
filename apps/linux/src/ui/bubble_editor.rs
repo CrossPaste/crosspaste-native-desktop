@@ -48,12 +48,14 @@ const TAG_UNDERLINE: &str = "cp_rt_underline";
 const TAG_STRIKE: &str = "cp_rt_strike";
 const TAG_FG_PREFIX: &str = "cp_rt_fg_";
 const TAG_BG_PREFIX: &str = "cp_rt_bg_";
+const BUBBLE_FOCUS_GRACE_MS: u64 = 1_000;
 
 /// Callbacks connecting the Bubble Editor back to [`ShellController`].
 pub struct BubbleEditorCallbacks {
     pub on_save_text: Rc<dyn Fn(u64, i64, String, String)>,
     pub on_save_rich_text: Rc<dyn Fn(u64, i64, RichTextDocument, String)>,
     pub on_closed: Rc<dyn Fn(u64)>,
+    pub on_focus_lost_to_external: Rc<dyn Fn(u64)>,
     pub translate: Rc<dyn Fn(&str) -> String>,
 }
 
@@ -86,6 +88,7 @@ pub struct BubbleEditorWindow {
     flash_source: RefCell<Option<glib::SourceId>>,
     debounce_source: Rc<RefCell<Option<glib::SourceId>>>,
     scroll_hide_source: RefCell<Option<glib::SourceId>>,
+    focus_grace_source: RefCell<Option<glib::SourceId>>,
     editor_cleanup: RefCell<Option<Box<dyn FnOnce()>>>,
     closed: Rc<Cell<bool>>,
 }
@@ -263,9 +266,72 @@ impl BubbleEditorWindow {
             flash_source: RefCell::new(None),
             debounce_source,
             scroll_hide_source: RefCell::new(None),
+            focus_grace_source: RefCell::new(None),
             editor_cleanup: RefCell::new(Some(editor_cleanup)),
             closed: closed.clone(),
         });
+
+        // External focus-loss dismissal (matches Kotlin `BubbleWindow.kt` & macOS
+        // `BubbleWindowController.swift`): when the user clicks an external app or desktop while
+        // the modal bubble holds focus, dismiss both the bubble and the Search Window.
+        let ignore_focus_loss = Rc::new(Cell::new(true));
+        let focus_check_scheduled = Rc::new(Cell::new(false));
+        {
+            let h_weak = Rc::downgrade(&handle);
+            let parent_weak = parent.downgrade();
+            let ignore = ignore_focus_loss.clone();
+            let scheduled = focus_check_scheduled.clone();
+            let on_external = callbacks.on_focus_lost_to_external.clone();
+            window.connect_is_active_notify(move |w| {
+                let Some(h) = h_weak.upgrade() else {
+                    return;
+                };
+                if h.closed.get() {
+                    return;
+                }
+                if w.is_active() {
+                    ignore.set(false);
+                    if let Some(src) = h.focus_grace_source.borrow_mut().take() {
+                        src.remove();
+                    }
+                    return;
+                }
+                if ignore.get() || scheduled.replace(true) {
+                    return;
+                }
+                let h_idle = Rc::downgrade(&h);
+                let parent_idle = parent_weak.clone();
+                let scheduled_idle = scheduled.clone();
+                let on_external_idle = on_external.clone();
+                glib::idle_add_local_once(move || {
+                    scheduled_idle.set(false);
+                    let Some(h) = h_idle.upgrade() else {
+                        return;
+                    };
+                    if h.closed.get() || !h.window.is_visible() || h.window.is_active() {
+                        return;
+                    }
+                    if parent_idle.upgrade().is_some_and(|p| p.is_active()) {
+                        return;
+                    }
+                    on_external_idle(dialog_id);
+                });
+            });
+        }
+        {
+            let h_weak = Rc::downgrade(&handle);
+            let ignore = ignore_focus_loss;
+            let src = glib::timeout_add_local_once(
+                Duration::from_millis(BUBBLE_FOCUS_GRACE_MS),
+                move || {
+                    ignore.set(false);
+                    if let Some(h) = h_weak.upgrade() {
+                        h.focus_grace_source.borrow_mut().take();
+                    }
+                },
+            );
+            *handle.focus_grace_source.borrow_mut() = Some(src);
+        }
 
         // Apply X11 floating position on map and after 30 ms for reparenting WMs.
         {
@@ -432,6 +498,9 @@ impl BubbleEditorWindow {
             src.remove();
         }
         if let Some(src) = self.scroll_hide_source.borrow_mut().take() {
+            src.remove();
+        }
+        if let Some(src) = self.focus_grace_source.borrow_mut().take() {
             src.remove();
         }
         if let Some(cleanup) = self.editor_cleanup.borrow_mut().take() {

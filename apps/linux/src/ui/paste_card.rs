@@ -647,7 +647,7 @@ pub(super) fn show_paste_context_menu(
     is_remote: bool,
     primary_file_path: Option<&str>,
     callbacks: &CardCallbacks,
-) {
+) -> gtk4::Popover {
     let is_rtl = anchor.direction() == gtk4::TextDirection::Rtl;
 
     let popover = gtk4::Popover::new();
@@ -1167,6 +1167,7 @@ pub(super) fn show_paste_context_menu(
         p.unparent();
     });
     popover.popup();
+    popover
 }
 
 // ============================================================================
