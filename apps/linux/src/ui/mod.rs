@@ -4420,6 +4420,11 @@ mod tests {
 
         // 6. Validate GTK4 focus-loss dismissal signals and popover guard on a live Xvfb display.
         assert_xvfb_search_window_focus_loss_and_popover_guard();
+
+        // 7. Validate Main Window settings counter drafting/drop safety and in-place refreshes
+        //    on the same GTK4 initialization thread.
+        crate::ui::main_window::widgets::tests::assert_xvfb_setting_counter_control_behavior();
+        crate::ui::main_window::tests::assert_xvfb_main_window_in_place_updates();
     }
 
     fn assert_xvfb_search_window_focus_loss_and_popover_guard() {

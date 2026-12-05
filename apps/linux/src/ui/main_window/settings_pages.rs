@@ -1,58 +1,86 @@
 //! Settings Overview, Appearance, Pasteboard/Recording, Source Control, Network/Sync,
-//! and Storage pages for the GTK4 Main Window (1:1 Kotlin parity).
+//! and Storage pages for the GTK4 Main Window (1:1 Kotlin / macOS / Windows parity).
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use crosspaste_ui_core::{
     MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT, NotificationMessageType,
-    PastePanelButtonSize, SettingsPatch, SettingsSnapshot, ThemeMode, clean_time_options,
+    PastePanelButtonSize, SettingsPatch, SettingsSnapshot, StorageStatisticsViewModel, ThemeMode,
+    clean_time_options,
 };
+use gtk4::glib;
+use gtk4::pango;
 use gtk4::prelude::*;
 
+use crate::color::format_css_u32;
 use crate::icons::CrossPasteIcon;
 use crate::main_window_model::{
     MainWindowRoute, compute_discovery_toggle, compute_network_interface_toggle,
-    resolve_font_family_name,
+    encode_system_font_uri, font_display_name, format_sync_port, resolve_font_family_name,
 };
 use crate::ui::icons::icon_image;
-use crate::ui::main_window::MainWindowController;
 use crate::ui::main_window::widgets::{
-    open_file_chooser_in_dir, open_folder_chooser, section_header, segmented_control,
-    setting_list_item, setting_section_card, setting_switch_item, show_confirm_dialog, status_pill,
-    wire_entry_commit_on_activate_and_blur,
+    DIVIDER_INSET_COMPACT, DIVIDER_INSET_NORMAL, PopoverMenuOption, SettingCounterHandle,
+    SettingRowOptions, apply_inline_css, circle_remove_button, compact_checkbox_row,
+    open_file_chooser_in_dir, open_folder_chooser, platform_icon, row_divider, section_header,
+    segmented_control, setting_counter_control, setting_dropdown_button, setting_list_item,
+    setting_list_item_with_options, setting_popover_nav_row, setting_section_card,
+    setting_switch_item, setting_switch_item_with_options, show_confirm_dialog, theme_mode_slider,
 };
+use crate::ui::main_window::{MainWindowController, clear_box};
 use crate::ui::paste_card::sanitize_for_gtk_label;
 
+// ============================================================================
+// Settings Overview (`SettingsContentView.kt` + `MainSettingsContentView.kt`
+// + `ClipboardSettingsEntryView.kt`)
+// ============================================================================
+
 pub fn build_settings_overview_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
-    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
     let settings = ctrl.settings.borrow().clone();
     let locales = ctrl.supported_locales();
     let current_locale = ctrl.locale_code.borrow().clone();
 
     // General section
-    root.append(&section_header(&ctrl.translate("general"), 4, None));
+    root.append(&section_header(&ctrl.translate("general"), 0, None));
 
-    // Language dropdown
-    let locale_labels: Vec<&str> = locales.iter().map(|l| l.display_name.as_str()).collect();
-    let locale_dd = gtk4::DropDown::from_strings(&locale_labels);
-    let selected_idx = locales
+    let current_lang_name = locales
         .iter()
-        .position(|l| l.code.eq_ignore_ascii_case(&current_locale))
-        .unwrap_or(0);
-    locale_dd.set_selected(selected_idx as u32);
-    {
+        .find(|l| l.code.eq_ignore_ascii_case(&current_locale))
+        .map(|l| l.display_name.clone())
+        .unwrap_or_else(|| ctrl.translate("current_language"));
+
+    let locale_options: Vec<PopoverMenuOption> = locales
+        .iter()
+        .map(|l| PopoverMenuOption {
+            label: l.display_name.clone(),
+            selected: l.code.eq_ignore_ascii_case(&current_locale),
+            font_family: None,
+        })
+        .collect();
+
+    let language_row = {
         let c = ctrl.clone();
         let locs = locales.clone();
-        locale_dd.connect_selected_notify(move |dd| {
-            let idx = dd.selected() as usize;
-            if let Some(loc) = locs.get(idx)
-                && !loc.code.eq_ignore_ascii_case(&c.locale_code.borrow())
-            {
-                c.set_locale(loc.code.clone());
-            }
-        });
-    }
+        setting_popover_nav_row(
+            Some((CrossPasteIcon::Language, palette.icon_colors.indigo)),
+            &ctrl.translate("language"),
+            Some(&current_lang_name),
+            None,
+            locale_options,
+            false,
+            188,
+            Rc::new(move |idx| {
+                if let Some(loc) = locs.get(idx)
+                    && !loc.code.eq_ignore_ascii_case(&c.locale_code.borrow())
+                {
+                    c.set_locale(loc.code.clone());
+                }
+            }),
+        )
+    };
 
     let version_text = settings
         .as_ref()
@@ -60,14 +88,7 @@ pub fn build_settings_overview_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wi
         .unwrap_or_default();
 
     let general_rows = vec![
-        setting_list_item(
-            Some((CrossPasteIcon::Language, palette.icon_colors.cyan)),
-            &ctrl.translate("language"),
-            None,
-            Some(locale_dd.upcast()),
-            false,
-            None,
-        ),
+        language_row,
         {
             let c = ctrl.clone();
             setting_list_item(
@@ -110,10 +131,10 @@ pub fn build_settings_overview_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wi
             )
         },
     ];
-    root.append(&setting_section_card(general_rows, 50));
+    root.append(&setting_section_card(general_rows, DIVIDER_INSET_NORMAL));
 
-    // Clipboard section (Recording, Sync, Storage)
-    root.append(&section_header(&ctrl.translate("pasteboard"), 14, None));
+    // Pasteboard section (Recording, Sync, Storage)
+    root.append(&section_header(&ctrl.translate("pasteboard"), 16, None));
     let clipboard_rows = vec![
         {
             let c = ctrl.clone();
@@ -155,34 +176,37 @@ pub fn build_settings_overview_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wi
             )
         },
     ];
-    root.append(&setting_section_card(clipboard_rows, 50));
+    root.append(&setting_section_card(clipboard_rows, DIVIDER_INSET_NORMAL));
 
     root.upcast()
 }
 
+// ============================================================================
+// Appearance Settings (`AppearanceSettingsContentView.kt`, `ThemeSettingItem.kt`,
+// `FontSettingItemView.kt`)
+// ============================================================================
+
 pub fn build_appearance_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
-    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
     let Some(settings) = ctrl.settings.borrow().clone() else {
         return root.upcast();
     };
 
-    // Theme + Font card
-    let theme_labels = vec![
-        ctrl.translate("light"),
-        ctrl.translate("system"),
-        ctrl.translate("dark"),
-    ];
+    // Card 1: Theme + Font
     let theme_idx = match settings.theme_mode {
         ThemeMode::Light => 0,
         ThemeMode::System => 1,
         ThemeMode::Dark => 2,
     };
+    let light_tip = ctrl.translate("light");
+    let system_tip = ctrl.translate("system");
+    let dark_tip = ctrl.translate("dark");
     let theme_ctrl = {
         let c = ctrl.clone();
-        segmented_control(
-            &theme_labels,
+        theme_mode_slider(
             theme_idx,
+            [&light_tip, &system_tip, &dark_tip],
             Rc::new(move |idx| {
                 let mode = match idx {
                     0 => ThemeMode::Light,
@@ -197,47 +221,79 @@ pub fn build_appearance_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
         )
     };
 
-    let font_entry = gtk4::Entry::new();
-    font_entry.set_width_chars(14);
-    font_entry.set_placeholder_text(Some(&ctrl.translate("system")));
-    let initial_font = resolve_font_family_name(&settings.font).unwrap_or_default();
-    font_entry.set_text(&initial_font);
-    {
-        let c = ctrl.clone();
-        wire_entry_commit_on_activate_and_blur(
-            &font_entry,
-            &initial_font,
-            Box::new(move |text| {
-                c.update_settings_patch(SettingsPatch {
-                    font: Some(text),
-                    ..Default::default()
-                });
-            }),
-        );
+    // Font selector popover (System default + installed Pango font families)
+    let system_font_label = ctrl.translate("system");
+    let current_font_family = resolve_font_family_name(&settings.font);
+    let current_font_display = font_display_name(&settings.font, &system_font_label);
+
+    let mut installed_families: BTreeSet<String> = ctrl
+        .window
+        .pango_context()
+        .list_families()
+        .into_iter()
+        .map(|f| f.name().to_string())
+        .filter(|name| !name.trim().is_empty())
+        .collect();
+    if let Some(ref cur) = current_font_family {
+        installed_families.insert(cur.clone());
     }
+
+    let mut font_uris: Vec<String> = Vec::with_capacity(installed_families.len() + 1);
+    let mut font_options: Vec<PopoverMenuOption> = Vec::with_capacity(installed_families.len() + 1);
+    font_uris.push(String::new());
+    font_options.push(PopoverMenuOption {
+        label: system_font_label.clone(),
+        selected: current_font_family.is_none(),
+        font_family: None,
+    });
+    for fam in installed_families {
+        let is_selected = current_font_family
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case(&fam));
+        font_uris.push(encode_system_font_uri(&fam));
+        font_options.push(PopoverMenuOption {
+            label: fam.clone(),
+            selected: is_selected,
+            font_family: Some(fam),
+        });
+    }
+
+    let font_row = {
+        let c = ctrl.clone();
+        setting_popover_nav_row(
+            Some((CrossPasteIcon::FontDownload, palette.icon_colors.amber)),
+            &ctrl.translate("font"),
+            None,
+            Some(&current_font_display),
+            font_options,
+            true,
+            210,
+            Rc::new(move |idx| {
+                if let Some(uri) = font_uris.get(idx) {
+                    c.update_settings_patch(SettingsPatch {
+                        font: Some(uri.clone()),
+                        ..Default::default()
+                    });
+                }
+            }),
+        )
+    };
 
     let theme_font_rows = vec![
         setting_list_item(
-            Some((CrossPasteIcon::Routine, palette.icon_colors.purple)),
+            Some((CrossPasteIcon::Palette, palette.icon_colors.purple)),
             &ctrl.translate("theme"),
             None,
             Some(theme_ctrl.upcast()),
             false,
             None,
         ),
-        setting_list_item(
-            Some((CrossPasteIcon::FontDownload, palette.icon_colors.indigo)),
-            &ctrl.translate("font"),
-            None,
-            Some(font_entry.upcast()),
-            false,
-            None,
-        ),
+        font_row,
     ];
-    root.append(&setting_section_card(theme_font_rows, 50));
+    root.append(&setting_section_card(theme_font_rows, DIVIDER_INSET_NORMAL));
 
-    // Search Window height slider with live preview
-    root.append(&section_header(&ctrl.translate("search_window"), 12, None));
+    // Section 2: Search Window height slider with live non-activating preview
+    root.append(&section_header(&ctrl.translate("search_window"), 16, None));
     let clamped_h = settings
         .search_window_height
         .clamp(MIN_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT);
@@ -250,12 +306,14 @@ pub fn build_appearance_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
         f64::from(MAX_SEARCH_WINDOW_HEIGHT),
         1.0,
     );
+    scale.add_css_class("cp-height-slider");
     scale.set_value(f64::from(clamped_h));
     scale.set_draw_value(false);
-    scale.set_size_request(140, -1);
+    scale.set_size_request(144, -1);
 
     let val_lbl = gtk4::Label::new(Some(&clamped_h.to_string()));
-    val_lbl.set_width_chars(4);
+    val_lbl.add_css_class("cp-row-trailing-mono");
+    val_lbl.set_size_request(32, -1);
     val_lbl.set_xalign(1.0);
 
     {
@@ -279,10 +337,10 @@ pub fn build_appearance_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
         false,
         None,
     )];
-    root.append(&setting_section_card(sw_rows, 50));
+    root.append(&setting_section_card(sw_rows, DIVIDER_INSET_NORMAL));
 
-    // Paste Panel section
-    root.append(&section_header(&ctrl.translate("paste_panel"), 12, None));
+    // Section 3: Paste Panel
+    root.append(&section_header(&ctrl.translate("paste_panel"), 16, None));
     let size_labels = vec![
         ctrl.translate("paste_panel_button_size_normal"),
         ctrl.translate("paste_panel_button_size_small"),
@@ -337,27 +395,32 @@ pub fn build_appearance_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
             None,
         ),
     ];
-    root.append(&setting_section_card(panel_rows, 50));
+    root.append(&setting_section_card(panel_rows, DIVIDER_INSET_NORMAL));
 
     root.upcast()
 }
 
+// ============================================================================
+// Pasteboard Settings (`PasteboardSettingsContentView.kt`
+// + `DesktopPasteboardSettingsContentView.kt`)
+// ============================================================================
+
 pub fn build_pasteboard_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
-    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
     let Some(settings) = ctrl.settings.borrow().clone() else {
         return root.upcast();
     };
 
     // Recording section
-    root.append(&section_header(&ctrl.translate("recording"), 4, None));
+    root.append(&section_header(&ctrl.translate("recording"), 0, None));
     let c1 = ctrl.clone();
     let c2 = ctrl.clone();
     let c3 = ctrl.clone();
     let c4 = ctrl.clone();
     let recording_rows = vec![
         setting_switch_item(
-            Some((CrossPasteIcon::ContentPaste, palette.icon_colors.indigo)),
+            Some((CrossPasteIcon::ContentPaste, palette.icon_colors.blue)),
             &ctrl.translate("clipboard_monitoring"),
             None,
             settings.enable_pasteboard_listening,
@@ -382,12 +445,13 @@ pub fn build_pasteboard_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
                 });
             }),
         ),
-        setting_switch_item(
-            Some((CrossPasteIcon::Link, palette.icon_colors.blue)),
+        setting_switch_item_with_options(
+            Some((CrossPasteIcon::Link, palette.icon_colors.indigo)),
             &ctrl.translate("url_preview"),
             Some(&ctrl.translate("url_preview_desc")),
             settings.enable_url_preview,
             true,
+            SettingRowOptions::single_line_subtitle(),
             Box::new(move |v| {
                 c2.update_settings_patch(SettingsPatch {
                     enable_url_preview: Some(v),
@@ -396,7 +460,7 @@ pub fn build_pasteboard_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
             }),
         ),
         setting_switch_item(
-            Some((CrossPasteIcon::MusicNote, palette.icon_colors.purple)),
+            Some((CrossPasteIcon::MusicNote, palette.icon_colors.red)),
             &ctrl.translate("sound_effect"),
             None,
             settings.enable_sound_effect,
@@ -419,17 +483,18 @@ pub fn build_pasteboard_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
             })),
         ),
     ];
-    root.append(&setting_section_card(recording_rows, 50));
+    root.append(&setting_section_card(recording_rows, DIVIDER_INSET_NORMAL));
 
     // Pasting section
-    root.append(&section_header(&ctrl.translate("pasting"), 12, None));
+    root.append(&section_header(&ctrl.translate("pasting"), 16, None));
     let c5 = ctrl.clone();
-    let pasting_rows = vec![setting_switch_item(
-        Some((CrossPasteIcon::Stacks, palette.icon_colors.cyan)),
+    let pasting_rows = vec![setting_switch_item_with_options(
+        Some((CrossPasteIcon::Stacks, palette.icon_colors.amber)),
         &ctrl.translate("paste_primary_type_only"),
         Some(&ctrl.translate("paste_primary_type_only_desc")),
         settings.paste_primary_type_only,
         true,
+        SettingRowOptions::single_line_subtitle(),
         Box::new(move |v| {
             c5.update_settings_patch(SettingsPatch {
                 paste_primary_type_only: Some(v),
@@ -437,108 +502,89 @@ pub fn build_pasteboard_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
             });
         }),
     )];
-    root.append(&setting_section_card(pasting_rows, 50));
-
-    // Size Limits section (shared helper)
-    root.append(&build_size_limits_section(ctrl, &settings));
+    root.append(&setting_section_card(pasting_rows, DIVIDER_INSET_NORMAL));
 
     root.upcast()
 }
 
+// ============================================================================
+// Source Control (`SourceControlContentView.kt` + `SourceExclusionPatternsSection.kt`)
+// ============================================================================
+
 pub fn build_source_control_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
-    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
     let Some(settings) = ctrl.settings.borrow().clone() else {
         return root.upcast();
     };
 
-    // Linux WM_CLASS note
-    let note = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    note.add_css_class("cp-alert-card-info");
-    let note_lbl = gtk4::Label::new(Some(&ctrl.translate("source_exclusion_linux_wmclass_note")));
-    note_lbl.set_wrap(true);
-    note_lbl.set_xalign(0.0);
-    note.append(&note_lbl);
-    root.append(&note);
-
-    // Excluded apps header + Add app button
-    let add_app_btn = gtk4::Button::with_label(&ctrl.translate("source_exclusion_add_app"));
+    // Card 1: Add app to exclusion list
+    let add_app_btn = gtk4::Button::with_label(&ctrl.translate("add"));
     add_app_btn.add_css_class("cp-tonal-btn");
     {
         let c = ctrl.clone();
         add_app_btn.connect_clicked(move |_| show_exclude_app_dialog(&c));
     }
-    root.append(&section_header(
-        &ctrl.translate("source_control_settings"),
-        8,
-        Some(add_app_btn.upcast_ref()),
-    ));
+    let add_card = setting_section_card(
+        vec![setting_list_item_with_options(
+            Some((CrossPasteIcon::Add, palette.icon_colors.green)),
+            &ctrl.translate("source_exclusion_add_app"),
+            Some(&ctrl.translate("source_exclusion_add_app_desc")),
+            Some(add_app_btn.upcast()),
+            false,
+            SettingRowOptions::single_line_subtitle(),
+            None,
+        )],
+        DIVIDER_INSET_NORMAL,
+    );
+    root.append(&add_card);
 
-    if settings.source_exclusions.is_empty() {
-        let empty = gtk4::Label::new(Some(&ctrl.translate("source_exclusion_empty")));
-        empty.add_css_class("cp-muted");
-        empty.set_xalign(0.0);
-        empty.set_margin_start(6);
-        root.append(&empty);
-    } else {
-        let mut rows = Vec::new();
-        for app in &settings.source_exclusions {
-            let rm_btn = gtk4::Button::new();
-            rm_btn.add_css_class("cp-main-icon-btn");
-            rm_btn.set_tooltip_text(Some(&ctrl.translate("source_exclusion_remove")));
-            rm_btn.set_child(Some(&icon_image(CrossPasteIcon::Close, 16)));
-            {
-                let c = ctrl.clone();
-                let current = settings.source_exclusions.clone();
-                let target = app.clone();
-                rm_btn.connect_clicked(move |_| {
-                    let mut next = current.clone();
-                    next.retain(|x| x != &target);
-                    c.update_settings_patch(SettingsPatch {
-                        source_exclusions: Some(next),
-                        ..Default::default()
-                    });
-                });
-            }
-            rows.push(setting_list_item(
-                Some((CrossPasteIcon::Block, palette.icon_colors.red)),
-                app,
-                None,
-                Some(rm_btn.upcast()),
-                false,
-                None,
-            ));
-        }
-        root.append(&setting_section_card(rows, 50));
-    }
+    // Card 2: Match rules (patterns) — Linux uses `source_exclusion_linux_wmclass_note` as subtitle
+    let patterns_card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    patterns_card.add_css_class("cp-setting-card");
+    patterns_card.set_overflow(gtk4::Overflow::Hidden);
 
-    // Match rules (patterns)
-    root.append(&section_header(
+    patterns_card.append(&setting_list_item(
+        Some((CrossPasteIcon::Search, palette.icon_colors.blue)),
         &ctrl.translate("source_exclusion_patterns"),
-        14,
+        Some(&ctrl.translate("source_exclusion_linux_wmclass_note")),
+        None,
+        false,
         None,
     ));
-    let pat_desc = gtk4::Label::new(Some(&ctrl.translate("source_exclusion_patterns_desc")));
-    pat_desc.add_css_class("cp-row-subtitle");
-    pat_desc.set_xalign(0.0);
-    pat_desc.set_margin_start(4);
-    root.append(&pat_desc);
 
-    let add_pat_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let add_pat_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    add_pat_row.set_margin_start(DIVIDER_INSET_NORMAL);
+    add_pat_row.set_margin_end(16);
+    add_pat_row.set_margin_bottom(14);
+    add_pat_row.set_valign(gtk4::Align::Center);
+
     let pat_entry = gtk4::Entry::new();
+    pat_entry.add_css_class("cp-setting-entry");
     pat_entry.set_hexpand(true);
     pat_entry.set_placeholder_text(Some(&ctrl.translate("source_exclusion_pattern_hint")));
+
     let pat_add_btn = gtk4::Button::with_label(&ctrl.translate("add"));
-    pat_add_btn.add_css_class("cp-primary-btn");
+    pat_add_btn.add_css_class("cp-tonal-btn");
+    pat_add_btn.set_sensitive(false);
+
     {
+        let btn = pat_add_btn.clone();
+        pat_entry.connect_changed(move |e| {
+            btn.set_sensitive(!e.text().trim().is_empty());
+        });
+    }
+
+    let submit_pattern: Rc<dyn Fn()> = {
         let c = ctrl.clone();
         let entry = pat_entry.clone();
         let existing = settings.source_exclusion_patterns.clone();
-        pat_add_btn.connect_clicked(move |_| {
+        Rc::new(move || {
             let val = entry.text().trim().to_owned();
             if val.is_empty() {
                 return;
             }
+            entry.set_text("");
             let mut next = existing.clone();
             if !next.iter().any(|p| p.eq_ignore_ascii_case(&val)) {
                 next.push(val);
@@ -547,44 +593,154 @@ pub fn build_source_control_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widge
                     ..Default::default()
                 });
             }
-        });
+        })
+    };
+    {
+        let submit = submit_pattern.clone();
+        pat_add_btn.connect_clicked(move |_| submit());
     }
+    {
+        let submit = submit_pattern;
+        pat_entry.connect_activate(move |_| submit());
+    }
+
     add_pat_row.append(&pat_entry);
     add_pat_row.append(&pat_add_btn);
-    root.append(&add_pat_row);
+    patterns_card.append(&add_pat_row);
 
-    if !settings.source_exclusion_patterns.is_empty() {
-        let mut pat_rows = Vec::new();
-        for pat in &settings.source_exclusion_patterns {
-            let rm_btn = gtk4::Button::new();
-            rm_btn.add_css_class("cp-main-icon-btn");
-            rm_btn.set_child(Some(&icon_image(CrossPasteIcon::Close, 16)));
-            {
-                let c = ctrl.clone();
-                let current = settings.source_exclusion_patterns.clone();
-                let target = pat.clone();
-                rm_btn.connect_clicked(move |_| {
+    let remove_tip = ctrl.translate("source_exclusion_remove");
+    for pat in &settings.source_exclusion_patterns {
+        patterns_card.append(&row_divider(DIVIDER_INSET_NORMAL));
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+        row.add_css_class("cp-setting-row");
+        row.add_css_class("cp-setting-row-small");
+        row.set_valign(gtk4::Align::Center);
+
+        let search_ic = icon_image(CrossPasteIcon::Search, 18);
+        search_ic.add_css_class("cp-muted");
+        search_ic.set_size_request(24, 24);
+        row.append(&search_ic);
+
+        let lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(pat)));
+        lbl.add_css_class("cp-row-title");
+        lbl.set_xalign(0.0);
+        lbl.set_hexpand(true);
+        lbl.set_single_line_mode(true);
+        lbl.set_ellipsize(pango::EllipsizeMode::End);
+        row.append(&lbl);
+
+        let c = ctrl.clone();
+        let current = settings.source_exclusion_patterns.clone();
+        let target = pat.clone();
+        let rm_btn = circle_remove_button(
+            &remove_tip,
+            Box::new(move || {
+                let mut next = current.clone();
+                next.retain(|x| x != &target);
+                c.update_settings_patch(SettingsPatch {
+                    source_exclusion_patterns: Some(next),
+                    ..Default::default()
+                });
+            }),
+        );
+        row.append(&rm_btn);
+        patterns_card.append(&row);
+    }
+    root.append(&patterns_card);
+
+    // Card 3: Excluded apps list
+    if settings.source_exclusions.is_empty() {
+        let empty = gtk4::Label::new(Some(&ctrl.translate("source_exclusion_empty")));
+        empty.add_css_class("cp-muted");
+        empty.set_halign(gtk4::Align::Center);
+        empty.set_justify(gtk4::Justification::Center);
+        empty.set_wrap(true);
+        empty.set_margin_top(16);
+        empty.set_margin_bottom(16);
+        root.append(&empty);
+    } else {
+        let mut rows: Vec<gtk4::Widget> = Vec::with_capacity(settings.source_exclusions.len());
+        for app in &settings.source_exclusions {
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+            row.add_css_class("cp-setting-row");
+            row.add_css_class("cp-setting-row-small");
+            row.set_valign(gtk4::Align::Center);
+
+            row.append(&build_source_app_icon_widget(ctrl, app, 28));
+
+            let lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(app)));
+            lbl.add_css_class("cp-row-title");
+            lbl.set_xalign(0.0);
+            lbl.set_hexpand(true);
+            lbl.set_single_line_mode(true);
+            lbl.set_ellipsize(pango::EllipsizeMode::End);
+            row.append(&lbl);
+
+            let c = ctrl.clone();
+            let current = settings.source_exclusions.clone();
+            let target = app.clone();
+            let rm_btn = circle_remove_button(
+                &remove_tip,
+                Box::new(move || {
                     let mut next = current.clone();
                     next.retain(|x| x != &target);
                     c.update_settings_patch(SettingsPatch {
-                        source_exclusion_patterns: Some(next),
+                        source_exclusions: Some(next),
                         ..Default::default()
                     });
-                });
-            }
-            pat_rows.push(setting_list_item(
-                None,
-                pat,
-                None,
-                Some(rm_btn.upcast()),
-                false,
-                None,
-            ));
+                }),
+            );
+            row.append(&rm_btn);
+            rows.push(row.upcast());
         }
-        root.append(&setting_section_card(pat_rows, 14));
+        root.append(&setting_section_card(rows, DIVIDER_INSET_NORMAL));
     }
 
     root.upcast()
+}
+
+fn build_source_app_icon_widget(
+    ctrl: &Rc<MainWindowController>,
+    source: &str,
+    size: i32,
+) -> gtk4::Widget {
+    let icon_path = ctrl
+        .lifecycle
+        .active_host()
+        .and_then(|h| h.resolve_source_icon_path(source).ok().flatten())
+        .map(std::path::PathBuf::from);
+    if let Some(path) = icon_path
+        && path.is_file()
+    {
+        let pic = gtk4::Picture::for_filename(&path);
+        pic.set_size_request(size, size);
+        pic.set_can_shrink(true);
+        #[allow(deprecated)]
+        pic.set_keep_aspect_ratio(true);
+        pic.set_valign(gtk4::Align::Center);
+        return pic.upcast();
+    }
+
+    let placeholder = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    placeholder.set_size_request(size, size);
+    placeholder.set_hexpand(false);
+    placeholder.set_vexpand(false);
+    placeholder.set_halign(gtk4::Align::Start);
+    placeholder.set_valign(gtk4::Align::Center);
+    let palette = ctrl.palette.get();
+    let bg = format_css_u32(palette.scheme.surface_container_highest);
+    let fg = format_css_u32(palette.scheme.on_surface_variant);
+    apply_inline_css(
+        &placeholder,
+        &format!("box {{ background-color: {bg}; color: {fg}; border-radius: 6px; }}"),
+    );
+    let img = icon_image(CrossPasteIcon::DesktopWindows, (size * 6) / 10);
+    img.set_halign(gtk4::Align::Center);
+    img.set_valign(gtk4::Align::Center);
+    img.set_hexpand(true);
+    img.set_vexpand(true);
+    placeholder.append(&img);
+    placeholder.upcast()
 }
 
 fn show_exclude_app_dialog(ctrl: &Rc<MainWindowController>) {
@@ -616,7 +772,7 @@ fn show_exclude_app_dialog(ctrl: &Rc<MainWindowController>) {
         .as_ref()
         .map(|s| s.source_exclusions.clone())
         .unwrap_or_default();
-    let mut candidate_set = std::collections::BTreeSet::new();
+    let mut candidate_set = BTreeSet::new();
     for s in ctrl.distinct_sources.borrow().iter() {
         candidate_set.insert(s.clone());
     }
@@ -651,24 +807,33 @@ fn show_exclude_app_dialog(ctrl: &Rc<MainWindowController>) {
             let dlg_c = dialog.clone();
             let existing_c = existing.clone();
             let cand_c = cand.clone();
-            rows.push(setting_list_item(
-                None,
-                &cand,
-                None,
-                None,
-                false,
-                Some(Box::new(move || {
-                    let mut next = existing_c.clone();
-                    next.push(cand_c.clone());
-                    c.update_settings_patch(SettingsPatch {
-                        source_exclusions: Some(next),
-                        ..Default::default()
-                    });
-                    dlg_c.close();
-                })),
-            ));
+
+            let btn = gtk4::Button::new();
+            btn.add_css_class("cp-setting-row");
+            btn.add_css_class("cp-setting-row-small");
+            let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+            inner.set_valign(gtk4::Align::Center);
+            inner.append(&build_source_app_icon_widget(ctrl, &cand, 24));
+            let lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(&cand)));
+            lbl.add_css_class("cp-row-title");
+            lbl.set_xalign(0.0);
+            lbl.set_hexpand(true);
+            lbl.set_single_line_mode(true);
+            lbl.set_ellipsize(pango::EllipsizeMode::End);
+            inner.append(&lbl);
+            btn.set_child(Some(&inner));
+            btn.connect_clicked(move |_| {
+                let mut next = existing_c.clone();
+                next.push(cand_c.clone());
+                c.update_settings_patch(SettingsPatch {
+                    source_exclusions: Some(next),
+                    ..Default::default()
+                });
+                dlg_c.close();
+            });
+            rows.push(btn.upcast());
         }
-        list_box.append(&setting_section_card(rows, 14));
+        list_box.append(&setting_section_card(rows, 16));
     }
     scroll.set_child(Some(&list_box));
     root.append(&scroll);
@@ -731,306 +896,352 @@ fn show_exclude_app_dialog(ctrl: &Rc<MainWindowController>) {
     spacer.set_hexpand(true);
 
     let close_btn = gtk4::Button::with_label(&ctrl.translate("cancel"));
-    close_btn.add_css_class("cp-tonal-btn");
+    close_btn.add_css_class("cp-text-btn");
     let dlg_close = dialog.clone();
     close_btn.connect_clicked(move |_| dlg_close.close());
 
-    footer.append(&browse_btn);
     footer.append(&spacer);
     footer.append(&close_btn);
+    footer.append(&browse_btn);
     root.append(&footer);
 
     dialog.set_child(Some(&root));
     dialog.present();
 }
 
+// ============================================================================
+// Network / Sync Settings (`NetworkSettingsContentView.kt`
+// + `DesktopNetworkSettingsContentView.kt`)
+// ============================================================================
+
 pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
-    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
     let Some(settings) = ctrl.settings.borrow().clone() else {
         return root.upcast();
     };
+    let small_opts = SettingRowOptions::small();
 
-    // Sync options card
-    root.append(&section_header(&ctrl.translate("sync_settings"), 4, None));
+    // Section 1: Local Devices (Discovery toggle + Network interfaces + read-only Port)
+    root.append(&section_header(&ctrl.translate("local_devices"), 0, None));
 
-    let port_entry = gtk4::Entry::new();
-    port_entry.set_width_chars(7);
-    let initial_port = settings.port.to_string();
-    port_entry.set_text(&initial_port);
-    {
-        let c = ctrl.clone();
-        wire_entry_commit_on_activate_and_blur(
-            &port_entry,
-            &initial_port,
-            Box::new(move |text| {
-                if let Ok(port) = text.parse::<u16>()
-                    && port >= 1024
-                {
-                    c.update_settings_patch(SettingsPatch {
-                        port: Some(port),
-                        ..Default::default()
-                    });
-                }
-            }),
-        );
-    }
-
-    let ifaces = ctrl
-        .network_interfaces
-        .borrow()
+    let ifaces_snapshot = ctrl.network_interfaces.borrow().clone();
+    let available_iface_names: Vec<String> = ifaces_snapshot
         .as_ref()
-        .map(|s| s.interfaces.clone())
+        .map(|s| s.interfaces.iter().map(|i| i.name.clone()).collect())
         .unwrap_or_default();
-    let available_iface_names: Vec<String> = ifaces.iter().map(|i| i.name.clone()).collect();
 
-    let c_disc = ctrl.clone();
-    let avail_for_disc = available_iface_names.clone();
-    let c_rem = ctrl.clone();
-    let c_enc = ctrl.clone();
-    let c_rel = ctrl.clone();
-    let c_pull = ctrl.clone();
-    let c_write = ctrl.clone();
+    let local_card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    local_card.add_css_class("cp-setting-card");
+    local_card.set_overflow(gtk4::Overflow::Hidden);
 
-    let sync_rows = vec![
-        setting_list_item(
-            Some((CrossPasteIcon::DeviceHub, palette.icon_colors.blue)),
-            &ctrl.translate("port"),
-            None,
-            Some(port_entry.upcast()),
-            false,
-            None,
-        ),
-        setting_switch_item(
-            Some((CrossPasteIcon::WifiFind, palette.icon_colors.cyan)),
+    {
+        let c_disc = ctrl.clone();
+        local_card.append(&setting_switch_item_with_options(
+            Some((CrossPasteIcon::Visibility, palette.icon_colors.blue)),
             &ctrl.translate("allow_discovery_by_new_devices"),
             None,
             settings.enable_discovery,
             true,
+            small_opts,
             Box::new(move |v| {
-                let (next_ifaces, next_disc) = compute_discovery_toggle(&avail_for_disc, v);
+                let (next_ifaces, next_disc) = compute_discovery_toggle(&available_iface_names, v);
                 c_disc.update_settings_patch(SettingsPatch {
                     enable_discovery: Some(next_disc),
                     use_network_interfaces: Some(next_ifaces),
                     ..Default::default()
                 });
             }),
-        ),
-        setting_switch_item(
-            Some((CrossPasteIcon::VpnKey, palette.icon_colors.purple)),
-            &ctrl.translate("allow_remote_show_pairing_code"),
-            None,
-            settings.enable_remote_show_pairing_code,
-            true,
-            Box::new(move |v| {
-                c_rem.update_settings_patch(SettingsPatch {
-                    enable_remote_show_pairing_code: Some(v),
-                    ..Default::default()
-                });
-            }),
-        ),
-        setting_switch_item(
+        ));
+    }
+
+    local_card.append(&row_divider(DIVIDER_INSET_NORMAL));
+
+    match ifaces_snapshot {
+        None => {
+            let loading_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            loading_row.add_css_class("cp-setting-row");
+            loading_row.add_css_class("cp-setting-row-small");
+            loading_row.set_valign(gtk4::Align::Center);
+            let sp = gtk4::Spinner::new();
+            sp.set_size_request(16, 16);
+            sp.start();
+            loading_row.append(&sp);
+            local_card.append(&loading_row);
+        }
+        Some(snap) if snap.interfaces.is_empty() => {
+            local_card.append(&setting_list_item_with_options(
+                None,
+                &ctrl.translate("no_network_interface_available"),
+                None,
+                None,
+                false,
+                small_opts,
+                None,
+            ));
+        }
+        Some(snap) => {
+            let virtual_lbl = ctrl.translate("virtual");
+            for iface in snap.interfaces {
+                let selected = settings.use_network_interfaces.contains(&iface.name);
+                let cidr = format!("{}/{}", iface.host_address, iface.network_prefix_length);
+                let c = ctrl.clone();
+                let current_sel = settings.use_network_interfaces.clone();
+                let name = iface.name.clone();
+                local_card.append(&compact_checkbox_row(
+                    &iface.name,
+                    iface.is_likely_virtual,
+                    &virtual_lbl,
+                    &cidr,
+                    selected,
+                    Box::new(move |checked| {
+                        let (next, enable_discovery) =
+                            compute_network_interface_toggle(&current_sel, &name, checked);
+                        c.update_settings_patch(SettingsPatch {
+                            use_network_interfaces: Some(next),
+                            enable_discovery: Some(enable_discovery),
+                            ..Default::default()
+                        });
+                    }),
+                ));
+            }
+        }
+    }
+
+    local_card.append(&row_divider(DIVIDER_INSET_NORMAL));
+
+    let port_text = format_sync_port(settings.port, &ctrl.translate("unknown"));
+    let port_lbl = gtk4::Label::new(Some(&port_text));
+    port_lbl.add_css_class("cp-row-trailing-mono");
+    local_card.append(&setting_list_item_with_options(
+        Some((CrossPasteIcon::Power, palette.icon_colors.purple)),
+        &ctrl.translate("port"),
+        None,
+        Some(port_lbl.upcast()),
+        false,
+        small_opts,
+        None,
+    ));
+
+    root.append(&local_card);
+
+    // Section 2: Sync Settings (Encrypted Sync, File Size Limit + Counter, Auto Pull + Write, Relay)
+    root.append(&section_header(&ctrl.translate("sync_settings"), 16, None));
+
+    let mut sync_rows: Vec<gtk4::Widget> = Vec::new();
+    {
+        let c = ctrl.clone();
+        sync_rows.push(setting_switch_item_with_options(
             Some((CrossPasteIcon::Shield, palette.icon_colors.green)),
             &ctrl.translate("encrypted_sync"),
             None,
             settings.enable_encrypt_sync,
             true,
+            small_opts,
             Box::new(move |v| {
-                c_enc.update_settings_patch(SettingsPatch {
+                c.update_settings_patch(SettingsPatch {
                     enable_encrypt_sync: Some(v),
                     ..Default::default()
                 });
             }),
-        ),
-        setting_switch_item(
+        ));
+    }
+    {
+        let c = ctrl.clone();
+        sync_rows.push(setting_switch_item_with_options(
+            Some((CrossPasteIcon::SyncAlt, palette.icon_colors.indigo)),
+            &ctrl.translate("sync_file_size_limit"),
+            None,
+            settings.enabled_sync_file_size_limit,
+            true,
+            small_opts,
+            Box::new(move |v| {
+                c.update_settings_patch(SettingsPatch {
+                    enabled_sync_file_size_limit: Some(v),
+                    ..Default::default()
+                });
+            }),
+        ));
+    }
+    if settings.enabled_sync_file_size_limit {
+        let c = ctrl.clone();
+        let (counter, handle) = setting_counter_control(
+            settings.max_sync_file_size_mib.max(0),
+            0,
+            None,
+            1,
+            "MB",
+            true,
+            Rc::new(move |v| {
+                c.update_settings_patch(SettingsPatch {
+                    max_sync_file_size_mib: Some(v),
+                    ..Default::default()
+                });
+            }),
+        );
+        ctrl.register_network_counters(ActiveNetworkCounters {
+            max_sync_file_size: handle,
+        });
+        sync_rows.push(setting_list_item_with_options(
+            Some((CrossPasteIcon::Docs, palette.icon_colors.red)),
+            &ctrl.translate("max_sync_file_size"),
+            None,
+            Some(counter.upcast()),
+            false,
+            small_opts,
+            None,
+        ));
+    }
+    {
+        let c = ctrl.clone();
+        sync_rows.push(setting_switch_item_with_options(
+            Some((CrossPasteIcon::Sync, palette.icon_colors.blue)),
+            &ctrl.translate("auto_pull_missed_pastes"),
+            None,
+            settings.enable_auto_paste_pull,
+            true,
+            small_opts,
+            Box::new(move |v| {
+                c.update_settings_patch(SettingsPatch {
+                    enable_auto_paste_pull: Some(v),
+                    ..Default::default()
+                });
+            }),
+        ));
+    }
+    if settings.enable_auto_paste_pull {
+        let c = ctrl.clone();
+        sync_rows.push(setting_switch_item_with_options(
+            Some((CrossPasteIcon::ContentPaste, palette.icon_colors.purple)),
+            &ctrl.translate("auto_pull_write_clipboard"),
+            None,
+            settings.enable_auto_pull_write_clipboard,
+            true,
+            small_opts,
+            Box::new(move |v| {
+                c.update_settings_patch(SettingsPatch {
+                    enable_auto_pull_write_clipboard: Some(v),
+                    ..Default::default()
+                });
+            }),
+        ));
+    }
+    {
+        let c = ctrl.clone();
+        sync_rows.push(setting_switch_item_with_options(
             Some((CrossPasteIcon::Share, palette.icon_colors.yellow)),
             &ctrl.translate("enable_clipboard_relay"),
             None,
             settings.enable_clipboard_relay,
             true,
+            small_opts,
             Box::new(move |v| {
-                c_rel.update_settings_patch(SettingsPatch {
+                c.update_settings_patch(SettingsPatch {
                     enable_clipboard_relay: Some(v),
                     ..Default::default()
                 });
             }),
-        ),
-        setting_switch_item(
-            Some((CrossPasteIcon::Sync, palette.icon_colors.indigo)),
-            &ctrl.translate("auto_pull_missed_pastes"),
-            None,
-            settings.enable_auto_paste_pull,
-            true,
-            Box::new(move |v| {
-                c_pull.update_settings_patch(SettingsPatch {
-                    enable_auto_paste_pull: Some(v),
-                    ..Default::default()
-                });
-            }),
-        ),
-        setting_switch_item(
-            Some((CrossPasteIcon::ContentPaste, palette.icon_colors.amber)),
-            &ctrl.translate("auto_pull_write_clipboard"),
-            None,
-            settings.enable_auto_pull_write_clipboard,
-            settings.enable_auto_paste_pull,
-            Box::new(move |v| {
-                c_write.update_settings_patch(SettingsPatch {
-                    enable_auto_pull_write_clipboard: Some(v),
-                    ..Default::default()
-                });
-            }),
-        ),
-    ];
-    root.append(&setting_section_card(sync_rows, 50));
-
-    // Network interfaces picker
-    root.append(&section_header(&ctrl.translate("local_devices"), 12, None));
-    if ifaces.is_empty() {
-        let lbl = gtk4::Label::new(Some(&ctrl.translate("no_network_interface_available")));
-        lbl.add_css_class("cp-muted");
-        lbl.set_xalign(0.0);
-        lbl.set_margin_start(6);
-        root.append(&lbl);
-    } else {
-        let mut iface_rows = Vec::new();
-        for iface in ifaces {
-            let selected = settings.use_network_interfaces.contains(&iface.name);
-            let sub = format!("{}/{}", iface.host_address, iface.network_prefix_length);
-            let check = gtk4::CheckButton::new();
-            check.set_active(selected);
-            {
-                let c = ctrl.clone();
-                let current_sel = settings.use_network_interfaces.clone();
-                let name = iface.name.clone();
-                check.connect_toggled(move |cb| {
-                    let (next, enable_discovery) =
-                        compute_network_interface_toggle(&current_sel, &name, cb.is_active());
-                    c.update_settings_patch(SettingsPatch {
-                        use_network_interfaces: Some(next),
-                        enable_discovery: Some(enable_discovery),
-                        ..Default::default()
-                    });
-                });
-            }
-
-            let trailing = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            if iface.is_likely_virtual {
-                trailing.append(&status_pill(
-                    &ctrl.translate("virtual"),
-                    "cp-status-neutral",
-                ));
-            }
-            trailing.append(&check);
-            iface_rows.push(setting_list_item(
-                None,
-                &iface.name,
-                Some(&sub),
-                Some(trailing.upcast()),
-                false,
-                None,
-            ));
-        }
-        root.append(&setting_section_card(iface_rows, 14));
+        ));
     }
+    root.append(&setting_section_card(sync_rows, DIVIDER_INSET_NORMAL));
 
-    // Content types to sync
+    // Section 3: Content types to sync (exact order & PasteTypeExt icons)
     root.append(&section_header(
         &ctrl.translate("sync_content_types"),
-        12,
+        16,
         None,
     ));
+    let type_icons = palette.paste_type_icons;
     type SyncPatchBuilder = fn(bool) -> SettingsPatch;
-    let type_switches: [(&str, bool, SyncPatchBuilder); 7] = [
-        ("sync_text", settings.enable_sync_text, |v| SettingsPatch {
-            enable_sync_text: Some(v),
-            ..Default::default()
-        }),
-        ("sync_url", settings.enable_sync_url, |v| SettingsPatch {
-            enable_sync_url: Some(v),
-            ..Default::default()
-        }),
-        ("sync_html", settings.enable_sync_html, |v| SettingsPatch {
-            enable_sync_html: Some(v),
-            ..Default::default()
-        }),
-        ("sync_rtf", settings.enable_sync_rtf, |v| SettingsPatch {
-            enable_sync_rtf: Some(v),
-            ..Default::default()
-        }),
-        ("sync_image", settings.enable_sync_image, |v| {
-            SettingsPatch {
+    let type_switches: [(&str, CrossPasteIcon, _, bool, SyncPatchBuilder); 7] = [
+        (
+            "sync_text",
+            CrossPasteIcon::Title,
+            type_icons.text,
+            settings.enable_sync_text,
+            |v| SettingsPatch {
+                enable_sync_text: Some(v),
+                ..Default::default()
+            },
+        ),
+        (
+            "sync_url",
+            CrossPasteIcon::Link,
+            type_icons.url,
+            settings.enable_sync_url,
+            |v| SettingsPatch {
+                enable_sync_url: Some(v),
+                ..Default::default()
+            },
+        ),
+        (
+            "sync_html",
+            CrossPasteIcon::Code,
+            type_icons.html,
+            settings.enable_sync_html,
+            |v| SettingsPatch {
+                enable_sync_html: Some(v),
+                ..Default::default()
+            },
+        ),
+        (
+            "sync_rtf",
+            CrossPasteIcon::Article,
+            type_icons.rtf,
+            settings.enable_sync_rtf,
+            |v| SettingsPatch {
+                enable_sync_rtf: Some(v),
+                ..Default::default()
+            },
+        ),
+        (
+            "sync_image",
+            CrossPasteIcon::Image,
+            type_icons.image,
+            settings.enable_sync_image,
+            |v| SettingsPatch {
                 enable_sync_image: Some(v),
                 ..Default::default()
-            }
-        }),
-        ("sync_file", settings.enable_sync_file, |v| SettingsPatch {
-            enable_sync_file: Some(v),
-            ..Default::default()
-        }),
-        ("sync_color", settings.enable_sync_color, |v| {
-            SettingsPatch {
+            },
+        ),
+        (
+            "sync_file",
+            CrossPasteIcon::Docs,
+            type_icons.file,
+            settings.enable_sync_file,
+            |v| SettingsPatch {
+                enable_sync_file: Some(v),
+                ..Default::default()
+            },
+        ),
+        (
+            "sync_color",
+            CrossPasteIcon::Palette,
+            type_icons.color,
+            settings.enable_sync_color,
+            |v| SettingsPatch {
                 enable_sync_color: Some(v),
                 ..Default::default()
-            }
-        }),
+            },
+        ),
     ];
-    let mut type_rows = Vec::new();
-    for (key, checked, make_patch) in type_switches {
+    let mut type_rows = Vec::with_capacity(type_switches.len());
+    for (key, icon, color_pair, checked, make_patch) in type_switches {
         let c = ctrl.clone();
-        type_rows.push(setting_switch_item(
-            None,
+        type_rows.push(setting_switch_item_with_options(
+            Some((icon, color_pair)),
             &ctrl.translate(key),
             None,
             checked,
             true,
+            small_opts,
             Box::new(move |v| c.update_settings_patch(make_patch(v))),
         ));
     }
+    root.append(&setting_section_card(type_rows, DIVIDER_INSET_NORMAL));
 
-    // Max sync file size limit
-    let c_lim = ctrl.clone();
-    type_rows.push(setting_switch_item(
-        None,
-        &ctrl.translate("sync_file_size_limit"),
-        None,
-        settings.enabled_sync_file_size_limit,
-        true,
-        Box::new(move |v| {
-            c_lim.update_settings_patch(SettingsPatch {
-                enabled_sync_file_size_limit: Some(v),
-                ..Default::default()
-            });
-        }),
-    ));
-    if settings.enabled_sync_file_size_limit {
-        let spin = gtk4::SpinButton::with_range(0.0, 10240.0, 10.0);
-        spin.set_value(settings.max_sync_file_size_mib.max(0) as f64);
-        let c_sz = ctrl.clone();
-        spin.connect_value_changed(move |sp| {
-            c_sz.update_settings_patch(SettingsPatch {
-                max_sync_file_size_mib: Some(sp.value_as_int() as i64),
-                ..Default::default()
-            });
-        });
-        let unit_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        unit_box.append(&spin);
-        let mb = gtk4::Label::new(Some("MB"));
-        mb.add_css_class("cp-muted");
-        unit_box.append(&mb);
-        type_rows.push(setting_list_item(
-            None,
-            &ctrl.translate("max_sync_file_size"),
-            None,
-            Some(unit_box.upcast()),
-            false,
-            None,
-        ));
-    }
-    root.append(&setting_section_card(type_rows, 14));
-
-    // Blocked devices section
-    root.append(&section_header(&ctrl.translate("blacklist"), 12, None));
+    // Section 4: Blacklist
+    root.append(&section_header(&ctrl.translate("blacklist"), 16, None));
     let blocked = ctrl
         .devices
         .borrow()
@@ -1038,13 +1249,19 @@ pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
         .map(|s| s.blocked_devices.clone())
         .unwrap_or_default();
     if blocked.is_empty() {
-        let lbl = gtk4::Label::new(Some(&ctrl.translate("no_blocked_devices")));
-        lbl.add_css_class("cp-muted");
-        lbl.set_xalign(0.0);
-        lbl.set_margin_start(6);
-        root.append(&lbl);
+        root.append(&setting_section_card(
+            vec![setting_list_item_with_options(
+                None,
+                &ctrl.translate("no_blocked_devices"),
+                None,
+                None,
+                false,
+                small_opts,
+                None,
+            )],
+            0,
+        ));
     } else {
-        let mut bl_rows = Vec::new();
         for dev in blocked {
             let unblock_btn = gtk4::Button::with_label(&ctrl.translate("remove_blacklist"));
             unblock_btn.add_css_class("cp-tonal-btn");
@@ -1058,35 +1275,244 @@ pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
                     });
                 }
             });
-            bl_rows.push(setting_list_item(
-                Some((CrossPasteIcon::Block, palette.icon_colors.red)),
-                &dev.device_name,
-                Some(&dev.platform_display_name),
-                Some(unblock_btn.upcast()),
-                false,
-                None,
+            root.append(&setting_section_card(
+                vec![setting_list_item_with_options(
+                    Some((platform_icon(dev.platform_kind), palette.icon_colors.red)),
+                    &dev.device_name,
+                    Some(&dev.platform_display_name),
+                    Some(unblock_btn.upcast()),
+                    false,
+                    small_opts,
+                    None,
+                )],
+                DIVIDER_INSET_NORMAL,
             ));
         }
-        root.append(&setting_section_card(bl_rows, 50));
     }
 
     root.upcast()
 }
 
+// ============================================================================
+// Storage Settings (`StorageSettingsContentView.kt` + `StorageStatisticsView.kt`
+// + `DesktopStoragePathManager.kt`)
+// ============================================================================
+
+/// Weak handle for the mounted `NetworkSettings` counter so echoed numeric saves sync in place.
+#[derive(Clone)]
+pub struct ActiveNetworkCounters {
+    max_sync_file_size: SettingCounterHandle,
+}
+
+impl ActiveNetworkCounters {
+    pub fn sync_from_settings(&self, settings: &SettingsSnapshot) -> bool {
+        self.max_sync_file_size
+            .sync_value(settings.max_sync_file_size_mib.max(0))
+    }
+}
+
+/// Returns `true` when all non-counter `NetworkSettings` fields are unchanged between snapshots.
+pub fn network_settings_only_counters_changed(
+    prev: &SettingsSnapshot,
+    next: &SettingsSnapshot,
+) -> bool {
+    prev.enable_discovery == next.enable_discovery
+        && prev.use_network_interfaces == next.use_network_interfaces
+        && prev.port == next.port
+        && prev.enable_encrypt_sync == next.enable_encrypt_sync
+        && prev.enabled_sync_file_size_limit == next.enabled_sync_file_size_limit
+        && prev.enable_auto_paste_pull == next.enable_auto_paste_pull
+        && prev.enable_auto_pull_write_clipboard == next.enable_auto_pull_write_clipboard
+        && prev.enable_clipboard_relay == next.enable_clipboard_relay
+        && prev.enable_sync_text == next.enable_sync_text
+        && prev.enable_sync_url == next.enable_sync_url
+        && prev.enable_sync_html == next.enable_sync_html
+        && prev.enable_sync_rtf == next.enable_sync_rtf
+        && prev.enable_sync_image == next.enable_sync_image
+        && prev.enable_sync_file == next.enable_sync_file
+        && prev.enable_sync_color == next.enable_sync_color
+}
+
+/// Weak handles for the mounted `StorageSettings` counters so saving one counter on blur syncs
+/// saved values in place without rebuilding sibling counters or discarding an active draft.
+#[derive(Clone)]
+pub struct ActiveStorageCounters {
+    max_non_file_paste_size: SettingCounterHandle,
+    max_backup_file_size: SettingCounterHandle,
+    max_storage: Option<SettingCounterHandle>,
+    cleanup_percentage: Option<SettingCounterHandle>,
+}
+
+impl ActiveStorageCounters {
+    pub fn sync_from_settings(&self, settings: &SettingsSnapshot) -> bool {
+        let mut ok = self
+            .max_non_file_paste_size
+            .sync_value(settings.max_non_file_paste_size_mib.clamp(1, 64))
+            && self
+                .max_backup_file_size
+                .sync_value(settings.max_backup_file_size_mib.max(0));
+        if let Some(ref max_storage) = self.max_storage {
+            ok = ok && max_storage.sync_value(settings.max_storage_mib.max(256));
+        }
+        if let Some(ref pct) = self.cleanup_percentage {
+            ok = ok && pct.sync_value(i64::from(settings.cleanup_percentage.clamp(10, 50)));
+        }
+        ok
+    }
+}
+
+/// Returns `true` when all non-counter `StorageSettings` fields are unchanged between snapshots.
+pub fn storage_settings_only_counters_changed(
+    prev: &SettingsSnapshot,
+    next: &SettingsSnapshot,
+) -> bool {
+    prev.effective_storage_path == next.effective_storage_path
+        && prev.use_default_storage_path == next.use_default_storage_path
+        && prev.large_file_destination_path == next.large_file_destination_path
+        && prev.resolved_large_file_destination_path == next.resolved_large_file_destination_path
+        && prev.enable_expiration_cleanup == next.enable_expiration_cleanup
+        && prev.image_clean_time_index == next.image_clean_time_index
+        && prev.file_clean_time_index == next.file_clean_time_index
+        && prev.enable_threshold_cleanup == next.enable_threshold_cleanup
+}
+
+type StorageStatSlotPair = (glib::WeakRef<gtk4::Box>, glib::WeakRef<gtk4::Box>);
+
+/// Weak widget handles for the mounted Storage Statistics table so periodic 5s refreshes and
+/// `All`/`Tagged` filter toggles update only the statistics cells in place without rebuilding
+/// the rest of the `StorageSettings` page (preserving focused counter inputs and open popovers).
+#[derive(Clone)]
+pub struct ActiveStorageStatsTable {
+    all_btn: glib::WeakRef<gtk4::Button>,
+    tagged_btn: glib::WeakRef<gtk4::Button>,
+    slots: [StorageStatSlotPair; 8],
+}
+
+impl ActiveStorageStatsTable {
+    pub fn set_tagged_only(&self, tagged_only: bool) -> bool {
+        let (Some(all_btn), Some(tagged_btn)) = (self.all_btn.upgrade(), self.tagged_btn.upgrade())
+        else {
+            return false;
+        };
+        if tagged_only {
+            all_btn.remove_css_class("cp-active");
+            tagged_btn.add_css_class("cp-active");
+        } else {
+            all_btn.add_css_class("cp-active");
+            tagged_btn.remove_css_class("cp-active");
+        }
+        true
+    }
+
+    pub fn update_stats(&self, stats: Option<&StorageStatisticsViewModel>) -> bool {
+        let values: [Option<(i64, &str)>; 8] = match stats {
+            Some(s) => [
+                Some((s.paste_count, s.paste_size_formatted.as_str())),
+                Some((s.text_count, s.text_size_formatted.as_str())),
+                Some((s.color_count, s.color_size_formatted.as_str())),
+                Some((s.url_count, s.url_size_formatted.as_str())),
+                Some((s.html_count, s.html_size_formatted.as_str())),
+                Some((s.rtf_count, s.rtf_size_formatted.as_str())),
+                Some((s.image_count, s.image_size_formatted.as_str())),
+                Some((s.file_count, s.file_size_formatted.as_str())),
+            ],
+            None => [None; 8],
+        };
+
+        for ((count_weak, size_weak), entry) in self.slots.iter().zip(values) {
+            let (Some(count_slot), Some(size_slot)) = (count_weak.upgrade(), size_weak.upgrade())
+            else {
+                return false;
+            };
+            let count_text = entry.map(|(c, _)| c.to_string());
+            let size_text = entry.map(|(_, sz)| sanitize_for_gtk_label(sz));
+            render_storage_stat_slot(&count_slot, count_text.as_deref());
+            render_storage_stat_slot(&size_slot, size_text.as_deref());
+        }
+        true
+    }
+}
+
+fn render_storage_stat_slot(slot: &gtk4::Box, text: Option<&str>) {
+    clear_box(slot);
+    if let Some(value) = text {
+        let lbl = gtk4::Label::new(Some(value));
+        lbl.add_css_class("cp-stat-value-lbl");
+        lbl.set_xalign(1.0);
+        lbl.set_halign(gtk4::Align::Fill);
+        lbl.set_hexpand(true);
+        slot.append(&lbl);
+    } else {
+        let sp = gtk4::Spinner::new();
+        sp.set_size_request(14, 14);
+        sp.set_halign(gtk4::Align::End);
+        sp.set_hexpand(true);
+        sp.start();
+        slot.append(&sp);
+    }
+}
+
 pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
-    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
     let Some(settings) = ctrl.settings.borrow().clone() else {
         return root.upcast();
     };
 
-    // Storage directory + migration
+    // 1. Storage Statistics (with All / Tagged segmented toggle in header)
+    let tagged_only = ctrl.storage_stats_tagged_only.get();
+    let filter_toggle = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+    filter_toggle.add_css_class("cp-segmented");
+    filter_toggle.set_valign(gtk4::Align::Center);
+
+    let all_btn = gtk4::Button::with_label(&sanitize_for_gtk_label(&ctrl.translate("all")));
+    all_btn.add_css_class("cp-segmented-item");
+    if !tagged_only {
+        all_btn.add_css_class("cp-active");
+    }
+    {
+        let c = ctrl.clone();
+        all_btn.connect_clicked(move |_| c.set_storage_stats_tagged_only(false));
+    }
+
+    let tagged_btn = gtk4::Button::with_label(&sanitize_for_gtk_label(&ctrl.translate("tagged")));
+    tagged_btn.add_css_class("cp-segmented-item");
+    if tagged_only {
+        tagged_btn.add_css_class("cp-active");
+    }
+    {
+        let c = ctrl.clone();
+        tagged_btn.connect_clicked(move |_| c.set_storage_stats_tagged_only(true));
+    }
+
+    filter_toggle.append(&all_btn);
+    filter_toggle.append(&tagged_btn);
+
+    root.append(&section_header(
+        &ctrl.translate("storage_statistics"),
+        0,
+        Some(filter_toggle.upcast_ref()),
+    ));
+    let (stats_card, slots) = build_storage_statistics_card(ctrl);
+    ctrl.register_storage_stats_table(ActiveStorageStatsTable {
+        all_btn: all_btn.downgrade(),
+        tagged_btn: tagged_btn.downgrade(),
+        slots,
+    });
+    root.append(&stats_card);
+
+    // 2. Storage Directory (`DesktopStoragePathManager.kt`)
     root.append(&section_header(
         &ctrl.translate("storage_directory"),
-        4,
+        16,
         None,
     ));
-    let path_badge = if settings.use_default_storage_path {
+    let display_path = if settings.effective_storage_path.is_empty() {
+        ctrl.translate("storage_path_default")
+    } else {
+        settings.effective_storage_path.clone()
+    };
+    let path_subtitle = if settings.use_default_storage_path {
         ctrl.translate("storage_path_default")
     } else {
         ctrl.translate("storage_path_custom")
@@ -1142,296 +1568,59 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
             );
         });
     }
-    let dir_rows = vec![setting_list_item(
-        Some((CrossPasteIcon::Folder, palette.icon_colors.amber)),
-        &path_badge,
-        Some(&settings.effective_storage_path),
-        Some(change_btn.upcast()),
-        false,
-        None,
-    )];
-    root.append(&setting_section_card(dir_rows, 50));
-
-    // Storage statistics + Clear untagged
-    let clear_btn = gtk4::Button::with_label(&ctrl.translate("clear_now"));
-    clear_btn.add_css_class("cp-destructive-btn");
-    {
-        let c = ctrl.clone();
-        clear_btn.connect_clicked(move |_| {
-            let c2 = c.clone();
-            show_confirm_dialog(
-                &c.window,
-                &c.translate("clear_untagged_pasteboards"),
-                &c.translate("clear_untagged_pasteboards_confirm_desc"),
-                &c.translate("cancel"),
-                &c.translate("clear_now"),
-                true,
-                Box::new(move || c2.spawn_clear_untagged()),
-            );
-        });
-    }
-    root.append(&section_header(
-        &ctrl.translate("storage_statistics"),
-        12,
-        Some(clear_btn.upcast_ref()),
-    ));
-
-    if let Some(stats) = ctrl.storage_stats.borrow().clone() {
-        let stat_rows = vec![
-            stat_row(
-                &ctrl.translate("all"),
-                stats.paste_count,
-                &stats.paste_size_formatted,
-            ),
-            stat_row(
-                &ctrl.translate("text"),
-                stats.text_count,
-                &stats.text_size_formatted,
-            ),
-            stat_row(
-                &ctrl.translate("link"),
-                stats.url_count,
-                &stats.url_size_formatted,
-            ),
-            stat_row(
-                &ctrl.translate("html"),
-                stats.html_count,
-                &stats.html_size_formatted,
-            ),
-            stat_row(
-                &ctrl.translate("rtf"),
-                stats.rtf_count,
-                &stats.rtf_size_formatted,
-            ),
-            stat_row(
-                &ctrl.translate("image"),
-                stats.image_count,
-                &stats.image_size_formatted,
-            ),
-            stat_row(
-                &ctrl.translate("file"),
-                stats.file_count,
-                &stats.file_size_formatted,
-            ),
-            stat_row(
-                &ctrl.translate("color"),
-                stats.color_count,
-                &stats.color_size_formatted,
-            ),
-        ];
-        root.append(&setting_section_card(stat_rows, 14));
-    } else {
-        let sp = gtk4::Spinner::new();
-        sp.start();
-        sp.set_halign(gtk4::Align::Center);
-        root.append(&sp);
-    }
-
-    // Size limits section
-    root.append(&build_size_limits_section(ctrl, &settings));
-
-    // Automatic cleanup section
-    root.append(&section_header(
-        &ctrl.translate("auto_cleanup_settings"),
-        12,
-        None,
-    ));
-    let time_opts = clean_time_options();
-    let time_labels: Vec<String> = time_opts
-        .iter()
-        .map(|opt| format!("{} {}", opt.quantity, ctrl.translate(&opt.unit_key)))
-        .collect();
-    let time_strs: Vec<&str> = time_labels.iter().map(String::as_str).collect();
-
-    let mut clean_rows: Vec<gtk4::Widget> = Vec::new();
-    {
-        let c = ctrl.clone();
-        clean_rows.push(setting_switch_item(
-            Some((CrossPasteIcon::AutoDelete, palette.icon_colors.rose)),
-            &ctrl.translate("expiration_cleanup"),
+    root.append(&setting_section_card(
+        vec![setting_list_item_with_options(
+            Some((CrossPasteIcon::Folder, palette.icon_colors.amber)),
+            &display_path,
+            Some(&path_subtitle),
+            Some(change_btn.upcast()),
+            false,
+            SettingRowOptions::path_title(),
             None,
-            settings.enable_expiration_cleanup,
+        )],
+        DIVIDER_INSET_NORMAL,
+    ));
+
+    // 3. Size Limits (`SizeLimitsCard`)
+    root.append(&section_header(&ctrl.translate("size_limits"), 16, None));
+
+    let (nf_counter, nf_handle) = {
+        let c = ctrl.clone();
+        setting_counter_control(
+            settings.max_non_file_paste_size_mib.clamp(1, 64),
+            1,
+            Some(64),
+            1,
+            "MB",
             true,
-            Box::new(move |v| {
+            Rc::new(move |v| {
                 c.update_settings_patch(SettingsPatch {
-                    enable_expiration_cleanup: Some(v),
+                    max_non_file_paste_size_mib: Some(v),
                     ..Default::default()
                 });
             }),
-        ));
-    }
-    if settings.enable_expiration_cleanup {
-        let img_dd = gtk4::DropDown::from_strings(&time_strs);
-        let img_idx = time_opts
-            .iter()
-            .position(|o| o.index == settings.image_clean_time_index)
-            .unwrap_or(0);
-        img_dd.set_selected(img_idx as u32);
-        {
-            let c = ctrl.clone();
-            let opts = time_opts.clone();
-            img_dd.connect_selected_notify(move |dd| {
-                if let Some(opt) = opts.get(dd.selected() as usize) {
-                    c.update_settings_patch(SettingsPatch {
-                        image_clean_time_index: Some(opt.index),
-                        ..Default::default()
-                    });
-                }
-            });
-        }
-        clean_rows.push(setting_list_item(
-            None,
-            &ctrl.translate("image_retention_period"),
-            None,
-            Some(img_dd.upcast()),
-            false,
-            None,
-        ));
-
-        let file_dd = gtk4::DropDown::from_strings(&time_strs);
-        let file_idx = time_opts
-            .iter()
-            .position(|o| o.index == settings.file_clean_time_index)
-            .unwrap_or(0);
-        file_dd.set_selected(file_idx as u32);
-        {
-            let c = ctrl.clone();
-            let opts = time_opts.clone();
-            file_dd.connect_selected_notify(move |dd| {
-                if let Some(opt) = opts.get(dd.selected() as usize) {
-                    c.update_settings_patch(SettingsPatch {
-                        file_clean_time_index: Some(opt.index),
-                        ..Default::default()
-                    });
-                }
-            });
-        }
-        clean_rows.push(setting_list_item(
-            None,
-            &ctrl.translate("file_retention_period"),
-            None,
-            Some(file_dd.upcast()),
-            false,
-            None,
-        ));
-    }
-
-    {
+        )
+    };
+    let (bf_counter, bf_handle) = {
         let c = ctrl.clone();
-        clean_rows.push(setting_switch_item(
-            Some((CrossPasteIcon::Percent, palette.icon_colors.amber)),
-            &ctrl.translate("threshold_cleanup"),
+        setting_counter_control(
+            settings.max_backup_file_size_mib.max(0),
+            0,
             None,
-            settings.enable_threshold_cleanup,
+            1,
+            "MB",
             true,
-            Box::new(move |v| {
+            Rc::new(move |v| {
                 c.update_settings_patch(SettingsPatch {
-                    enable_threshold_cleanup: Some(v),
+                    max_backup_file_size_mib: Some(v),
                     ..Default::default()
                 });
             }),
-        ));
-    }
-    if settings.enable_threshold_cleanup {
-        let max_spin = gtk4::SpinButton::with_range(256.0, 100_000.0, 100.0);
-        max_spin.set_value(settings.max_storage_mib.max(256) as f64);
-        {
-            let c = ctrl.clone();
-            max_spin.connect_value_changed(move |sp| {
-                c.update_settings_patch(SettingsPatch {
-                    max_storage_mib: Some(sp.value_as_int() as i64),
-                    ..Default::default()
-                });
-            });
-        }
-        let max_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        max_box.append(&max_spin);
-        let mb = gtk4::Label::new(Some("MB"));
-        mb.add_css_class("cp-muted");
-        max_box.append(&mb);
-        clean_rows.push(setting_list_item(
-            None,
-            &ctrl.translate("maximum_storage"),
-            None,
-            Some(max_box.upcast()),
-            false,
-            None,
-        ));
-
-        let pct_spin = gtk4::SpinButton::with_range(10.0, 50.0, 5.0);
-        pct_spin.set_value(f64::from(settings.cleanup_percentage.clamp(10, 50)));
-        {
-            let c = ctrl.clone();
-            pct_spin.connect_value_changed(move |sp| {
-                c.update_settings_patch(SettingsPatch {
-                    cleanup_percentage: Some(sp.value_as_int()),
-                    ..Default::default()
-                });
-            });
-        }
-        let pct_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        pct_box.append(&pct_spin);
-        let pct = gtk4::Label::new(Some("%"));
-        pct.add_css_class("cp-muted");
-        pct_box.append(&pct);
-        clean_rows.push(setting_list_item(
-            None,
-            &ctrl.translate("cleanup_percentage"),
-            None,
-            Some(pct_box.upcast()),
-            false,
-            None,
-        ));
-    }
-
-    root.append(&setting_section_card(clean_rows, 50));
-
-    root.upcast()
-}
-
-fn build_size_limits_section(
-    ctrl: &Rc<MainWindowController>,
-    settings: &SettingsSnapshot,
-) -> gtk4::Box {
-    let section = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    section.append(&section_header(&ctrl.translate("size_limits"), 12, None));
-
-    let non_file_spin = gtk4::SpinButton::with_range(1.0, 64.0, 1.0);
-    non_file_spin.set_value(settings.max_non_file_paste_size_mib.clamp(1, 64) as f64);
-    {
-        let c = ctrl.clone();
-        non_file_spin.connect_value_changed(move |sp| {
-            c.update_settings_patch(SettingsPatch {
-                max_non_file_paste_size_mib: Some(sp.value_as_int() as i64),
-                ..Default::default()
-            });
-        });
-    }
-    let nf_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    nf_box.append(&non_file_spin);
-    let nf_mb = gtk4::Label::new(Some("MB"));
-    nf_mb.add_css_class("cp-muted");
-    nf_box.append(&nf_mb);
-
-    let backup_spin = gtk4::SpinButton::with_range(0.0, 10240.0, 10.0);
-    backup_spin.set_value(settings.max_backup_file_size_mib.max(0) as f64);
-    {
-        let c = ctrl.clone();
-        backup_spin.connect_value_changed(move |sp| {
-            c.update_settings_patch(SettingsPatch {
-                max_backup_file_size_mib: Some(sp.value_as_int() as i64),
-                ..Default::default()
-            });
-        });
-    }
-    let bf_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    bf_box.append(&backup_spin);
-    let bf_mb = gtk4::Label::new(Some("MB"));
-    bf_mb.add_css_class("cp-muted");
-    bf_box.append(&bf_mb);
+        )
+    };
 
     let dest_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    if !settings.large_file_destination_path.is_empty() {
+    if !settings.large_file_destination_path.trim().is_empty() {
         let reset_btn = gtk4::Button::with_label(&ctrl.translate("use_default_folder"));
         reset_btn.add_css_class("cp-text-btn");
         let c = ctrl.clone();
@@ -1479,38 +1668,414 @@ fn build_size_limits_section(
     }
     dest_actions.append(&pick_btn);
 
-    let rows = vec![
+    let resolved_dest = if settings.resolved_large_file_destination_path.is_empty() {
+        &settings.large_file_destination_path
+    } else {
+        &settings.resolved_large_file_destination_path
+    };
+
+    let size_limit_rows = vec![
         setting_list_item(
-            None,
+            Some((CrossPasteIcon::Title, palette.icon_colors.cyan)),
             &ctrl.translate("max_non_file_paste_size"),
             Some(&ctrl.translate("max_non_file_paste_size_desc")),
-            Some(nf_box.upcast()),
+            Some(nf_counter.upcast()),
             false,
             None,
         ),
         setting_list_item(
-            None,
+            Some((CrossPasteIcon::Archive, palette.icon_colors.green)),
             &ctrl.translate("file_storage_limit"),
             Some(&ctrl.translate("file_storage_limit_desc")),
-            Some(bf_box.upcast()),
+            Some(bf_counter.upcast()),
             false,
             None,
         ),
-        setting_list_item(
-            None,
+        setting_list_item_with_options(
+            Some((CrossPasteIcon::Download, palette.icon_colors.amber)),
             &ctrl.translate("large_file_destination"),
-            Some(&settings.resolved_large_file_destination_path),
+            Some(resolved_dest),
             Some(dest_actions.upcast()),
             false,
+            SettingRowOptions::path_subtitle(),
             None,
         ),
     ];
-    section.append(&setting_section_card(rows, 14));
-    section
+    root.append(&setting_section_card(size_limit_rows, DIVIDER_INSET_NORMAL));
+
+    // 4. Automatic Cleanup (`StorageSettingsContentView.kt`)
+    root.append(&section_header(
+        &ctrl.translate("auto_cleanup_settings"),
+        16,
+        None,
+    ));
+    let time_opts = clean_time_options();
+    let time_labels: Vec<String> = time_opts
+        .iter()
+        .map(|opt| format!("{} {}", opt.quantity, ctrl.translate(&opt.unit_key)))
+        .collect();
+
+    let mut clean_rows: Vec<gtk4::Widget> = Vec::new();
+    {
+        let c = ctrl.clone();
+        clean_rows.push(setting_switch_item(
+            Some((CrossPasteIcon::HourglassEmpty, palette.icon_colors.amber)),
+            &ctrl.translate("expiration_cleanup"),
+            None,
+            settings.enable_expiration_cleanup,
+            true,
+            Box::new(move |v| {
+                c.update_settings_patch(SettingsPatch {
+                    enable_expiration_cleanup: Some(v),
+                    ..Default::default()
+                });
+            }),
+        ));
+    }
+    if settings.enable_expiration_cleanup {
+        let img_idx = time_opts
+            .iter()
+            .position(|o| o.index == settings.image_clean_time_index)
+            .unwrap_or(0);
+        let img_dd = {
+            let c = ctrl.clone();
+            let opts = time_opts.clone();
+            setting_dropdown_button(
+                &time_labels,
+                img_idx,
+                Rc::new(move |idx| {
+                    if let Some(opt) = opts.get(idx) {
+                        c.update_settings_patch(SettingsPatch {
+                            image_clean_time_index: Some(opt.index),
+                            ..Default::default()
+                        });
+                    }
+                }),
+            )
+        };
+        clean_rows.push(setting_list_item(
+            Some((CrossPasteIcon::Image, palette.icon_colors.green)),
+            &ctrl.translate("image_retention_period"),
+            None,
+            Some(img_dd.upcast()),
+            false,
+            None,
+        ));
+
+        let file_idx = time_opts
+            .iter()
+            .position(|o| o.index == settings.file_clean_time_index)
+            .unwrap_or(0);
+        let file_dd = {
+            let c = ctrl.clone();
+            let opts = time_opts.clone();
+            setting_dropdown_button(
+                &time_labels,
+                file_idx,
+                Rc::new(move |idx| {
+                    if let Some(opt) = opts.get(idx) {
+                        c.update_settings_patch(SettingsPatch {
+                            file_clean_time_index: Some(opt.index),
+                            ..Default::default()
+                        });
+                    }
+                }),
+            )
+        };
+        clean_rows.push(setting_list_item(
+            Some((CrossPasteIcon::Docs, palette.icon_colors.purple)),
+            &ctrl.translate("file_retention_period"),
+            None,
+            Some(file_dd.upcast()),
+            false,
+            None,
+        ));
+    }
+
+    {
+        let c = ctrl.clone();
+        clean_rows.push(setting_switch_item(
+            Some((CrossPasteIcon::AutoDelete, palette.icon_colors.red)),
+            &ctrl.translate("threshold_cleanup"),
+            None,
+            settings.enable_threshold_cleanup,
+            true,
+            Box::new(move |v| {
+                c.update_settings_patch(SettingsPatch {
+                    enable_threshold_cleanup: Some(v),
+                    ..Default::default()
+                });
+            }),
+        ));
+    }
+    let mut max_storage_handle = None;
+    let mut cleanup_pct_handle = None;
+    if settings.enable_threshold_cleanup {
+        let (max_counter, max_handle) = {
+            let c = ctrl.clone();
+            setting_counter_control(
+                settings.max_storage_mib.max(256),
+                256,
+                None,
+                1,
+                "MB",
+                true,
+                Rc::new(move |v| {
+                    c.update_settings_patch(SettingsPatch {
+                        max_storage_mib: Some(v),
+                        ..Default::default()
+                    });
+                }),
+            )
+        };
+        max_storage_handle = Some(max_handle);
+        clean_rows.push(setting_list_item(
+            Some((CrossPasteIcon::Storage, palette.icon_colors.blue)),
+            &ctrl.translate("maximum_storage"),
+            None,
+            Some(max_counter.upcast()),
+            false,
+            None,
+        ));
+
+        let (pct_counter, pct_handle) = {
+            let c = ctrl.clone();
+            setting_counter_control(
+                i64::from(settings.cleanup_percentage.clamp(10, 50)),
+                10,
+                Some(50),
+                1,
+                "%",
+                true,
+                Rc::new(move |v| {
+                    c.update_settings_patch(SettingsPatch {
+                        cleanup_percentage: Some(v as i32),
+                        ..Default::default()
+                    });
+                }),
+            )
+        };
+        cleanup_pct_handle = Some(pct_handle);
+        clean_rows.push(setting_list_item(
+            Some((CrossPasteIcon::Percent, palette.icon_colors.yellow)),
+            &ctrl.translate("cleanup_percentage"),
+            None,
+            Some(pct_counter.upcast()),
+            false,
+            None,
+        ));
+    }
+
+    ctrl.register_storage_counters(ActiveStorageCounters {
+        max_non_file_paste_size: nf_handle,
+        max_backup_file_size: bf_handle,
+        max_storage: max_storage_handle,
+        cleanup_percentage: cleanup_pct_handle,
+    });
+
+    root.append(&setting_section_card(clean_rows, DIVIDER_INSET_NORMAL));
+
+    root.upcast()
 }
 
-fn stat_row(label: &str, count: i64, size: &str) -> gtk4::Widget {
-    let right = gtk4::Label::new(Some(&sanitize_for_gtk_label(&format!("{count} · {size}"))));
-    right.add_css_class("cp-row-subtitle");
-    setting_list_item(None, label, None, Some(right.upcast()), false, None)
+fn build_storage_statistics_card(
+    ctrl: &Rc<MainWindowController>,
+) -> (gtk4::Box, [StorageStatSlotPair; 8]) {
+    let palette = ctrl.palette.get();
+    let stats = ctrl.storage_stats.borrow().clone();
+
+    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    card.add_css_class("cp-setting-card");
+    card.set_overflow(gtk4::Overflow::Hidden);
+
+    // Table header (48px)
+    let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    hdr.add_css_class("cp-stat-table-row");
+    hdr.set_valign(gtk4::Align::Center);
+
+    let type_hdr = gtk4::Label::new(Some(&ctrl.translate("type")));
+    type_hdr.add_css_class("cp-stat-header-lbl");
+    type_hdr.set_xalign(0.0);
+    type_hdr.set_hexpand(true);
+    hdr.append(&type_hdr);
+
+    let count_hdr = gtk4::Label::new(Some(&ctrl.translate("count")));
+    count_hdr.add_css_class("cp-stat-header-lbl");
+    count_hdr.set_xalign(1.0);
+    count_hdr.set_halign(gtk4::Align::Fill);
+    count_hdr.set_hexpand(false);
+    count_hdr.set_size_request(72, -1);
+    hdr.append(&count_hdr);
+
+    let size_hdr = gtk4::Label::new(Some(&ctrl.translate("size")));
+    size_hdr.add_css_class("cp-stat-header-lbl");
+    size_hdr.set_xalign(1.0);
+    size_hdr.set_halign(gtk4::Align::Fill);
+    size_hdr.set_hexpand(false);
+    size_hdr.set_size_request(96, -1);
+    hdr.append(&size_hdr);
+
+    card.append(&hdr);
+    card.append(&row_divider(0));
+
+    struct StorageStatRow<'a> {
+        key: &'a str,
+        icon: CrossPasteIcon,
+        tint_argb: u32,
+        count: Option<i64>,
+        size: Option<String>,
+    }
+
+    let type_icons = palette.paste_type_icons;
+    let rows = [
+        StorageStatRow {
+            key: "pasteboard",
+            icon: CrossPasteIcon::Tag,
+            tint_argb: palette.icon_colors.blue.color,
+            count: stats.as_ref().map(|s| s.paste_count),
+            size: stats.as_ref().map(|s| s.paste_size_formatted.clone()),
+        },
+        StorageStatRow {
+            key: "text",
+            icon: CrossPasteIcon::Article,
+            tint_argb: type_icons.text.color,
+            count: stats.as_ref().map(|s| s.text_count),
+            size: stats.as_ref().map(|s| s.text_size_formatted.clone()),
+        },
+        StorageStatRow {
+            key: "color",
+            icon: CrossPasteIcon::Palette,
+            tint_argb: type_icons.color.color,
+            count: stats.as_ref().map(|s| s.color_count),
+            size: stats.as_ref().map(|s| s.color_size_formatted.clone()),
+        },
+        StorageStatRow {
+            key: "link",
+            icon: CrossPasteIcon::Link,
+            tint_argb: type_icons.url.color,
+            count: stats.as_ref().map(|s| s.url_count),
+            size: stats.as_ref().map(|s| s.url_size_formatted.clone()),
+        },
+        StorageStatRow {
+            key: "html",
+            icon: CrossPasteIcon::Code,
+            tint_argb: type_icons.html.color,
+            count: stats.as_ref().map(|s| s.html_count),
+            size: stats.as_ref().map(|s| s.html_size_formatted.clone()),
+        },
+        StorageStatRow {
+            key: "rtf",
+            icon: CrossPasteIcon::Docs,
+            tint_argb: type_icons.rtf.color,
+            count: stats.as_ref().map(|s| s.rtf_count),
+            size: stats.as_ref().map(|s| s.rtf_size_formatted.clone()),
+        },
+        StorageStatRow {
+            key: "image",
+            icon: CrossPasteIcon::Image,
+            tint_argb: type_icons.image.color,
+            count: stats.as_ref().map(|s| s.image_count),
+            size: stats.as_ref().map(|s| s.image_size_formatted.clone()),
+        },
+        StorageStatRow {
+            key: "file",
+            icon: CrossPasteIcon::Folder,
+            tint_argb: type_icons.file.color,
+            count: stats.as_ref().map(|s| s.file_count),
+            size: stats.as_ref().map(|s| s.file_size_formatted.clone()),
+        },
+    ];
+
+    let mut slot_refs: Vec<StorageStatSlotPair> = Vec::with_capacity(8);
+
+    for (idx, stat) in rows.into_iter().enumerate() {
+        let StorageStatRow {
+            key,
+            icon,
+            tint_argb,
+            count: count_opt,
+            size: size_opt,
+        } = stat;
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        row.add_css_class("cp-stat-table-row");
+        row.set_valign(gtk4::Align::Center);
+
+        let left = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
+        left.set_hexpand(true);
+        left.set_valign(gtk4::Align::Center);
+
+        let img = icon_image(icon, 20);
+        let tint_css = format_css_u32(tint_argb);
+        apply_inline_css(&img, &format!("image {{ color: {tint_css}; }}"));
+        left.append(&img);
+
+        let name_lbl = gtk4::Label::new(Some(&ctrl.translate(key)));
+        name_lbl.add_css_class("cp-stat-type-lbl");
+        name_lbl.set_xalign(0.0);
+        name_lbl.set_hexpand(true);
+        name_lbl.set_single_line_mode(true);
+        name_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        left.append(&name_lbl);
+
+        row.append(&left);
+
+        let count_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        count_slot.set_size_request(72, -1);
+        count_slot.set_hexpand(false);
+        count_slot.set_halign(gtk4::Align::Fill);
+        count_slot.set_valign(gtk4::Align::Center);
+        let count_text = count_opt.map(|c| c.to_string());
+        render_storage_stat_slot(&count_slot, count_text.as_deref());
+        row.append(&count_slot);
+
+        let size_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        size_slot.set_size_request(96, -1);
+        size_slot.set_hexpand(false);
+        size_slot.set_halign(gtk4::Align::Fill);
+        size_slot.set_valign(gtk4::Align::Center);
+        let size_text = size_opt.as_deref().map(sanitize_for_gtk_label);
+        render_storage_stat_slot(&size_slot, size_text.as_deref());
+        row.append(&size_slot);
+
+        slot_refs.push((count_slot.downgrade(), size_slot.downgrade()));
+
+        card.append(&row);
+        if idx < 7 {
+            card.append(&row_divider(DIVIDER_INSET_COMPACT));
+        }
+    }
+
+    card.append(&row_divider(0));
+
+    // Clear all untagged items row inside the card (matching Kotlin/macOS/Windows)
+    let clear_btn = gtk4::Button::with_label(&ctrl.translate("clear_now"));
+    clear_btn.add_css_class("cp-destructive-btn");
+    {
+        let c = ctrl.clone();
+        clear_btn.connect_clicked(move |_| {
+            let c2 = c.clone();
+            show_confirm_dialog(
+                &c.window,
+                &c.translate("clear_untagged_pasteboards"),
+                &c.translate("clear_untagged_pasteboards_confirm_desc"),
+                &c.translate("cancel"),
+                &c.translate("delete"),
+                true,
+                Box::new(move || c2.spawn_clear_untagged()),
+            );
+        });
+    }
+    card.append(&setting_list_item(
+        Some((CrossPasteIcon::Delete, palette.icon_colors.red)),
+        &ctrl.translate("clear_untagged_pasteboards"),
+        None,
+        Some(clear_btn.upcast()),
+        false,
+        None,
+    ));
+
+    let slots: [StorageStatSlotPair; 8] = slot_refs
+        .try_into()
+        .expect("storage statistics card always has 8 rows");
+    (card, slots)
 }
