@@ -39,6 +39,7 @@ pub struct TopBarCallbacks {
     pub on_cancel_cut: Rc<dyn Fn()>,
     pub on_open_settings: Rc<dyn Fn()>,
     pub on_focus_zone_changed: Rc<dyn Fn(FocusZone)>,
+    pub on_popover_closed: Rc<dyn Fn()>,
     pub translate: Rc<dyn Fn(&str) -> String>,
 }
 
@@ -101,6 +102,7 @@ pub struct SearchTopBar {
     active_inline_editor: RefCell<Option<ActiveInlineEditor>>,
     tag_chip_widgets: RefCell<HashMap<i64, gtk4::Box>>,
     drag_state: RefCell<TagDragReorderState>,
+    open_tag_popover: RefCell<Option<glib::WeakRef<gtk4::Popover>>>,
     focused_zone: Cell<FocusZone>,
     palette: Cell<ThemePalette>,
 }
@@ -309,6 +311,7 @@ impl SearchTopBar {
             active_inline_editor: RefCell::new(None),
             tag_chip_widgets: RefCell::new(HashMap::new()),
             drag_state: RefCell::new(TagDragReorderState::new(Vec::new())),
+            open_tag_popover: RefCell::new(None),
             focused_zone: Cell::new(FocusZone::SearchInput),
             palette: Cell::new(palette),
         });
@@ -407,6 +410,7 @@ impl SearchTopBar {
             let bar = self.clone();
             self.type_popover.connect_closed(move |_| {
                 bar.type_menu_highlight.set(None);
+                (bar.callbacks.on_popover_closed)();
             });
         }
 
@@ -581,6 +585,34 @@ impl SearchTopBar {
         self.type_menu_highlight.get().is_some() && self.type_popover.is_visible()
     }
 
+    pub fn is_tag_drag_active(&self) -> bool {
+        self.drag_state.borrow().dragging_id().is_some()
+    }
+
+    pub fn has_open_popover(&self) -> bool {
+        self.type_popover.is_visible()
+            || self
+                .open_tag_popover
+                .borrow()
+                .as_ref()
+                .and_then(glib::WeakRef::upgrade)
+                .is_some_and(|p| p.is_visible())
+    }
+
+    pub fn close_popovers(&self) {
+        self.close_type_menu();
+        // Release the `RefMut` borrow BEFORE calling `popdown()`, which synchronously emits
+        // `closed` and re-borrows `open_tag_popover`.
+        let pop = self
+            .open_tag_popover
+            .borrow_mut()
+            .take()
+            .and_then(|w| w.upgrade());
+        if let Some(pop) = pop {
+            pop.popdown();
+        }
+    }
+
     pub fn is_tag_inline_editing(&self) -> bool {
         self.editing_tag_id.get().is_some() || self.draft_new_tag_color.get().is_some()
     }
@@ -602,6 +634,23 @@ impl SearchTopBar {
             &self.cancel_cut_button,
             &self.settings_button,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_open_tag_context_menu(self: &Rc<Self>, tag_id: i64) -> bool {
+        let anchor = self.tag_chip_widgets.borrow().get(&tag_id).cloned();
+        let Some(anchor) = anchor else {
+            return false;
+        };
+        let color = self
+            .tags
+            .borrow()
+            .iter()
+            .find(|t| t.id == tag_id)
+            .map(|t| t.color)
+            .unwrap_or(DEFAULT_TAG_COLORS[0]);
+        self.show_tag_context_menu(&anchor, tag_id, color);
+        true
     }
 
     #[cfg(test)]
@@ -1397,6 +1446,16 @@ impl SearchTopBar {
     }
 
     fn show_tag_context_menu(self: &Rc<Self>, anchor: &gtk4::Box, tag_id: i64, current_color: i64) {
+        // Release the `RefMut` borrow BEFORE calling `popdown()`, which synchronously emits
+        // `closed` and re-borrows `open_tag_popover`.
+        let prev = self
+            .open_tag_popover
+            .borrow_mut()
+            .take()
+            .and_then(|w| w.upgrade());
+        if let Some(prev) = prev {
+            prev.popdown();
+        }
         let popover = gtk4::Popover::new();
         popover.add_css_class("cp-context-popover");
         popover.set_has_arrow(false);
@@ -1526,8 +1585,22 @@ impl SearchTopBar {
         menu_box.append(&delete_btn);
 
         popover.set_child(Some(&menu_box));
-        popover.connect_closed(|p| {
+        *self.open_tag_popover.borrow_mut() = Some(popover.downgrade());
+        let bar_closed = Rc::downgrade(self);
+        popover.connect_closed(move |p| {
             p.unparent();
+            if let Some(bar) = bar_closed.upgrade() {
+                let should_clear = bar
+                    .open_tag_popover
+                    .borrow()
+                    .as_ref()
+                    .and_then(glib::WeakRef::upgrade)
+                    .is_none_or(|cur| cur == *p);
+                if should_clear {
+                    bar.open_tag_popover.borrow_mut().take();
+                }
+                (bar.callbacks.on_popover_closed)();
+            }
         });
         popover.popup();
     }
