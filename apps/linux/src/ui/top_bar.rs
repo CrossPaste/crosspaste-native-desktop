@@ -42,6 +42,21 @@ pub struct TopBarCallbacks {
     pub translate: Rc<dyn Fn(&str) -> String>,
 }
 
+/// Identifies which inline tag editor instance is currently active so draft text/selection is
+/// restored only when rebuilding the same editor (e.g. during theme or tag-list refreshes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineEditTarget {
+    Rename(i64),
+    Create,
+}
+
+struct SavedInlineEdit {
+    target: InlineEditTarget,
+    text: String,
+    cursor_pos: i32,
+    selection: Option<(i32, i32)>,
+}
+
 /// Top bar widget and interactive state (`height = 64`).
 pub struct SearchTopBar {
     pub root: gtk4::Box,
@@ -78,6 +93,7 @@ pub struct SearchTopBar {
     editing_tag_id: Cell<Option<i64>>,
     draft_new_tag_color: Cell<Option<i64>>,
     active_inline_edit_finished: RefCell<Option<Rc<Cell<bool>>>>,
+    active_inline_editor: RefCell<Option<(InlineEditTarget, glib::WeakRef<gtk4::Text>)>>,
     tag_chip_widgets: RefCell<HashMap<i64, gtk4::Box>>,
     drag_state: RefCell<TagDragReorderState>,
     focused_zone: Cell<FocusZone>,
@@ -204,12 +220,20 @@ impl SearchTopBar {
         tags_box.set_margin_top(4);
         tags_box.set_margin_bottom(4);
 
+        // Use natural horizontal scroll policy so tag chips and the inline tag editor always receive
+        // their natural width (up to their max_width_chars caps) inside the scrollable tag bar
+        // instead of collapsing to their ellipsized minimum widths when the bar overflows.
+        let tags_viewport = gtk4::Viewport::new(gtk4::Adjustment::NONE, gtk4::Adjustment::NONE);
+        tags_viewport.set_hscroll_policy(gtk4::ScrollablePolicy::Natural);
+        tags_viewport.set_vscroll_policy(gtk4::ScrollablePolicy::Minimum);
+        tags_viewport.set_child(Some(&tags_box));
+
         let tags_scrolled = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::External)
             .vscrollbar_policy(gtk4::PolicyType::Never)
             .hexpand(true)
             .vexpand(false)
-            .child(&tags_box)
+            .child(&tags_viewport)
             .build();
         tags_scrolled.set_min_content_height(40);
         right_region.append(&tags_scrolled);
@@ -277,6 +301,7 @@ impl SearchTopBar {
             editing_tag_id: Cell::new(None),
             draft_new_tag_color: Cell::new(None),
             active_inline_edit_finished: RefCell::new(None),
+            active_inline_editor: RefCell::new(None),
             tag_chip_widgets: RefCell::new(HashMap::new()),
             drag_state: RefCell::new(TagDragReorderState::new(Vec::new())),
             focused_zone: Cell::new(FocusZone::SearchInput),
@@ -799,6 +824,7 @@ impl SearchTopBar {
     pub fn cancel_tag_editing(self: &Rc<Self>) {
         // Mark any active inline edit as finished BEFORE removing the focused input so GTK's
         // resulting `focus-leave` signal does not commit cancelled text to SQLite.
+        self.active_inline_editor.borrow_mut().take();
         if let Some(finished) = self.active_inline_edit_finished.borrow_mut().take() {
             finished.set(true);
         }
@@ -865,6 +891,21 @@ impl SearchTopBar {
     }
 
     fn rebuild_tags(self: &Rc<Self>) {
+        // Preserve in-flight draft text, cursor position, and selection when rebuilding an active
+        // inline editor (e.g. during live light/dark theme switches or background tag syncs).
+        let saved_edit =
+            self.active_inline_editor
+                .borrow_mut()
+                .take()
+                .and_then(|(target, weak)| {
+                    weak.upgrade().map(|text_widget| SavedInlineEdit {
+                        target,
+                        text: text_widget.text().to_string(),
+                        cursor_pos: text_widget.position(),
+                        selection: text_widget.selection_bounds(),
+                    })
+                });
+
         // Prevent tearing down a previously mounted inline editor from firing a spurious
         // `focus-leave` commit during theme or list refreshes.
         if let Some(finished) = self.active_inline_edit_finished.borrow_mut().take() {
@@ -893,13 +934,35 @@ impl SearchTopBar {
         let editing_id = self.editing_tag_id.get();
         let dragging_id = self.drag_state.borrow().dragging_id();
 
+        let restore_inline_focus = |text_widget: &gtk4::Text, saved: Option<&SavedInlineEdit>| {
+            text_widget.grab_focus();
+            if let Some(saved) = saved {
+                if let Some((start, end)) = saved.selection {
+                    if saved.cursor_pos == start {
+                        text_widget.select_region(end, start);
+                    } else {
+                        text_widget.select_region(start, end);
+                    }
+                } else {
+                    text_widget.set_position(saved.cursor_pos);
+                }
+            } else {
+                text_widget.select_region(0, -1);
+            }
+        };
+
         for (idx, tag) in ordered_tags.iter().enumerate() {
             if editing_id == Some(tag.id) {
+                let target = InlineEditTarget::Rename(tag.id);
+                let matching_saved = saved_edit.as_ref().filter(|s| s.target == target);
+                let initial = matching_saved
+                    .map(|s| s.text.as_str())
+                    .unwrap_or(tag.name.as_str());
                 let (chip, text_widget) =
-                    self.build_inline_tag_chip(&tag.name, tag.color, Some(tag.id));
+                    self.build_inline_tag_chip(initial, tag.color, Some(tag.id));
+                *self.active_inline_editor.borrow_mut() = Some((target, text_widget.downgrade()));
                 self.tags_box.append(&chip);
-                text_widget.grab_focus();
-                text_widget.select_region(0, -1);
+                restore_inline_focus(&text_widget, matching_saved);
                 continue;
             }
 
@@ -916,11 +979,16 @@ impl SearchTopBar {
         }
 
         if let Some(draft_color) = self.draft_new_tag_color.get() {
+            let target = InlineEditTarget::Create;
+            let matching_saved = saved_edit.as_ref().filter(|s| s.target == target);
             let default_name = (self.callbacks.translate)("unnamed");
-            let (chip, text_widget) = self.build_inline_tag_chip(&default_name, draft_color, None);
+            let initial = matching_saved
+                .map(|s| s.text.as_str())
+                .unwrap_or(default_name.as_str());
+            let (chip, text_widget) = self.build_inline_tag_chip(initial, draft_color, None);
+            *self.active_inline_editor.borrow_mut() = Some((target, text_widget.downgrade()));
             self.tags_box.append(&chip);
-            text_widget.grab_focus();
-            text_widget.select_region(0, -1);
+            restore_inline_focus(&text_widget, matching_saved);
             self.scroll_tags_to_end_deferred();
         }
 
@@ -1047,6 +1115,7 @@ impl SearchTopBar {
                 if committed_ref.replace(true) {
                     return;
                 }
+                bar.active_inline_editor.borrow_mut().take();
                 bar.active_inline_edit_finished.borrow_mut().take();
                 let text = text_weak
                     .upgrade()

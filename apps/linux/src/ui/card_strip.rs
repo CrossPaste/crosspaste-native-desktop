@@ -933,28 +933,73 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
     assert_eq!(st_bounds.height().round() as i32, 32);
 
     // 1b. Tag chips & inline tag editor match macOS/Windows/Kotlin dimensions, compact initial
-    //     width, and trailing close icon button.
+    //     width, actual allocated growth in a crowded 1280px tag bar, trailing close icon button,
+    //     and draft/cursor/selection preservation across live theme switches.
     top_bar.set_tags(
-        vec![PasteTagViewModel {
-            id: 1,
-            name: "Work".to_owned(),
-            color: 0xFF00_7AFF,
-            sort_order: 2,
-        }],
+        vec![
+            PasteTagViewModel {
+                id: 1,
+                name: "Work".to_owned(),
+                color: 0xFF00_7AFF,
+                sort_order: 1,
+            },
+            PasteTagViewModel {
+                id: 2,
+                name: "Design".to_owned(),
+                color: 0xFFFF_9500,
+                sort_order: 2,
+            },
+            PasteTagViewModel {
+                id: 3,
+                name: "Snippets".to_owned(),
+                color: 0xFF4C_D964,
+                sort_order: 3,
+            },
+        ],
         Some(1),
     );
     top_bar.start_create_tag();
-    for _ in 0..20 {
-        while ctx.iteration(false) {}
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    let pump_layout = || {
+        for _ in 0..20 {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    pump_layout();
 
     let tags_box = top_bar.test_tags_box();
     let tag_chip_widget = tags_box.first_child().expect("first tag chip");
-    let inline_chip_widget = tag_chip_widget.next_sibling().expect("inline new tag chip");
-    let add_btn_widget = inline_chip_widget
-        .next_sibling()
-        .expect("trailing add tag button");
+    let find_inline_chip = || -> (gtk4::Box, gtk4::Text, gtk4::Button) {
+        let mut cur = tags_box.first_child();
+        while let Some(w) = cur {
+            if w.has_css_class("cp-tag-editing") {
+                let inline_box = w.downcast::<gtk4::Box>().expect("inline tag chip is a Box");
+                let dot_child = inline_box.first_child().expect("leading dot");
+                let overlay_child = dot_child
+                    .next_sibling()
+                    .expect("input overlay")
+                    .downcast::<gtk4::Overlay>()
+                    .expect("input host is an Overlay");
+                let text_child = overlay_child
+                    .first_child()
+                    .and_then(|c| c.next_sibling())
+                    .expect("overlay text widget")
+                    .downcast::<gtk4::Text>()
+                    .expect("overlay child is a Text");
+                let close_btn_child = overlay_child
+                    .next_sibling()
+                    .expect("trailing close button")
+                    .downcast::<gtk4::Button>()
+                    .expect("trailing close widget is a Button");
+                return (inline_box, text_child, close_btn_child);
+            }
+            cur = w.next_sibling();
+        }
+        panic!("expected active inline tag editor chip in tags_box");
+    };
+
+    let (inline_box, text_child, _) = find_inline_chip();
+    let add_btn_widget = inline_box.next_sibling().expect("trailing add tag button");
 
     let (_, chip_nat_h, _, _) = tag_chip_widget.measure(gtk4::Orientation::Vertical, -1);
     assert_eq!(chip_nat_h, TAG_CHIP_HEIGHT);
@@ -964,64 +1009,73 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
     assert_eq!(add_nat_w, TAG_ADD_CHIP_MIN_WIDTH);
     assert_eq!(add_nat_h, TAG_CHIP_HEIGHT);
 
-    assert!(inline_chip_widget.has_css_class("cp-tag-editing"));
-    let (_, inline_nat_w, _, _) = inline_chip_widget.measure(gtk4::Orientation::Horizontal, -1);
-    let (_, inline_nat_h, _, _) = inline_chip_widget.measure(gtk4::Orientation::Vertical, -1);
+    let (_, inline_nat_w, _, _) = inline_box.measure(gtk4::Orientation::Horizontal, -1);
+    let (_, inline_nat_h, _, _) = inline_box.measure(gtk4::Orientation::Vertical, -1);
     assert_eq!(inline_nat_h, TAG_CHIP_HEIGHT);
     assert!(
         inline_nat_w < 130,
         "initial inline tag chip for 'unnamed' must stay compact (< 130px), got {inline_nat_w}px"
     );
 
-    let inline_box = inline_chip_widget
-        .downcast::<gtk4::Box>()
-        .expect("inline tag chip is a Box");
-    let dot_child = inline_box.first_child().expect("leading dot");
-    let overlay_child = dot_child
-        .next_sibling()
-        .expect("input overlay")
-        .downcast::<gtk4::Overlay>()
-        .expect("input host is an Overlay");
-    let text_child = overlay_child
-        .first_child()
-        .and_then(|c| c.next_sibling())
-        .expect("overlay text widget")
-        .downcast::<gtk4::Text>()
-        .expect("overlay child is a Text");
-    // Typing a long name grows the pill cleanly while remaining bounded by max_width_chars.
+    // Even in a crowded 1280px tag bar with 3 existing tags, the mounted GtkText must receive
+    // its natural width (not collapse to 30px) and grow in actual allocated width when typing.
+    let initial_alloc_w = text_child.width();
+    assert!(
+        initial_alloc_w > 45,
+        "crowded tag bar must not crush initial GtkText allocation to ~30px, got {initial_alloc_w}px"
+    );
     text_child.set_text("A very long tag name exceeding eighteen characters");
+    pump_layout();
     let (_, long_nat_w, _, _) = inline_box.measure(gtk4::Orientation::Horizontal, -1);
+    let long_alloc_w = text_child.width();
     assert!(
         long_nat_w > inline_nat_w && long_nat_w < 240,
         "long inline tag width should grow smoothly and stay capped: initial={inline_nat_w}px, long={long_nat_w}px"
     );
-    text_child.set_text("unnamed");
+    assert!(
+        long_alloc_w > initial_alloc_w + 40 && long_alloc_w < 200,
+        "actual allocated GtkText width must grow smoothly in crowded bar and stay capped: initial={initial_alloc_w}px, long={long_alloc_w}px"
+    );
+    assert_eq!(
+        window.width(),
+        1280,
+        "natural hscroll viewport must not stretch the search window width"
+    );
 
-    let close_btn_child = overlay_child
-        .next_sibling()
-        .expect("trailing close button")
-        .downcast::<gtk4::Button>()
-        .expect("trailing close widget is a Button");
-    let (_, close_nat_w, _, _) = close_btn_child.measure(gtk4::Orientation::Horizontal, -1);
-    let (_, close_nat_h, _, _) = close_btn_child.measure(gtk4::Orientation::Vertical, -1);
+    // Live theme switch while editing must preserve typed text, selection, and cursor position.
+    text_child.set_text("Custom Draft");
+    text_child.select_region(2, 7);
+    top_bar.update_palette(theme_palette(true));
+    pump_layout();
+    let (_, text_after_dark, _) = find_inline_chip();
+    assert_eq!(text_after_dark.text().as_str(), "Custom Draft");
+    assert_eq!(text_after_dark.selection_bounds(), Some((2, 7)));
+
+    text_after_dark.select_region(5, 5);
+    text_after_dark.set_position(5);
+    top_bar.update_palette(palette);
+    pump_layout();
+    let (_, text_after_light, close_btn_after_light) = find_inline_chip();
+    assert_eq!(text_after_light.text().as_str(), "Custom Draft");
+    assert_eq!(text_after_light.selection_bounds(), None);
+    assert_eq!(text_after_light.position(), 5);
+
+    let (_, close_nat_w, _, _) = close_btn_after_light.measure(gtk4::Orientation::Horizontal, -1);
+    let (_, close_nat_h, _, _) = close_btn_after_light.measure(gtk4::Orientation::Vertical, -1);
     assert_eq!(close_nat_w, 16);
     assert_eq!(close_nat_h, 16);
-    assert!(close_btn_child.has_css_class("cp-tag-inline-close"));
-    assert!(!close_btn_child.is_focusable());
-    close_btn_child.emit_clicked();
+    assert!(close_btn_after_light.has_css_class("cp-tag-inline-close"));
+    assert!(!close_btn_after_light.is_focusable());
+    close_btn_after_light.emit_clicked();
     while ctx.iteration(false) {}
     assert!(!top_bar.is_tag_inline_editing());
     assert_eq!(
         created_tags.borrow().as_slice(),
         &[(
-            "unnamed".to_owned(),
-            default_tag_color_for_next_sort_order(2)
+            "Custom Draft".to_owned(),
+            default_tag_color_for_next_sort_order(3)
         )]
     );
-
-    // Live theme switch updates tag chips cleanly.
-    top_bar.update_palette(theme_palette(true));
-    top_bar.update_palette(palette);
     assert_eq!(
         strip.root.height(),
         metrics.card_size + metrics.padding,
