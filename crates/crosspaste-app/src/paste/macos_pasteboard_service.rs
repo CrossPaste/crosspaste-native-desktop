@@ -345,6 +345,18 @@ impl MacosPasteboardService {
         self.owner_change_count.lock().unwrap().is_some()
     }
 
+    /// Lists distinct running desktop application identifiers exposed by the active platform
+    /// resolver (e.g. Wayland compositor IPC / `zwlr_foreign_toplevel_management_v1` on Linux).
+    pub fn running_app_names(&self) -> Vec<String> {
+        self.pasteboard.running_app_names()
+    }
+
+    /// Probes whether another application currently has a fullscreen window according to the
+    /// platform resolver, distinguishing transient IPC errors from unsupported sessions.
+    pub fn fullscreen_state(&self) -> crosspaste_platform::pasteboard::FullscreenState {
+        self.pasteboard.fullscreen_state()
+    }
+
     /// Returns the `paste_id` matching the live system clipboard's `change_count`, or `None` if
     /// the current clipboard content was not captured or written by CrossPaste (e.g. pre-launch
     /// content, excluded/concealed source, or a brand-new external copy not yet captured).

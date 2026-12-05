@@ -13,12 +13,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crosspaste_ui_core::{
-    AppHost, NotificationMessageType, PasteCardViewModel, PasteKind, PastePanelButtonSize,
-    PasteWriteMode, ThemePalette, UiError,
+    AppHost, FullscreenState, NotificationMessageType, PasteCardViewModel, PasteKind,
+    PastePanelButtonSize, PasteWriteMode, ThemePalette, UiError,
 };
 use gtk4::cairo;
 use gtk4::gdk;
@@ -58,6 +59,7 @@ enum PanelAsyncEvent {
         result: Result<TailFetchResult, UiError>,
     },
     PasteFinished(PasteDispatchResult),
+    FullscreenChecked(FullscreenState),
 }
 
 struct PanelEventQueue {
@@ -163,8 +165,10 @@ pub struct PastePanelController {
     repeat_guard: RefCell<RepeatPressGuard>,
     source_icon_cache: RefCell<HashMap<String, Option<gdk::Texture>>>,
 
-    // Fullscreen suppression polling timer (X11 only, 500 ms)
+    // Fullscreen suppression polling timer (X11 `_NET_WM_STATE_FULLSCREEN` + Wayland toplevel/IPC, 500 ms)
     fullscreen_poll_source: RefCell<Option<glib::SourceId>>,
+    fullscreen_check_in_flight: Arc<AtomicBool>,
+    wayland_fullscreen_unsupported: Cell<bool>,
 }
 
 impl PastePanelController {
@@ -206,6 +210,8 @@ impl PastePanelController {
             repeat_guard: RefCell::new(RepeatPressGuard::new()),
             source_icon_cache: RefCell::new(HashMap::new()),
             fullscreen_poll_source: RefCell::new(None),
+            fullscreen_check_in_flight: Arc::new(AtomicBool::new(false)),
+            wayland_fullscreen_unsupported: Cell::new(false),
         });
 
         // Watch monitor topology changes so unplugging an external display resets off-screen
@@ -738,12 +744,32 @@ impl PastePanelController {
     }
 
     // ========================================================================
-    // Fullscreen Suppression Polling (X11, 500 ms)
+    // Fullscreen Suppression Polling (X11 + Wayland toplevel/IPC, 500 ms)
     // ========================================================================
 
+    fn apply_fullscreen_state(&self, suppressed: bool) {
+        if !suppressed {
+            self.fullscreen_override_revealed.set(false);
+        }
+        if self.fullscreen_suppressed.replace(suppressed) != suppressed {
+            if suppressed && !self.fullscreen_override_revealed.get() {
+                self.hide_menu();
+                self.hide_panel();
+            }
+            self.sync_button_visibility();
+        }
+    }
+
     fn start_fullscreen_polling(self: &Rc<Self>) {
-        if self.display_server != DisplayServer::X11
-            || self.fullscreen_poll_source.borrow().is_some()
+        if !matches!(
+            self.display_server,
+            DisplayServer::X11 | DisplayServer::Wayland
+        ) || self.fullscreen_poll_source.borrow().is_some()
+        {
+            return;
+        }
+        if self.display_server == DisplayServer::Wayland
+            && self.wayland_fullscreen_unsupported.get()
         {
             return;
         }
@@ -758,19 +784,42 @@ impl PastePanelController {
                     ctrl.fullscreen_poll_source.borrow_mut().take();
                     return glib::ControlFlow::Break;
                 }
-                let size = button_size_px(ctrl.button_size.get());
-                let logical = ctrl.resolve_button_bounds(size);
-                let phys = logical.scaled(ctrl.scale_factor_for_bounds(logical));
-                let suppressed = x11_window::is_x11_fullscreen_over(phys, std::process::id());
-                if !suppressed {
-                    ctrl.fullscreen_override_revealed.set(false);
-                }
-                if ctrl.fullscreen_suppressed.replace(suppressed) != suppressed {
-                    if suppressed && !ctrl.fullscreen_override_revealed.get() {
-                        ctrl.hide_menu();
-                        ctrl.hide_panel();
+                match ctrl.display_server {
+                    DisplayServer::X11 => {
+                        let size = button_size_px(ctrl.button_size.get());
+                        let logical = ctrl.resolve_button_bounds(size);
+                        let phys = logical.scaled(ctrl.scale_factor_for_bounds(logical));
+                        let suppressed =
+                            x11_window::is_x11_fullscreen_over(phys, std::process::id());
+                        ctrl.apply_fullscreen_state(suppressed);
                     }
-                    ctrl.sync_button_visibility();
+                    DisplayServer::Wayland => {
+                        if ctrl.wayland_fullscreen_unsupported.get() {
+                            ctrl.fullscreen_poll_source.borrow_mut().take();
+                            return glib::ControlFlow::Break;
+                        }
+                        if ctrl.fullscreen_check_in_flight.swap(true, Ordering::AcqRel) {
+                            return glib::ControlFlow::Continue;
+                        }
+                        let Some(host) = (ctrl.callbacks.active_host)() else {
+                            ctrl.fullscreen_check_in_flight
+                                .store(false, Ordering::Release);
+                            return glib::ControlFlow::Continue;
+                        };
+                        let queue = ctrl.queue.clone();
+                        let in_flight = ctrl.fullscreen_check_in_flight.clone();
+                        std::thread::spawn(move || {
+                            let result = host.platform_fullscreen_state();
+                            in_flight.store(false, Ordering::Release);
+                            queue.push(PanelAsyncEvent::FullscreenChecked(result));
+                            glib::MainContext::default()
+                                .invoke(drain_paste_panel_events_on_main_thread);
+                        });
+                    }
+                    DisplayServer::Unknown => {
+                        ctrl.fullscreen_poll_source.borrow_mut().take();
+                        return glib::ControlFlow::Break;
+                    }
                 }
                 glib::ControlFlow::Continue
             },
@@ -1312,6 +1361,24 @@ impl PastePanelController {
                         );
                     }
                 },
+                PanelAsyncEvent::FullscreenChecked(FullscreenState::Active) => {
+                    if self.button_enabled.get() {
+                        self.apply_fullscreen_state(true);
+                    }
+                }
+                PanelAsyncEvent::FullscreenChecked(FullscreenState::Inactive) => {
+                    if self.button_enabled.get() {
+                        self.apply_fullscreen_state(false);
+                    }
+                }
+                PanelAsyncEvent::FullscreenChecked(FullscreenState::TransientError) => {
+                    // Keep polling so temporary compositor IPC glitches recover automatically.
+                }
+                PanelAsyncEvent::FullscreenChecked(FullscreenState::Unsupported) => {
+                    self.wayland_fullscreen_unsupported.set(true);
+                    self.stop_fullscreen_polling();
+                    self.apply_fullscreen_state(false);
+                }
             }
         }
     }

@@ -623,6 +623,11 @@ fn show_exclude_app_dialog(ctrl: &Rc<MainWindowController>) {
     for s in crate::x11_window::list_running_x11_app_names(std::process::id()) {
         candidate_set.insert(s);
     }
+    if let Some(host) = ctrl.lifecycle.active_host() {
+        for s in host.list_running_app_names() {
+            candidate_set.insert(s);
+        }
+    }
     let candidates: Vec<String> = candidate_set
         .into_iter()
         .filter(|s| !existing.iter().any(|e| e == s))
