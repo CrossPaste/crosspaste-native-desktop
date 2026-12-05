@@ -125,6 +125,19 @@ pub trait Pasteboard: Send + Sync {
         None
     }
 
+    /// Lists distinct running desktop application identifiers exposed by the active windowing
+    /// session (e.g. Wayland compositor IPC or `zwlr_foreign_toplevel_management_v1` on Linux).
+    fn running_app_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Returns whether another application currently owns a fullscreen window on the active
+    /// Wayland compositor, or `None` when the session does not expose fullscreen state through
+    /// the platform clipboard/window resolver.
+    fn is_fullscreen_active(&self) -> Option<bool> {
+        None
+    }
+
     /// Replaces the clipboard with `contents`, returning the new change count on success, or
     /// `None` when `contents` has nothing writable or the OS write failed. When `local_only` is
     /// true, marks the content as written by CrossPaste so the capture loop skips it.

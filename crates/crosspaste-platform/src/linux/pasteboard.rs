@@ -295,6 +295,16 @@ impl Pasteboard for LinuxPasteboard {
         resolve_app_icon_png(bundle_id, x11_window)
     }
 
+    fn running_app_names(&self) -> Vec<String> {
+        self.active_app_resolver
+            .list_running_apps(std::process::id(), "com.crosspaste.desktop")
+    }
+
+    fn is_fullscreen_active(&self) -> Option<bool> {
+        self.active_app_resolver
+            .is_wayland_fullscreen_active(std::process::id(), "com.crosspaste.desktop")
+    }
+
     fn write(&self, contents: &PasteboardContents, local_only: bool) -> Option<i64> {
         self.maybe_fallback_to_x11();
         let guard = self.active.read().unwrap_or_else(|e| e.into_inner());
