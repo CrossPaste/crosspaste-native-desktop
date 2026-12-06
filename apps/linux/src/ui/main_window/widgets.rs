@@ -1168,6 +1168,7 @@ pub fn animated_segmented_control_with_handle(
         reserve.add_css_class("cp-animated-segmented-reserve");
         reserve.set_can_target(false);
         reserve.set_single_line_mode(true);
+        reserve.update_state(&[gtk4::accessible::State::Hidden(true)]);
         label_overlay.set_child(Some(&reserve));
 
         let visible_lbl = gtk4::Label::new(Some(&clean));
@@ -1179,6 +1180,7 @@ pub fn animated_segmented_control_with_handle(
 
         let btn = gtk4::Button::new();
         btn.add_css_class("cp-animated-segmented-item");
+        btn.update_property(&[gtk4::accessible::Property::Label(&clean)]);
         if idx == clamped_selected {
             btn.add_css_class("cp-active");
         }
