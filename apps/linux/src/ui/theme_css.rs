@@ -911,14 +911,20 @@ popover.cp-context-popover button.cp-tag-swatch-btn:focus-visible {{
  * Main Window (600x700: 160 sidebar + 1 divider + 439 content, 64 decoration)
  * ============================================================================ */
 
-window.cp-main-window {{
+window.cp-main-window,
+window.cp-main-window.csd {{
     background-color: {content_bg};
     color: {on_surface};
-    border-radius: 0;
+    border-radius: 10px;
+}}
+
+.cp-main-surface {{
+    border-radius: 10px;
 }}
 
 .cp-main-outline {{
     border: 1px solid {card_border};
+    border-radius: 10px;
     background-color: transparent;
 }}
 
@@ -1148,6 +1154,12 @@ button.cp-setting-row {{
 .cp-setting-row.cp-setting-row-small,
 button.cp-setting-row.cp-setting-row-small {{
     min-height: 32px;
+    padding: 6px 16px;
+}}
+
+.cp-setting-row.cp-about-row,
+button.cp-setting-row.cp-about-row {{
+    min-height: 48px;
     padding: 6px 16px;
 }}
 
@@ -1783,19 +1795,65 @@ button.cp-segmented-item.cp-active:hover {{
     color: {on_surface};
 }}
 
-.cp-social-circle {{
-    min-width: 40px;
-    min-height: 40px;
+button.cp-about-logo-btn {{
+    min-width: 0;
+    min-height: 0;
     padding: 0;
-    border-radius: 999px;
-    background-color: {surface_container};
-    color: {on_surface_variant};
-    border: 1px solid {outline_variant};
+    border: none;
+    border-radius: 16px;
+    background-image: none;
+    background-color: transparent;
+    box-shadow: none;
+    outline: none;
 }}
 
-.cp-social-circle:hover {{
+button.cp-about-logo-btn:hover,
+button.cp-about-logo-btn:active {{
+    background-image: none;
+    background-color: transparent;
+    box-shadow: none;
+}}
+
+button.cp-about-logo-btn:focus-visible {{
+    outline: 2px solid {primary};
+    outline-offset: 2px;
+}}
+
+button.cp-social-circle {{
+    min-width: 36px;
+    min-height: 36px;
+    padding: 0;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {card_bg};
+    color: {on_surface_variant};
+    border: 1px solid {card_border};
+    box-shadow: none;
+    outline: none;
+    transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}}
+
+button.cp-social-circle:hover {{
+    background-image: none;
     background-color: {primary_container};
-    color: {on_primary_container};
+    border-color: alpha({primary}, 0.35);
+    color: {primary};
+}}
+
+button.cp-social-circle:active {{
+    background-image: none;
+    background-color: alpha({primary}, 0.20);
+    border-color: alpha({primary}, 0.45);
+    color: {primary};
+}}
+
+button.cp-social-circle:focus-visible {{
+    background-image: none;
+    background-color: {primary_container};
+    border-color: {primary};
+    color: {primary};
+    outline: 2px solid {primary};
+    outline-offset: 2px;
 }}
 
 .cp-drop-overlay {{
@@ -1825,9 +1883,23 @@ button.cp-segmented-item.cp-active:hover {{
 }}
 
 .cp-about-title {{
-    font-size: 22px;
+    font-size: 21px;
     font-weight: 700;
     color: {on_surface};
+}}
+
+.cp-about-version {{
+    font-size: 12px;
+    color: {on_surface_variant};
+}}
+
+.cp-about-footer-text {{
+    font-size: 11px;
+    color: {on_surface_variant};
+}}
+
+.cp-about-heart {{
+    color: {error};
 }}
 
 .cp-muted {{
@@ -2248,6 +2320,8 @@ mod tests {
                 SearchWindowMetrics::default(),
                 "Inter",
             );
+            assert!(css.contains("window.cp-main-window.csd"));
+            assert!(css.contains(".cp-main-surface"));
             assert!(css.contains(".cp-main-outline"));
             assert!(css.contains(".cp-main-sidebar-drag"));
             assert!(css.contains("button.cp-main-close-btn"));
@@ -2261,6 +2335,9 @@ mod tests {
             assert!(css.contains("scale.cp-height-slider > trough > highlight"));
             assert!(css.contains(".cp-compact-checkbox"));
             assert!(css.contains("button.cp-remove-circle-btn"));
+            assert!(css.contains("button.cp-about-logo-btn:focus-visible"));
+            assert!(css.contains("button.cp-social-circle:focus-visible"));
+            assert!(css.contains("button.cp-setting-row.cp-about-row"));
         }
     }
 }
