@@ -263,6 +263,7 @@ enum UiEvent {
     GlobalHotkey(GlobalHotkeyTrigger),
     HotkeyConflicts(HashSet<ShortcutAction>),
     KdeShortcutsBackendReady(bool),
+    KdeKeymapChanged,
     WaylandShortcutsState(WaylandShortcutsSnapshot),
     HideSearchForAutoPaste,
     OcrFinished(Result<Option<OcrOutcome>, OcrFailure>),
@@ -544,7 +545,7 @@ struct ShellController {
     wayland_shortcuts_state: RefCell<WaylandShortcutsSnapshot>,
     hotkey_conflicts_state: RefCell<HashSet<ShortcutAction>>,
     wayland_suppression: Option<Arc<HotkeySuppression>>,
-    pending_cli_trigger: RefCell<Option<GlobalHotkeyTrigger>>,
+    pending_cli_triggers: RefCell<VecDeque<GlobalHotkeyTrigger>>,
     has_initial_settings: Cell<bool>,
     has_initial_shortcuts: Cell<bool>,
     network_monitor: RefCell<Option<LinuxNetworkWakeMonitor>>,
@@ -981,7 +982,7 @@ impl ShellController {
             wayland_shortcuts_state: RefCell::new(WaylandShortcutsSnapshot::default()),
             hotkey_conflicts_state: RefCell::new(HashSet::new()),
             wayland_suppression,
-            pending_cli_trigger: RefCell::new(None),
+            pending_cli_triggers: RefCell::new(VecDeque::new()),
             has_initial_settings: Cell::new(false),
             has_initial_shortcuts: Cell::new(false),
             network_monitor: RefCell::new(None),
@@ -2096,6 +2097,7 @@ impl ShellController {
                 let events_for_trigger = self.events.clone();
                 let events_for_conflicts = self.events.clone();
                 let events_for_ready = self.events.clone();
+                let events_for_keymap = self.events.clone();
                 let kde = KdeGlobalShortcutsService::start(
                     &snapshot,
                     sup,
@@ -2107,6 +2109,9 @@ impl ShellController {
                     },
                     move |ready| {
                         events_for_ready.post(UiEvent::KdeShortcutsBackendReady(ready));
+                    },
+                    move || {
+                        events_for_keymap.post(UiEvent::KdeKeymapChanged);
                     },
                 );
                 *self.kde_shortcuts.borrow_mut() = Some(kde);
@@ -2446,6 +2451,12 @@ impl ShellController {
                         }
                     }
                 }
+                UiEvent::KdeKeymapChanged => {
+                    if let Some(kde) = self.kde_shortcuts.borrow().as_ref() {
+                        let snapshot = self.shortcuts_snapshot.borrow().clone();
+                        kde.update_shortcuts(&snapshot);
+                    }
+                }
                 UiEvent::WaylandShortcutsState(state) => {
                     *self.wayland_shortcuts_state.borrow_mut() = state.clone();
                     if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
@@ -2664,7 +2675,7 @@ impl ShellController {
                 || !self.has_initial_settings.get()
                 || !self.has_initial_shortcuts.get())
         {
-            *self.pending_cli_trigger.borrow_mut() = Some(trigger);
+            self.pending_cli_triggers.borrow_mut().push_back(trigger);
             return;
         }
         self.handle_global_hotkey(trigger);
@@ -2677,7 +2688,9 @@ impl ShellController {
         {
             return;
         }
-        if let Some(trigger) = self.pending_cli_trigger.borrow_mut().take() {
+        let queued: Vec<GlobalHotkeyTrigger> =
+            self.pending_cli_triggers.borrow_mut().drain(..).collect();
+        for trigger in queued {
             self.handle_global_hotkey(trigger);
         }
     }
@@ -3496,11 +3509,16 @@ impl ShellController {
                 let Some(host) = self.lifecycle.active_host() else {
                     return;
                 };
-                let next_visible = !self
-                    .last_settings
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|s| s.show_paste_panel_button);
+                let next_visible = {
+                    let mut settings_ref = self.last_settings.borrow_mut();
+                    let next = !settings_ref
+                        .as_ref()
+                        .is_some_and(|s| s.show_paste_panel_button);
+                    if let Some(s) = settings_ref.as_mut() {
+                        s.show_paste_panel_button = next;
+                    }
+                    next
+                };
                 let events = self.events.clone();
                 std::thread::spawn(move || {
                     let patch = SettingsPatch {
@@ -3574,11 +3592,16 @@ impl ShellController {
                 let Some(host) = self.lifecycle.active_host() else {
                     return;
                 };
-                let next_enabled = !self
-                    .last_settings
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|s| s.enable_pasteboard_listening);
+                let next_enabled = {
+                    let mut settings_ref = self.last_settings.borrow_mut();
+                    let next = !settings_ref
+                        .as_ref()
+                        .is_some_and(|s| s.enable_pasteboard_listening);
+                    if let Some(s) = settings_ref.as_mut() {
+                        s.enable_pasteboard_listening = next;
+                    }
+                    next
+                };
                 self.play_sound(if next_enabled {
                     SoundEffect::EnablePasteboardListening
                 } else {
@@ -3614,11 +3637,14 @@ impl ShellController {
                 let Some(host) = self.lifecycle.active_host() else {
                     return;
                 };
-                let next_enabled = !self
-                    .last_settings
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|s| s.enable_encrypt_sync);
+                let next_enabled = {
+                    let mut settings_ref = self.last_settings.borrow_mut();
+                    let next = !settings_ref.as_ref().is_some_and(|s| s.enable_encrypt_sync);
+                    if let Some(s) = settings_ref.as_mut() {
+                        s.enable_encrypt_sync = next;
+                    }
+                    next
+                };
                 let title = self.translate("encrypted_sync");
                 let status_label = if next_enabled {
                     self.translate("available")

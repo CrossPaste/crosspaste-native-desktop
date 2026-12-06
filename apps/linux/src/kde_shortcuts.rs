@@ -44,6 +44,15 @@ pub const KGLOBALACCEL_OBJECT_PATH: &str = "/kglobalaccel";
 pub const KGLOBALACCEL_IFACE: &str = "org.kde.KGlobalAccel";
 pub const KGLOBALACCEL_COMPONENT_IFACE: &str = "org.kde.kglobalaccel.Component";
 
+/// KDE KWin keyboard layout switcher D-Bus service (Plasma 5 & Plasma 6, active when 2+ layouts
+/// are configured).
+pub const KDE_KEYBOARD_BUS_NAME: &str = "org.kde.keyboard";
+pub const KDE_KEYBOARD_OBJECT_PATH: &str = "/Layouts";
+pub const KDE_KEYBOARD_IFACE: &str = "org.kde.KeyboardLayouts";
+
+/// Maximum number of XKB keyboard layout groups supported by the XKB specification (`0..=3`).
+pub const MAX_XKB_GROUPS: usize = 4;
+
 /// Component unique name registered in `kglobalshortcutsrc`.
 ///
 /// Must NOT end with `.desktop`: KGlobalAccel treats `.desktop`-suffixed components as
@@ -287,9 +296,13 @@ pub const fn us_qwerty_shifted_fallback(vc_code: i32) -> Option<ShiftedKeyResolu
     })
 }
 
-/// Resolves a shift-consumable `VC_*` key against the active GTK4/Wayland XKB keymap on the main
-/// thread, falling back to US QWERTY when no GDK display is initialized.
-pub fn resolve_shifted_vc_with_active_gdk_layout(vc_code: i32) -> Option<ShiftedKeyResolution> {
+/// Resolves a shift-consumable `VC_*` key against a specific XKB layout group (`0..=3`) in the
+/// active GTK4/Wayland keymap on the main thread, falling back to US QWERTY when no GDK display
+/// is initialized.
+pub fn resolve_shifted_vc_for_gdk_group(
+    vc_code: i32,
+    target_group: i32,
+) -> Option<ShiftedKeyResolution> {
     if !is_shift_consumable_vc(vc_code) {
         return None;
     }
@@ -298,11 +311,14 @@ pub fn resolve_shifted_vc_with_active_gdk_layout(vc_code: i32) -> Option<Shifted
     };
     let base_key = vc_to_base_gdk_key(vc_code)?;
     let candidates = display.map_keyval(base_key)?;
-    // Prefer an unshifted (level 0) key in group 0 (primary layout), then any level-0 entry,
-    // then the first entry (covers layouts like French AZERTY where digits live on level 1).
+    // Prefer an unshifted (level 0) key in `target_group`, then any level in `target_group`
+    // (covers layouts like French AZERTY where digits live on level 1), then group 0 / level 0,
+    // then any level-0 entry, then the first entry.
     let chosen = candidates
         .iter()
-        .find(|k| k.group() == 0 && k.level() == 0)
+        .find(|k| k.group() == target_group && k.level() == 0)
+        .or_else(|| candidates.iter().find(|k| k.group() == target_group))
+        .or_else(|| candidates.iter().find(|k| k.group() == 0 && k.level() == 0))
         .or_else(|| candidates.iter().find(|k| k.level() == 0))
         .or_else(|| candidates.first())?;
 
@@ -316,6 +332,11 @@ pub fn resolve_shifted_vc_with_active_gdk_layout(vc_code: i32) -> Option<Shifted
         qt_key,
         shift_consumed: consumed.contains(gdk::ModifierType::SHIFT_MASK),
     })
+}
+
+/// Resolves a shift-consumable `VC_*` key against XKB layout group 0 in the active GDK display.
+pub fn resolve_shifted_vc_with_active_gdk_layout(vc_code: i32) -> Option<ShiftedKeyResolution> {
+    resolve_shifted_vc_for_gdk_group(vc_code, 0)
 }
 
 /// Converts a CrossPaste persisted `VC_*` code to its `Qt::Key` integer code (respecting
@@ -549,8 +570,43 @@ where
     map
 }
 
+/// Pre-compiled KGlobalAccel shortcut maps across all 4 XKB keyboard layout groups (`0..=3`),
+/// built on the GTK main thread so the D-Bus worker can immediately match KWin's active layout
+/// group on startup and on live `org.kde.KeyboardLayouts.layoutChanged` signals without touching
+/// GDK from a background thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KdeCompiledShortcuts {
+    by_group: [HashMap<ShortcutAction, Option<i32>>; MAX_XKB_GROUPS],
+}
+
+impl KdeCompiledShortcuts {
+    /// Compiles `snapshot` for all 4 XKB layout groups using the active GDK display.
+    pub fn from_active_gdk_display(snapshot: &ShortcutsSnapshot) -> Self {
+        Self::with_group_resolver(snapshot, resolve_shifted_vc_for_gdk_group)
+    }
+
+    /// Pure constructor accepting an injected `(vc_code, group) -> Option<ShiftedKeyResolution>`
+    /// resolver for deterministic multi-layout testing.
+    pub fn with_group_resolver<R>(snapshot: &ShortcutsSnapshot, resolve_shifted: R) -> Self
+    where
+        R: Fn(i32, i32) -> Option<ShiftedKeyResolution> + Copy,
+    {
+        let by_group = std::array::from_fn(|group| {
+            let group_i32 = group as i32;
+            compile_kde_shortcut_map_with_resolver(snapshot, |vc| resolve_shifted(vc, group_i32))
+        });
+        Self { by_group }
+    }
+
+    /// Returns the compiled shortcut map for `group` (clamped to `0..MAX_XKB_GROUPS`).
+    pub fn for_group(&self, group: u32) -> &HashMap<ShortcutAction, Option<i32>> {
+        let idx = (group as usize).min(MAX_XKB_GROUPS - 1);
+        &self.by_group[idx]
+    }
+}
+
 struct KdeSyncState {
-    desired_map: HashMap<ShortcutAction, Option<i32>>,
+    compiled: KdeCompiledShortcuts,
     paused: bool,
 }
 
@@ -568,23 +624,26 @@ pub struct KdeGlobalShortcutsService {
 impl KdeGlobalShortcutsService {
     /// Starts the KDE `org.kde.kglobalaccel` background thread.
     ///
-    /// Resolves `initial_snapshot` against the active GDK keyboard layout on the calling (GTK main)
-    /// thread before spawning the D-Bus worker. Never blocks the GTK main thread.
-    pub fn start<F, C, R>(
+    /// Resolves `initial_snapshot` across all 4 XKB layout groups against the active GDK keyboard
+    /// layout on the calling (GTK main) thread before spawning the D-Bus worker. Never blocks the
+    /// GTK main thread.
+    pub fn start<F, C, R, K>(
         initial_snapshot: &ShortcutsSnapshot,
         suppression: Arc<HotkeySuppression>,
         on_trigger: F,
         on_conflicts: C,
         on_backend_ready: R,
+        on_keymap_changed: K,
     ) -> Self
     where
         F: Fn(GlobalHotkeyTrigger) + Send + Sync + 'static,
         C: Fn(HashSet<ShortcutAction>) + Send + Sync + 'static,
         R: Fn(bool) + Send + Sync + 'static,
+        K: Fn() + Send + Sync + 'static,
     {
-        let initial_desired = compile_kde_shortcut_map(initial_snapshot);
+        let compiled = KdeCompiledShortcuts::from_active_gdk_display(initial_snapshot);
         let state = Arc::new(Mutex::new(KdeSyncState {
-            desired_map: initial_desired,
+            compiled,
             paused: false,
         }));
         let sync_notify = Arc::new(Notify::new());
@@ -616,6 +675,7 @@ impl KdeGlobalShortcutsService {
                         on_trigger,
                         on_conflicts,
                         on_backend_ready,
+                        on_keymap_changed,
                     ));
                 } else {
                     tracing::warn!("Failed to build tokio runtime for KDE KGlobalAccel");
@@ -640,16 +700,16 @@ impl KdeGlobalShortcutsService {
         self.active.load(Ordering::Acquire)
     }
 
-    /// Updates all registered KDE global shortcuts to match `snapshot` (compiling keys against the
-    /// live GDK keyboard layout on the GTK main thread).
+    /// Updates all registered KDE global shortcuts to match `snapshot` (compiling keys across all
+    /// 4 XKB groups against the live GDK keyboard layout on the GTK main thread).
     pub fn update_shortcuts(&self, snapshot: &ShortcutsSnapshot) {
-        let desired_map = compile_kde_shortcut_map(snapshot);
+        let compiled = KdeCompiledShortcuts::from_active_gdk_display(snapshot);
         {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.desired_map = desired_map;
+            guard.compiled = compiled;
         }
         self.sync_notify.notify_one();
     }
@@ -852,6 +912,24 @@ async fn call_set_shortcut_keys(
         .map_err(|e| format!("KGlobalAccel.setShortcut decode: {e}"))
 }
 
+async fn query_kde_active_layout(conn: &zbus::Connection) -> u32 {
+    match tokio::time::timeout(
+        DBUS_CALL_TIMEOUT,
+        conn.call_method(
+            Some(KDE_KEYBOARD_BUS_NAME),
+            KDE_KEYBOARD_OBJECT_PATH,
+            Some(KDE_KEYBOARD_IFACE),
+            "getLayout",
+            &(),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(reply)) => reply.body().deserialize::<u32>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 async fn get_component_path(conn: &zbus::Connection) -> Result<OwnedObjectPath, String> {
     let reply = tokio::time::timeout(
         DBUS_CALL_TIMEOUT,
@@ -979,7 +1057,7 @@ async fn sync_kde_shortcuts(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_kde_shortcuts_loop<F, C, R>(
+async fn run_kde_shortcuts_loop<F, C, R, K>(
     state: Arc<Mutex<KdeSyncState>>,
     suppression: Arc<HotkeySuppression>,
     sync_notify: Arc<Notify>,
@@ -989,10 +1067,12 @@ async fn run_kde_shortcuts_loop<F, C, R>(
     on_trigger: F,
     on_conflicts: C,
     on_backend_ready: R,
+    on_keymap_changed: K,
 ) where
     F: Fn(GlobalHotkeyTrigger) + Send + Sync + 'static,
     C: Fn(HashSet<ShortcutAction>) + Send + Sync + 'static,
     R: Fn(bool) + Send + Sync + 'static,
+    K: Fn() + Send + Sync + 'static,
 {
     if stop_flag.load(Ordering::Acquire) {
         return;
@@ -1045,17 +1125,36 @@ async fn run_kde_shortcuts_loop<F, C, R>(
         return;
     };
 
+    // Subscribe to KDE keyboard layout switches (`org.kde.KeyboardLayouts` on `/Layouts`) before
+    // querying the initial layout so no switch is missed and single-layout -> multi-layout
+    // transitions are picked up automatically.
+    let mut layout_stream = match MatchRule::builder()
+        .msg_type(MessageType::Signal)
+        .interface(KDE_KEYBOARD_IFACE)
+        .and_then(|b| b.path(KDE_KEYBOARD_OBJECT_PATH))
+        .map(zbus::match_rule::Builder::build)
+    {
+        Ok(layout_rule) => zbus::MessageStream::for_match_rule(layout_rule, &conn, None)
+            .await
+            .ok(),
+        Err(_) => None,
+    };
+    let mut active_layout_group = query_kde_active_layout(&conn).await;
+
     let mut use_legacy_api = false;
     let mut was_paused = false;
     let mut applied_keys: HashMap<ShortcutAction, Option<i32>> = HashMap::new();
     let mut last_conflicts: HashSet<ShortcutAction> = HashSet::new();
 
-    // Perform initial registration for all 10 actions.
+    // Perform initial registration for all 10 actions using KWin's actual active layout group.
     let (initial_desired, initial_paused) = {
         let guard = state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (guard.desired_map.clone(), guard.paused)
+        (
+            guard.compiled.for_group(active_layout_group).clone(),
+            guard.paused,
+        )
     };
     let conflicts = sync_kde_shortcuts(
         &conn,
@@ -1076,11 +1175,19 @@ async fn run_kde_shortcuts_loop<F, C, R>(
 
     tracing::info!(
         component = %component_path,
+        active_layout_group,
         legacy_api = use_legacy_api,
         "Listening for KDE KGlobalAccel global shortcuts"
     );
 
     loop {
+        let next_layout_msg = async {
+            match layout_stream.as_mut() {
+                Some(ls) => ls.next().await,
+                None => std::future::pending().await,
+            }
+        };
+
         tokio::select! {
             _ = stop_notify.notified() => {
                 break;
@@ -1093,7 +1200,10 @@ async fn run_kde_shortcuts_loop<F, C, R>(
                     let guard = state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    (guard.desired_map.clone(), guard.paused)
+                    (
+                        guard.compiled.for_group(active_layout_group).clone(),
+                        guard.paused,
+                    )
                 };
                 let conflicts = sync_kde_shortcuts(
                     &conn,
@@ -1107,6 +1217,59 @@ async fn run_kde_shortcuts_loop<F, C, R>(
                 if !paused && conflicts != last_conflicts {
                     last_conflicts = conflicts.clone();
                     on_conflicts(conflicts);
+                }
+            }
+            maybe_layout = next_layout_msg => {
+                let Some(msg) = maybe_layout else {
+                    layout_stream = None;
+                    continue;
+                };
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(msg) = msg else {
+                    continue;
+                };
+                match msg.header().member().map(|m| m.as_str()) {
+                    Some("layoutChanged") => {
+                        if let Ok(new_group) = msg.body().deserialize::<u32>()
+                            && new_group != active_layout_group
+                        {
+                            tracing::debug!(
+                                prev = active_layout_group,
+                                next = new_group,
+                                "KDE active keyboard layout group changed; refreshing shortcuts"
+                            );
+                            active_layout_group = new_group;
+                            let (desired, paused) = {
+                                let guard = state
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                (
+                                    guard.compiled.for_group(active_layout_group).clone(),
+                                    guard.paused,
+                                )
+                            };
+                            let conflicts = sync_kde_shortcuts(
+                                &conn,
+                                &desired,
+                                paused,
+                                &mut was_paused,
+                                &mut applied_keys,
+                                &mut use_legacy_api,
+                            )
+                            .await;
+                            if !paused && conflicts != last_conflicts {
+                                last_conflicts = conflicts.clone();
+                                on_conflicts(conflicts);
+                            }
+                        }
+                    }
+                    Some("layoutListChanged") => {
+                        active_layout_group = query_kde_active_layout(&conn).await;
+                        on_keymap_changed();
+                    }
+                    _ => {}
                 }
             }
             maybe_msg = stream.next() => {
@@ -1421,5 +1584,67 @@ mod tests {
         assert_eq!(map.len(), PORTAL_SHORTCUT_ACTIONS.len());
         assert!(!map.contains_key(&ShortcutAction::Paste));
         assert!(map.contains_key(&ShortcutAction::ShowSearch));
+    }
+
+    #[test]
+    fn compiles_distinct_bindings_per_active_xkb_group_us_and_de() {
+        let mut snap = default_shortcuts_snapshot();
+        if let Some(remote) = snap
+            .bindings
+            .iter_mut()
+            .find(|b| b.action == ShortcutAction::PasteRemoteLast)
+        {
+            remote.keys = vec![
+                key(VC_META, "Super", true),
+                key(VC_SHIFT, "Shift", true),
+                key(VC_PERIOD, ".", false),
+            ];
+        }
+        let compiled = KdeCompiledShortcuts::with_group_resolver(&snap, |vc, group| match group {
+            0 => us_qwerty_shifted_fallback(vc),
+            1 => match vc {
+                VC_COMMA => Some(ShiftedKeyResolution {
+                    qt_key: b';' as i32,
+                    shift_consumed: true,
+                }),
+                VC_PERIOD => Some(ShiftedKeyResolution {
+                    qt_key: b':' as i32,
+                    shift_consumed: true,
+                }),
+                other => us_qwerty_shifted_fallback(other),
+            },
+            _ => us_qwerty_shifted_fallback(vc),
+        });
+
+        // Default ShowMain = Super+Shift+, -> group 0 (US) = Meta+<, group 1 (DE) = Meta+;.
+        assert_eq!(
+            compiled
+                .for_group(0)
+                .get(&ShortcutAction::ShowMain)
+                .copied()
+                .flatten(),
+            Some(QT_MOD_META | (b'<' as i32))
+        );
+        assert_eq!(
+            compiled
+                .for_group(1)
+                .get(&ShortcutAction::ShowMain)
+                .copied()
+                .flatten(),
+            Some(QT_MOD_META | (b';' as i32))
+        );
+        assert_eq!(
+            compiled
+                .for_group(1)
+                .get(&ShortcutAction::PasteRemoteLast)
+                .copied()
+                .flatten(),
+            Some(QT_MOD_META | (b':' as i32))
+        );
+        // Out-of-range group indices clamp cleanly without panicking.
+        assert_eq!(
+            compiled.for_group(99).get(&ShortcutAction::ShowSearch),
+            compiled.for_group(3).get(&ShortcutAction::ShowSearch)
+        );
     }
 }
