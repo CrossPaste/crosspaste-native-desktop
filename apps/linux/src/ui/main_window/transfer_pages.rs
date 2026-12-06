@@ -2,27 +2,27 @@
 //! `PasteExportContentView.kt` / `PasteImportContentView.kt`, macOS `StorageViews.swift`,
 //! and Windows `StorageViews.cs`).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crosspaste_ui_core::{NotificationMessageType, PasteKind, TextArg, ThemePalette};
+use crosspaste_ui_core::{NotificationMessageType, PasteKind, TextArg};
 use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
 
-use crate::color::{ArgbColor, format_css_u32};
 use crate::icons::CrossPasteIcon;
 use crate::main_window_model::{
     EXPORTABLE_PASTE_KINDS, ImportOutcomeModel, ImportOutcomePresentation, clamp_transfer_progress,
-    export_kind_icon, export_kind_label_key, format_selected_import_file_details,
-    transfer_progress_percent,
+    export_kind_css_class, export_kind_icon, export_kind_label_key,
+    format_selected_import_file_details, transfer_progress_percent,
 };
 use crate::ui::icons::icon_image;
 use crate::ui::main_window::MainWindowController;
 use crate::ui::main_window::widgets::{
-    DIVIDER_INSET_NORMAL, SettingRowOptions, WrapFlowBox, apply_inline_css, open_file_chooser,
-    open_folder_chooser, section_header, setting_counter_control, setting_list_item,
-    setting_list_item_with_options, setting_section_card, setting_switch_item,
+    DIVIDER_INSET_NORMAL, SettingRowOptions, WrapFlowBox, open_file_chooser, open_folder_chooser,
+    section_header, setting_counter_control, setting_list_item, setting_list_item_with_options,
+    setting_section_card, setting_switch_item,
 };
 use crate::ui::paste_card::sanitize_for_gtk_label;
 
@@ -93,14 +93,48 @@ impl TransferBottomBarHandle {
     }
 }
 
+/// Weak handle to mounted Export type chips so toggling selection updates chip classes
+/// in place without tearing down the page or disturbing keyboard focus.
+#[derive(Clone)]
+pub struct ActiveExportChipsHandle {
+    chips: Vec<(PasteKind, glib::WeakRef<gtk4::Button>)>,
+}
+
+impl ActiveExportChipsHandle {
+    /// Synchronizes every mounted chip's `cp-selected` class in place.
+    /// Returns `false` if any underlying button has been dropped.
+    pub fn sync_selected(&self, selected_kinds: &HashSet<PasteKind>) -> bool {
+        if self.chips.is_empty() {
+            return false;
+        }
+        for (kind, weak_btn) in &self.chips {
+            let Some(btn) = weak_btn.upgrade() else {
+                return false;
+            };
+            if selected_kinds.contains(kind) {
+                btn.add_css_class("cp-selected");
+            } else {
+                btn.remove_css_class("cp-selected");
+            }
+        }
+        true
+    }
+}
+
 // ============================================================================
 // Export Route (`PasteExportContentView.kt`)
 // ============================================================================
 
-/// Builds the Export page body and its fixed bottom bar (`InnerScaffold.bottomBar`).
+/// Builds the Export page body, its fixed bottom bar (`InnerScaffold.bottomBar`), and weak
+/// in-place handles for the bottom bar and type chips.
 pub fn build_export_page(
     ctrl: &Rc<MainWindowController>,
-) -> (gtk4::Widget, gtk4::Widget, TransferBottomBarHandle) {
+) -> (
+    gtk4::Widget,
+    gtk4::Widget,
+    TransferBottomBarHandle,
+    ActiveExportChipsHandle,
+) {
     let palette = ctrl.palette.get();
     let state = ctrl.export_state.borrow().clone();
     let is_exporting = state.is_exporting;
@@ -125,14 +159,17 @@ pub fn build_export_page(
     flow.set_margin_start(16);
     flow.set_margin_end(16);
 
+    let mut chip_refs = Vec::with_capacity(EXPORTABLE_PASTE_KINDS.len());
     for kind in EXPORTABLE_PASTE_KINDS {
         let selected = state.selected_kinds.contains(&kind);
         let label = ctrl.translate(export_kind_label_key(kind));
-        let chip = build_export_type_chip(ctrl, palette, kind, &label, selected, !is_exporting);
+        let chip = build_export_type_chip(ctrl, kind, &label, selected, !is_exporting);
+        chip_refs.push((kind, chip.downgrade()));
         flow.append(&chip);
     }
     type_card.append(&flow);
     root.append(&type_card);
+    let chips_handle = ActiveExportChipsHandle { chips: chip_refs };
 
     // 2. Advanced filtering (`Export tagged items only`, `Max backup file size` toggle + counter)
     root.append(&section_header(
@@ -218,52 +255,25 @@ pub fn build_export_page(
         },
     );
 
-    (root.upcast(), bottom_bar, handle)
+    (root.upcast(), bottom_bar, handle, chips_handle)
 }
 
 fn build_export_type_chip(
     ctrl: &Rc<MainWindowController>,
-    palette: ThemePalette,
     kind: PasteKind,
     label: &str,
     selected: bool,
     enabled: bool,
 ) -> gtk4::Button {
-    let pair = palette.paste_type_icons.for_kind(kind);
-
     let btn = gtk4::Button::new();
     btn.add_css_class("cp-export-type-chip");
+    btn.add_css_class(export_kind_css_class(kind));
     if selected {
         btn.add_css_class("cp-selected");
     }
     btn.set_sensitive(enabled);
     btn.set_valign(gtk4::Align::Center);
     btn.set_halign(gtk4::Align::Start);
-
-    if selected {
-        let bg = format_css_u32(pair.bg_color);
-        let hover_bg = ArgbColor::from_u32(pair.bg_color)
-            .with_alpha(0.85)
-            .to_css_rgba();
-        let fg = format_css_u32(pair.color);
-        apply_inline_css(
-            &btn,
-            &format!(
-                "button.cp-export-type-chip.cp-selected {{ \
-                    background-color: {bg}; \
-                    color: {fg}; \
-                    border-color: transparent; \
-                 }} \
-                 button.cp-export-type-chip.cp-selected:hover {{ \
-                    background-color: {hover_bg}; \
-                 }} \
-                 button.cp-export-type-chip.cp-selected .cp-export-chip-icon, \
-                 button.cp-export-type-chip.cp-selected .cp-export-chip-label {{ \
-                    color: {fg}; \
-                 }}"
-            ),
-        );
-    }
 
     let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     inner.set_valign(gtk4::Align::Center);

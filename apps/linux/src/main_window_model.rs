@@ -1331,6 +1331,19 @@ pub const fn export_kind_icon(kind: PasteKind) -> CrossPasteIcon {
     }
 }
 
+/// CSS modifier class naming the per-`PasteKind` palette for `ExportTypeChip` selected styling.
+pub const fn export_kind_css_class(kind: PasteKind) -> &'static str {
+    match kind {
+        PasteKind::Text | PasteKind::Unknown => "cp-export-kind-text",
+        PasteKind::Url => "cp-export-kind-url",
+        PasteKind::Html => "cp-export-kind-html",
+        PasteKind::Rtf => "cp-export-kind-rtf",
+        PasteKind::Image => "cp-export-kind-image",
+        PasteKind::File => "cp-export-kind-file",
+        PasteKind::Color => "cp-export-kind-color",
+    }
+}
+
 /// Clamps raw transfer progress values into `0.0..=1.0`, mapping NaN/negative to `0.0`.
 #[inline]
 pub fn clamp_transfer_progress(raw: f32) -> f32 {

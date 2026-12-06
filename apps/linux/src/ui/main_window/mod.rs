@@ -278,6 +278,7 @@ pub struct MainWindowController {
     active_network_counters: RefCell<Option<settings_pages::ActiveNetworkCounters>>,
     pub active_pairing_code_view: RefCell<Option<devices_pages::ActivePairingCodeView>>,
     active_transfer_bottom_bar: RefCell<Option<transfer_pages::TransferBottomBarHandle>>,
+    active_export_chips: RefCell<Option<transfer_pages::ActiveExportChipsHandle>>,
     pub cli_status: RefCell<Option<CliToolStatus>>,
     pub ocr_env: RefCell<Option<crate::ocr::LinuxOcrEnvironment>>,
     pub cli_installing: Cell<bool>,
@@ -559,6 +560,7 @@ impl MainWindowController {
             active_network_counters: RefCell::new(None),
             active_pairing_code_view: RefCell::new(None),
             active_transfer_bottom_bar: RefCell::new(None),
+            active_export_chips: RefCell::new(None),
             cli_status: RefCell::new(None),
             ocr_env: RefCell::new(None),
             cli_installing: Cell::new(false),
@@ -2316,6 +2318,7 @@ impl MainWindowController {
         self.active_network_counters.borrow_mut().take();
         self.active_pairing_code_view.borrow_mut().take();
         self.active_transfer_bottom_bar.borrow_mut().take();
+        self.active_export_chips.borrow_mut().take();
         clear_box(&self.content_container);
         clear_box(&self.content_bottom_bar_host);
         self.content_bottom_bar_host.set_visible(false);
@@ -2360,10 +2363,12 @@ impl MainWindowController {
                 body
             }
             MainWindowRoute::ExportData => {
-                let (body, bottom_bar, handle) = transfer_pages::build_export_page(self);
+                let (body, bottom_bar, handle, chips_handle) =
+                    transfer_pages::build_export_page(self);
                 self.content_bottom_bar_host.append(&bottom_bar);
                 self.content_bottom_bar_host.set_visible(true);
                 *self.active_transfer_bottom_bar.borrow_mut() = Some(handle);
+                *self.active_export_chips.borrow_mut() = Some(chips_handle);
                 body
             }
             MainWindowRoute::NotificationCenter => {
@@ -2789,10 +2794,34 @@ impl MainWindowController {
     }
 
     pub fn toggle_export_kind(self: &Rc<Self>, kind: PasteKind) {
-        if self.export_state.borrow_mut().toggle_kind(kind)
-            && self.router.borrow().current_route() == MainWindowRoute::ExportData
-        {
-            self.render_content();
+        let updated = {
+            let mut st = self.export_state.borrow_mut();
+            if !st.toggle_kind(kind) {
+                return;
+            }
+            (
+                st.selected_kinds.clone(),
+                st.is_exporting,
+                st.progress,
+                st.can_export(),
+            )
+        };
+        if self.router.borrow().current_route() == MainWindowRoute::ExportData {
+            let (selected_kinds, running, progress, can_export) = updated;
+            let chips_ok = self
+                .active_export_chips
+                .borrow()
+                .as_ref()
+                .is_some_and(|h| h.sync_selected(&selected_kinds));
+            let bar_ok = self
+                .active_transfer_bottom_bar
+                .borrow()
+                .as_ref()
+                .filter(|h| h.mode() == transfer_pages::TransferBottomBarMode::Export)
+                .is_some_and(|h| h.sync(self, running, progress, can_export));
+            if !(chips_ok && bar_ok) {
+                self.render_content();
+            }
         }
     }
 
@@ -4667,6 +4696,94 @@ pub(crate) mod tests {
                 row_ys.len() >= 2,
                 "7 export chips should wrap across at least 2 rows inside 439px pane (got y={row_ys:?})"
             );
+
+            // Verify selected chip icon & label inherit the paste type's foreground color,
+            // and unselected chip reverts to generic muted/onSurface foregrounds.
+            let url_chip = &chips[1];
+            assert!(url_chip.has_css_class("cp-export-kind-url"));
+            let url_pair = palette.paste_type_icons.for_kind(PasteKind::Url);
+            let expected_url_fg = crate::color::ArgbColor::from_u32(url_pair.color);
+            let mut url_icons: Vec<gtk4::Image> = Vec::new();
+            collect_widgets(url_chip.upcast_ref(), &mut url_icons);
+            let mut url_labels: Vec<gtk4::Label> = Vec::new();
+            collect_widgets(url_chip.upcast_ref(), &mut url_labels);
+            assert_eq!(url_icons.len(), 1);
+            assert_eq!(url_labels.len(), 1);
+            let rgba_close = |actual: gdk::RGBA, exp: crate::color::ArgbColor| {
+                let (er, eg, eb, ea) = (
+                    f32::from(exp.r) / 255.0,
+                    f32::from(exp.g) / 255.0,
+                    f32::from(exp.b) / 255.0,
+                    f32::from(exp.a) / 255.0,
+                );
+                (actual.red() - er).abs() < 0.02
+                    && (actual.green() - eg).abs() < 0.02
+                    && (actual.blue() - eb).abs() < 0.02
+                    && (actual.alpha() - ea).abs() < 0.02
+            };
+            #[allow(deprecated)]
+            let sel_icon_color = url_icons[0].style_context().color();
+            #[allow(deprecated)]
+            let sel_label_color = url_labels[0].style_context().color();
+            assert!(
+                rgba_close(sel_icon_color, expected_url_fg),
+                "Selected Url chip icon must inherit type color {expected_url_fg:?}, got {sel_icon_color:?}"
+            );
+            assert!(
+                rgba_close(sel_label_color, expected_url_fg),
+                "Selected Url chip label must inherit type color {expected_url_fg:?}, got {sel_label_color:?}"
+            );
+
+            // Focus Url chip and toggle it via click (keyboard Space equivalent):
+            // must update in place without rebuilding widgets or losing keyboard focus.
+            assert!(
+                url_chip.grab_focus(),
+                "Url export chip should accept keyboard focus"
+            );
+            while ctx.iteration(false) {}
+            assert_eq!(
+                gtk4::prelude::GtkWindowExt::focus(&ctrl.window).as_ref(),
+                Some(url_chip.upcast_ref::<gtk4::Widget>()),
+                "Window focus must be on Url export chip before toggle"
+            );
+            url_chip.emit_clicked();
+            while ctx.iteration(false) {}
+            assert!(
+                !url_chip.has_css_class("cp-selected"),
+                "Clicking focused Url chip must deselect it in place"
+            );
+            assert_eq!(
+                gtk4::prelude::GtkWindowExt::focus(&ctrl.window).as_ref(),
+                Some(url_chip.upcast_ref::<gtk4::Widget>()),
+                "Toggling an export chip must preserve keyboard focus on the same button"
+            );
+            #[allow(deprecated)]
+            let unsel_icon_color = url_icons[0].style_context().color();
+            #[allow(deprecated)]
+            let unsel_label_color = url_labels[0].style_context().color();
+            assert!(
+                rgba_close(
+                    unsel_icon_color,
+                    crate::color::ArgbColor::from_u32(palette.scheme.on_surface_variant)
+                ),
+                "Unselected Url chip icon must revert to on_surface_variant, got {unsel_icon_color:?}"
+            );
+            assert!(
+                rgba_close(
+                    unsel_label_color,
+                    crate::color::ArgbColor::from_u32(palette.scheme.on_surface)
+                ),
+                "Unselected Url chip label must revert to on_surface, got {unsel_label_color:?}"
+            );
+            // Toggle Url chip back to selected and confirm focus still stays on it.
+            url_chip.emit_clicked();
+            while ctx.iteration(false) {}
+            assert!(url_chip.has_css_class("cp-selected"));
+            assert_eq!(
+                gtk4::prelude::GtkWindowExt::focus(&ctrl.window).as_ref(),
+                Some(url_chip.upcast_ref::<gtk4::Widget>())
+            );
+            drop((url_icons, url_labels));
 
             // Toggle Max backup file size switch to reveal counter row.
             assert!(

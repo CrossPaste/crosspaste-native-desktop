@@ -7,7 +7,9 @@ use crosspaste_ui_core::{ThemePalette, with_alpha};
 
 use crate::color::{ArgbColor, format_css_u32};
 use crate::layout_metrics::SearchWindowMetrics;
-use crate::main_window_model::format_css_font_family;
+use crate::main_window_model::{
+    EXPORTABLE_PASTE_KINDS, export_kind_css_class, format_css_font_family,
+};
 
 /// Progress bar fill color matching Kotlin `PasteProgressbar.kt` (`Color(0xFFC3FF93)`).
 pub const SYNC_PROGRESS_FILL_ARGB: u32 = 0xFFC3_FF93;
@@ -207,6 +209,28 @@ pub fn build_search_window_css(
         "0 2px 6px rgba(0, 0, 0, 0.08)"
     };
     let fab_border = format_css_u32(with_alpha(palette.success.color, 0.25));
+    let mut export_chip_kind_css = String::new();
+    for kind in EXPORTABLE_PASTE_KINDS {
+        use std::fmt::Write;
+        let cls = export_kind_css_class(kind);
+        let pair = palette.paste_type_icons.for_kind(kind);
+        let bg = format_css_u32(pair.bg_color);
+        let hover_bg = format_css_u32(with_alpha(pair.bg_color, 0.85));
+        let fg = format_css_u32(pair.color);
+        let _ = write!(
+            &mut export_chip_kind_css,
+            "button.cp-export-type-chip.{cls}.cp-selected {{\n    \
+                 background-image: none;\n    \
+                 background-color: {bg};\n    \
+                 color: {fg};\n    \
+                 border-color: transparent;\n\
+             }}\n\
+             button.cp-export-type-chip.{cls}.cp-selected:hover {{\n    \
+                 background-image: none;\n    \
+                 background-color: {hover_bg};\n\
+             }}\n"
+        );
+    }
     let font_rule = format_css_font_family(font_family)
         .map(|fam| {
             format!(
@@ -2177,12 +2201,15 @@ button.cp-export-type-chip:disabled {{
     opacity: 0.55;
 }}
 
-button.cp-export-type-chip .cp-export-chip-icon {{
+button.cp-export-type-chip:not(.cp-selected) .cp-export-chip-icon {{
     color: {on_surface_variant};
 }}
 
-button.cp-export-type-chip .cp-export-chip-label {{
+button.cp-export-type-chip:not(.cp-selected) .cp-export-chip-label {{
     color: {on_surface};
+}}
+
+button.cp-export-type-chip .cp-export-chip-label {{
     font-size: 12px;
     font-weight: 400;
 }}
@@ -2190,6 +2217,8 @@ button.cp-export-type-chip .cp-export-chip-label {{
 button.cp-export-type-chip.cp-selected .cp-export-chip-label {{
     font-weight: 500;
 }}
+
+{export_chip_kind_css}
 
 .cp-import-empty-picker {{
     padding: 24px 16px;
@@ -3555,6 +3584,13 @@ mod tests {
             assert!(css.contains(".cp-proxy-radio-ring.cp-selected"));
             assert!(css.contains("button.cp-proxy-save-btn"));
             assert!(css.contains("button.cp-export-type-chip"));
+            assert!(
+                css.contains("button.cp-export-type-chip:not(.cp-selected) .cp-export-chip-icon")
+            );
+            assert!(
+                css.contains("button.cp-export-type-chip:not(.cp-selected) .cp-export-chip-label")
+            );
+            assert!(css.contains("button.cp-export-type-chip.cp-export-kind-url.cp-selected"));
             assert!(css.contains(".cp-import-hero-badge"));
             assert!(css.contains("button.cp-import-browse-btn"));
             assert!(css.contains("button.cp-import-remove-btn"));
