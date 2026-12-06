@@ -5,9 +5,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crosspaste_ui_core::{
-    ChangelogEntry, ExportRequest, ImportResult, NotificationMessageType, PairedDeviceViewModel,
-    PairingRole, PairingSessionState, PairingSessionViewModel, PasteKind, ShortcutAction,
-    ShortcutKeyViewModel, format_storage_bytes, is_valid_ipv4, is_valid_port,
+    ChangelogEntry, CliSymlinkState, ExportRequest, ImportResult, NotificationMessageType,
+    PairedDeviceViewModel, PairingRole, PairingSessionState, PairingSessionViewModel, PasteKind,
+    PluginItemViewModel, ShortcutAction, ShortcutKeyViewModel, format_storage_bytes, is_valid_ipv4,
+    is_valid_port,
 };
 use qrcodegen::{QrCode, QrCodeEcc};
 
@@ -366,6 +367,29 @@ fn append_linkified(text: &str, out: &mut Vec<ChangelogInlineSegment>) {
     }
 }
 
+/// Structural line classification for changelog markdown bodies matching Kotlin
+/// `ChangeLogContentView.kt`, macOS `ChangeLogView.swift`, and Windows `ChangeLogPageView.cs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangelogLineKind {
+    Blank,
+    Heading(String),
+    Bullet(String),
+    Body(String),
+}
+
+pub fn parse_changelog_line(line: &str) -> ChangelogLineKind {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        ChangelogLineKind::Blank
+    } else if let Some(rest) = trimmed.strip_prefix("## ") {
+        ChangelogLineKind::Heading(rest.trim().to_owned())
+    } else if let Some(rest) = trimmed.strip_prefix("- ") {
+        ChangelogLineKind::Bullet(rest.trim().to_owned())
+    } else {
+        ChangelogLineKind::Body(trimmed.to_owned())
+    }
+}
+
 /// Selects the primary (current-version) changelog entry and remaining historical entries,
 /// matching Kotlin `ChangeLogContentView.kt`.
 pub fn select_changelog_entries(
@@ -454,6 +478,132 @@ impl ProxySettingsHelper {
     }
 }
 
+/// CLI tool status presentation helpers matching macOS `CliToolView` & Windows `CliToolPresentation`.
+pub struct CliToolPresentation;
+
+impl CliToolPresentation {
+    pub fn title_key(state: CliSymlinkState) -> &'static str {
+        match state {
+            CliSymlinkState::Probing
+            | CliSymlinkState::BinaryMissing
+            | CliSymlinkState::ExternallyManaged => "command_line",
+            CliSymlinkState::Installed
+            | CliSymlinkState::NotInstalled
+            | CliSymlinkState::NeedsRepair
+            | CliSymlinkState::Translocated
+            | CliSymlinkState::Conflict => "install_cli_tool",
+        }
+    }
+
+    pub fn subtitle_key(state: CliSymlinkState, is_debug: bool) -> &'static str {
+        match state {
+            CliSymlinkState::Translocated => "cli_tool_translocated_desc",
+            CliSymlinkState::Conflict => "cli_tool_conflict_desc",
+            CliSymlinkState::ExternallyManaged => "cli_tool_external_desc",
+            CliSymlinkState::BinaryMissing => {
+                if is_debug {
+                    "cli_binary_missing_dev_desc"
+                } else {
+                    "cli_binary_missing_desc"
+                }
+            }
+            CliSymlinkState::NotInstalled
+            | CliSymlinkState::NeedsRepair
+            | CliSymlinkState::Installed
+            | CliSymlinkState::Probing => "install_cli_tool_desc",
+        }
+    }
+
+    pub fn is_actionable(state: CliSymlinkState) -> bool {
+        matches!(
+            state,
+            CliSymlinkState::NotInstalled | CliSymlinkState::NeedsRepair
+        )
+    }
+
+    pub fn action_key(state: CliSymlinkState) -> &'static str {
+        if state == CliSymlinkState::NeedsRepair {
+            "repair"
+        } else {
+            "install"
+        }
+    }
+}
+
+/// Formats the plugin identity metadata line shown in the enable-consent dialog, matching
+/// Kotlin `PluginsContentView.kt`, macOS `PluginsExtensionView`, and Windows `PluginsModalOverlay`.
+pub fn format_plugin_metadata_line(plugin: &PluginItemViewModel) -> String {
+    let id_part = plugin.id.as_deref().unwrap_or(&plugin.directory_name);
+    let version_part = plugin
+        .version
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(|v| format!(" {v}"))
+        .unwrap_or_default();
+    let types_part = plugin.paste_types.join(", ");
+    format!("{id_part}{version_part} · {types_part}")
+}
+
+/// Verifies whether a pending enable-consent plugin still matches the latest scanned manifest
+/// (manifest drift guard matching macOS `PluginsExtensionView` & Windows `PluginsModalOverlay`).
+pub fn plugin_consent_still_valid(
+    pending: &PluginItemViewModel,
+    updated_plugins: &[PluginItemViewModel],
+) -> bool {
+    updated_plugins.iter().any(|latest| {
+        latest.directory_path == pending.directory_path
+            && latest.id == pending.id
+            && latest.version == pending.version
+            && latest.paste_types == pending.paste_types
+            && latest.hosts == pending.hosts
+            && latest.toggleable
+    })
+}
+
+/// Adds `code` to an ordered OCR language list if absent.
+pub fn add_ocr_language(langs: &[String], code: &str) -> Vec<String> {
+    let trimmed = code.trim();
+    let mut next = langs.to_vec();
+    if !trimmed.is_empty() && !next.iter().any(|existing| existing == trimmed) {
+        next.push(trimmed.to_owned());
+    }
+    next
+}
+
+/// Removes `code` from an ordered OCR language list.
+pub fn remove_ocr_language(langs: &[String], code: &str) -> Vec<String> {
+    langs
+        .iter()
+        .filter(|l| l.as_str() != code)
+        .cloned()
+        .collect()
+}
+
+/// Moves an OCR language entry from `from` to `to`, clamping out-of-bounds operations safely.
+pub fn move_ocr_language(langs: &[String], from: usize, to: usize) -> Vec<String> {
+    if from >= langs.len() || to >= langs.len() || from == to {
+        return langs.to_vec();
+    }
+    let mut next = langs.to_vec();
+    let item = next.remove(from);
+    next.insert(to, item);
+    next
+}
+
+/// Relative-time refresh interval for the Notification Center matching macOS & Windows:
+/// 1s when the newest notification is less than 60s old, otherwise 30s.
+pub fn notification_relative_time_interval_ms(newest_created_at_ms: i64, now_ms: i64) -> u64 {
+    if now_ms.saturating_sub(newest_created_at_ms) < 60_000 {
+        1_000
+    } else {
+        30_000
+    }
+}
+
+/// Delay between local-only clipboard copy and opening the external composer for share platforms
+/// that require pasting the copied text (`Facebook`, `LinkedIn`, `Mail`), matching Kotlin/macOS/Windows.
+pub const SHARE_COPY_BEFORE_OPEN_DELAY_MS: u64 = 2_000;
+
 /// Share platform definition matching Kotlin `DesktopAppShareService.kt` (exact 8 platforms & colors).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SharePlatform {
@@ -505,23 +655,47 @@ impl SharePlatform {
         }
     }
 
-    /// `(background_argb, icon_tint_argb)` matching Kotlin `share/*.kt`.
-    pub const fn colors(self) -> (u32, u32) {
+    /// Rounded tile background ARGB matching Kotlin `AppSharePlatform.ButtonPlatform()`,
+    /// macOS `SharePlatform.badgeBackgroundARGB`, and Windows `SharePlatform`.
+    pub const fn badge_background_argb(self) -> u32 {
         match self {
-            Self::X => (0xFFF2_F2F2, 0xFF11_1111),
-            Self::Weibo => (0xFFFD_ECEE, 0xFFE6_162D),
-            Self::Facebook => (0xFFE7_F3FF, 0xFF18_77F2),
-            Self::Reddit => (0xFFFF_E9E0, 0xFFFF_4500),
-            Self::LinkedIn => (0xFFF5_F5F5, 0xFF00_77B5),
-            Self::Telegram => (0xFFE9_F6FB, 0xFF24_A1DE),
-            Self::Mail => (0xFFE8_F0FE, 0xFF42_85F4),
-            Self::Clipboard => (0xFFF1_F3F4, 0xFF5F_6368),
+            Self::X => 0xFFF2_F2F2,
+            Self::Weibo => 0xFFFD_ECEE,
+            Self::Facebook => 0xFFE7_F3FF,
+            Self::Reddit => 0xFFFF_E9E0,
+            Self::LinkedIn => 0xFFF5_F5F5,
+            Self::Telegram => 0xFFE9_F6FB,
+            Self::Mail => 0xFFE8_F0FE,
+            Self::Clipboard => 0xFFF1_F3F4,
         }
     }
 
-    /// Builds the external share URL for browser/email platforms (`None` for Clipboard).
-    pub fn build_url(self, title: &str, share_text: &str, download_url: &str) -> Option<String> {
-        let enc_text = percent_encode_query(share_text);
+    /// Explicit tint ARGB for monochrome symbolic icons (`None` preserves original colors for
+    /// multicolor brand SVGs), matching macOS `SharePlatform.iconTintARGB`.
+    pub const fn icon_tint_argb(self) -> Option<u32> {
+        match self {
+            Self::X => Some(0xFF00_0000),
+            Self::Weibo | Self::Facebook | Self::Reddit | Self::LinkedIn | Self::Telegram => None,
+            Self::Mail => Some(0xFF42_85F4),
+            Self::Clipboard => Some(0xFF5F_6368),
+        }
+    }
+
+    /// Platforms that copy `shareText` to the clipboard (`local_only = true`) and emit a
+    /// `copy_successful` toast before opening the target app or web composer.
+    pub const fn copies_before_opening(self) -> bool {
+        matches!(
+            self,
+            Self::Facebook | Self::LinkedIn | Self::Mail | Self::Clipboard
+        )
+    }
+
+    /// Builds the external share URL for browser/email platforms (`None` for Clipboard),
+    /// matching Kotlin `DesktopAppShareService.kt` and macOS `ShareService.shareURL`.
+    pub fn build_url(self, title: &str, content: &str, download_url: &str) -> Option<String> {
+        let share_text = format!("{content}\n{download_url}");
+        let enc_text = percent_encode_query(&share_text);
+        let enc_content = percent_encode_query(content);
         let enc_title = percent_encode_query(title);
         let enc_url = percent_encode_query(download_url);
         match self {
@@ -538,8 +712,10 @@ impl SharePlatform {
             Self::LinkedIn => Some(format!(
                 "https://www.linkedin.com/sharing/share-offsite/?mini=true&url={enc_url}"
             )),
-            Self::Telegram => Some(format!("https://t.me/share/url?text={enc_text}")),
-            Self::Mail => Some(format!("mailto:?subject={enc_title}&body={enc_text}")),
+            Self::Telegram => Some(format!(
+                "https://t.me/share/url?url={enc_url}&text={enc_content}"
+            )),
+            Self::Mail => Some("mailto:".to_owned()),
             Self::Clipboard => None,
         }
     }
@@ -1821,8 +1997,161 @@ mod tests {
                 "https://crosspaste.com/en/download",
             )
             .unwrap();
-        assert!(url.starts_with("https://x.com/intent/post?text=Hello%20world"));
+        assert_eq!(
+            url,
+            "https://x.com/intent/post?text=Hello%20world%0Ahttps%3A%2F%2Fcrosspaste.com%2Fen%2Fdownload"
+        );
+        let tg = SharePlatform::Telegram
+            .build_url(
+                "Try CrossPaste",
+                "Hello world",
+                "https://crosspaste.com/en/download",
+            )
+            .unwrap();
+        assert_eq!(
+            tg,
+            "https://t.me/share/url?url=https%3A%2F%2Fcrosspaste.com%2Fen%2Fdownload&text=Hello%20world"
+        );
+        assert_eq!(
+            SharePlatform::Mail.build_url("t", "x", "u").as_deref(),
+            Some("mailto:")
+        );
         assert!(SharePlatform::Clipboard.build_url("t", "x", "u").is_none());
+
+        assert!(SharePlatform::Facebook.copies_before_opening());
+        assert!(SharePlatform::LinkedIn.copies_before_opening());
+        assert!(SharePlatform::Mail.copies_before_opening());
+        assert!(SharePlatform::Clipboard.copies_before_opening());
+        assert!(!SharePlatform::X.copies_before_opening());
+        assert!(!SharePlatform::Weibo.copies_before_opening());
+        assert!(!SharePlatform::Reddit.copies_before_opening());
+        assert!(!SharePlatform::Telegram.copies_before_opening());
+
+        // Multicolor brand SVGs preserve original colors; symbolic icons receive explicit tints.
+        assert!(SharePlatform::Weibo.icon_tint_argb().is_none());
+        assert!(SharePlatform::Facebook.icon_tint_argb().is_none());
+        assert!(SharePlatform::Reddit.icon_tint_argb().is_none());
+        assert!(SharePlatform::LinkedIn.icon_tint_argb().is_none());
+        assert!(SharePlatform::Telegram.icon_tint_argb().is_none());
+        assert_eq!(SharePlatform::X.icon_tint_argb(), Some(0xFF00_0000));
+        assert_eq!(SharePlatform::Mail.icon_tint_argb(), Some(0xFF42_85F4));
+        assert_eq!(SharePlatform::Clipboard.icon_tint_argb(), Some(0xFF5F_6368));
+    }
+
+    #[test]
+    fn changelog_line_parser_classifies_headings_bullets_blanks_and_body() {
+        assert_eq!(parse_changelog_line("   "), ChangelogLineKind::Blank);
+        assert_eq!(
+            parse_changelog_line("## New Features "),
+            ChangelogLineKind::Heading("New Features".into())
+        );
+        assert_eq!(
+            parse_changelog_line("  - Added **MCP** support"),
+            ChangelogLineKind::Bullet("Added **MCP** support".into())
+        );
+        assert_eq!(
+            parse_changelog_line("Additional details"),
+            ChangelogLineKind::Body("Additional details".into())
+        );
+    }
+
+    #[test]
+    fn cli_tool_presentation_matches_macos_and_windows_keys() {
+        assert_eq!(
+            CliToolPresentation::title_key(CliSymlinkState::Installed),
+            "install_cli_tool"
+        );
+        assert_eq!(
+            CliToolPresentation::title_key(CliSymlinkState::ExternallyManaged),
+            "command_line"
+        );
+        assert_eq!(
+            CliToolPresentation::subtitle_key(CliSymlinkState::BinaryMissing, false),
+            "cli_binary_missing_desc"
+        );
+        assert_eq!(
+            CliToolPresentation::subtitle_key(CliSymlinkState::BinaryMissing, true),
+            "cli_binary_missing_dev_desc"
+        );
+        assert!(CliToolPresentation::is_actionable(
+            CliSymlinkState::NotInstalled
+        ));
+        assert!(CliToolPresentation::is_actionable(
+            CliSymlinkState::NeedsRepair
+        ));
+        assert!(!CliToolPresentation::is_actionable(
+            CliSymlinkState::Installed
+        ));
+        assert_eq!(
+            CliToolPresentation::action_key(CliSymlinkState::NotInstalled),
+            "install"
+        );
+        assert_eq!(
+            CliToolPresentation::action_key(CliSymlinkState::NeedsRepair),
+            "repair"
+        );
+    }
+
+    #[test]
+    fn ocr_language_order_and_notification_timer_helpers() {
+        let langs = vec!["eng".to_owned(), "chi_sim".to_owned(), "jpn".to_owned()];
+        assert_eq!(
+            move_ocr_language(&langs, 2, 0),
+            vec!["jpn", "eng", "chi_sim"]
+        );
+        assert_eq!(move_ocr_language(&langs, 1, 1), langs);
+        assert_eq!(move_ocr_language(&langs, 9, 0), langs);
+        assert_eq!(
+            add_ocr_language(&langs, "kor"),
+            vec!["eng", "chi_sim", "jpn", "kor"]
+        );
+        assert_eq!(add_ocr_language(&langs, "eng"), langs);
+        assert_eq!(remove_ocr_language(&langs, "chi_sim"), vec!["eng", "jpn"]);
+
+        assert_eq!(
+            notification_relative_time_interval_ms(10_000, 40_000),
+            1_000
+        );
+        assert_eq!(
+            notification_relative_time_interval_ms(10_000, 75_000),
+            30_000
+        );
+    }
+
+    #[test]
+    fn plugin_consent_drift_guard_and_metadata_line() {
+        let base = PluginItemViewModel {
+            id: Some("com.crosspaste.translate".into()),
+            directory_name: "translate".into(),
+            directory_path: "/tmp/plugins/translate".into(),
+            display_name: "Translate".into(),
+            version: Some("1.0.0".into()),
+            paste_types: vec!["text".into(), "url".into()],
+            supported_kinds: vec![PasteKind::Text, PasteKind::Url],
+            hosts: vec!["api.example.com".into()],
+            actions: Vec::new(),
+            enabled: false,
+            toggleable: true,
+            runnable: false,
+            status_text: "Ready".into(),
+            has_error_status: false,
+        };
+        assert_eq!(
+            format_plugin_metadata_line(&base),
+            "com.crosspaste.translate 1.0.0 · text, url"
+        );
+        assert!(plugin_consent_still_valid(
+            &base,
+            std::slice::from_ref(&base)
+        ));
+
+        let mut drifted = base.clone();
+        drifted.hosts.push("evil.example.com".into());
+        assert!(!plugin_consent_still_valid(&base, &[drifted]));
+
+        let mut disabled = base.clone();
+        disabled.toggleable = false;
+        assert!(!plugin_consent_still_valid(&base, &[disabled]));
     }
 
     #[test]

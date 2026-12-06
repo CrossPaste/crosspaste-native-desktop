@@ -1424,7 +1424,86 @@ pub fn status_pill(text: &str, style_class: &str) -> gtk4::Label {
     lbl
 }
 
+/// Wraps modal card content inside a centered `cp-devices-modal-card` container of `width` px
+/// so backdrop scrim hit-testing (`is_inside_devices_modal_card`) works consistently across all
+/// Main Window modals.
+pub fn wrap_centered_modal_card(content: &gtk4::Widget, width: i32) -> gtk4::Box {
+    let center = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    center.set_halign(gtk4::Align::Center);
+    center.set_valign(gtk4::Align::Center);
+    center.set_hexpand(true);
+    center.set_vexpand(true);
+
+    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    card.add_css_class("cp-devices-modal-card");
+    card.set_size_request(width, -1);
+    card.append(content);
+
+    center.append(&card);
+    center
+}
+
+/// Builds a centered in-window confirmation modal matching macOS/Windows `CrossPasteDialogButton`
+/// layout (340 px width, title + body + right-aligned Cancel / Confirm actions).
+pub fn build_in_window_confirm_modal(
+    ctrl: &Rc<crate::ui::main_window::MainWindowController>,
+    pending: crate::ui::main_window::PendingConfirmModal,
+) -> gtk4::Widget {
+    let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
+
+    let title_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(&pending.title)));
+    title_lbl.add_css_class("cp-dialog-title-sm");
+    title_lbl.set_xalign(0.0);
+    title_lbl.set_wrap(true);
+    stack.append(&title_lbl);
+
+    let body_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(&pending.body)));
+    body_lbl.add_css_class("cp-dialog-desc");
+    body_lbl.set_xalign(0.0);
+    body_lbl.set_wrap(true);
+    stack.append(&body_lbl);
+
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    actions.set_halign(gtk4::Align::End);
+
+    let cancel_btn = gtk4::Button::with_label(&pending.cancel_label);
+    cancel_btn.add_css_class("cp-dialog-text-btn");
+    {
+        let c = ctrl.clone();
+        cancel_btn.connect_clicked(move |_| c.close_app_modal());
+    }
+
+    let confirm_btn = gtk4::Button::with_label(&pending.confirm_label);
+    confirm_btn.add_css_class(if pending.destructive {
+        "cp-dialog-error-btn"
+    } else {
+        "cp-dialog-filled-btn"
+    });
+    {
+        let c = ctrl.clone();
+        let on_confirm = pending.on_confirm;
+        confirm_btn.connect_clicked(move |_| {
+            c.close_app_modal();
+            on_confirm();
+        });
+    }
+
+    actions.append(&cancel_btn);
+    actions.append(&confirm_btn);
+    stack.append(&actions);
+
+    let cancel_weak = cancel_btn.downgrade();
+    glib::idle_add_local_once(move || {
+        if let Some(b) = cancel_weak.upgrade() {
+            b.grab_focus();
+        }
+    });
+
+    wrap_centered_modal_card(stack.upcast_ref(), 340).upcast()
+}
+
 /// Builds a clean modal confirmation dialog parented to `transient_for`.
+#[allow(dead_code)]
 pub fn show_confirm_dialog(
     parent: &gtk4::Window,
     title: &str,

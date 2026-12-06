@@ -22,14 +22,15 @@ use crate::main_window_model::{
 use crate::ui::icons::icon_image;
 use crate::ui::main_window::widgets::{
     AnimatedSegmentedHandle, DIVIDER_INSET_COMPACT, DIVIDER_INSET_NORMAL, PopoverMenuOption,
-    SettingCounterHandle, SettingRowOptions, animated_segmented_control_with_handle,
-    apply_inline_css, circle_remove_button, compact_checkbox_row, open_file_chooser_in_dir,
-    open_folder_chooser, row_divider, section_header, segmented_control, setting_counter_control,
-    setting_dropdown_button, setting_list_item, setting_list_item_with_options,
-    setting_popover_nav_row, setting_section_card, setting_switch_item,
-    setting_switch_item_with_options, show_confirm_dialog, theme_mode_slider,
+    SettingCounterHandle, SettingRowOptions, animated_segmented_control,
+    animated_segmented_control_with_handle, apply_inline_css, circle_remove_button,
+    compact_checkbox_row, open_file_chooser_in_dir, open_folder_chooser, row_divider,
+    section_header, setting_counter_control, setting_dropdown_button, setting_list_item,
+    setting_list_item_with_options, setting_popover_nav_row, setting_section_card,
+    setting_switch_item, setting_switch_item_with_options, theme_mode_slider,
+    wrap_centered_modal_card,
 };
-use crate::ui::main_window::{MainWindowController, clear_box};
+use crate::ui::main_window::{ActiveAppModal, MainWindowController, clear_box};
 use crate::ui::paste_card::sanitize_for_gtk_label;
 
 // ============================================================================
@@ -352,9 +353,10 @@ pub fn build_appearance_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
     };
     let size_ctrl = {
         let c = ctrl.clone();
-        segmented_control(
+        animated_segmented_control(
             &size_labels,
             size_idx,
+            palette,
             Rc::new(move |idx| {
                 let sz = if idx == 1 {
                     PastePanelButtonSize::Small
@@ -524,7 +526,7 @@ pub fn build_source_control_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widge
     add_app_btn.add_css_class("cp-tonal-btn");
     {
         let c = ctrl.clone();
-        add_app_btn.connect_clicked(move |_| show_exclude_app_dialog(&c));
+        add_app_btn.connect_clicked(move |_| c.open_app_modal(ActiveAppModal::ExcludeAppPicker));
     }
     let add_card = setting_section_card(
         vec![setting_list_item_with_options(
@@ -744,28 +746,20 @@ fn build_source_app_icon_widget(
     placeholder.upcast()
 }
 
-fn show_exclude_app_dialog(ctrl: &Rc<MainWindowController>) {
-    let dialog = gtk4::Window::builder()
-        .transient_for(&ctrl.window)
-        .modal(true)
-        .title(ctrl.translate("source_exclusion_pick_title"))
-        .default_width(380)
-        .default_height(380)
-        .resizable(false)
-        .build();
-    dialog.add_css_class("cp-main-window");
+/// Builds the centered in-window `SourceExclusionPickerDialog` matching Kotlin/macOS/Windows.
+pub fn build_exclude_app_picker_modal(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
+    let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
 
-    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-    root.set_margin_top(16);
-    root.set_margin_bottom(16);
-    root.set_margin_start(16);
-    root.set_margin_end(16);
+    let title = gtk4::Label::new(Some(&ctrl.translate("source_exclusion_pick_title")));
+    title.add_css_class("cp-dialog-title-sm");
+    title.set_xalign(0.0);
+    stack.append(&title);
 
     let desc = gtk4::Label::new(Some(&ctrl.translate("source_exclusion_pick_desc")));
-    desc.add_css_class("cp-row-subtitle");
+    desc.add_css_class("cp-dialog-desc");
     desc.set_xalign(0.0);
     desc.set_wrap(true);
-    root.append(&desc);
+    stack.append(&desc);
 
     let existing = ctrl
         .settings
@@ -791,21 +785,24 @@ fn show_exclude_app_dialog(ctrl: &Rc<MainWindowController>) {
         .collect();
 
     let scroll = gtk4::ScrolledWindow::builder()
-        .vexpand(true)
         .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .max_content_height(240)
+        .propagate_natural_height(true)
         .build();
     let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
 
     if candidates.is_empty() {
         let lbl = gtk4::Label::new(Some(&ctrl.translate("source_exclusion_no_candidates")));
         lbl.add_css_class("cp-muted");
-        lbl.set_margin_top(20);
+        lbl.set_margin_top(16);
+        lbl.set_margin_bottom(16);
+        lbl.set_halign(gtk4::Align::Center);
         list_box.append(&lbl);
     } else {
         let mut rows = Vec::new();
         for cand in candidates {
             let c = ctrl.clone();
-            let dlg_c = dialog.clone();
             let existing_c = existing.clone();
             let cand_c = cand.clone();
 
@@ -830,28 +827,35 @@ fn show_exclude_app_dialog(ctrl: &Rc<MainWindowController>) {
                     source_exclusions: Some(next),
                     ..Default::default()
                 });
-                dlg_c.close();
+                c.close_app_modal();
             });
             rows.push(btn.upcast());
         }
         list_box.append(&setting_section_card(rows, 16));
     }
     scroll.set_child(Some(&list_box));
-    root.append(&scroll);
+    stack.append(&scroll);
 
     let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let browse_btn = gtk4::Button::with_label(&ctrl.translate("source_exclusion_browse"));
-    browse_btn.add_css_class("cp-tonal-btn");
+    footer.set_halign(gtk4::Align::End);
+
+    let close_btn = gtk4::Button::with_label(&ctrl.translate("cancel"));
+    close_btn.add_css_class("cp-dialog-text-btn");
     {
         let c = ctrl.clone();
-        let dlg_c = dialog.clone();
+        close_btn.connect_clicked(move |_| c.close_app_modal());
+    }
+
+    let browse_btn = gtk4::Button::with_label(&ctrl.translate("source_exclusion_browse"));
+    browse_btn.add_css_class("cp-dialog-tonal-btn");
+    {
+        let c = ctrl.clone();
         let existing_c = existing.clone();
         browse_btn.connect_clicked(move |_| {
             let c2 = c.clone();
-            let dlg2 = dlg_c.clone();
             let mut next = existing_c.clone();
             open_file_chooser_in_dir(
-                &dlg_c,
+                &c.window,
                 &c.translate("source_exclusion_add_app"),
                 &c.translate("confirm"),
                 &c.translate("cancel"),
@@ -879,7 +883,7 @@ fn show_exclude_app_dialog(ctrl: &Rc<MainWindowController>) {
                                 ..Default::default()
                             });
                         }
-                        dlg2.close();
+                        c2.close_app_modal();
                     } else {
                         c2.show_toast(
                             &c2.translate("source_exclusion_add_app_invalid"),
@@ -893,21 +897,18 @@ fn show_exclude_app_dialog(ctrl: &Rc<MainWindowController>) {
         });
     }
 
-    let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
-
-    let close_btn = gtk4::Button::with_label(&ctrl.translate("cancel"));
-    close_btn.add_css_class("cp-text-btn");
-    let dlg_close = dialog.clone();
-    close_btn.connect_clicked(move |_| dlg_close.close());
-
-    footer.append(&spacer);
     footer.append(&close_btn);
     footer.append(&browse_btn);
-    root.append(&footer);
+    stack.append(&footer);
 
-    dialog.set_child(Some(&root));
-    dialog.present();
+    let close_weak = close_btn.downgrade();
+    glib::idle_add_local_once(move || {
+        if let Some(b) = close_weak.upgrade() {
+            b.grab_focus();
+        }
+    });
+
+    wrap_centered_modal_card(stack.upcast_ref(), 380).upcast()
 }
 
 // ============================================================================
@@ -1504,19 +1505,18 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
                     }
                     let c3 = c2.clone();
                     let path_c = target_path.clone();
-                    show_confirm_dialog(
-                        &c2.window,
-                        &c2.translate("storage_migration_title"),
-                        &format!(
+                    c2.open_confirm_modal(
+                        c2.translate("storage_migration_title"),
+                        format!(
                             "{}\n{}: {}",
                             c2.translate("storage_migration_desc"),
                             c2.translate("storage_migration_path"),
                             target_path
                         ),
-                        &c2.translate("cancel"),
-                        &c2.translate("confirm"),
+                        c2.translate("cancel"),
+                        c2.translate("confirm"),
                         false,
-                        Box::new(move || c3.spawn_migrate_storage(path_c)),
+                        Rc::new(move || c3.spawn_migrate_storage(path_c.clone())),
                     );
                 }),
             );
@@ -2008,14 +2008,13 @@ fn build_storage_statistics_card(
         let c = ctrl.clone();
         clear_btn.connect_clicked(move |_| {
             let c2 = c.clone();
-            show_confirm_dialog(
-                &c.window,
-                &c.translate("clear_untagged_pasteboards"),
-                &c.translate("clear_untagged_pasteboards_confirm_desc"),
-                &c.translate("cancel"),
-                &c.translate("delete"),
+            c.open_confirm_modal(
+                c.translate("clear_untagged_pasteboards"),
+                c.translate("clear_untagged_pasteboards_confirm_desc"),
+                c.translate("cancel"),
+                c.translate("delete"),
                 true,
-                Box::new(move || c2.spawn_clear_untagged()),
+                Rc::new(move || c2.spawn_clear_untagged()),
             );
         });
     }
