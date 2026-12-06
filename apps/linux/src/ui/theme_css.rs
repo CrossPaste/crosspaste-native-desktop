@@ -2027,14 +2027,46 @@ button.cp-social-circle:focus-visible {{
     transition: background-color 120ms ease, box-shadow 120ms ease;
 }}
 
+.cp-device-card.cp-clickable {{
+    padding: 0;
+}}
+
 .cp-device-card.cp-clickable:hover {{
     background-color: {device_card_hover_bg};
     box-shadow: {device_card_hover_shadow};
 }}
 
-.cp-device-card.cp-clickable:focus-visible {{
+button.cp-device-card-main {{
+    min-width: 0;
+    min-height: 0;
+    padding: 16px;
+    margin: 0;
+    border: none;
+    border-radius: 15px;
+    background-image: none;
+    background-color: transparent;
+    box-shadow: none;
+    outline: none;
+}}
+
+button.cp-device-card-main.cp-has-trailing {{
+    padding: 16px 8px 16px 16px;
+}}
+
+button.cp-device-card-main:hover,
+button.cp-device-card-main:active {{
+    background-image: none;
+    background-color: transparent;
+    box-shadow: none;
+}}
+
+button.cp-device-card-main:focus-visible {{
     outline: 2px solid {primary};
-    outline-offset: 1px;
+    outline-offset: -2px;
+}}
+
+.cp-device-card-trailing {{
+    padding: 16px 16px 16px 0;
 }}
 
 .cp-device-platform-badge {{
@@ -3100,7 +3132,7 @@ mod tests {
             assert!(css.contains("button.cp-social-circle:focus-visible"));
             assert!(css.contains("button.cp-setting-row.cp-about-row"));
             assert!(css.contains(".cp-device-card"));
-            assert!(css.contains(".cp-device-card.cp-clickable:focus-visible"));
+            assert!(css.contains("button.cp-device-card-main:focus-visible"));
             assert!(css.contains(".cp-device-platform-badge"));
             assert!(css.contains(".cp-sync-tag"));
             assert!(css.contains("button.cp-device-circle-btn"));

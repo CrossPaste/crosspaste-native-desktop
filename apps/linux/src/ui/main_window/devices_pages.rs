@@ -357,15 +357,15 @@ pub fn build_blocked_device_row_card(
     dev: &NearbyDeviceViewModel,
 ) -> gtk4::Widget {
     let palette = ctrl.palette.get();
-    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
-    row.set_hexpand(true);
-    row.set_valign(gtk4::Align::Center);
+    let primary = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
+    primary.set_hexpand(true);
+    primary.set_valign(gtk4::Align::Center);
 
-    row.append(&device_platform_badge(
+    primary.append(&device_platform_badge(
         dev.platform_kind,
         palette.info.color,
     ));
-    row.append(&device_name_and_os_column(
+    primary.append(&device_name_and_os_column(
         &dev.device_name,
         None,
         &format_platform_os(&dev.platform_display_name, &dev.platform_version),
@@ -387,9 +387,8 @@ pub fn build_blocked_device_row_card(
             }
         }),
     );
-    row.append(&unblock_btn);
 
-    device_card_container(row.upcast(), false, None).upcast()
+    device_card_container(primary.upcast(), Some(unblock_btn.upcast()), false, None).upcast()
 }
 
 // ============================================================================
@@ -555,72 +554,45 @@ fn device_name_and_os_column(name: &str, inline_marker: Option<&str>, os_line: &
     col
 }
 
-fn is_descendant_of_button(widget: Option<gtk4::Widget>, stop_at: &gtk4::Widget) -> bool {
-    let mut current = widget;
-    while let Some(w) = current {
-        if w == *stop_at {
-            return false;
-        }
-        if w.is::<gtk4::Button>() || w.is::<gtk4::Switch>() {
-            return true;
-        }
-        current = w.parent();
-    }
-    false
-}
-
 fn device_card_container(
-    child: gtk4::Widget,
+    primary: gtk4::Widget,
+    trailing: Option<gtk4::Widget>,
     is_clickable: bool,
     on_click: Option<Box<dyn Fn()>>,
 ) -> gtk4::Box {
     let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     card.add_css_class("cp-device-card");
     card.set_hexpand(true);
-    card.append(&child);
+
+    primary.set_hexpand(true);
+    primary.set_halign(gtk4::Align::Fill);
 
     if is_clickable && let Some(cb) = on_click {
-        let cb: Rc<dyn Fn()> = Rc::from(cb);
         card.add_css_class("cp-clickable");
-        card.set_cursor_from_name(Some("pointer"));
-        card.set_focusable(true);
 
-        let gesture = gtk4::GestureClick::new();
-        gesture.set_button(1);
-        let card_weak = card.downgrade();
-        let click_cb = cb.clone();
-        gesture.connect_released(move |_, _, x, y| {
-            if let Some(c) = card_weak.upgrade() {
-                let picked = c.pick(x, y, gtk4::PickFlags::DEFAULT);
-                if !is_descendant_of_button(picked, c.upcast_ref()) {
-                    click_cb();
-                }
-            }
-        });
-        card.add_controller(gesture);
+        let main_btn = gtk4::Button::new();
+        main_btn.add_css_class("cp-device-card-main");
+        if trailing.is_some() {
+            main_btn.add_css_class("cp-has-trailing");
+        }
+        main_btn.set_hexpand(true);
+        main_btn.set_vexpand(true);
+        main_btn.set_halign(gtk4::Align::Fill);
+        main_btn.set_cursor_from_name(Some("pointer"));
+        main_btn.set_child(Some(&primary));
+        main_btn.connect_clicked(move |_| cb());
+        card.append(&main_btn);
 
-        let key_ctrl = gtk4::EventControllerKey::new();
-        let card_weak = card.downgrade();
-        key_ctrl.connect_key_pressed(move |_, key, _, modifiers| {
-            if modifiers.intersects(
-                gdk::ModifierType::CONTROL_MASK
-                    | gdk::ModifierType::ALT_MASK
-                    | gdk::ModifierType::SUPER_MASK,
-            ) {
-                return glib::Propagation::Proceed;
-            }
-            if matches!(
-                key,
-                gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space | gdk::Key::KP_Space
-            ) && let Some(c) = card_weak.upgrade()
-                && c.is_focus()
-            {
-                cb();
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        });
-        card.add_controller(key_ctrl);
+        if let Some(t) = trailing {
+            t.add_css_class("cp-device-card-trailing");
+            card.append(&t);
+        }
+    } else {
+        card.set_spacing(12);
+        card.append(&primary);
+        if let Some(t) = trailing {
+            card.append(&t);
+        }
     }
 
     card
@@ -648,6 +620,7 @@ fn build_local_device_row_card(
     let c = ctrl.clone();
     device_card_container(
         row.upcast(),
+        None,
         true,
         Some(Box::new(move || {
             c.open_devices_dialog(ActiveDevicesDialog::CurrentDevice);
@@ -666,23 +639,23 @@ fn build_paired_device_row_card(
     let connecting = ctrl.is_device_connecting_visual(dev);
     let visual = SyncStateVisual::resolve(dev, connecting, &palette);
 
-    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-    row.set_hexpand(true);
-    row.set_valign(gtk4::Align::Center);
+    let primary = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    primary.set_hexpand(true);
+    primary.set_valign(gtk4::Align::Center);
 
-    row.append(&device_platform_badge(dev.platform_kind, visual.icon_argb));
-    row.append(&device_name_and_os_column(
+    primary.append(&device_platform_badge(dev.platform_kind, visual.icon_argb));
+    primary.append(&device_name_and_os_column(
         &dev.display_name,
         None,
         &format_platform_os(&dev.platform_display_name, &dev.platform_version),
     ));
 
+    // 1. Sync state tag (`SYNCED`, `DISCONNECTED`, etc.) is non-interactive and activates card details.
+    primary.append(&build_sync_state_tag(ctrl, visual.tag, connecting));
+
     let trailing = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     trailing.set_valign(gtk4::Align::Center);
     trailing.set_hexpand(false);
-
-    // 1. Sync state tag (`SYNCED`, `DISCONNECTED`, etc.)
-    trailing.append(&build_sync_state_tag(ctrl, visual.tag, connecting));
 
     // 2. Conditional action button (Refresh / Pair / Upgrade)
     if let Some(action_btn) = build_device_action_button(ctrl, dev, connecting, visual.tag) {
@@ -692,9 +665,12 @@ fn build_paired_device_row_card(
     // 3. Overflow menu button (`MoreVert` 32x32 circular)
     trailing.append(&build_paired_device_overflow_button(ctrl, dev));
 
-    row.append(&trailing);
-
-    let card = device_card_container(row.upcast(), is_clickable, on_click);
+    let card = device_card_container(
+        primary.upcast(),
+        Some(trailing.upcast()),
+        is_clickable,
+        on_click,
+    );
 
     // Right-click context menu anywhere on the paired device card (1:1 macOS/Windows parity)
     let ctx_popover = build_paired_device_menu_popover(ctrl, dev, card.upcast_ref());
@@ -906,15 +882,15 @@ fn build_nearby_device_row_card(
     on_click: Option<Box<dyn Fn()>>,
 ) -> gtk4::Widget {
     let palette = ctrl.palette.get();
-    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-    row.set_hexpand(true);
-    row.set_valign(gtk4::Align::Center);
+    let primary = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    primary.set_hexpand(true);
+    primary.set_valign(gtk4::Align::Center);
 
-    row.append(&device_platform_badge(
+    primary.append(&device_platform_badge(
         dev.platform_kind,
         palette.info.color,
     ));
-    row.append(&device_name_and_os_column(
+    primary.append(&device_name_and_os_column(
         &dev.device_name,
         None,
         &format_platform_os(&dev.platform_display_name, &dev.platform_version),
@@ -964,8 +940,13 @@ fn build_nearby_device_row_card(
         ));
     }
 
-    row.append(&actions);
-    device_card_container(row.upcast(), is_clickable, on_click).upcast()
+    device_card_container(
+        primary.upcast(),
+        Some(actions.upcast()),
+        is_clickable,
+        on_click,
+    )
+    .upcast()
 }
 
 fn circle_icon_action_button(

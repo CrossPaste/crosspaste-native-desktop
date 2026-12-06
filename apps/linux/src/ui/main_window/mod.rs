@@ -3660,23 +3660,54 @@ pub(crate) mod tests {
                 2,
                 "expected 2 individual device cards (local + 1 online)"
             );
-            for card in &device_cards {
-                assert!(
-                    card.has_css_class("cp-clickable"),
-                    "device list cards must be clickable"
+            let mut local_main_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(device_cards[0].upcast_ref(), &mut local_main_btns);
+            let local_main_btn = local_main_btns
+                .into_iter()
+                .find(|b| b.has_css_class("cp-device-card-main"))
+                .expect("local device card must wrap its primary action in a GtkButton");
+            let mut paired_card_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(device_cards[1].upcast_ref(), &mut paired_card_btns);
+            let paired_main_btn = paired_card_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-device-card-main"))
+                .cloned()
+                .expect("paired device card must expose its primary action as a GtkButton");
+            let paired_trailing_btn = paired_card_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-device-circle-btn"))
+                .cloned()
+                .expect(
+                    "paired device card must keep trailing circular buttons as sibling GtkButtons",
                 );
-                assert!(
-                    card.is_focusable(),
-                    "clickable device cards must be keyboard-focusable"
-                );
+
+            // Regression (P1): real GTK4 TabForward traversal across Devices page must visit
+            // the local card button, the paired card primary button, AND its trailing button.
+            while ctx.iteration(false) {}
+            assert!(local_main_btn.grab_focus());
+            let mut reached_paired_main = false;
+            let mut reached_paired_trailing = false;
+            for _ in 0..24 {
+                ctrl.window.child_focus(gtk4::DirectionType::TabForward);
+                if let Some(focused) = gtk4::prelude::RootExt::focus(&ctrl.window) {
+                    if focused == *paired_main_btn.upcast_ref::<gtk4::Widget>() {
+                        reached_paired_main = true;
+                    }
+                    if focused == *paired_trailing_btn.upcast_ref::<gtk4::Widget>() {
+                        reached_paired_trailing = true;
+                    }
+                }
+                if reached_paired_main && reached_paired_trailing {
+                    break;
+                }
             }
-            let mut card_buttons: Vec<gtk4::Button> = Vec::new();
-            collect_widgets(device_cards[1].upcast_ref(), &mut card_buttons);
             assert!(
-                card_buttons
-                    .iter()
-                    .any(|b| b.has_css_class("cp-device-circle-btn") && b.is_focusable()),
-                "trailing circular action buttons inside device card must stay independently focusable"
+                reached_paired_main,
+                "TabForward traversal must reach the paired device card primary GtkButton"
+            );
+            assert!(
+                reached_paired_trailing,
+                "TabForward traversal must also reach the paired device card trailing action button"
             );
             assert!(
                 boxes.iter().any(|b| b.has_css_class("cp-sync-tag-synced")),
@@ -3858,12 +3889,144 @@ pub(crate) mod tests {
                 "expected draining progress bar in TokenPopupOverlay"
             );
 
-            // DeviceDetail auto-returns to Devices when the viewed device disappears, and
-            // its non-clickable header card must NOT be keyboard-focusable.
-            ctrl.navigate(
-                MainWindowRoute::DeviceDetail,
-                Some("peer-online".to_owned()),
+            // Regression (P1): Tab traversal + keyboard activation (GtkWidget::activate, bound to
+            // Return/Space on GtkButton) opens NearbyDeviceDetail and DeviceDetail cleanly.
+            let nearby_dev = crosspaste_ui_core::NearbyDeviceViewModel {
+                app_instance_id: "nearby-1".to_owned(),
+                device_id: "dev-nearby-1".to_owned(),
+                device_name: "Pixel Phone".to_owned(),
+                user_name: "carol".to_owned(),
+                app_version: "3.0.0".to_owned(),
+                platform_kind: DevicePlatformKind::Android,
+                platform_display_name: "Android".to_owned(),
+                platform_version: "15".to_owned(),
+                arch: "arm64".to_owned(),
+                host_addresses: vec!["192.168.1.55".to_owned()],
+                port: 13135,
+            };
+            let mut snap_with_nearby = devices_snap.clone();
+            snap_with_nearby.revision += 3;
+            snap_with_nearby.nearby_devices = vec![nearby_dev];
+            ctrl.handle_devices_snapshot(snap_with_nearby.clone());
+            while ctx.iteration(false) {}
+
+            let mut all_card_boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut all_card_boxes);
+            let all_cards: Vec<&gtk4::Box> = all_card_boxes
+                .iter()
+                .filter(|b| b.has_css_class("cp-device-card"))
+                .collect();
+            assert_eq!(all_cards.len(), 3, "expected local + online + nearby cards");
+
+            let mut nearby_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(all_cards[2].upcast_ref(), &mut nearby_btns);
+            let nearby_main_btn = nearby_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-device-card-main"))
+                .cloned()
+                .expect("nearby device card must expose primary GtkButton");
+            let nearby_trailing_count = nearby_btns
+                .iter()
+                .filter(|b| b.has_css_class("cp-device-circle-btn"))
+                .count();
+            assert_eq!(
+                nearby_trailing_count, 2,
+                "nearby card must have Block + Pair buttons"
             );
+
+            let mut online_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(all_cards[1].upcast_ref(), &mut online_btns);
+            let online_main_btn = online_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-device-card-main"))
+                .cloned()
+                .expect("online device card must expose primary GtkButton");
+
+            assert!(online_main_btn.grab_focus());
+            let mut reached_nearby_main = false;
+            for _ in 0..24 {
+                ctrl.window.child_focus(gtk4::DirectionType::TabForward);
+                if gtk4::prelude::RootExt::focus(&ctrl.window)
+                    .is_some_and(|w| w == *nearby_main_btn.upcast_ref::<gtk4::Widget>())
+                {
+                    reached_nearby_main = true;
+                    break;
+                }
+            }
+            assert!(
+                reached_nearby_main,
+                "TabForward traversal must reach nearby device card primary GtkButton"
+            );
+            assert!(
+                nearby_main_btn.activate(),
+                "activating focused nearby card button (Enter/Space) must trigger primary action"
+            );
+            let activate_deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(600);
+            while ctrl.router.borrow().current_route() != MainWindowRoute::NearbyDeviceDetail
+                && std::time::Instant::now() < activate_deadline
+            {
+                while ctx.iteration(false) {}
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(
+                ctrl.router.borrow().current_route(),
+                MainWindowRoute::NearbyDeviceDetail
+            );
+            ctrl.navigate_back();
+            assert_eq!(
+                ctrl.router.borrow().current_route(),
+                MainWindowRoute::Devices
+            );
+            while ctx.iteration(false) {}
+
+            // Re-locate paired card primary button after returning to Devices, Tab to it, and activate
+            let mut back_boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut back_boxes);
+            let back_cards: Vec<&gtk4::Box> = back_boxes
+                .iter()
+                .filter(|b| b.has_css_class("cp-device-card"))
+                .collect();
+            let mut back_local_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(back_cards[0].upcast_ref(), &mut back_local_btns);
+            let back_local_main = back_local_btns
+                .into_iter()
+                .find(|b| b.has_css_class("cp-device-card-main"))
+                .expect("local card main button");
+            let mut back_paired_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(back_cards[1].upcast_ref(), &mut back_paired_btns);
+            let back_paired_main = back_paired_btns
+                .into_iter()
+                .find(|b| b.has_css_class("cp-device-card-main"))
+                .expect("paired card main button");
+
+            assert!(back_local_main.grab_focus());
+            let mut tabbed_to_paired_main = false;
+            for _ in 0..16 {
+                ctrl.window.child_focus(gtk4::DirectionType::TabForward);
+                if gtk4::prelude::RootExt::focus(&ctrl.window)
+                    .is_some_and(|w| w == *back_paired_main.upcast_ref::<gtk4::Widget>())
+                {
+                    tabbed_to_paired_main = true;
+                    break;
+                }
+            }
+            assert!(
+                tabbed_to_paired_main,
+                "TabForward from local card must focus paired card primary GtkButton"
+            );
+            assert!(
+                back_paired_main.activate(),
+                "activating focused paired card button (Enter/Space) must open DeviceDetail"
+            );
+            let activate_deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(600);
+            while ctrl.router.borrow().current_route() != MainWindowRoute::DeviceDetail
+                && std::time::Instant::now() < activate_deadline
+            {
+                while ctx.iteration(false) {}
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             assert_eq!(
                 ctrl.router.borrow().current_route(),
                 MainWindowRoute::DeviceDetail
@@ -3879,8 +4042,16 @@ pub(crate) mod tests {
                 !detail_header.is_focusable(),
                 "non-clickable DeviceDetail header card must not be keyboard-focusable"
             );
-            let mut snap_removed = devices_snap;
-            snap_removed.revision += 3;
+            let mut detail_header_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(detail_header.upcast_ref(), &mut detail_header_btns);
+            assert!(
+                !detail_header_btns
+                    .iter()
+                    .any(|b| b.has_css_class("cp-device-card-main")),
+                "non-clickable DeviceDetail header card must not wrap primary content in a GtkButton"
+            );
+            let mut snap_removed = snap_with_nearby;
+            snap_removed.revision += 1;
             snap_removed.online_devices.clear();
             ctrl.handle_devices_snapshot(snap_removed);
             assert_eq!(
