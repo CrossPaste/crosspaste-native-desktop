@@ -159,6 +159,62 @@ fn should_dismiss_search_window_on_focus_loss(ctx: SearchFocusLossContext) -> bo
         && !ctx.is_tag_drag_active
 }
 
+fn action_requires_host_ready(action: ShortcutAction) -> bool {
+    matches!(
+        action,
+        ShortcutAction::ShowPastePanel
+            | ShortcutAction::PastePlainText
+            | ShortcutAction::PastePrimaryType
+            | ShortcutAction::PasteLocalLast
+            | ShortcutAction::PasteRemoteLast
+            | ShortcutAction::TogglePasteboardMonitoring
+            | ShortcutAction::ToggleEncrypt
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ColdStartTriggerPlan {
+    start_minimized: bool,
+    open_main_window: bool,
+    deferred_action: Option<ShortcutAction>,
+}
+
+fn plan_cold_start_trigger(
+    trigger_action: Option<ShortcutAction>,
+    explicit_minimize: bool,
+) -> ColdStartTriggerPlan {
+    match trigger_action {
+        Some(ShortcutAction::ShowMain) => ColdStartTriggerPlan {
+            start_minimized: true,
+            open_main_window: true,
+            deferred_action: None,
+        },
+        Some(ShortcutAction::HideWindow) => ColdStartTriggerPlan {
+            start_minimized: true,
+            open_main_window: false,
+            deferred_action: None,
+        },
+        Some(
+            action @ (ShortcutAction::ShowPastePanel
+            | ShortcutAction::PastePlainText
+            | ShortcutAction::PastePrimaryType
+            | ShortcutAction::PasteLocalLast
+            | ShortcutAction::PasteRemoteLast
+            | ShortcutAction::TogglePasteboardMonitoring
+            | ShortcutAction::ToggleEncrypt),
+        ) => ColdStartTriggerPlan {
+            start_minimized: true,
+            open_main_window: false,
+            deferred_action: Some(action),
+        },
+        Some(ShortcutAction::ShowSearch | ShortcutAction::Paste) | None => ColdStartTriggerPlan {
+            start_minimized: explicit_minimize,
+            open_main_window: false,
+            deferred_action: None,
+        },
+    }
+}
+
 fn should_suppress_tray_toggle_after_focus_loss(
     last_focus_loss_hide_at: Option<Instant>,
     now: Instant,
@@ -343,7 +399,7 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
         if let Some(shell) = existing {
             let activation_token = extract_activation_token(cmd_line);
             if let Some(action) = options.trigger_action {
-                shell.handle_global_hotkey(GlobalHotkeyTrigger {
+                shell.dispatch_or_queue_cli_trigger(GlobalHotkeyTrigger {
                     action,
                     watched_release_keycodes: Vec::new(),
                     activation_token,
@@ -360,30 +416,34 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
             icons::register_bundled_icons(&display);
         }
 
-        let start_minimized = options.start_minimized
-            || matches!(
-                options.trigger_action,
-                Some(ShortcutAction::ShowMain | ShortcutAction::HideWindow)
-            );
+        let plan = plan_cold_start_trigger(options.trigger_action, options.start_minimized);
         let shell = ShellController::new(
             app,
             (*caps_for_cmd).clone(),
             lifecycle_for_cmd.clone(),
             hold_for_cmd.clone(),
-            start_minimized,
+            plan.start_minimized,
         );
         ACTIVE_SHELL.with(|slot| {
             *slot.borrow_mut() = Some(shell.clone());
         });
 
-        if start_minimized {
+        let activation_token = extract_activation_token(cmd_line);
+        if let Some(action) = plan.deferred_action {
+            shell.dispatch_or_queue_cli_trigger(GlobalHotkeyTrigger {
+                action,
+                watched_release_keycodes: Vec::new(),
+                activation_token: activation_token.clone(),
+            });
+        }
+
+        if plan.start_minimized {
             *hold_for_cmd.borrow_mut() = Some(app.hold());
             info!(
                 session = %caps_for_cmd.short_badge(),
                 "Started minimized; service host running without an open search window"
             );
-            if options.trigger_action == Some(ShortcutAction::ShowMain) {
-                let activation_token = extract_activation_token(cmd_line);
+            if plan.open_main_window {
                 shell.open_main_window(
                     MainWindowRoute::Devices,
                     MainWindowTrigger::User,
@@ -484,6 +544,9 @@ struct ShellController {
     wayland_shortcuts_state: RefCell<WaylandShortcutsSnapshot>,
     hotkey_conflicts_state: RefCell<HashSet<ShortcutAction>>,
     wayland_suppression: Option<Arc<HotkeySuppression>>,
+    pending_cli_trigger: RefCell<Option<GlobalHotkeyTrigger>>,
+    has_initial_settings: Cell<bool>,
+    has_initial_shortcuts: Cell<bool>,
     network_monitor: RefCell<Option<LinuxNetworkWakeMonitor>>,
     portal_color_scheme: RefCell<Option<PortalColorSchemeHandle>>,
     paste_panel: RefCell<Option<Rc<PastePanelController>>>,
@@ -918,6 +981,9 @@ impl ShellController {
             wayland_shortcuts_state: RefCell::new(WaylandShortcutsSnapshot::default()),
             hotkey_conflicts_state: RefCell::new(HashSet::new()),
             wayland_suppression,
+            pending_cli_trigger: RefCell::new(None),
+            has_initial_settings: Cell::new(false),
+            has_initial_shortcuts: Cell::new(false),
             network_monitor: RefCell::new(None),
             portal_color_scheme: RefCell::new(Some(portal_color_scheme)),
             paste_panel: RefCell::new(None),
@@ -2031,7 +2097,7 @@ impl ShellController {
                 let events_for_conflicts = self.events.clone();
                 let events_for_ready = self.events.clone();
                 let kde = KdeGlobalShortcutsService::start(
-                    snapshot,
+                    &snapshot,
                     sup,
                     move |trigger| {
                         events_for_trigger.post(UiEvent::GlobalHotkey(trigger));
@@ -2325,6 +2391,8 @@ impl ShellController {
                         kde.update_shortcuts(&snapshot);
                     }
                     *self.shortcuts_snapshot.borrow_mut() = snapshot;
+                    self.has_initial_shortcuts.set(true);
+                    self.flush_pending_cli_trigger_if_ready();
                 }
                 UiEvent::Plugins(snapshot) => {
                     *self.plugins_snapshot.borrow_mut() = Some(snapshot);
@@ -2525,6 +2593,7 @@ impl ShellController {
                     self.attach_history();
                 }
                 self.start_periodic_update_checks();
+                self.flush_pending_cli_trigger_if_ready();
             }
             HostLifecycleState::AlreadyRunning { running_pid } => {
                 let message = match running_pid {
@@ -2584,6 +2653,32 @@ impl ShellController {
 
         if height_changed || theme_changed || font_changed {
             self.reapply_theme_and_metrics_inner(theme_changed);
+        }
+        self.has_initial_settings.set(true);
+        self.flush_pending_cli_trigger_if_ready();
+    }
+
+    fn dispatch_or_queue_cli_trigger(self: &Rc<Self>, trigger: GlobalHotkeyTrigger) {
+        if action_requires_host_ready(trigger.action)
+            && (self.lifecycle.active_host().is_none()
+                || !self.has_initial_settings.get()
+                || !self.has_initial_shortcuts.get())
+        {
+            *self.pending_cli_trigger.borrow_mut() = Some(trigger);
+            return;
+        }
+        self.handle_global_hotkey(trigger);
+    }
+
+    fn flush_pending_cli_trigger_if_ready(self: &Rc<Self>) {
+        if self.lifecycle.active_host().is_none()
+            || !self.has_initial_settings.get()
+            || !self.has_initial_shortcuts.get()
+        {
+            return;
+        }
+        if let Some(trigger) = self.pending_cli_trigger.borrow_mut().take() {
+            self.handle_global_hotkey(trigger);
         }
     }
 
@@ -4766,5 +4861,65 @@ mod tests {
             Some(hidden_at),
             hidden_at + Duration::from_millis(TRAY_TOGGLE_SUPPRESS_AFTER_BLUR_MS + 1),
         ));
+    }
+
+    #[test]
+    fn cold_start_trigger_plan_defers_host_dependent_actions_without_opening_search() {
+        assert_eq!(
+            plan_cold_start_trigger(Some(ShortcutAction::ToggleEncrypt), false),
+            ColdStartTriggerPlan {
+                start_minimized: true,
+                open_main_window: false,
+                deferred_action: Some(ShortcutAction::ToggleEncrypt),
+            }
+        );
+        assert_eq!(
+            plan_cold_start_trigger(Some(ShortcutAction::TogglePasteboardMonitoring), false),
+            ColdStartTriggerPlan {
+                start_minimized: true,
+                open_main_window: false,
+                deferred_action: Some(ShortcutAction::TogglePasteboardMonitoring),
+            }
+        );
+        assert_eq!(
+            plan_cold_start_trigger(Some(ShortcutAction::ShowPastePanel), false),
+            ColdStartTriggerPlan {
+                start_minimized: true,
+                open_main_window: false,
+                deferred_action: Some(ShortcutAction::ShowPastePanel),
+            }
+        );
+        assert_eq!(
+            plan_cold_start_trigger(Some(ShortcutAction::PastePlainText), false),
+            ColdStartTriggerPlan {
+                start_minimized: true,
+                open_main_window: false,
+                deferred_action: Some(ShortcutAction::PastePlainText),
+            }
+        );
+        assert_eq!(
+            plan_cold_start_trigger(Some(ShortcutAction::ShowMain), false),
+            ColdStartTriggerPlan {
+                start_minimized: true,
+                open_main_window: true,
+                deferred_action: None,
+            }
+        );
+        assert_eq!(
+            plan_cold_start_trigger(Some(ShortcutAction::HideWindow), false),
+            ColdStartTriggerPlan {
+                start_minimized: true,
+                open_main_window: false,
+                deferred_action: None,
+            }
+        );
+        assert_eq!(
+            plan_cold_start_trigger(Some(ShortcutAction::ShowSearch), false),
+            ColdStartTriggerPlan {
+                start_minimized: false,
+                open_main_window: false,
+                deferred_action: None,
+            }
+        );
     }
 }

@@ -6,13 +6,15 @@
 //! app-ID registration for portable/non-Flatpak binaries. Talking directly to `org.kde.kglobalaccel`
 //! over the session D-Bus lets CrossPaste:
 //! - Register and live-update all 10 global shortcuts directly from the in-app Shortcuts page
-//!   (matching X11 / macOS / Windows UX).
+//!   (matching X11 / macOS / Windows UX) under a regular non-`.desktop` component ID so KGlobalAccel
+//!   dispatches `globalShortcutPressed` signals instead of treating it as a `KServiceActionComponent`.
+//! - Encode shifted punctuation and digit chords according to the active XKB keyboard layout (via
+//!   GDK `map_keyval` + `translate_key`), stripping consumed `Qt::SHIFT` to match KWin's shortcut
+//!   matcher (`src/xkb.cpp`).
 //! - Detect conflicts against KWin or other KDE components via `actionList` / `action` without
 //!   stealing existing system shortcuts.
 //! - Pause CrossPaste's own active grabs (`setInactive`) while the in-app shortcut capture dialog
 //!   is open, and resume cleanly afterward.
-//! - Listen to `org.kde.kglobalaccel.Component.globalShortcutPressed` signals and dispatch
-//!   [`GlobalHotkeyTrigger`] into the same handler used by X11 and Portal shortcuts.
 //! - Degrade cleanly (signalling `on_backend_ready(false)`) when `org.kde.kglobalaccel` is
 //!   unavailable so the caller can fall back to the XDG `GlobalShortcuts` portal.
 
@@ -24,6 +26,8 @@ use std::time::Duration;
 
 use crosspaste_ui_core::{ShortcutAction, ShortcutBindingViewModel, ShortcutsSnapshot};
 use futures_util::StreamExt;
+use gtk4::gdk;
+use gtk4::prelude::*;
 use tokio::sync::Notify;
 use zbus::MatchRule;
 use zbus::message::Type as MessageType;
@@ -40,8 +44,14 @@ pub const KGLOBALACCEL_OBJECT_PATH: &str = "/kglobalaccel";
 pub const KGLOBALACCEL_IFACE: &str = "org.kde.KGlobalAccel";
 pub const KGLOBALACCEL_COMPONENT_IFACE: &str = "org.kde.kglobalaccel.Component";
 
-/// Component unique name registered in `kglobalshortcutsrc` (matches `.desktop` / GTK app ID).
-pub const KDE_COMPONENT_UNIQUE: &str = "com.crosspaste.desktop";
+/// Component unique name registered in `kglobalshortcutsrc`.
+///
+/// Must NOT end with `.desktop`: KGlobalAccel treats `.desktop`-suffixed components as
+/// `KServiceActionComponent` launchers and intercepts key presses instead of emitting
+/// `Component.globalShortcutPressed`.
+pub const KDE_COMPONENT_UNIQUE: &str = "crosspaste";
+/// Legacy `.desktop` component ID cleaned up on startup if previously written.
+const LEGACY_DESKTOP_COMPONENT_UNIQUE: &str = "com.crosspaste.desktop";
 /// Friendly component name displayed in KDE System Settings -> Shortcuts.
 pub const KDE_COMPONENT_FRIENDLY: &str = "CrossPaste";
 
@@ -153,6 +163,161 @@ const VC_LEFT: i32 = 57419;
 const VC_RIGHT: i32 = 57421;
 const VC_DOWN: i32 = 57424;
 
+/// Result of resolving a shifted non-letter `VC_*` key against the active keyboard layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShiftedKeyResolution {
+    /// Resulting `Qt::Key` code when `Shift` is held on the physical key.
+    pub qt_key: i32,
+    /// True when the active XKB keymap consumes `Shift` to produce `qt_key` (meaning KWin strips
+    /// `Qt::SHIFT` before matching `KGlobalAccel` shortcuts).
+    pub shift_consumed: bool,
+}
+
+/// Returns `true` when `vc_code` is a digit or punctuation key whose shifted symbol depends on
+/// the active keyboard layout and may consume `Shift` in XKB/KWin.
+pub const fn is_shift_consumable_vc(vc_code: i32) -> bool {
+    matches!(
+        vc_code,
+        VC_0 | VC_1
+            | VC_2
+            | VC_3
+            | VC_4
+            | VC_5
+            | VC_6
+            | VC_7
+            | VC_8
+            | VC_9
+            | VC_COMMA
+            | VC_PERIOD
+            | VC_SLASH
+            | VC_SEMICOLON
+            | VC_QUOTE
+            | VC_OPEN_BRACKET
+            | VC_CLOSE_BRACKET
+            | VC_BACK_SLASH
+            | VC_EQUALS
+            | VC_MINUS
+            | VC_BACKQUOTE
+    )
+}
+
+/// Converts a shift-consumable `VC_*` code to its unshifted `gdk::Key` symbol for XKB lookup.
+fn vc_to_base_gdk_key(vc_code: i32) -> Option<gdk::Key> {
+    use gdk::Key;
+    match vc_code {
+        VC_0 => Some(Key::_0),
+        VC_1 => Some(Key::_1),
+        VC_2 => Some(Key::_2),
+        VC_3 => Some(Key::_3),
+        VC_4 => Some(Key::_4),
+        VC_5 => Some(Key::_5),
+        VC_6 => Some(Key::_6),
+        VC_7 => Some(Key::_7),
+        VC_8 => Some(Key::_8),
+        VC_9 => Some(Key::_9),
+        VC_COMMA => Some(Key::comma),
+        VC_PERIOD => Some(Key::period),
+        VC_SLASH => Some(Key::slash),
+        VC_SEMICOLON => Some(Key::semicolon),
+        VC_QUOTE => Some(Key::apostrophe),
+        VC_OPEN_BRACKET => Some(Key::bracketleft),
+        VC_CLOSE_BRACKET => Some(Key::bracketright),
+        VC_BACK_SLASH => Some(Key::backslash),
+        VC_EQUALS => Some(Key::equal),
+        VC_MINUS => Some(Key::minus),
+        VC_BACKQUOTE => Some(Key::grave),
+        _ => None,
+    }
+}
+
+/// Converts a printable `gdk::Key` produced by `gdk::Display::translate_key` into its `Qt::Key`
+/// code (uppercase ASCII/Latin-1 code point per Qt's `Qt::Key` enum).
+pub fn gdk_printable_key_to_qt_key(key: gdk::Key) -> Option<i32> {
+    let ch = key.to_unicode()?;
+    let cp = ch as u32;
+    if (0x20..=0x7E).contains(&cp) {
+        let upper = if ch.is_ascii_lowercase() {
+            ch.to_ascii_uppercase() as u32
+        } else {
+            cp
+        };
+        return i32::try_from(upper).ok();
+    }
+    if (0xA0..=0xFF).contains(&cp) {
+        // Qt::Key matches ISO-8859-1 uppercase code points for Latin-1 letters.
+        let normalized = if (0xE0..=0xF6).contains(&cp) || (0xF8..=0xFE).contains(&cp) {
+            cp - 0x20
+        } else {
+            cp
+        };
+        return i32::try_from(normalized).ok();
+    }
+    None
+}
+
+/// Default US QWERTY fallback when no live GDK display is available (e.g. offline unit tests).
+pub const fn us_qwerty_shifted_fallback(vc_code: i32) -> Option<ShiftedKeyResolution> {
+    let shifted = match vc_code {
+        VC_1 => b'!' as i32,
+        VC_2 => b'@' as i32,
+        VC_3 => b'#' as i32,
+        VC_4 => b'$' as i32,
+        VC_5 => b'%' as i32,
+        VC_6 => b'^' as i32,
+        VC_7 => b'&' as i32,
+        VC_8 => b'*' as i32,
+        VC_9 => b'(' as i32,
+        VC_0 => b')' as i32,
+        VC_COMMA => b'<' as i32,
+        VC_PERIOD => b'>' as i32,
+        VC_SLASH => b'?' as i32,
+        VC_SEMICOLON => b':' as i32,
+        VC_QUOTE => b'"' as i32,
+        VC_OPEN_BRACKET => b'{' as i32,
+        VC_CLOSE_BRACKET => b'}' as i32,
+        VC_BACK_SLASH => b'|' as i32,
+        VC_EQUALS => b'+' as i32,
+        VC_MINUS => b'_' as i32,
+        VC_BACKQUOTE => b'~' as i32,
+        _ => return None,
+    };
+    Some(ShiftedKeyResolution {
+        qt_key: shifted,
+        shift_consumed: true,
+    })
+}
+
+/// Resolves a shift-consumable `VC_*` key against the active GTK4/Wayland XKB keymap on the main
+/// thread, falling back to US QWERTY when no GDK display is initialized.
+pub fn resolve_shifted_vc_with_active_gdk_layout(vc_code: i32) -> Option<ShiftedKeyResolution> {
+    if !is_shift_consumable_vc(vc_code) {
+        return None;
+    }
+    let Some(display) = gdk::Display::default() else {
+        return us_qwerty_shifted_fallback(vc_code);
+    };
+    let base_key = vc_to_base_gdk_key(vc_code)?;
+    let candidates = display.map_keyval(base_key)?;
+    // Prefer an unshifted (level 0) key in group 0 (primary layout), then any level-0 entry,
+    // then the first entry (covers layouts like French AZERTY where digits live on level 1).
+    let chosen = candidates
+        .iter()
+        .find(|k| k.group() == 0 && k.level() == 0)
+        .or_else(|| candidates.iter().find(|k| k.level() == 0))
+        .or_else(|| candidates.first())?;
+
+    let (shifted_key, _, _, consumed) = display.translate_key(
+        chosen.keycode(),
+        gdk::ModifierType::SHIFT_MASK,
+        chosen.group(),
+    )?;
+    let qt_key = gdk_printable_key_to_qt_key(shifted_key)?;
+    Some(ShiftedKeyResolution {
+        qt_key,
+        shift_consumed: consumed.contains(gdk::ModifierType::SHIFT_MASK),
+    })
+}
+
 /// Converts a CrossPaste persisted `VC_*` code to its `Qt::Key` integer code (respecting
 /// `has_shift` for `Tab` -> `Qt::Key_Backtab`).
 pub const fn vc_to_qt_key(vc_code: i32, has_shift: bool) -> Option<i32> {
@@ -243,11 +408,17 @@ pub const fn vc_to_qt_key(vc_code: i32, has_shift: bool) -> Option<i32> {
 }
 
 /// Formats a CrossPaste [`ShortcutBindingViewModel`] into a Qt `QKeyCombination` integer
-/// (`modifiers | Qt::Key`) suitable for `org.kde.KGlobalAccel.setShortcutKeys`.
+/// (`modifiers | Qt::Key`) matching KWin's shortcut encoder using the provided layout resolver.
 ///
 /// Skips `ShortcutAction::Paste`, bindings with `has_reserved_paste_conflict`, empty bindings,
 /// and bare non-function keys (such as bare `Esc`).
-pub fn binding_to_qt_key(binding: &ShortcutBindingViewModel) -> Option<i32> {
+pub fn binding_to_qt_key_with_resolver<R>(
+    binding: &ShortcutBindingViewModel,
+    resolve_shifted: R,
+) -> Option<i32>
+where
+    R: Fn(i32) -> Option<ShiftedKeyResolution>,
+{
     if binding.action == ShortcutAction::Paste
         || binding.has_reserved_paste_conflict
         || binding.keys.is_empty()
@@ -284,8 +455,29 @@ pub fn binding_to_qt_key(binding: &ShortcutBindingViewModel) -> Option<i32> {
     }
 
     let has_shift = (mods & QT_MOD_SHIFT) != 0;
+    if has_shift
+        && is_shift_consumable_vc(primary_vc)
+        && let Some(resolved) = resolve_shifted(primary_vc)
+    {
+        let effective_mods = if resolved.shift_consumed {
+            mods & !QT_MOD_SHIFT
+        } else {
+            mods
+        };
+        // Avoid emitting a bare character without any modifier if the user bound Shift+symbol only.
+        if effective_mods != 0 {
+            return Some(effective_mods | resolved.qt_key);
+        }
+    }
+
     let qt_key = vc_to_qt_key(primary_vc, has_shift)?;
     Some(mods | qt_key)
+}
+
+/// Formats a [`ShortcutBindingViewModel`] into a KWin-compatible `Qt::Key` combination using the
+/// active GDK keyboard layout (falling back to US QWERTY when headless).
+pub fn binding_to_qt_key(binding: &ShortcutBindingViewModel) -> Option<i32> {
+    binding_to_qt_key_with_resolver(binding, resolve_shifted_vc_with_active_gdk_layout)
 }
 
 /// Builds the 4-element `actionId` list expected by `org.kde.KGlobalAccel`.
@@ -329,24 +521,36 @@ pub fn is_owner_conflict(owner: &[String], expected_action_unique: &str) -> bool
         .is_some_and(|act| !act.is_empty() && act != expected_action_unique)
 }
 
-/// Extracts desired `action -> Option<qt_key>` for all 10 global shortcut actions.
+/// Extracts desired `action -> Option<qt_key>` for all 10 global shortcut actions using the active
+/// keyboard layout (must be called on the GTK main thread when a GDK display is active).
 pub fn compile_kde_shortcut_map(
     snapshot: &ShortcutsSnapshot,
 ) -> HashMap<ShortcutAction, Option<i32>> {
+    compile_kde_shortcut_map_with_resolver(snapshot, resolve_shifted_vc_with_active_gdk_layout)
+}
+
+/// Pure variant of [`compile_kde_shortcut_map`] accepting an injected shifted-key layout resolver.
+pub fn compile_kde_shortcut_map_with_resolver<R>(
+    snapshot: &ShortcutsSnapshot,
+    resolve_shifted: R,
+) -> HashMap<ShortcutAction, Option<i32>>
+where
+    R: Fn(i32) -> Option<ShiftedKeyResolution> + Copy,
+{
     let mut map = HashMap::with_capacity(PORTAL_SHORTCUT_ACTIONS.len());
     for &action in PORTAL_SHORTCUT_ACTIONS {
         let desired = snapshot
             .bindings
             .iter()
             .find(|b| b.action == action)
-            .and_then(binding_to_qt_key);
+            .and_then(|b| binding_to_qt_key_with_resolver(b, resolve_shifted));
         map.insert(action, desired);
     }
     map
 }
 
 struct KdeSyncState {
-    snapshot: ShortcutsSnapshot,
+    desired_map: HashMap<ShortcutAction, Option<i32>>,
     paused: bool,
 }
 
@@ -364,11 +568,10 @@ pub struct KdeGlobalShortcutsService {
 impl KdeGlobalShortcutsService {
     /// Starts the KDE `org.kde.kglobalaccel` background thread.
     ///
-    /// Never blocks the GTK main thread. Calls `on_backend_ready(true)` once `kglobalaccel` is
-    /// connected and listening, or `on_backend_ready(false)` if unavailable so the shell can fall
-    /// back to the XDG `GlobalShortcuts` portal.
+    /// Resolves `initial_snapshot` against the active GDK keyboard layout on the calling (GTK main)
+    /// thread before spawning the D-Bus worker. Never blocks the GTK main thread.
     pub fn start<F, C, R>(
-        initial_snapshot: ShortcutsSnapshot,
+        initial_snapshot: &ShortcutsSnapshot,
         suppression: Arc<HotkeySuppression>,
         on_trigger: F,
         on_conflicts: C,
@@ -379,8 +582,9 @@ impl KdeGlobalShortcutsService {
         C: Fn(HashSet<ShortcutAction>) + Send + Sync + 'static,
         R: Fn(bool) + Send + Sync + 'static,
     {
+        let initial_desired = compile_kde_shortcut_map(initial_snapshot);
         let state = Arc::new(Mutex::new(KdeSyncState {
-            snapshot: initial_snapshot,
+            desired_map: initial_desired,
             paused: false,
         }));
         let sync_notify = Arc::new(Notify::new());
@@ -436,14 +640,16 @@ impl KdeGlobalShortcutsService {
         self.active.load(Ordering::Acquire)
     }
 
-    /// Updates all registered KDE global shortcuts to match `snapshot`.
+    /// Updates all registered KDE global shortcuts to match `snapshot` (compiling keys against the
+    /// live GDK keyboard layout on the GTK main thread).
     pub fn update_shortcuts(&self, snapshot: &ShortcutsSnapshot) {
+        let desired_map = compile_kde_shortcut_map(snapshot);
         {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.snapshot = snapshot.clone();
+            guard.desired_map = desired_map;
         }
         self.sync_notify.notify_one();
     }
@@ -524,6 +730,25 @@ async fn call_set_inactive(conn: &zbus::Connection, action_id: &[&str; 4]) {
         ),
     )
     .await;
+}
+
+async fn cleanup_legacy_desktop_component(conn: &zbus::Connection) {
+    for &action in PORTAL_SHORTCUT_ACTIONS {
+        let Some(unique) = portal_shortcut_id(action) else {
+            continue;
+        };
+        let _ = tokio::time::timeout(
+            DBUS_CALL_TIMEOUT,
+            conn.call_method(
+                Some(KGLOBALACCEL_BUS_NAME),
+                KGLOBALACCEL_OBJECT_PATH,
+                Some(KGLOBALACCEL_IFACE),
+                "unregister",
+                &(LEGACY_DESKTOP_COMPONENT_UNIQUE, unique),
+            ),
+        )
+        .await;
+    }
 }
 
 async fn query_key_owner(
@@ -779,7 +1004,7 @@ async fn run_kde_shortcuts_loop<F, C, R>(
         return;
     };
 
-    // Probe org.kde.kglobalaccel by registering the first action and fetching our Component path.
+    // Probe org.kde.kglobalaccel by registering the first action under the non-.desktop component.
     let Some(first_id) = kde_action_id(PORTAL_SHORTCUT_ACTIONS[0]) else {
         on_backend_ready(false);
         return;
@@ -789,6 +1014,9 @@ async fn run_kde_shortcuts_loop<F, C, R>(
         on_backend_ready(false);
         return;
     }
+
+    // Best-effort remove any legacy `.desktop`-component entries so they cannot shadow our bindings.
+    cleanup_legacy_desktop_component(&conn).await;
 
     let component_path = match get_component_path(&conn).await {
         Ok(path) => path,
@@ -823,13 +1051,12 @@ async fn run_kde_shortcuts_loop<F, C, R>(
     let mut last_conflicts: HashSet<ShortcutAction> = HashSet::new();
 
     // Perform initial registration for all 10 actions.
-    let (initial_snapshot, initial_paused) = {
+    let (initial_desired, initial_paused) = {
         let guard = state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (guard.snapshot.clone(), guard.paused)
+        (guard.desired_map.clone(), guard.paused)
     };
-    let initial_desired = compile_kde_shortcut_map(&initial_snapshot);
     let conflicts = sync_kde_shortcuts(
         &conn,
         &initial_desired,
@@ -862,13 +1089,12 @@ async fn run_kde_shortcuts_loop<F, C, R>(
                 if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
-                let (snapshot, paused) = {
+                let (desired, paused) = {
                     let guard = state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    (guard.snapshot.clone(), guard.paused)
+                    (guard.desired_map.clone(), guard.paused)
                 };
-                let desired = compile_kde_shortcut_map(&snapshot);
                 let conflicts = sync_kde_shortcuts(
                     &conn,
                     &desired,
@@ -939,6 +1165,14 @@ mod tests {
     }
 
     #[test]
+    fn component_unique_does_not_end_with_desktop_suffix() {
+        assert!(!KDE_COMPONENT_UNIQUE.ends_with(".desktop"));
+        let id = kde_action_id(ShortcutAction::ShowSearch).expect("action id");
+        assert_eq!(id[0], KDE_COMPONENT_UNIQUE);
+        assert_eq!(id[1], "show_search");
+    }
+
+    #[test]
     fn encodes_modifiers_and_keys_to_qt_key_combinations() {
         let ctrl_space = ShortcutBindingViewModel {
             action: ShortcutAction::ShowSearch,
@@ -946,7 +1180,7 @@ mod tests {
             has_reserved_paste_conflict: false,
         };
         assert_eq!(
-            binding_to_qt_key(&ctrl_space),
+            binding_to_qt_key_with_resolver(&ctrl_space, us_qwerty_shifted_fallback),
             Some(QT_MOD_CTRL | (b' ' as i32))
         );
 
@@ -956,7 +1190,10 @@ mod tests {
             has_reserved_paste_conflict: false,
         };
         // Verified directly against live KWin Window Close = 150994995 (0x09000033).
-        assert_eq!(binding_to_qt_key(&alt_f4), Some(150_994_995));
+        assert_eq!(
+            binding_to_qt_key_with_resolver(&alt_f4, us_qwerty_shifted_fallback),
+            Some(150_994_995)
+        );
 
         let super_shift_right = ShortcutBindingViewModel {
             action: ShortcutAction::ShowMain,
@@ -968,7 +1205,10 @@ mod tests {
             has_reserved_paste_conflict: false,
         };
         // Verified directly against live KWin Window to Next Screen = 318767124 (0x13000014).
-        assert_eq!(binding_to_qt_key(&super_shift_right), Some(318_767_124));
+        assert_eq!(
+            binding_to_qt_key_with_resolver(&super_shift_right, us_qwerty_shifted_fallback),
+            Some(318_767_124)
+        );
 
         let shift_tab = ShortcutBindingViewModel {
             action: ShortcutAction::ShowPastePanel,
@@ -980,7 +1220,106 @@ mod tests {
             has_reserved_paste_conflict: false,
         };
         // Verified directly against live KWin Walk Through Windows (Reverse) = 184549378.
-        assert_eq!(binding_to_qt_key(&shift_tab), Some(184_549_378));
+        assert_eq!(
+            binding_to_qt_key_with_resolver(&shift_tab, us_qwerty_shifted_fallback),
+            Some(184_549_378)
+        );
+
+        // ASCII letters keep Qt::SHIFT (e.g. Super+Shift+T).
+        let super_shift_t = ShortcutBindingViewModel {
+            action: ShortcutAction::PastePlainText,
+            keys: vec![
+                key(VC_META, "Super", true),
+                key(VC_SHIFT, "Shift", true),
+                key(VC_T, "T", false),
+            ],
+            has_reserved_paste_conflict: false,
+        };
+        assert_eq!(
+            binding_to_qt_key_with_resolver(&super_shift_t, us_qwerty_shifted_fallback),
+            Some(QT_MOD_META | QT_MOD_SHIFT | (b'T' as i32))
+        );
+    }
+
+    #[test]
+    fn strips_consumed_shift_for_shifted_punctuation_and_digits() {
+        // Default ShowMain = Super+Shift+, -> Meta+< (Shift consumed in US QWERTY, matching KWin).
+        let show_main = ShortcutBindingViewModel {
+            action: ShortcutAction::ShowMain,
+            keys: vec![
+                key(VC_META, "Super", true),
+                key(VC_SHIFT, "Shift", true),
+                key(VC_COMMA, ",", false),
+            ],
+            has_reserved_paste_conflict: false,
+        };
+        assert_eq!(
+            binding_to_qt_key_with_resolver(&show_main, us_qwerty_shifted_fallback),
+            Some(QT_MOD_META | (b'<' as i32))
+        );
+
+        // Default TogglePasteboardMonitoring = Super+Shift+= -> Meta++
+        let toggle_mon = ShortcutBindingViewModel {
+            action: ShortcutAction::TogglePasteboardMonitoring,
+            keys: vec![
+                key(VC_META, "Super", true),
+                key(VC_SHIFT, "Shift", true),
+                key(VC_EQUALS, "=", false),
+            ],
+            has_reserved_paste_conflict: false,
+        };
+        assert_eq!(
+            binding_to_qt_key_with_resolver(&toggle_mon, us_qwerty_shifted_fallback),
+            Some(QT_MOD_META | (b'+' as i32))
+        );
+
+        // Super+Shift+1 -> Meta+!
+        let super_shift_1 = ShortcutBindingViewModel {
+            action: ShortcutAction::ShowSearch,
+            keys: vec![
+                key(VC_META, "Super", true),
+                key(VC_SHIFT, "Shift", true),
+                key(VC_1, "1", false),
+            ],
+            has_reserved_paste_conflict: false,
+        };
+        assert_eq!(
+            binding_to_qt_key_with_resolver(&super_shift_1, us_qwerty_shifted_fallback),
+            Some(QT_MOD_META | (b'!' as i32))
+        );
+
+        // German QWERTZ layout: Shift+, produces ';' (consumed).
+        assert_eq!(
+            binding_to_qt_key_with_resolver(&show_main, |vc| {
+                (vc == VC_COMMA).then_some(ShiftedKeyResolution {
+                    qt_key: b';' as i32,
+                    shift_consumed: true,
+                })
+            }),
+            Some(QT_MOD_META | (b';' as i32))
+        );
+
+        // When a layout reports Shift is NOT consumed, QT_MOD_SHIFT is preserved.
+        assert_eq!(
+            binding_to_qt_key_with_resolver(&show_main, |vc| {
+                (vc == VC_COMMA).then_some(ShiftedKeyResolution {
+                    qt_key: b',' as i32,
+                    shift_consumed: false,
+                })
+            }),
+            Some(QT_MOD_META | QT_MOD_SHIFT | (b',' as i32))
+        );
+
+        // Shift+comma alone (no other modifier) must NOT strip Shift down to a bare '<'.
+        let shift_comma_only = ShortcutBindingViewModel {
+            action: ShortcutAction::ShowMain,
+            keys: vec![key(VC_SHIFT, "Shift", true), key(VC_COMMA, ",", false)],
+            has_reserved_paste_conflict: false,
+        };
+        assert_eq!(
+            binding_to_qt_key_with_resolver(&shift_comma_only, us_qwerty_shifted_fallback),
+            Some(QT_MOD_SHIFT | (b',' as i32))
+        );
     }
 
     #[test]
@@ -990,35 +1329,50 @@ mod tests {
             keys: vec![key(VC_CONTROL, "Ctrl", true), key(VC_V, "V", false)],
             has_reserved_paste_conflict: false,
         };
-        assert_eq!(binding_to_qt_key(&paste), None);
+        assert_eq!(
+            binding_to_qt_key_with_resolver(&paste, us_qwerty_shifted_fallback),
+            None
+        );
 
         let bare_esc = ShortcutBindingViewModel {
             action: ShortcutAction::HideWindow,
             keys: vec![key(VC_ESCAPE, "Esc", false)],
             has_reserved_paste_conflict: false,
         };
-        assert_eq!(binding_to_qt_key(&bare_esc), None);
+        assert_eq!(
+            binding_to_qt_key_with_resolver(&bare_esc, us_qwerty_shifted_fallback),
+            None
+        );
 
         let reserved_conflict = ShortcutBindingViewModel {
             action: ShortcutAction::ShowSearch,
             keys: vec![key(VC_CONTROL, "Ctrl", true), key(VC_V, "V", false)],
             has_reserved_paste_conflict: true,
         };
-        assert_eq!(binding_to_qt_key(&reserved_conflict), None);
+        assert_eq!(
+            binding_to_qt_key_with_resolver(&reserved_conflict, us_qwerty_shifted_fallback),
+            None
+        );
 
         let bare_f12 = ShortcutBindingViewModel {
             action: ShortcutAction::ShowSearch,
             keys: vec![key(VC_F12, "F12", false)],
             has_reserved_paste_conflict: false,
         };
-        assert_eq!(binding_to_qt_key(&bare_f12), Some(QT_KEY_F1 + 11));
+        assert_eq!(
+            binding_to_qt_key_with_resolver(&bare_f12, us_qwerty_shifted_fallback),
+            Some(QT_KEY_F1 + 11)
+        );
 
         let bare_f20 = ShortcutBindingViewModel {
             action: ShortcutAction::ToggleEncrypt,
             keys: vec![key(VC_F20, "F20", false)],
             has_reserved_paste_conflict: false,
         };
-        assert_eq!(binding_to_qt_key(&bare_f20), Some(QT_KEY_F1 + 19));
+        assert_eq!(
+            binding_to_qt_key_with_resolver(&bare_f20, us_qwerty_shifted_fallback),
+            Some(QT_KEY_F1 + 19)
+        );
     }
 
     #[test]
@@ -1063,7 +1417,7 @@ mod tests {
     #[test]
     fn compiles_all_ten_non_paste_actions_from_defaults() {
         let snap = default_shortcuts_snapshot();
-        let map = compile_kde_shortcut_map(&snap);
+        let map = compile_kde_shortcut_map_with_resolver(&snap, us_qwerty_shifted_fallback);
         assert_eq!(map.len(), PORTAL_SHORTCUT_ACTIONS.len());
         assert!(!map.contains_key(&ShortcutAction::Paste));
         assert!(map.contains_key(&ShortcutAction::ShowSearch));
