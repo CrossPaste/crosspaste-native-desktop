@@ -4217,6 +4217,215 @@ pub(crate) mod tests {
             );
         }
 
+        // --- PairingCode: white rounded QR card must stay 1:1 square (240x240 content + 1px border)
+        //     with symmetric horizontal and vertical padding at default Main Window width ---
+        {
+            let now = now_epoch_ms();
+            *ctrl.devices.borrow_mut() = Some(dummy_devices_snapshot(now + 30_000, now + 60_000));
+            ctrl.navigate_and_clear_stack(MainWindowRoute::PairingCode, None);
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            let mut qr_box_size = (0, 0);
+            while std::time::Instant::now() < deadline {
+                while ctx.iteration(false) {}
+                let mut boxes: Vec<gtk4::Box> = Vec::new();
+                collect_widgets(ctrl.content_container.upcast_ref(), &mut boxes);
+                if let Some(qr_box) = boxes.iter().find(|b| b.has_css_class("cp-pairing-qr-box"))
+                    && qr_box.width() > 0
+                    && qr_box.height() > 0
+                {
+                    qr_box_size = (qr_box.width(), qr_box.height());
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            for _ in 0..5 {
+                while ctx.iteration(false) {}
+            }
+
+            let mut boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut boxes);
+            let qr_box = boxes
+                .iter()
+                .find(|b| b.has_css_class("cp-pairing-qr-box"))
+                .expect("expected .cp-pairing-qr-box on PairingCode page");
+            let (qr_w, qr_h) = (qr_box.width(), qr_box.height());
+            assert!(
+                qr_w > 0 && qr_h > 0,
+                "QR card must be laid out (initial={qr_box_size:?}, final=({qr_w}, {qr_h}))"
+            );
+            assert_eq!(
+                qr_w, qr_h,
+                "QR white rounded card must be strictly square so left/right padding matches top/bottom (got {qr_w}x{qr_h})"
+            );
+            assert_eq!(
+                qr_w, 240,
+                "QR white rounded card content box must be 240x240, got {qr_w}x{qr_h}"
+            );
+            let qr_canvas: gtk4::DrawingArea = find_first_widget(qr_box.upcast_ref())
+                .expect("QR card should render via fixed-size DrawingArea");
+            assert_eq!(qr_canvas.width(), 240);
+            assert_eq!(qr_canvas.height(), 240);
+        }
+
+        // --- Extension Proxy section: macOS/Windows parity (no redundant header, radio rows,
+        //     HTTP/SOCKS AnimatedSegmentedControl, labeled Host/Port entries, full-width Save pill) ---
+        {
+            ctrl.proxy_expanded.set(false);
+            *ctrl.settings.borrow_mut() = Some(dummy_settings_snapshot());
+            ctrl.navigate_and_clear_stack(MainWindowRoute::Extension, None);
+            while ctx.iteration(false) {}
+
+            // Only one section header (`extension`) should appear — no extra header above Proxy card.
+            let mut ext_labels: Vec<gtk4::Label> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut ext_labels);
+            let section_headers: Vec<&gtk4::Label> = ext_labels
+                .iter()
+                .filter(|l| l.has_css_class("cp-section-header"))
+                .collect();
+            assert_eq!(
+                section_headers.len(),
+                1,
+                "Extension hub should not render a separate Proxy section header above the card"
+            );
+
+            let mut boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut boxes);
+            let proxy_card = boxes
+                .iter()
+                .find(|b| b.has_css_class("cp-proxy-card"))
+                .expect("expected .cp-proxy-card on Extension page");
+
+            let revealer: gtk4::Revealer = find_first_widget(proxy_card.upcast_ref())
+                .expect("Proxy card must use a Revealer for collapsible content");
+            assert!(!revealer.reveals_child());
+
+            let mut proxy_images: Vec<gtk4::Image> = Vec::new();
+            collect_widgets(proxy_card.upcast_ref(), &mut proxy_images);
+            let chevron = proxy_images
+                .iter()
+                .find(|img| img.has_css_class("cp-proxy-chevron"))
+                .expect("expected ExpandMore .cp-proxy-chevron on Proxy header");
+            assert!(!chevron.has_css_class("cp-expanded"));
+
+            let mut proxy_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(proxy_card.upcast_ref(), &mut proxy_btns);
+            let header_btn = proxy_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-setting-row"))
+                .expect("expected clickable Proxy header row");
+            header_btn.emit_clicked();
+            while ctx.iteration(false) {}
+
+            assert!(ctrl.proxy_expanded.get());
+            assert!(revealer.reveals_child());
+            assert!(chevron.has_css_class("cp-expanded"));
+
+            let radio_btns: Vec<&gtk4::Button> = proxy_btns
+                .iter()
+                .filter(|b| b.has_css_class("cp-proxy-radio-row"))
+                .collect();
+            assert_eq!(
+                radio_btns.len(),
+                2,
+                "expected No proxy + Manual proxy radio rows"
+            );
+
+            let mut proxy_boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(proxy_card.upcast_ref(), &mut proxy_boxes);
+            let radio_rings: Vec<&gtk4::Box> = proxy_boxes
+                .iter()
+                .filter(|b| b.has_css_class("cp-proxy-radio-ring"))
+                .collect();
+            assert_eq!(radio_rings.len(), 2);
+            assert!(radio_rings[0].has_css_class("cp-selected"));
+            assert!(!radio_rings[1].has_css_class("cp-selected"));
+
+            let save_btn = proxy_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-proxy-save-btn"))
+                .expect("expected full-width .cp-proxy-save-btn");
+            assert!(
+                !save_btn.is_visible(),
+                "manual proxy fields must remain hidden while No proxy is selected"
+            );
+
+            // Switch to Manual proxy configuration
+            radio_btns[1].emit_clicked();
+            while ctx.iteration(false) {}
+            assert!(!radio_rings[0].has_css_class("cp-selected"));
+            assert!(radio_rings[1].has_css_class("cp-selected"));
+            assert!(save_btn.is_visible());
+
+            // Verify HTTP / SOCKS AnimatedSegmentedControl updates active class in place
+            let proto_btns: Vec<&gtk4::Button> = proxy_btns
+                .iter()
+                .filter(|b| b.has_css_class("cp-animated-segmented-item"))
+                .collect();
+            assert_eq!(proto_btns.len(), 2);
+            assert!(proto_btns[0].has_css_class("cp-active"));
+            assert!(!proto_btns[1].has_css_class("cp-active"));
+            proto_btns[1].emit_clicked();
+            while ctx.iteration(false) {}
+            assert!(!proto_btns[0].has_css_class("cp-active"));
+            assert!(proto_btns[1].has_css_class("cp-active"));
+
+            // Verify labeled Host and Port dialog entries and centered radio indicator geometry
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            while std::time::Instant::now() < deadline {
+                while ctx.iteration(false) {}
+                if radio_rings[1].width() > 0 && save_btn.width() > 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            for _ in 0..5 {
+                while ctx.iteration(false) {}
+            }
+            // GTK4 `width()`/`height()` report the content box (`14x14` + `2px` border = `18x18` outer ring).
+            assert_eq!(radio_rings[1].width(), 14);
+            assert_eq!(radio_rings[1].height(), 14);
+            let manual_dot: gtk4::Box = radio_rings[1]
+                .first_child()
+                .and_downcast()
+                .expect("radio ring must contain centered inner dot");
+            assert_eq!(manual_dot.width(), 10);
+            assert_eq!(manual_dot.height(), 10);
+            let dot_bounds = manual_dot
+                .compute_bounds(radio_rings[1])
+                .expect("dot bounds relative to ring");
+            assert!(
+                (dot_bounds.x() - 2.0).abs() <= 0.5 && (dot_bounds.y() - 2.0).abs() <= 0.5,
+                "radio dot must be centered inside 14x14 ring content box (got x={}, y={})",
+                dot_bounds.x(),
+                dot_bounds.y()
+            );
+
+            let mut proxy_entries: Vec<gtk4::Entry> = Vec::new();
+            collect_widgets(proxy_card.upcast_ref(), &mut proxy_entries);
+            assert_eq!(proxy_entries.len(), 2);
+            assert!(proxy_entries[0].has_css_class("cp-dialog-entry"));
+            assert!(proxy_entries[1].has_css_class("cp-dialog-entry"));
+            assert!(
+                proxy_entries[0].width() > proxy_entries[1].width(),
+                "Host entry ({}) should be wider than Port entry ({})",
+                proxy_entries[0].width(),
+                proxy_entries[1].width()
+            );
+            assert!(
+                proxy_entries[1].width() <= 120,
+                "Port entry width ({}) should stay compact (~110px)",
+                proxy_entries[1].width()
+            );
+
+            // Switch back to No proxy
+            radio_btns[0].emit_clicked();
+            while ctx.iteration(false) {}
+            assert!(radio_rings[0].has_css_class("cp-selected"));
+            assert!(!radio_rings[1].has_css_class("cp-selected"));
+            assert!(!save_btn.is_visible());
+        }
+
         // Verify rounded surface clipping on Main Window root overlay.
         let main_surface = ctrl
             .window

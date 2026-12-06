@@ -27,7 +27,7 @@ use crate::ui::icons::icon_image;
 use crate::ui::main_window::MainWindowController;
 use crate::ui::main_window::widgets::{
     DIVIDER_INSET_NORMAL, SettingRowOptions, apply_inline_css, keycap_row, keycap_row_with_error,
-    open_file_chooser, open_folder_chooser, section_header, segmented_control, setting_list_item,
+    open_file_chooser, open_folder_chooser, row_divider, section_header, setting_list_item,
     setting_list_item_with_options, setting_section_card, setting_switch_item, show_confirm_dialog,
     status_pill, wire_entry_commit_on_activate_and_blur,
 };
@@ -357,159 +357,306 @@ fn show_set_shortcut_dialog(
 // Extension Overview (Proxy + MCP / OCR / CLI / Plugins)
 // ============================================================================
 
+fn build_proxy_radio_row(label: &str, selected: bool) -> (gtk4::Button, gtk4::Box) {
+    let ring = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    ring.add_css_class("cp-proxy-radio-ring");
+    if selected {
+        ring.add_css_class("cp-selected");
+    }
+    ring.set_hexpand(false);
+    ring.set_vexpand(false);
+    ring.set_halign(gtk4::Align::Center);
+    ring.set_valign(gtk4::Align::Center);
+
+    let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    dot.add_css_class("cp-proxy-radio-dot");
+    dot.set_hexpand(true);
+    dot.set_vexpand(true);
+    dot.set_halign(gtk4::Align::Center);
+    dot.set_valign(gtk4::Align::Center);
+    ring.append(&dot);
+
+    let text = gtk4::Label::new(Some(&sanitize_for_gtk_label(label)));
+    text.add_css_class("cp-proxy-radio-label");
+    text.set_xalign(0.0);
+    text.set_hexpand(true);
+    text.set_valign(gtk4::Align::Center);
+
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    row.set_hexpand(true);
+    row.set_valign(gtk4::Align::Center);
+    row.append(&ring);
+    row.append(&text);
+
+    let btn = gtk4::Button::new();
+    btn.add_css_class("cp-proxy-radio-row");
+    btn.set_hexpand(true);
+    btn.set_child(Some(&row));
+
+    (btn, ring)
+}
+
+fn build_proxy_labeled_entry(
+    label: &str,
+    placeholder: &str,
+    initial_text: &str,
+    width_chars: i32,
+    fixed_width: Option<i32>,
+) -> (gtk4::Box, gtk4::Entry) {
+    let col = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    if let Some(w) = fixed_width {
+        col.set_size_request(w, -1);
+        col.set_hexpand(false);
+    } else {
+        col.set_hexpand(true);
+    }
+
+    let lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(label)));
+    lbl.add_css_class("cp-dialog-field-label");
+    lbl.set_xalign(0.0);
+    col.append(&lbl);
+
+    let entry = gtk4::Entry::new();
+    entry.add_css_class("cp-dialog-entry");
+    entry.add_css_class("cp-mono");
+    entry.set_placeholder_text(Some(placeholder));
+    entry.set_text(initial_text);
+    entry.set_width_chars(width_chars);
+    if fixed_width.is_some() {
+        entry.set_max_width_chars(width_chars);
+        entry.set_hexpand(false);
+    } else {
+        entry.set_hexpand(true);
+    }
+    col.append(&entry);
+
+    (col, entry)
+}
+
 pub fn build_extension_overview_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
-    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
     let settings = ctrl.settings.borrow().clone();
 
-    // Collapsible Proxy section
-    root.append(&section_header(&ctrl.translate("proxy"), 4, None));
+    // Collapsible Proxy section card (`ProxySection.kt` / macOS `ProxySectionCard` / Windows `BuildProxySectionCard`)
     if let Some(s) = settings {
         let expanded = ctrl.proxy_expanded.get();
-        let status_label = if s.use_manual_proxy && !s.proxy_host.is_empty() {
-            format!(
-                "{}://{}:{}",
-                normalize_proxy_type(&s.proxy_type).to_ascii_lowercase(),
-                s.proxy_host,
-                s.proxy_port
-            )
-        } else {
-            ctrl.translate("no_proxy")
-        };
-        let chev = if expanded {
-            CrossPasteIcon::KeyboardArrowUp
-        } else {
-            CrossPasteIcon::KeyboardArrowDown
-        };
-        let mut proxy_rows = vec![{
-            let c = ctrl.clone();
-            setting_list_item(
-                Some((CrossPasteIcon::Language, palette.icon_colors.blue)),
-                &ctrl.translate("proxy_extension_network_requests"),
-                Some(&status_label),
-                Some(icon_image(chev, 16).upcast()),
-                false,
-                Some(Box::new(move || {
-                    c.proxy_expanded.set(!c.proxy_expanded.get());
-                    c.render_content();
-                })),
-            )
-        }];
 
+        let proxy_card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        proxy_card.add_css_class("cp-setting-card");
+        proxy_card.add_css_class("cp-proxy-card");
+        proxy_card.set_overflow(gtk4::Overflow::Hidden);
+
+        let chevron = icon_image(CrossPasteIcon::ExpandMore, 20);
+        chevron.add_css_class("cp-muted");
+        chevron.add_css_class("cp-proxy-chevron");
         if expanded {
-            let form = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-            form.set_margin_top(10);
-            form.set_margin_bottom(12);
-            form.set_margin_start(14);
-            form.set_margin_end(14);
-
-            let mode_labels = vec![
-                ctrl.translate("no_proxy"),
-                ctrl.translate("manual_proxy_configuration"),
-            ];
-            let manual_ref = Rc::new(std::cell::Cell::new(s.use_manual_proxy));
-            let proto_ref = Rc::new(RefCell::new(normalize_proxy_type(&s.proxy_type).to_owned()));
-
-            let manual_fields = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-            manual_fields.set_visible(s.use_manual_proxy);
-
-            let mode_ctrl = {
-                let mf = manual_fields.clone();
-                let mref = manual_ref.clone();
-                let c = ctrl.clone();
-                segmented_control(
-                    &mode_labels,
-                    usize::from(s.use_manual_proxy),
-                    Rc::new(move |idx| {
-                        let is_manual = idx == 1;
-                        mref.set(is_manual);
-                        mf.set_visible(is_manual);
-                        if !is_manual {
-                            c.update_settings_patch(SettingsPatch {
-                                use_manual_proxy: Some(false),
-                                ..Default::default()
-                            });
-                        }
-                    }),
-                )
-            };
-            form.append(&mode_ctrl);
-
-            let proto_labels = vec!["HTTP".to_owned(), "SOCKS".to_owned()];
-            let proto_idx = usize::from(proto_ref.borrow().eq_ignore_ascii_case("SOCKS"));
-            let proto_ctrl = {
-                let pref = proto_ref.clone();
-                segmented_control(
-                    &proto_labels,
-                    proto_idx,
-                    Rc::new(move |idx| {
-                        *pref.borrow_mut() = if idx == 1 { "SOCKS" } else { "HTTP" }.to_owned();
-                    }),
-                )
-            };
-            manual_fields.append(&proto_ctrl);
-
-            let hp_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-            let host_entry = gtk4::Entry::new();
-            host_entry.set_hexpand(true);
-            host_entry.set_placeholder_text(Some("127.0.0.1"));
-            host_entry.set_text(&s.proxy_host);
-
-            let port_entry = gtk4::Entry::new();
-            port_entry.set_width_chars(7);
-            port_entry.set_placeholder_text(Some("7890"));
-            port_entry.set_text(&s.proxy_port);
-
-            hp_row.append(&host_entry);
-            hp_row.append(&port_entry);
-            manual_fields.append(&hp_row);
-
-            let save_btn = gtk4::Button::with_label(&ctrl.translate("save_proxy_settings"));
-            save_btn.add_css_class("cp-primary-btn");
-            save_btn.set_halign(gtk4::Align::End);
-            {
-                let c = ctrl.clone();
-                let he = host_entry.clone();
-                let pe = port_entry.clone();
-                let pref = proto_ref.clone();
-                save_btn.connect_clicked(move |_| {
-                    let Some((host, port)) =
-                        ProxySettingsHelper::validate_manual_proxy(&he.text(), &pe.text())
-                    else {
-                        c.show_toast(
-                            &c.translate("save_failed"),
-                            Some(&c.translate("add_device_check_address")),
-                            NotificationMessageType::Warning,
-                            3_500,
-                        );
-                        return;
-                    };
-                    c.update_settings_patch(SettingsPatch {
-                        use_manual_proxy: Some(true),
-                        proxy_type: Some(pref.borrow().clone()),
-                        proxy_host: Some(host),
-                        proxy_port: Some(port),
-                        ..Default::default()
-                    });
-                    c.show_toast(
-                        &c.translate("save_successful"),
-                        None,
-                        NotificationMessageType::Success,
-                        2_500,
-                    );
-                });
-            }
-            manual_fields.append(&save_btn);
-
-            form.append(&manual_fields);
-            proxy_rows.push(form.upcast());
+            chevron.add_css_class("cp-expanded");
         }
 
-        root.append(&setting_section_card(proxy_rows, 50));
+        let revealer = gtk4::Revealer::new();
+        revealer.set_transition_type(gtk4::RevealerTransitionType::SlideDown);
+        revealer.set_transition_duration(0);
+        revealer.set_reveal_child(expanded);
+        revealer.set_transition_duration(200);
+
+        let header_row = {
+            let c = ctrl.clone();
+            let rev = revealer.clone();
+            let chev = chevron.clone();
+            setting_list_item(
+                Some((CrossPasteIcon::DeviceHub, palette.icon_colors.cyan)),
+                &ctrl.translate("proxy"),
+                Some(&ctrl.translate("proxy_extension_network_requests")),
+                Some(chevron.upcast()),
+                false,
+                Some(Box::new(move || {
+                    let next = !c.proxy_expanded.get();
+                    c.proxy_expanded.set(next);
+                    rev.set_reveal_child(next);
+                    if next {
+                        chev.add_css_class("cp-expanded");
+                    } else {
+                        chev.remove_css_class("cp-expanded");
+                    }
+                })),
+            )
+        };
+        proxy_card.append(&header_row);
+
+        let expanded_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        expanded_box.set_margin_start(16);
+        expanded_box.set_margin_end(16);
+        expanded_box.set_margin_bottom(16);
+
+        expanded_box.append(&row_divider(0));
+
+        let manual_ref = Rc::new(std::cell::Cell::new(s.use_manual_proxy));
+        let proto_ref = Rc::new(RefCell::new(normalize_proxy_type(&s.proxy_type).to_owned()));
+
+        let manual_fields = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+        manual_fields.set_margin_start(8);
+        manual_fields.set_visible(s.use_manual_proxy);
+
+        // Mode radio rows (`No proxy` / `Manual proxy`)
+        let radio_stack = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        let (no_proxy_btn, no_proxy_ring) =
+            build_proxy_radio_row(&ctrl.translate("no_proxy"), !s.use_manual_proxy);
+        let (manual_btn, manual_ring) = build_proxy_radio_row(
+            &ctrl.translate("manual_proxy_configuration"),
+            s.use_manual_proxy,
+        );
+
+        {
+            let mf = manual_fields.clone();
+            let mref = manual_ref.clone();
+            let n_ring = no_proxy_ring.clone();
+            let m_ring = manual_ring.clone();
+            let c = ctrl.clone();
+            no_proxy_btn.connect_clicked(move |_| {
+                mref.set(false);
+                n_ring.add_css_class("cp-selected");
+                m_ring.remove_css_class("cp-selected");
+                mf.set_visible(false);
+                c.update_settings_patch(SettingsPatch {
+                    use_manual_proxy: Some(false),
+                    ..Default::default()
+                });
+            });
+        }
+        {
+            let mf = manual_fields.clone();
+            let mref = manual_ref.clone();
+            let n_ring = no_proxy_ring.clone();
+            let m_ring = manual_ring.clone();
+            manual_btn.connect_clicked(move |_| {
+                if !mref.get() {
+                    mref.set(true);
+                    n_ring.remove_css_class("cp-selected");
+                    m_ring.add_css_class("cp-selected");
+                    mf.set_visible(true);
+                }
+            });
+        }
+
+        radio_stack.append(&no_proxy_btn);
+        radio_stack.append(&manual_btn);
+        expanded_box.append(&radio_stack);
+
+        // Protocol AnimatedSegmentedControl (`HTTP` | `SOCKS`)
+        let proto_track = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        proto_track.add_css_class("cp-animated-segmented");
+        proto_track.set_halign(gtk4::Align::Start);
+        proto_track.set_hexpand(false);
+
+        let is_socks = proto_ref.borrow().eq_ignore_ascii_case("SOCKS");
+        let http_btn = gtk4::Button::with_label("HTTP");
+        http_btn.add_css_class("cp-animated-segmented-item");
+        if !is_socks {
+            http_btn.add_css_class("cp-active");
+        }
+        let socks_btn = gtk4::Button::with_label("SOCKS");
+        socks_btn.add_css_class("cp-animated-segmented-item");
+        if is_socks {
+            socks_btn.add_css_class("cp-active");
+        }
+        {
+            let pref = proto_ref.clone();
+            let hb = http_btn.clone();
+            let sb = socks_btn.clone();
+            http_btn.connect_clicked(move |_| {
+                *pref.borrow_mut() = "HTTP".to_owned();
+                hb.add_css_class("cp-active");
+                sb.remove_css_class("cp-active");
+            });
+        }
+        {
+            let pref = proto_ref.clone();
+            let hb = http_btn.clone();
+            let sb = socks_btn.clone();
+            socks_btn.connect_clicked(move |_| {
+                *pref.borrow_mut() = "SOCKS".to_owned();
+                sb.add_css_class("cp-active");
+                hb.remove_css_class("cp-active");
+            });
+        }
+        proto_track.append(&http_btn);
+        proto_track.append(&socks_btn);
+        manual_fields.append(&proto_track);
+
+        // Host & Port labeled inputs (2:1 / Host flexible + Port 110px)
+        let hp_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let (host_col, host_entry) =
+            build_proxy_labeled_entry("Host", "127.0.0.1", &s.proxy_host, 10, None);
+        let (port_col, port_entry) =
+            build_proxy_labeled_entry("Port", "7890", &s.proxy_port, 6, Some(110));
+        hp_row.append(&host_col);
+        hp_row.append(&port_col);
+        manual_fields.append(&hp_row);
+
+        // Full-width pill primary save button
+        let save_action: Rc<dyn Fn()> = {
+            let c = ctrl.clone();
+            let he = host_entry.clone();
+            let pe = port_entry.clone();
+            let pref = proto_ref.clone();
+            Rc::new(move || {
+                let Some((host, port)) =
+                    ProxySettingsHelper::validate_manual_proxy(&he.text(), &pe.text())
+                else {
+                    c.show_toast(
+                        &c.translate("add_device_check_address"),
+                        None,
+                        NotificationMessageType::Error,
+                        3_000,
+                    );
+                    return;
+                };
+                let proto = normalize_proxy_type(&pref.borrow()).to_owned();
+                c.update_settings_patch(SettingsPatch {
+                    use_manual_proxy: Some(true),
+                    proxy_type: Some(proto.clone()),
+                    proxy_host: Some(host.clone()),
+                    proxy_port: Some(port.clone()),
+                    ..Default::default()
+                });
+                c.show_toast(
+                    &c.translate("save_proxy_settings"),
+                    Some(&format!("{proto} {host}:{port}")),
+                    NotificationMessageType::Success,
+                    2_500,
+                );
+            })
+        };
+
+        {
+            let save = save_action.clone();
+            host_entry.connect_activate(move |_| save());
+        }
+        {
+            let save = save_action.clone();
+            port_entry.connect_activate(move |_| save());
+        }
+
+        let save_btn = gtk4::Button::with_label(&ctrl.translate("save_proxy_settings"));
+        save_btn.add_css_class("cp-proxy-save-btn");
+        save_btn.set_hexpand(true);
+        save_btn.set_halign(gtk4::Align::Fill);
+        {
+            let save = save_action.clone();
+            save_btn.connect_clicked(move |_| save());
+        }
+        manual_fields.append(&save_btn);
+
+        expanded_box.append(&manual_fields);
+        revealer.set_child(Some(&expanded_box));
+        proxy_card.append(&revealer);
+
+        root.append(&proxy_card);
     }
 
     // Extension entries card (MCP, OCR, Command line, Plugins)
-    root.append(&section_header(&ctrl.translate("extension"), 14, None));
+    root.append(&section_header(&ctrl.translate("extension"), 16, None));
     let c_mcp = ctrl.clone();
     let c_ocr = ctrl.clone();
     let c_cli = ctrl.clone();
@@ -556,7 +703,7 @@ pub fn build_extension_overview_page(ctrl: &Rc<MainWindowController>) -> gtk4::W
             })),
         ),
     ];
-    root.append(&setting_section_card(ext_rows, 50));
+    root.append(&setting_section_card(ext_rows, DIVIDER_INSET_NORMAL));
 
     root.upcast()
 }
