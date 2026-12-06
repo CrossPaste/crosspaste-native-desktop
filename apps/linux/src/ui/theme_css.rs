@@ -7,7 +7,9 @@ use crosspaste_ui_core::{ThemePalette, with_alpha};
 
 use crate::color::{ArgbColor, format_css_u32};
 use crate::layout_metrics::SearchWindowMetrics;
-use crate::main_window_model::format_css_font_family;
+use crate::main_window_model::{
+    EXPORTABLE_PASTE_KINDS, export_kind_css_class, format_css_font_family,
+};
 
 /// Progress bar fill color matching Kotlin `PasteProgressbar.kt` (`Color(0xFFC3FF93)`).
 pub const SYNC_PROGRESS_FILL_ARGB: u32 = 0xFFC3_FF93;
@@ -207,6 +209,28 @@ pub fn build_search_window_css(
         "0 2px 6px rgba(0, 0, 0, 0.08)"
     };
     let fab_border = format_css_u32(with_alpha(palette.success.color, 0.25));
+    let mut export_chip_kind_css = String::new();
+    for kind in EXPORTABLE_PASTE_KINDS {
+        use std::fmt::Write;
+        let cls = export_kind_css_class(kind);
+        let pair = palette.paste_type_icons.for_kind(kind);
+        let bg = format_css_u32(pair.bg_color);
+        let hover_bg = format_css_u32(with_alpha(pair.bg_color, 0.85));
+        let fg = format_css_u32(pair.color);
+        let _ = write!(
+            &mut export_chip_kind_css,
+            "button.cp-export-type-chip.{cls}.cp-selected {{\n    \
+                 background-image: none;\n    \
+                 background-color: {bg};\n    \
+                 color: {fg};\n    \
+                 border-color: transparent;\n\
+             }}\n\
+             button.cp-export-type-chip.{cls}.cp-selected:hover {{\n    \
+                 background-image: none;\n    \
+                 background-color: {hover_bg};\n\
+             }}\n"
+        );
+    }
     let font_rule = format_css_font_family(font_family)
         .map(|fam| {
             format!(
@@ -2144,6 +2168,279 @@ button.cp-social-circle:focus-visible {{
 }}
 
 /* ============================================================================
+ * Import / Export Pages (`PasteExportContentView.kt`, `PasteImportContentView.kt`)
+ * ============================================================================ */
+
+button.cp-export-type-chip {{
+    min-height: 32px;
+    min-width: 0;
+    padding: 0 12px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid {outline_variant};
+    box-shadow: none;
+    outline: none;
+    color: {on_surface};
+    font-size: 12px;
+    font-weight: 400;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}}
+
+button.cp-export-type-chip:hover {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.05);
+}}
+
+button.cp-export-type-chip:focus-visible {{
+    outline: 2px solid {primary};
+    outline-offset: 1px;
+}}
+
+button.cp-export-type-chip:disabled {{
+    opacity: 0.55;
+}}
+
+button.cp-export-type-chip:not(.cp-selected) .cp-export-chip-icon {{
+    color: {on_surface_variant};
+}}
+
+button.cp-export-type-chip:not(.cp-selected) .cp-export-chip-label {{
+    color: {on_surface};
+}}
+
+button.cp-export-type-chip .cp-export-chip-label {{
+    font-size: 12px;
+    font-weight: 400;
+}}
+
+button.cp-export-type-chip.cp-selected .cp-export-chip-label {{
+    font-weight: 500;
+}}
+
+{export_chip_kind_css}
+
+.cp-import-empty-picker {{
+    padding: 24px 16px;
+}}
+
+.cp-import-hero-badge {{
+    min-width: 64px;
+    min-height: 64px;
+    border-radius: 32px;
+    background-color: {primary_container};
+    color: {on_primary_container};
+}}
+
+.cp-import-empty-title {{
+    color: {on_surface};
+    font-size: 16px;
+    font-weight: 500;
+}}
+
+.cp-import-empty-hint {{
+    color: {on_surface_variant};
+    font-size: 12px;
+    font-weight: 400;
+}}
+
+button.cp-import-browse-btn {{
+    min-height: 40px;
+    min-width: 0;
+    padding: 0 24px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {primary};
+    color: {on_primary};
+    border: none;
+    box-shadow: none;
+    outline: none;
+    font-size: 14px;
+    font-weight: 500;
+    transition: background-color 120ms ease;
+}}
+
+button.cp-import-browse-btn:hover {{
+    background-image: none;
+    background-color: alpha({primary}, 0.90);
+}}
+
+button.cp-import-browse-btn:active {{
+    background-image: none;
+    background-color: alpha({primary}, 0.85);
+}}
+
+button.cp-import-browse-btn:disabled {{
+    background-color: alpha({on_surface}, 0.12);
+    color: alpha({on_surface}, 0.38);
+}}
+
+button.cp-import-remove-btn {{
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+    border-radius: 999px;
+    background-image: none;
+    background-color: transparent;
+    color: {on_surface_variant};
+    border: none;
+    box-shadow: none;
+    outline: none;
+    transition: background-color 120ms ease, color 120ms ease;
+}}
+
+button.cp-import-remove-btn:hover {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.08);
+    color: {on_surface};
+}}
+
+button.cp-import-remove-btn:disabled {{
+    color: alpha({on_surface}, 0.30);
+}}
+
+.cp-inline-alert {{
+    min-height: 32px;
+    border-radius: 16px;
+    padding: 12px 16px;
+}}
+
+.cp-inline-alert-info {{
+    background-color: {info_bg};
+    color: {info_fg};
+}}
+
+.cp-inline-alert-info .cp-inline-alert-icon {{
+    color: {info_fg};
+    opacity: 0.80;
+}}
+
+.cp-inline-alert-success {{
+    background-color: {success_bg};
+    color: {success_fg};
+}}
+
+.cp-inline-alert-success .cp-inline-alert-icon {{
+    color: {success_fg};
+    opacity: 0.80;
+}}
+
+.cp-inline-alert-warn {{
+    background-color: {warning_bg};
+    color: {warning_fg};
+}}
+
+.cp-inline-alert-warn .cp-inline-alert-icon {{
+    color: {warning_fg};
+    opacity: 0.80;
+}}
+
+.cp-inline-alert-error {{
+    background-color: {error_bg};
+    color: {error_fg};
+}}
+
+.cp-inline-alert-error .cp-inline-alert-icon {{
+    color: {error_fg};
+    opacity: 0.80;
+}}
+
+.cp-inline-alert-title {{
+    font-size: 14px;
+    font-weight: 500;
+}}
+
+.cp-inline-alert-message {{
+    font-size: 12px;
+    font-weight: 400;
+    opacity: 0.70;
+}}
+
+button.cp-inline-alert-dismiss {{
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0;
+    border-radius: 999px;
+    background-image: none;
+    background-color: transparent;
+    color: inherit;
+    opacity: 0.50;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    transition: background-color 120ms ease, opacity 120ms ease;
+}}
+
+button.cp-inline-alert-dismiss:hover {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.08);
+    opacity: 1.0;
+}}
+
+.cp-transfer-bottom-bar {{
+    padding: 12px 16px 14px 16px;
+    background-color: {content_bg};
+}}
+
+progressbar.cp-transfer-progress {{
+    min-height: 4px;
+}}
+
+progressbar.cp-transfer-progress > trough {{
+    min-height: 4px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {surface_highest};
+    border: none;
+    box-shadow: none;
+}}
+
+progressbar.cp-transfer-progress > trough > progress {{
+    min-height: 4px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {primary};
+    border: none;
+}}
+
+button.cp-transfer-action-btn {{
+    min-height: 40px;
+    min-width: 0;
+    padding: 0 20px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {primary};
+    color: {on_primary};
+    border: none;
+    box-shadow: none;
+    outline: none;
+    font-size: 14px;
+    font-weight: 600;
+    transition: background-color 120ms ease, color 120ms ease;
+}}
+
+button.cp-transfer-action-btn:hover {{
+    background-image: none;
+    background-color: alpha({primary}, 0.90);
+}}
+
+button.cp-transfer-action-btn:active {{
+    background-image: none;
+    background-color: alpha({primary}, 0.85);
+}}
+
+button.cp-transfer-action-btn:disabled {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.12);
+    color: alpha({on_surface}, 0.38);
+}}
+
+button.cp-transfer-action-btn:focus-visible {{
+    outline: 2px solid {primary};
+    outline-offset: 2px;
+}}
+
+/* ============================================================================
  * Devices Pages, Detail Views, Pairing Code, In-Window Modals & Token Overlay
  * (1:1 Kotlin `ui/devices/*`, `TokenView.kt`, `PairingCodeContentView.kt`)
  * ============================================================================ */
@@ -3291,6 +3588,21 @@ mod tests {
             assert!(css.contains("button.cp-proxy-radio-row"));
             assert!(css.contains(".cp-proxy-radio-ring.cp-selected"));
             assert!(css.contains("button.cp-proxy-save-btn"));
+            assert!(css.contains("button.cp-export-type-chip"));
+            assert!(
+                css.contains("button.cp-export-type-chip:not(.cp-selected) .cp-export-chip-icon")
+            );
+            assert!(
+                css.contains("button.cp-export-type-chip:not(.cp-selected) .cp-export-chip-label")
+            );
+            assert!(css.contains("button.cp-export-type-chip.cp-export-kind-url.cp-selected"));
+            assert!(css.contains(".cp-import-hero-badge"));
+            assert!(css.contains("button.cp-import-browse-btn"));
+            assert!(css.contains("button.cp-import-remove-btn"));
+            assert!(css.contains(".cp-inline-alert"));
+            assert!(css.contains(".cp-transfer-bottom-bar"));
+            assert!(css.contains("progressbar.cp-transfer-progress"));
+            assert!(css.contains("button.cp-transfer-action-btn"));
         }
     }
 }

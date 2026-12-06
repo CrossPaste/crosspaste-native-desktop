@@ -175,6 +175,16 @@ impl SettingRowOptions {
             subtitle_ellipsize: pango::EllipsizeMode::Middle,
         }
     }
+
+    pub const fn middle_ellipsize_single_line() -> Self {
+        Self {
+            is_small: false,
+            title_max_lines: 1,
+            title_ellipsize: pango::EllipsizeMode::Middle,
+            subtitle_max_lines: 1,
+            subtitle_ellipsize: pango::EllipsizeMode::Middle,
+        }
+    }
 }
 
 /// Builds a standard `SettingListItem` row (clickable if `on_click` is `Some`).
@@ -1599,6 +1609,177 @@ pub fn open_file_chooser_in_dir(
         keep_alive.borrow_mut().take();
     });
     chooser.show();
+}
+
+// ============================================================================
+// Variable-width Wrapping Flow Container (`FlowRow` / `WrappingFlowLayout` / `FlowWrapPanel`)
+// ============================================================================
+
+mod wrap_flow_imp {
+    use std::cell::Cell;
+
+    use gtk4::glib;
+    use gtk4::prelude::*;
+    use gtk4::subclass::prelude::*;
+
+    use crate::main_window_model::compute_wrap_flow_layout;
+
+    #[derive(Default)]
+    pub struct WrapFlowLayout {
+        pub(super) h_spacing: Cell<i32>,
+        pub(super) v_spacing: Cell<i32>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for WrapFlowLayout {
+        const NAME: &'static str = "CrossPasteWrapFlowLayout";
+        type Type = super::WrapFlowLayout;
+        type ParentType = gtk4::LayoutManager;
+    }
+
+    impl ObjectImpl for WrapFlowLayout {}
+
+    impl LayoutManagerImpl for WrapFlowLayout {
+        fn request_mode(&self, _widget: &gtk4::Widget) -> gtk4::SizeRequestMode {
+            gtk4::SizeRequestMode::HeightForWidth
+        }
+
+        fn measure(
+            &self,
+            widget: &gtk4::Widget,
+            orientation: gtk4::Orientation,
+            for_size: i32,
+        ) -> (i32, i32, i32, i32) {
+            let h_gap = self.h_spacing.get().max(0);
+            let v_gap = self.v_spacing.get().max(0);
+
+            let mut sizes: Vec<(i32, i32)> = Vec::new();
+            let mut max_child_min_w = 0i32;
+            let mut total_nat_w = 0i32;
+            let mut child_opt = widget.first_child();
+            while let Some(child) = child_opt {
+                if child.should_layout() {
+                    let (min_w, nat_w, _, _) = child.measure(gtk4::Orientation::Horizontal, -1);
+                    let (_min_h, nat_h, _, _) = child.measure(gtk4::Orientation::Vertical, -1);
+                    max_child_min_w = max_child_min_w.max(min_w);
+                    if !sizes.is_empty() {
+                        total_nat_w = total_nat_w.saturating_add(h_gap);
+                    }
+                    total_nat_w = total_nat_w.saturating_add(nat_w);
+                    sizes.push((nat_w, nat_h));
+                }
+                child_opt = child.next_sibling();
+            }
+
+            if sizes.is_empty() {
+                return (0, 0, -1, -1);
+            }
+
+            match orientation {
+                gtk4::Orientation::Horizontal => {
+                    let nat = total_nat_w.max(max_child_min_w);
+                    (max_child_min_w, nat, -1, -1)
+                }
+                gtk4::Orientation::Vertical => {
+                    let avail_w = if for_size > 0 {
+                        for_size
+                    } else {
+                        total_nat_w.max(1)
+                    };
+                    let (_, total_h) = compute_wrap_flow_layout(&sizes, avail_w, h_gap, v_gap);
+                    (total_h, total_h, -1, -1)
+                }
+                _ => (0, 0, -1, -1),
+            }
+        }
+
+        fn allocate(&self, widget: &gtk4::Widget, width: i32, _height: i32, _baseline: i32) {
+            let h_gap = self.h_spacing.get().max(0);
+            let v_gap = self.v_spacing.get().max(0);
+
+            let mut children: Vec<gtk4::Widget> = Vec::new();
+            let mut sizes: Vec<(i32, i32)> = Vec::new();
+            let mut child_opt = widget.first_child();
+            while let Some(child) = child_opt {
+                if child.should_layout() {
+                    let (_min_w, nat_w, _, _) = child.measure(gtk4::Orientation::Horizontal, -1);
+                    let (_min_h, nat_h, _, _) = child.measure(gtk4::Orientation::Vertical, -1);
+                    children.push(child.clone());
+                    sizes.push((nat_w, nat_h));
+                }
+                child_opt = child.next_sibling();
+            }
+
+            let (placements, _) = compute_wrap_flow_layout(&sizes, width.max(1), h_gap, v_gap);
+            for (child, rect) in children.into_iter().zip(placements) {
+                child.size_allocate(
+                    &gtk4::Allocation::new(rect.x, rect.y, rect.width, rect.height),
+                    -1,
+                );
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub struct WrapFlowBox;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for WrapFlowBox {
+        const NAME: &'static str = "CrossPasteWrapFlowBox";
+        type Type = super::WrapFlowBox;
+        type ParentType = gtk4::Widget;
+
+        fn class_init(klass: &mut Self::Class) {
+            klass.set_css_name("box");
+        }
+    }
+
+    impl ObjectImpl for WrapFlowBox {
+        fn dispose(&self) {
+            while let Some(child) = self.obj().first_child() {
+                child.unparent();
+            }
+        }
+    }
+
+    impl WidgetImpl for WrapFlowBox {}
+}
+
+glib::wrapper! {
+    pub struct WrapFlowLayout(ObjectSubclass<wrap_flow_imp::WrapFlowLayout>)
+        @extends gtk4::LayoutManager;
+}
+
+impl WrapFlowLayout {
+    pub fn new(h_spacing: i32, v_spacing: i32) -> Self {
+        let obj: Self = glib::Object::new();
+        let imp = gtk4::subclass::prelude::ObjectSubclassIsExt::imp(&obj);
+        imp.h_spacing.set(h_spacing);
+        imp.v_spacing.set(v_spacing);
+        obj
+    }
+}
+
+glib::wrapper! {
+    /// Horizontal wrapping container matching Compose `FlowRow`, macOS `WrappingFlowLayout`,
+    /// and Windows `FlowWrapPanel`.
+    pub struct WrapFlowBox(ObjectSubclass<wrap_flow_imp::WrapFlowBox>)
+        @extends gtk4::Widget,
+        @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
+}
+
+impl WrapFlowBox {
+    pub fn new(h_spacing: i32, v_spacing: i32) -> Self {
+        let obj: Self = glib::Object::new();
+        obj.set_layout_manager(Some(WrapFlowLayout::new(h_spacing, v_spacing)));
+        obj.set_hexpand(true);
+        obj.set_halign(gtk4::Align::Fill);
+        obj
+    }
+
+    pub fn append(&self, child: &impl IsA<gtk4::Widget>) {
+        child.set_parent(self);
+    }
 }
 
 #[cfg(test)]
