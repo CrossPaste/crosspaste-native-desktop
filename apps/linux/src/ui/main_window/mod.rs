@@ -3427,12 +3427,25 @@ pub(crate) mod tests {
             .begin_request(false, false)
             .expect("stale All request token");
 
-        // Switch to Tagged -> resets generation and preserves mounted counter entries
+        // Switch to Tagged -> resets generation, animates sliding segmented control, and preserves mounted counter entries
+        let storage_thumb: gtk4::DrawingArea =
+            find_first_widget(ctrl.content_container.upcast_ref())
+                .expect("Storage All/Tagged toggle must use AnimatedSegmentedControl thumb");
+        assert!(storage_thumb.has_css_class("cp-animated-segmented-thumb"));
         ctrl.set_storage_stats_tagged_only(true);
         assert!(
             second_weak.upgrade().is_some(),
             "All/Tagged toggle must preserve counter entry in place"
         );
+        let mut storage_btns: Vec<gtk4::Button> = Vec::new();
+        collect_widgets(ctrl.content_container.upcast_ref(), &mut storage_btns);
+        let seg_btns: Vec<&gtk4::Button> = storage_btns
+            .iter()
+            .filter(|b| b.has_css_class("cp-animated-segmented-item"))
+            .collect();
+        assert_eq!(seg_btns.len(), 2);
+        assert!(!seg_btns[0].has_css_class("cp-active"));
+        assert!(seg_btns[1].has_css_class("cp-active"));
         assert_eq!(second_entry.text().as_str(), "4");
 
         let slow_tagged_token = ctrl
@@ -4357,7 +4370,11 @@ pub(crate) mod tests {
             assert!(radio_rings[1].has_css_class("cp-selected"));
             assert!(save_btn.is_visible());
 
-            // Verify HTTP / SOCKS AnimatedSegmentedControl updates active class in place
+            // Verify HTTP / SOCKS AnimatedSegmentedControl has sliding thumb canvas & updates active class
+            let thumb_canvas: gtk4::DrawingArea = find_first_widget(proxy_card.upcast_ref())
+                .expect("expected sliding thumb DrawingArea in AnimatedSegmentedControl");
+            assert!(thumb_canvas.has_css_class("cp-animated-segmented-thumb"));
+
             let proto_btns: Vec<&gtk4::Button> = proxy_btns
                 .iter()
                 .filter(|b| b.has_css_class("cp-animated-segmented-item"))
@@ -4365,10 +4382,27 @@ pub(crate) mod tests {
             assert_eq!(proto_btns.len(), 2);
             assert!(proto_btns[0].has_css_class("cp-active"));
             assert!(!proto_btns[1].has_css_class("cp-active"));
+
+            // Wait for layout so thumb canvas has real dimensions before toggling SOCKS/HTTP
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            while std::time::Instant::now() < deadline {
+                while ctx.iteration(false) {}
+                if thumb_canvas.width() > 0 && thumb_canvas.height() > 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(thumb_canvas.width() > 0 && thumb_canvas.height() > 0);
+
             proto_btns[1].emit_clicked();
             while ctx.iteration(false) {}
             assert!(!proto_btns[0].has_css_class("cp-active"));
             assert!(proto_btns[1].has_css_class("cp-active"));
+            // Toggle back to HTTP so tick callback is actively mid-flight before page teardown check
+            proto_btns[0].emit_clicked();
+            while ctx.iteration(false) {}
+            assert!(proto_btns[0].has_css_class("cp-active"));
+            assert!(!proto_btns[1].has_css_class("cp-active"));
 
             // Verify labeled Host and Port dialog entries and centered radio indicator geometry
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
@@ -4425,12 +4459,14 @@ pub(crate) mod tests {
             assert!(!radio_rings[1].has_css_class("cp-selected"));
             assert!(!save_btn.is_visible());
 
-            // Verify navigating away releases the Proxy card, protocol buttons, and Host/Port entries
+            // Verify navigating away releases the Proxy card, sliding thumb, protocol buttons, and Host/Port entries
             let proxy_card_weak = proxy_card.downgrade();
+            let thumb_weak = thumb_canvas.downgrade();
             let http_btn_weak = proto_btns[0].downgrade();
             let socks_btn_weak = proto_btns[1].downgrade();
             let host_entry_weak = proxy_entries[0].downgrade();
             let port_entry_weak = proxy_entries[1].downgrade();
+            drop(thumb_canvas);
             drop(manual_dot);
             drop(proxy_entries);
             drop(proxy_boxes);
@@ -4445,6 +4481,7 @@ pub(crate) mod tests {
             while std::time::Instant::now() < deadline {
                 while ctx.iteration(false) {}
                 if proxy_card_weak.upgrade().is_none()
+                    && thumb_weak.upgrade().is_none()
                     && http_btn_weak.upgrade().is_none()
                     && socks_btn_weak.upgrade().is_none()
                     && host_entry_weak.upgrade().is_none()
@@ -4457,6 +4494,10 @@ pub(crate) mod tests {
             assert!(
                 proxy_card_weak.upgrade().is_none(),
                 "Proxy card must be dropped after leaving Extension page"
+            );
+            assert!(
+                thumb_weak.upgrade().is_none(),
+                "AnimatedSegmentedControl sliding thumb must not leak via tick/draw closures"
             );
             assert!(
                 http_btn_weak.upgrade().is_none() && socks_btn_weak.upgrade().is_none(),

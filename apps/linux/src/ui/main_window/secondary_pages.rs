@@ -26,10 +26,10 @@ use crate::ui::animated_logo::build_animated_crosspaste_logo;
 use crate::ui::icons::icon_image;
 use crate::ui::main_window::MainWindowController;
 use crate::ui::main_window::widgets::{
-    DIVIDER_INSET_NORMAL, SettingRowOptions, apply_inline_css, keycap_row, keycap_row_with_error,
-    open_file_chooser, open_folder_chooser, row_divider, section_header, setting_list_item,
-    setting_list_item_with_options, setting_section_card, setting_switch_item, show_confirm_dialog,
-    status_pill, wire_entry_commit_on_activate_and_blur,
+    DIVIDER_INSET_NORMAL, SettingRowOptions, animated_segmented_control, apply_inline_css,
+    keycap_row, keycap_row_with_error, open_file_chooser, open_folder_chooser, row_divider,
+    section_header, setting_list_item, setting_list_item_with_options, setting_section_card,
+    setting_switch_item, show_confirm_dialog, status_pill, wire_entry_commit_on_activate_and_blur,
 };
 use crate::ui::paste_card::sanitize_for_gtk_label;
 
@@ -543,47 +543,20 @@ pub fn build_extension_overview_page(ctrl: &Rc<MainWindowController>) -> gtk4::W
         radio_stack.append(&manual_btn);
         expanded_box.append(&radio_stack);
 
-        // Protocol AnimatedSegmentedControl (`HTTP` | `SOCKS`)
-        let proto_track = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        proto_track.add_css_class("cp-animated-segmented");
-        proto_track.set_halign(gtk4::Align::Start);
-        proto_track.set_hexpand(false);
-
-        let is_socks = proto_ref.borrow().eq_ignore_ascii_case("SOCKS");
-        let http_btn = gtk4::Button::with_label("HTTP");
-        http_btn.add_css_class("cp-animated-segmented-item");
-        if !is_socks {
-            http_btn.add_css_class("cp-active");
-        }
-        let socks_btn = gtk4::Button::with_label("SOCKS");
-        socks_btn.add_css_class("cp-animated-segmented-item");
-        if is_socks {
-            socks_btn.add_css_class("cp-active");
-        }
-        {
+        // Protocol AnimatedSegmentedControl (`HTTP` | `SOCKS`) with spring-animated sliding thumb
+        let proto_labels = vec!["HTTP".to_owned(), "SOCKS".to_owned()];
+        let proto_idx = usize::from(proto_ref.borrow().eq_ignore_ascii_case("SOCKS"));
+        let proto_track = {
             let pref = proto_ref.clone();
-            let sb = socks_btn.downgrade();
-            http_btn.connect_clicked(move |btn| {
-                *pref.borrow_mut() = "HTTP".to_owned();
-                btn.add_css_class("cp-active");
-                if let Some(sb) = sb.upgrade() {
-                    sb.remove_css_class("cp-active");
-                }
-            });
-        }
-        {
-            let pref = proto_ref.clone();
-            let hb = http_btn.downgrade();
-            socks_btn.connect_clicked(move |btn| {
-                *pref.borrow_mut() = "SOCKS".to_owned();
-                btn.add_css_class("cp-active");
-                if let Some(hb) = hb.upgrade() {
-                    hb.remove_css_class("cp-active");
-                }
-            });
-        }
-        proto_track.append(&http_btn);
-        proto_track.append(&socks_btn);
+            animated_segmented_control(
+                &proto_labels,
+                proto_idx,
+                palette,
+                Rc::new(move |idx| {
+                    *pref.borrow_mut() = if idx == 1 { "SOCKS" } else { "HTTP" }.to_owned();
+                }),
+            )
+        };
         manual_fields.append(&proto_track);
 
         // Host & Port labeled inputs (2:1 / Host flexible + Port 110px)

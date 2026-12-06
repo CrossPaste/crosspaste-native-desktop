@@ -178,11 +178,6 @@ pub fn build_search_window_css(
     } else {
         "0 2px 8px rgba(0, 0, 0, 0.14)"
     };
-    let segmented_thumb_shadow = if palette.is_dark {
-        "0 1px 3px rgba(0, 0, 0, 0.28)"
-    } else {
-        "0 1px 2px rgba(0, 0, 0, 0.08)"
-    };
     let fab_shadow = if palette.is_dark {
         "0 2px 6px rgba(0, 0, 0, 0.45)"
     } else {
@@ -1792,21 +1787,30 @@ button.cp-animated-segmented-item {{
     color: {on_surface_variant};
     font-size: 12px;
     font-weight: 400;
-    transition: background-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
+    transition: background-color 150ms ease, color 200ms ease;
 }}
 
-button.cp-animated-segmented-item:hover {{
+button.cp-animated-segmented-item:hover:not(.cp-active) {{
     background-image: none;
-    background-color: alpha({on_surface}, 0.05);
+    background-color: alpha({on_surface}, 0.06);
 }}
 
 button.cp-animated-segmented-item.cp-active,
 button.cp-animated-segmented-item.cp-active:hover {{
     background-image: none;
-    background-color: {surface};
+    background-color: transparent;
     color: {primary};
     font-weight: 700;
-    box-shadow: {segmented_thumb_shadow};
+}}
+
+.cp-animated-segmented-reserve {{
+    font-size: 12px;
+    font-weight: 700;
+    opacity: 0;
+}}
+
+.cp-animated-segmented-label {{
+    font-size: 12px;
 }}
 
 /* Extension Proxy Section (`ProxySection.kt` / macOS / Windows) */
