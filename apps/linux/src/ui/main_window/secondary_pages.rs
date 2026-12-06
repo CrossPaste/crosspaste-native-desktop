@@ -15,6 +15,7 @@ use gtk4::prelude::*;
 
 use crate::color::format_css_u32;
 use crate::icons::CrossPasteIcon;
+use crate::launch::format_trigger_command;
 use crate::main_window_model::{
     ChangelogInlineSegment, CrossPasteWebUrl, MainWindowRoute, McpExtensionConfig,
     ProxySettingsHelper, SHORTCUT_PASTE_ACTIONS, SHORTCUT_QUICK_ACTIONS, SHORTCUT_WINDOW_ACTIONS,
@@ -32,6 +33,7 @@ use crate::ui::main_window::widgets::{
     status_pill, wire_entry_commit_on_activate_and_blur,
 };
 use crate::ui::paste_card::sanitize_for_gtk_label;
+use crate::wayland_shortcuts::WaylandShortcutBackend;
 
 // ============================================================================
 // Shortcuts Page
@@ -43,19 +45,21 @@ pub fn build_shortcuts_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let conflicts = ctrl.hotkey_conflicts.borrow().clone();
     let is_wayland = ctrl.display_server == DisplayServer::Wayland;
     let wayland_state = ctrl.wayland_shortcuts.borrow().clone();
+    let editable_in_app =
+        !is_wayland || wayland_state.backend == WaylandShortcutBackend::KdeKGlobalAccel;
     let unassigned = ctrl.translate("unassigned");
 
-    if is_wayland {
+    if !editable_in_app {
         let info_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         info_box.add_css_class("cp-alert-card-warn");
         let text = if wayland_state.portal_active {
             if wayland_state.supports_configure {
-                "Global shortcuts on Wayland are managed by your desktop compositor (GlobalShortcuts portal). The bindings below show what the compositor currently assigns; the Paste chord remains editable in-app."
+                "Global shortcuts on Wayland are managed by your desktop compositor (GlobalShortcuts portal). Click any shortcut below or use the button to configure them in system settings."
             } else {
-                "Global shortcuts on Wayland are managed by your desktop compositor (GlobalShortcuts portal). Configure them in your desktop system settings; the Paste chord remains editable in-app."
+                "Global shortcuts on Wayland are managed by your desktop compositor (GlobalShortcuts portal v1). Configure them in your desktop system settings, or click any shortcut below to copy a CLI trigger command."
             }
         } else {
-            "This Wayland compositor does not expose the GlobalShortcuts portal. Configure global shortcuts in your desktop system settings or open CrossPaste from the tray/launcher; the Paste chord remains editable in-app."
+            "This Wayland compositor does not expose a live global shortcuts backend. Click any shortcut below to copy a CLI command you can bind in your desktop system settings."
         };
         let lbl = gtk4::Label::new(Some(text));
         lbl.set_wrap(true);
@@ -84,7 +88,7 @@ pub fn build_shortcuts_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
         let warn_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         warn_box.add_css_class("cp-alert-card-warn");
         let warn_lbl = gtk4::Label::new(Some(
-            "One or more X11 global shortcuts could not be registered because another application or window manager already grabbed them.",
+            "One or more global shortcuts could not be registered because your desktop environment or another application already uses them.",
         ));
         warn_lbl.set_wrap(true);
         warn_lbl.set_xalign(0.0);
@@ -95,7 +99,7 @@ pub fn build_shortcuts_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let build_group = |actions: &[ShortcutAction]| -> gtk4::Box {
         let mut rows = Vec::with_capacity(actions.len());
         for &action in actions {
-            if is_wayland && action != ShortcutAction::Paste {
+            if !editable_in_app {
                 let trailing_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                 trailing_box.set_valign(gtk4::Align::Center);
                 let bound_text = if wayland_state.portal_active {
@@ -123,7 +127,11 @@ pub fn build_shortcuts_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
                             let _ = on_cfg();
                         }))
                     } else {
-                        None
+                        let c = ctrl.clone();
+                        let portal_active = wayland_state.portal_active;
+                        Some(Box::new(move || {
+                            show_wayland_cli_shortcut_dialog(&c, action, portal_active);
+                        }))
                     };
                 rows.push(setting_list_item(
                     None,
@@ -142,19 +150,20 @@ pub fn build_shortcuts_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
                 .find(|b| b.action == action)
                 .map(|b| b.keys.clone())
                 .unwrap_or_default();
-            let has_conflict = !is_wayland && conflicts.contains(&action);
+            let has_conflict = conflicts.contains(&action);
             let trailing_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
             trailing_box.set_valign(gtk4::Align::Center);
             if has_conflict {
                 let badge = status_pill(&ctrl.translate("unavailable"), "cp-status-error");
                 badge.set_tooltip_text(Some(
-                    "Shortcut registration conflict: already grabbed by the window manager or another X11 application.",
+                    "Shortcut registration conflict: already used by the desktop environment or another application.",
                 ));
                 trailing_box.append(&badge);
             }
             trailing_box.append(&keycap_row_with_error(&keys, &unassigned, has_conflict));
             let c = ctrl.clone();
-            let subtitle = has_conflict.then_some("Conflict with window manager or another app");
+            let subtitle =
+                has_conflict.then_some("Conflict with desktop environment or another app");
             rows.push(setting_list_item(
                 None,
                 &ctrl.translate(action.as_key()),
@@ -244,6 +253,7 @@ fn show_set_shortcut_dialog(
     preview_box.add_css_class("cp-mono-box");
     preview_box.set_halign(gtk4::Align::Fill);
     preview_box.set_size_request(-1, 44);
+    preview_box.set_focusable(true);
 
     let err_lbl = gtk4::Label::new(None);
     err_lbl.add_css_class("cp-row-subtitle");
@@ -275,13 +285,15 @@ fn show_set_shortcut_dialog(
     root.append(&preview_box);
     root.append(&err_lbl);
 
-    // Key capture controller on the modal window
+    // Key capture controller on the modal window (Capture phase so Space/Enter/Tab/arrows are
+    // recorded directly instead of activating focused dialog buttons or cycling focus).
     let catalog = ctrl
         .lifecycle
         .active_host()
         .map(|h| h.shortcut_key_catalog())
         .unwrap_or_else(current_platform_key_catalog);
     let key_ctrl = gtk4::EventControllerKey::new();
+    key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
     {
         let cap = captured.clone();
         let refresh = refresh_preview.clone();
@@ -306,6 +318,7 @@ fn show_set_shortcut_dialog(
     let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let clear_btn = gtk4::Button::with_label(&ctrl.translate("clear_now"));
     clear_btn.add_css_class("cp-text-btn");
+    clear_btn.set_focus_on_click(false);
     {
         let cap = captured.clone();
         let refresh = refresh_preview.clone();
@@ -324,12 +337,14 @@ fn show_set_shortcut_dialog(
 
     let cancel_btn = gtk4::Button::with_label(&ctrl.translate("cancel"));
     cancel_btn.add_css_class("cp-tonal-btn");
+    cancel_btn.set_focus_on_click(false);
     let dlg_c = dialog.clone();
     cancel_btn.connect_clicked(move |_| dlg_c.close());
     btn_row.append(&cancel_btn);
 
     let confirm_btn = gtk4::Button::with_label(&ctrl.translate("confirm"));
     confirm_btn.add_css_class("cp-primary-btn");
+    confirm_btn.set_focus_on_click(false);
     {
         let c = ctrl.clone();
         let cap = captured.clone();
@@ -347,6 +362,95 @@ fn show_set_shortcut_dialog(
         });
     }
     btn_row.append(&confirm_btn);
+
+    root.append(&btn_row);
+    dialog.set_child(Some(&root));
+    dialog.present();
+    preview_box.grab_focus();
+}
+
+fn show_wayland_cli_shortcut_dialog(
+    ctrl: &Rc<MainWindowController>,
+    action: ShortcutAction,
+    portal_active: bool,
+) {
+    let dialog = gtk4::Window::builder()
+        .transient_for(&ctrl.window)
+        .modal(true)
+        .title(ctrl.translate("shortcut_setting_title"))
+        .default_width(420)
+        .resizable(false)
+        .build();
+    dialog.add_css_class("cp-main-window");
+
+    let key_ctrl = gtk4::EventControllerKey::new();
+    key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    {
+        let dlg_esc = dialog.clone();
+        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            if key == gdk::Key::Escape && mods.is_empty() {
+                dlg_esc.close();
+                return gtk4::glib::Propagation::Stop;
+            }
+            gtk4::glib::Propagation::Proceed
+        });
+    }
+    dialog.add_controller(key_ctrl);
+
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    root.set_margin_top(18);
+    root.set_margin_bottom(18);
+    root.set_margin_start(18);
+    root.set_margin_end(18);
+
+    let title = gtk4::Label::new(Some(&ctrl.translate(action.as_key())));
+    title.add_css_class("cp-row-title");
+    title.set_xalign(0.0);
+    root.append(&title);
+
+    let desc_text = if portal_active {
+        "Your Wayland desktop uses GlobalShortcuts portal v1, so shortcuts cannot be edited directly inside CrossPaste. You can either edit CrossPaste shortcuts in your desktop system settings, or bind the CLI command below as a custom system shortcut:"
+    } else {
+        "Bind the CLI command below to any key combination in your desktop system settings (Custom Shortcuts) to trigger this action globally:"
+    };
+    let desc = gtk4::Label::new(Some(desc_text));
+    desc.add_css_class("cp-row-subtitle");
+    desc.set_xalign(0.0);
+    desc.set_wrap(true);
+    root.append(&desc);
+
+    let cmd = format_trigger_command(action);
+    let cmd_lbl = gtk4::Label::new(Some(&cmd));
+    cmd_lbl.add_css_class("cp-mono-box");
+    cmd_lbl.set_xalign(0.0);
+    cmd_lbl.set_wrap(true);
+    cmd_lbl.set_wrap_mode(pango::WrapMode::Char);
+    cmd_lbl.set_selectable(true);
+    root.append(&cmd_lbl);
+
+    let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    btn_row.append(&spacer);
+
+    let close_btn = gtk4::Button::with_label(&ctrl.translate("cancel"));
+    close_btn.add_css_class("cp-tonal-btn");
+    let dlg_close = dialog.clone();
+    close_btn.connect_clicked(move |_| dlg_close.close());
+    btn_row.append(&close_btn);
+
+    let copy_btn = gtk4::Button::with_label(&ctrl.translate("copy"));
+    copy_btn.add_css_class("cp-primary-btn");
+    {
+        let c = ctrl.clone();
+        let cmd_c = cmd.clone();
+        let dlg_ok = dialog.clone();
+        copy_btn.connect_clicked(move |_| {
+            c.copy_text_to_clipboard(&cmd_c);
+            dlg_ok.close();
+        });
+    }
+    btn_row.append(&copy_btn);
 
     root.append(&btn_row);
     dialog.set_child(Some(&root));

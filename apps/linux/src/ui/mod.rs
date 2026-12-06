@@ -47,6 +47,7 @@ use tracing::{debug, info, warn};
 use crate::history_store::{
     HistoryStore, LoadMoreAction, TailFetchRequest, TailFetchResult, execute_tail_fetch,
 };
+use crate::kde_shortcuts::KdeGlobalShortcutsService;
 use crate::launch::LaunchOptions;
 use crate::layout_metrics::{
     MonitorGeometry, SearchWindowMetrics, WindowBounds, select_active_monitor,
@@ -63,7 +64,7 @@ use crate::search_keys::{
     FocusZone, KeyPhase, LogicalKey, SearchKeyState, SearchKeyStroke, SearchWindowKeyAction,
     resolve_search_window_key,
 };
-use crate::session::{DisplayServer, SessionCapabilities};
+use crate::session::{DesktopEnvironment, DisplayServer, SessionCapabilities};
 use crate::sound::{SoundEffect, play_sound_if_enabled};
 use crate::source_icon_cropper::side_card_request_size;
 use crate::ui::bubble_editor::{BubbleEditorAnchor, BubbleEditorCallbacks, BubbleEditorWindow};
@@ -84,7 +85,9 @@ use crate::update_check::{
 };
 use crate::wayland_layer_shell;
 use crate::wayland_portal::{RemoteDesktopPortalKeyboard, RestoreTokenStore};
-use crate::wayland_shortcuts::{WaylandGlobalShortcutsListener, WaylandShortcutsSnapshot};
+use crate::wayland_shortcuts::{
+    WaylandGlobalShortcutsListener, WaylandShortcutBackend, WaylandShortcutsSnapshot,
+};
 use crate::x11_hotkeys::{
     GlobalHotkeyTrigger, HotkeySuppression, X11_KEYCODE_CTRL_L, X11HotkeyService,
     ctrl_release_keycodes, extract_paste_shortcut,
@@ -156,6 +159,62 @@ fn should_dismiss_search_window_on_focus_loss(ctx: SearchFocusLossContext) -> bo
         && !ctx.is_tag_drag_active
 }
 
+fn action_requires_host_ready(action: ShortcutAction) -> bool {
+    matches!(
+        action,
+        ShortcutAction::ShowPastePanel
+            | ShortcutAction::PastePlainText
+            | ShortcutAction::PastePrimaryType
+            | ShortcutAction::PasteLocalLast
+            | ShortcutAction::PasteRemoteLast
+            | ShortcutAction::TogglePasteboardMonitoring
+            | ShortcutAction::ToggleEncrypt
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ColdStartTriggerPlan {
+    start_minimized: bool,
+    open_main_window: bool,
+    deferred_action: Option<ShortcutAction>,
+}
+
+fn plan_cold_start_trigger(
+    trigger_action: Option<ShortcutAction>,
+    explicit_minimize: bool,
+) -> ColdStartTriggerPlan {
+    match trigger_action {
+        Some(ShortcutAction::ShowMain) => ColdStartTriggerPlan {
+            start_minimized: true,
+            open_main_window: true,
+            deferred_action: None,
+        },
+        Some(ShortcutAction::HideWindow) => ColdStartTriggerPlan {
+            start_minimized: true,
+            open_main_window: false,
+            deferred_action: None,
+        },
+        Some(
+            action @ (ShortcutAction::ShowPastePanel
+            | ShortcutAction::PastePlainText
+            | ShortcutAction::PastePrimaryType
+            | ShortcutAction::PasteLocalLast
+            | ShortcutAction::PasteRemoteLast
+            | ShortcutAction::TogglePasteboardMonitoring
+            | ShortcutAction::ToggleEncrypt),
+        ) => ColdStartTriggerPlan {
+            start_minimized: true,
+            open_main_window: false,
+            deferred_action: Some(action),
+        },
+        Some(ShortcutAction::ShowSearch | ShortcutAction::Paste) | None => ColdStartTriggerPlan {
+            start_minimized: explicit_minimize,
+            open_main_window: false,
+            deferred_action: None,
+        },
+    }
+}
+
 fn should_suppress_tray_toggle_after_focus_loss(
     last_focus_loss_hide_at: Option<Instant>,
     now: Instant,
@@ -168,6 +227,13 @@ fn should_suppress_tray_toggle_after_focus_loss(
 
 struct OcrOutcome {
     written_to_clipboard: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShortcutSettingToggle {
+    PastePanelButton,
+    PasteboardMonitoring,
+    EncryptSync,
 }
 
 enum UiEvent {
@@ -203,6 +269,12 @@ enum UiEvent {
     Plugins(PluginListSnapshot),
     GlobalHotkey(GlobalHotkeyTrigger),
     HotkeyConflicts(HashSet<ShortcutAction>),
+    KdeShortcutsBackendReady(bool),
+    KdeKeymapChanged,
+    SettingToggleFinished {
+        toggle: ShortcutSettingToggle,
+        result: Result<(Box<SettingsSnapshot>, bool), UiError>,
+    },
     WaylandShortcutsState(WaylandShortcutsSnapshot),
     HideSearchForAutoPaste,
     OcrFinished(Result<Option<OcrOutcome>, OcrFailure>),
@@ -337,8 +409,14 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
 
         let existing = ACTIVE_SHELL.with(|slot| slot.borrow().clone());
         if let Some(shell) = existing {
-            if !options.start_minimized {
-                let activation_token = extract_activation_token(cmd_line);
+            let activation_token = extract_activation_token(cmd_line);
+            if let Some(action) = options.trigger_action {
+                shell.dispatch_or_queue_cli_trigger(GlobalHotkeyTrigger {
+                    action,
+                    watched_release_keycodes: Vec::new(),
+                    activation_token,
+                });
+            } else if !options.start_minimized {
                 shell.reopen_window_with_token(activation_token);
             } else {
                 info!("CrossPaste is already running in the background");
@@ -350,23 +428,40 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
             icons::register_bundled_icons(&display);
         }
 
+        let plan = plan_cold_start_trigger(options.trigger_action, options.start_minimized);
         let shell = ShellController::new(
             app,
             (*caps_for_cmd).clone(),
             lifecycle_for_cmd.clone(),
             hold_for_cmd.clone(),
-            options.start_minimized,
+            plan.start_minimized,
         );
         ACTIVE_SHELL.with(|slot| {
             *slot.borrow_mut() = Some(shell.clone());
         });
 
-        if options.start_minimized {
+        let activation_token = extract_activation_token(cmd_line);
+        if let Some(action) = plan.deferred_action {
+            shell.dispatch_or_queue_cli_trigger(GlobalHotkeyTrigger {
+                action,
+                watched_release_keycodes: Vec::new(),
+                activation_token: activation_token.clone(),
+            });
+        }
+
+        if plan.start_minimized {
             *hold_for_cmd.borrow_mut() = Some(app.hold());
             info!(
                 session = %caps_for_cmd.short_badge(),
                 "Started minimized; service host running without an open search window"
             );
+            if plan.open_main_window {
+                shell.open_main_window(
+                    MainWindowRoute::Devices,
+                    MainWindowTrigger::User,
+                    activation_token,
+                );
+            }
         } else {
             shell.present();
         }
@@ -456,9 +551,16 @@ struct ShellController {
     hold_guard: Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
     tray_handle: RefCell<Option<tray::TrayHandle>>,
     hotkey_service: RefCell<Option<Arc<X11HotkeyService>>>,
+    kde_shortcuts: RefCell<Option<KdeGlobalShortcutsService>>,
     wayland_shortcuts: RefCell<Option<WaylandGlobalShortcutsListener>>,
     wayland_shortcuts_state: RefCell<WaylandShortcutsSnapshot>,
+    hotkey_conflicts_state: RefCell<HashSet<ShortcutAction>>,
     wayland_suppression: Option<Arc<HotkeySuppression>>,
+    pending_cli_triggers: RefCell<VecDeque<GlobalHotkeyTrigger>>,
+    pending_setting_toggles: RefCell<VecDeque<ShortcutSettingToggle>>,
+    setting_toggle_in_flight: Cell<bool>,
+    has_initial_settings: Cell<bool>,
+    has_initial_shortcuts: Cell<bool>,
     network_monitor: RefCell<Option<LinuxNetworkWakeMonitor>>,
     portal_color_scheme: RefCell<Option<PortalColorSchemeHandle>>,
     paste_panel: RefCell<Option<Rc<PastePanelController>>>,
@@ -888,9 +990,16 @@ impl ShellController {
             hold_guard,
             tray_handle: RefCell::new(tray_handle),
             hotkey_service: RefCell::new(hotkey_service),
+            kde_shortcuts: RefCell::new(None),
             wayland_shortcuts: RefCell::new(None),
             wayland_shortcuts_state: RefCell::new(WaylandShortcutsSnapshot::default()),
+            hotkey_conflicts_state: RefCell::new(HashSet::new()),
             wayland_suppression,
+            pending_cli_triggers: RefCell::new(VecDeque::new()),
+            pending_setting_toggles: RefCell::new(VecDeque::new()),
+            setting_toggle_in_flight: Cell::new(false),
+            has_initial_settings: Cell::new(false),
+            has_initial_shortcuts: Cell::new(false),
             network_monitor: RefCell::new(None),
             portal_color_scheme: RefCell::new(Some(portal_color_scheme)),
             paste_panel: RefCell::new(None),
@@ -1074,10 +1183,13 @@ impl ShellController {
                 }
             }),
             on_set_hotkeys_paused: Rc::new(move |paused| {
-                if let Some(shell) = shell_pause.upgrade()
-                    && let Some(svc) = shell.hotkey_service.borrow().as_ref()
-                {
-                    svc.set_paused(paused);
+                if let Some(shell) = shell_pause.upgrade() {
+                    if let Some(svc) = shell.hotkey_service.borrow().as_ref() {
+                        svc.set_paused(paused);
+                    }
+                    if let Some(kde) = shell.kde_shortcuts.borrow().as_ref() {
+                        kde.set_paused(paused);
+                    }
                 }
             }),
             on_configure_wayland_shortcuts: Rc::new(move || {
@@ -1103,6 +1215,7 @@ impl ShellController {
             callbacks,
         );
         mw.on_wayland_shortcuts_updated(self.wayland_shortcuts_state.borrow().clone());
+        mw.on_hotkey_conflicts_updated(self.hotkey_conflicts_state.borrow().clone());
         *self.main_window.borrow_mut() = Some(mw);
     }
 
@@ -1568,6 +1681,9 @@ impl ShellController {
         if let Some(svc) = self.hotkey_service.borrow_mut().take() {
             svc.shutdown();
         }
+        if let Some(mut kde) = self.kde_shortcuts.borrow_mut().take() {
+            kde.stop();
+        }
         if let Some(mut ws) = self.wayland_shortcuts.borrow_mut().take() {
             ws.stop();
         }
@@ -1985,25 +2101,38 @@ impl ShellController {
             *self.plugins_sub.borrow_mut() = Some(sub);
         }
         if self.capabilities.display_server == DisplayServer::Wayland
-            && self.wayland_shortcuts.borrow().is_none()
             && let Some(sup) = self.wayland_suppression.clone()
         {
             let snapshot = host
                 .current_shortcuts()
                 .unwrap_or_else(|_| self.shortcuts_snapshot.borrow().clone());
-            let events_for_wayland = self.events.clone();
-            let events_for_state = self.events.clone();
-            let listener = WaylandGlobalShortcutsListener::start(
-                snapshot,
-                sup,
-                move |trigger| {
-                    events_for_wayland.post(UiEvent::GlobalHotkey(trigger));
-                },
-                move |state| {
-                    events_for_state.post(UiEvent::WaylandShortcutsState(state));
-                },
-            );
-            *self.wayland_shortcuts.borrow_mut() = Some(listener);
+            if self.capabilities.desktop_environment == DesktopEnvironment::KdePlasma
+                && self.kde_shortcuts.borrow().is_none()
+            {
+                let events_for_trigger = self.events.clone();
+                let events_for_conflicts = self.events.clone();
+                let events_for_ready = self.events.clone();
+                let events_for_keymap = self.events.clone();
+                let kde = KdeGlobalShortcutsService::start(
+                    &snapshot,
+                    sup,
+                    move |trigger| {
+                        events_for_trigger.post(UiEvent::GlobalHotkey(trigger));
+                    },
+                    move |conflicts| {
+                        events_for_conflicts.post(UiEvent::HotkeyConflicts(conflicts));
+                    },
+                    move |ready| {
+                        events_for_ready.post(UiEvent::KdeShortcutsBackendReady(ready));
+                    },
+                    move || {
+                        events_for_keymap.post(UiEvent::KdeKeymapChanged);
+                    },
+                );
+                *self.kde_shortcuts.borrow_mut() = Some(kde);
+            } else if self.wayland_shortcuts.borrow().is_none() {
+                self.start_wayland_portal_shortcuts(snapshot, sup);
+            }
         }
         if self.network_monitor.borrow().is_none() {
             let host_net = host.clone();
@@ -2023,6 +2152,26 @@ impl ShellController {
             *self.network_monitor.borrow_mut() = Some(mon);
         }
         self.spawn_refresh_tags();
+    }
+
+    fn start_wayland_portal_shortcuts(
+        &self,
+        snapshot: ShortcutsSnapshot,
+        sup: Arc<HotkeySuppression>,
+    ) {
+        let events_for_wayland = self.events.clone();
+        let events_for_state = self.events.clone();
+        let listener = WaylandGlobalShortcutsListener::start(
+            snapshot,
+            sup,
+            move |trigger| {
+                events_for_wayland.post(UiEvent::GlobalHotkey(trigger));
+            },
+            move |state| {
+                events_for_state.post(UiEvent::WaylandShortcutsState(state));
+            },
+        );
+        *self.wayland_shortcuts.borrow_mut() = Some(listener);
     }
 
     fn attach_history(&self) {
@@ -2258,7 +2407,12 @@ impl ShellController {
                     if let Some(svc) = self.hotkey_service.borrow().as_ref() {
                         svc.update_shortcuts(&snapshot);
                     }
+                    if let Some(kde) = self.kde_shortcuts.borrow().as_ref() {
+                        kde.update_shortcuts(&snapshot);
+                    }
                     *self.shortcuts_snapshot.borrow_mut() = snapshot;
+                    self.has_initial_shortcuts.set(true);
+                    self.flush_pending_cli_trigger_if_ready();
                 }
                 UiEvent::Plugins(snapshot) => {
                     *self.plugins_snapshot.borrow_mut() = Some(snapshot);
@@ -2267,6 +2421,7 @@ impl ShellController {
                     self.handle_global_hotkey(trigger);
                 }
                 UiEvent::HotkeyConflicts(conflicts) => {
+                    *self.hotkey_conflicts_state.borrow_mut() = conflicts.clone();
                     if !conflicts.is_empty() {
                         let names: Vec<String> = conflicts
                             .iter()
@@ -2274,7 +2429,7 @@ impl ShellController {
                             .collect();
                         let title = self.translate("shortcut_keys");
                         let detail = format!(
-                            "Could not register X11 global shortcut(s) (already in use): {}",
+                            "Could not register global shortcut(s) (already in use): {}",
                             names.join(", ")
                         );
                         self.notify_visible_or_desktop(
@@ -2288,6 +2443,98 @@ impl ShellController {
                     if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
                         mw.on_hotkey_conflicts_updated(conflicts);
                     }
+                }
+                UiEvent::KdeShortcutsBackendReady(ready) => {
+                    if ready {
+                        let state = WaylandShortcutsSnapshot {
+                            backend: WaylandShortcutBackend::KdeKGlobalAccel,
+                            ..Default::default()
+                        };
+                        *self.wayland_shortcuts_state.borrow_mut() = state.clone();
+                        if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
+                            mw.on_wayland_shortcuts_updated(state);
+                        }
+                    } else {
+                        if let Some(mut kde) = self.kde_shortcuts.borrow_mut().take() {
+                            kde.stop();
+                        }
+                        if self.wayland_shortcuts.borrow().is_none()
+                            && let Some(sup) = self.wayland_suppression.clone()
+                        {
+                            let snapshot = self.shortcuts_snapshot.borrow().clone();
+                            self.start_wayland_portal_shortcuts(snapshot, sup);
+                        }
+                    }
+                }
+                UiEvent::KdeKeymapChanged => {
+                    if let Some(kde) = self.kde_shortcuts.borrow().as_ref() {
+                        let snapshot = self.shortcuts_snapshot.borrow().clone();
+                        kde.update_shortcuts(&snapshot);
+                    }
+                }
+                UiEvent::SettingToggleFinished { toggle, result } => {
+                    self.setting_toggle_in_flight.set(false);
+                    match result {
+                        Ok((snapshot, next_enabled)) => {
+                            self.handle_settings_snapshot(*snapshot);
+                            match toggle {
+                                ShortcutSettingToggle::PastePanelButton => {}
+                                ShortcutSettingToggle::PasteboardMonitoring => {
+                                    self.play_sound(if next_enabled {
+                                        SoundEffect::EnablePasteboardListening
+                                    } else {
+                                        SoundEffect::DisablePasteboardListening
+                                    });
+                                    let title = self.translate("clipboard_monitoring");
+                                    let status_label = if next_enabled {
+                                        self.translate("available")
+                                    } else {
+                                        self.translate("unavailable")
+                                    };
+                                    self.notify_visible_or_desktop(
+                                        "toggle-monitoring",
+                                        &title,
+                                        Some(&status_label),
+                                        NotificationMessageType::Info,
+                                        2_500,
+                                    );
+                                }
+                                ShortcutSettingToggle::EncryptSync => {
+                                    let title = self.translate("encrypted_sync");
+                                    let status_label = if next_enabled {
+                                        self.translate("available")
+                                    } else {
+                                        self.translate("unavailable")
+                                    };
+                                    self.notify_visible_or_desktop(
+                                        "toggle-encrypt",
+                                        &title,
+                                        Some(&status_label),
+                                        NotificationMessageType::Info,
+                                        2_500,
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let prefix = match toggle {
+                                ShortcutSettingToggle::PastePanelButton => {
+                                    "Failed to toggle floating paste panel button"
+                                }
+                                ShortcutSettingToggle::PasteboardMonitoring => {
+                                    "Failed to toggle clipboard monitoring"
+                                }
+                                ShortcutSettingToggle::EncryptSync => "Failed to toggle encryption",
+                            };
+                            self.show_toast(
+                                &format!("{prefix}: {err}"),
+                                None,
+                                NotificationMessageType::Error,
+                                4_000,
+                            );
+                        }
+                    }
+                    self.pump_next_setting_toggle();
                 }
                 UiEvent::WaylandShortcutsState(state) => {
                     *self.wayland_shortcuts_state.borrow_mut() = state.clone();
@@ -2436,6 +2683,7 @@ impl ShellController {
                     self.attach_history();
                 }
                 self.start_periodic_update_checks();
+                self.flush_pending_cli_trigger_if_ready();
             }
             HostLifecycleState::AlreadyRunning { running_pid } => {
                 let message = match running_pid {
@@ -2495,6 +2743,34 @@ impl ShellController {
 
         if height_changed || theme_changed || font_changed {
             self.reapply_theme_and_metrics_inner(theme_changed);
+        }
+        self.has_initial_settings.set(true);
+        self.flush_pending_cli_trigger_if_ready();
+    }
+
+    fn dispatch_or_queue_cli_trigger(self: &Rc<Self>, trigger: GlobalHotkeyTrigger) {
+        if action_requires_host_ready(trigger.action)
+            && (self.lifecycle.active_host().is_none()
+                || !self.has_initial_settings.get()
+                || !self.has_initial_shortcuts.get())
+        {
+            self.pending_cli_triggers.borrow_mut().push_back(trigger);
+            return;
+        }
+        self.handle_global_hotkey(trigger);
+    }
+
+    fn flush_pending_cli_trigger_if_ready(self: &Rc<Self>) {
+        if self.lifecycle.active_host().is_none()
+            || !self.has_initial_settings.get()
+            || !self.has_initial_shortcuts.get()
+        {
+            return;
+        }
+        let queued: Vec<GlobalHotkeyTrigger> =
+            self.pending_cli_triggers.borrow_mut().drain(..).collect();
+        for trigger in queued {
+            self.handle_global_hotkey(trigger);
         }
     }
 
@@ -3309,26 +3585,7 @@ impl ShellController {
                 {
                     return;
                 }
-                let Some(host) = self.lifecycle.active_host() else {
-                    return;
-                };
-                let next_visible = !self
-                    .last_settings
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|s| s.show_paste_panel_button);
-                let events = self.events.clone();
-                std::thread::spawn(move || {
-                    let patch = SettingsPatch {
-                        show_paste_panel_button: Some(next_visible),
-                        ..Default::default()
-                    };
-                    if let Err(err) = host.update_settings(patch) {
-                        events.post(UiEvent::SimpleError(format!(
-                            "Failed to toggle floating paste panel button: {err}"
-                        )));
-                    }
-                });
+                self.enqueue_setting_toggle(ShortcutSettingToggle::PastePanelButton);
             }
             ShortcutAction::HideWindow => {
                 // Never hide the Search Window mid-IME composition.
@@ -3387,81 +3644,74 @@ impl ShellController {
                 );
             }
             ShortcutAction::TogglePasteboardMonitoring => {
-                let Some(host) = self.lifecycle.active_host() else {
-                    return;
-                };
-                let next_enabled = !self
-                    .last_settings
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|s| s.enable_pasteboard_listening);
-                self.play_sound(if next_enabled {
-                    SoundEffect::EnablePasteboardListening
-                } else {
-                    SoundEffect::DisablePasteboardListening
-                });
-                let title = self.translate("clipboard_monitoring");
-                let status_label = if next_enabled {
-                    self.translate("available")
-                } else {
-                    self.translate("unavailable")
-                };
-                self.notify_visible_or_desktop(
-                    "toggle-monitoring",
-                    &title,
-                    Some(&status_label),
-                    NotificationMessageType::Info,
-                    2_500,
-                );
-                let events = self.events.clone();
-                std::thread::spawn(move || {
-                    let patch = SettingsPatch {
-                        enable_pasteboard_listening: Some(next_enabled),
-                        ..Default::default()
-                    };
-                    if let Err(err) = host.update_settings(patch) {
-                        events.post(UiEvent::SimpleError(format!(
-                            "Failed to toggle clipboard monitoring: {err}"
-                        )));
-                    }
-                });
+                self.enqueue_setting_toggle(ShortcutSettingToggle::PasteboardMonitoring);
             }
             ShortcutAction::ToggleEncrypt => {
-                let Some(host) = self.lifecycle.active_host() else {
-                    return;
-                };
-                let next_enabled = !self
-                    .last_settings
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|s| s.enable_encrypt_sync);
-                let title = self.translate("encrypted_sync");
-                let status_label = if next_enabled {
-                    self.translate("available")
-                } else {
-                    self.translate("unavailable")
-                };
-                self.notify_visible_or_desktop(
-                    "toggle-encrypt",
-                    &title,
-                    Some(&status_label),
-                    NotificationMessageType::Info,
-                    2_500,
-                );
-                let events = self.events.clone();
-                std::thread::spawn(move || {
-                    let patch = SettingsPatch {
-                        enable_encrypt_sync: Some(next_enabled),
-                        ..Default::default()
-                    };
-                    if let Err(err) = host.update_settings(patch) {
-                        events.post(UiEvent::SimpleError(format!(
-                            "Failed to toggle encryption: {err}"
-                        )));
-                    }
-                });
+                self.enqueue_setting_toggle(ShortcutSettingToggle::EncryptSync);
             }
         }
+    }
+
+    fn enqueue_setting_toggle(&self, toggle: ShortcutSettingToggle) {
+        if self.lifecycle.active_host().is_none() {
+            return;
+        }
+        self.pending_setting_toggles.borrow_mut().push_back(toggle);
+        self.pump_next_setting_toggle();
+    }
+
+    fn pump_next_setting_toggle(&self) {
+        if self.setting_toggle_in_flight.get() {
+            return;
+        }
+        let Some(toggle) = self.pending_setting_toggles.borrow_mut().pop_front() else {
+            return;
+        };
+        let Some(host) = self.lifecycle.active_host() else {
+            self.pending_setting_toggles.borrow_mut().clear();
+            return;
+        };
+        self.setting_toggle_in_flight.set(true);
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = host.current_settings().and_then(|current| {
+                let (next_val, patch) = match toggle {
+                    ShortcutSettingToggle::PastePanelButton => {
+                        let next = !current.show_paste_panel_button;
+                        (
+                            next,
+                            SettingsPatch {
+                                show_paste_panel_button: Some(next),
+                                ..Default::default()
+                            },
+                        )
+                    }
+                    ShortcutSettingToggle::PasteboardMonitoring => {
+                        let next = !current.enable_pasteboard_listening;
+                        (
+                            next,
+                            SettingsPatch {
+                                enable_pasteboard_listening: Some(next),
+                                ..Default::default()
+                            },
+                        )
+                    }
+                    ShortcutSettingToggle::EncryptSync => {
+                        let next = !current.enable_encrypt_sync;
+                        (
+                            next,
+                            SettingsPatch {
+                                enable_encrypt_sync: Some(next),
+                                ..Default::default()
+                            },
+                        )
+                    }
+                };
+                let updated = host.update_settings(patch)?;
+                Ok((Box::new(updated), next_val))
+            });
+            events.post(UiEvent::SettingToggleFinished { toggle, result });
+        });
     }
 
     fn runnable_plugins_for_kind(&self, kind: PasteKind) -> Vec<PluginItemViewModel> {
@@ -4677,5 +4927,65 @@ mod tests {
             Some(hidden_at),
             hidden_at + Duration::from_millis(TRAY_TOGGLE_SUPPRESS_AFTER_BLUR_MS + 1),
         ));
+    }
+
+    #[test]
+    fn cold_start_trigger_plan_defers_host_dependent_actions_without_opening_search() {
+        assert_eq!(
+            plan_cold_start_trigger(Some(ShortcutAction::ToggleEncrypt), false),
+            ColdStartTriggerPlan {
+                start_minimized: true,
+                open_main_window: false,
+                deferred_action: Some(ShortcutAction::ToggleEncrypt),
+            }
+        );
+        assert_eq!(
+            plan_cold_start_trigger(Some(ShortcutAction::TogglePasteboardMonitoring), false),
+            ColdStartTriggerPlan {
+                start_minimized: true,
+                open_main_window: false,
+                deferred_action: Some(ShortcutAction::TogglePasteboardMonitoring),
+            }
+        );
+        assert_eq!(
+            plan_cold_start_trigger(Some(ShortcutAction::ShowPastePanel), false),
+            ColdStartTriggerPlan {
+                start_minimized: true,
+                open_main_window: false,
+                deferred_action: Some(ShortcutAction::ShowPastePanel),
+            }
+        );
+        assert_eq!(
+            plan_cold_start_trigger(Some(ShortcutAction::PastePlainText), false),
+            ColdStartTriggerPlan {
+                start_minimized: true,
+                open_main_window: false,
+                deferred_action: Some(ShortcutAction::PastePlainText),
+            }
+        );
+        assert_eq!(
+            plan_cold_start_trigger(Some(ShortcutAction::ShowMain), false),
+            ColdStartTriggerPlan {
+                start_minimized: true,
+                open_main_window: true,
+                deferred_action: None,
+            }
+        );
+        assert_eq!(
+            plan_cold_start_trigger(Some(ShortcutAction::HideWindow), false),
+            ColdStartTriggerPlan {
+                start_minimized: true,
+                open_main_window: false,
+                deferred_action: None,
+            }
+        );
+        assert_eq!(
+            plan_cold_start_trigger(Some(ShortcutAction::ShowSearch), false),
+            ColdStartTriggerPlan {
+                start_minimized: false,
+                open_main_window: false,
+                deferred_action: None,
+            }
+        );
     }
 }

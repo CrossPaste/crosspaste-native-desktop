@@ -261,9 +261,23 @@ pub fn build_portal_shortcut_specs(snapshot: &ShortcutsSnapshot) -> Vec<PortalSh
         .collect()
 }
 
-/// Live snapshot of Wayland `GlobalShortcuts` portal state and compositor-owned bindings.
+/// Which global shortcut backend is active on a Wayland session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WaylandShortcutBackend {
+    /// No compositor shortcut backend active (or still probing); rely on CLI `--trigger` / system settings.
+    #[default]
+    None,
+    /// Direct KDE `org.kde.kglobalaccel` registration with full in-app editing and live updates.
+    KdeKGlobalAccel,
+    /// Freedesktop `org.freedesktop.portal.GlobalShortcuts` portal.
+    Portal,
+}
+
+/// Live snapshot of Wayland global shortcut backend state and compositor-owned bindings.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WaylandShortcutsSnapshot {
+    /// Active Wayland shortcut backend.
+    pub backend: WaylandShortcutBackend,
     /// True once a `GlobalShortcuts` portal session is active and streaming `Activated` signals.
     pub portal_active: bool,
     /// True when the portal advertises `version >= 2` (`ConfigureShortcuts` support) and the backend
@@ -683,6 +697,7 @@ async fn run_global_shortcuts_loop<F, S>(
     let mut configure_error: Option<String> = None;
     active_flag.store(true, Ordering::Release);
     on_state_changed(WaylandShortcutsSnapshot {
+        backend: WaylandShortcutBackend::Portal,
         portal_active: true,
         supports_configure,
         configure_error: None,
@@ -720,6 +735,7 @@ async fn run_global_shortcuts_loop<F, S>(
                         Ok(Ok(_)) => {
                             if configure_error.take().is_some() {
                                 on_state_changed(WaylandShortcutsSnapshot {
+                                    backend: WaylandShortcutBackend::Portal,
                                     portal_active: true,
                                     supports_configure,
                                     configure_error: None,
@@ -743,6 +759,7 @@ async fn run_global_shortcuts_loop<F, S>(
                                 }
                             }
                             on_state_changed(WaylandShortcutsSnapshot {
+                                backend: WaylandShortcutBackend::Portal,
                                 portal_active: true,
                                 supports_configure,
                                 configure_error: configure_error.clone(),
@@ -758,6 +775,7 @@ async fn run_global_shortcuts_loop<F, S>(
                                 "Timed out opening the desktop shortcut dialog; configure CrossPaste shortcuts in your desktop system settings.".to_owned(),
                             );
                             on_state_changed(WaylandShortcutsSnapshot {
+                                backend: WaylandShortcutBackend::Portal,
                                 portal_active: true,
                                 supports_configure,
                                 configure_error: configure_error.clone(),
@@ -812,6 +830,7 @@ async fn run_global_shortcuts_loop<F, S>(
                         compositor_bindings = bindings;
                         configure_error = None;
                         on_state_changed(WaylandShortcutsSnapshot {
+                            backend: WaylandShortcutBackend::Portal,
                             portal_active: true,
                             supports_configure,
                             configure_error: None,

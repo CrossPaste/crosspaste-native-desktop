@@ -9,6 +9,7 @@ pub mod color;
 pub mod crosspaste_glyph;
 pub mod history_store;
 pub mod icons;
+pub mod kde_shortcuts;
 pub mod launch;
 pub mod layout_metrics;
 pub mod lifecycle;
