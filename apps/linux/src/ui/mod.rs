@@ -47,6 +47,7 @@ use tracing::{debug, info, warn};
 use crate::history_store::{
     HistoryStore, LoadMoreAction, TailFetchRequest, TailFetchResult, execute_tail_fetch,
 };
+use crate::kde_shortcuts::KdeGlobalShortcutsService;
 use crate::launch::LaunchOptions;
 use crate::layout_metrics::{
     MonitorGeometry, SearchWindowMetrics, WindowBounds, select_active_monitor,
@@ -63,7 +64,7 @@ use crate::search_keys::{
     FocusZone, KeyPhase, LogicalKey, SearchKeyState, SearchKeyStroke, SearchWindowKeyAction,
     resolve_search_window_key,
 };
-use crate::session::{DisplayServer, SessionCapabilities};
+use crate::session::{DesktopEnvironment, DisplayServer, SessionCapabilities};
 use crate::sound::{SoundEffect, play_sound_if_enabled};
 use crate::source_icon_cropper::side_card_request_size;
 use crate::ui::bubble_editor::{BubbleEditorAnchor, BubbleEditorCallbacks, BubbleEditorWindow};
@@ -84,7 +85,9 @@ use crate::update_check::{
 };
 use crate::wayland_layer_shell;
 use crate::wayland_portal::{RemoteDesktopPortalKeyboard, RestoreTokenStore};
-use crate::wayland_shortcuts::{WaylandGlobalShortcutsListener, WaylandShortcutsSnapshot};
+use crate::wayland_shortcuts::{
+    WaylandGlobalShortcutsListener, WaylandShortcutBackend, WaylandShortcutsSnapshot,
+};
 use crate::x11_hotkeys::{
     GlobalHotkeyTrigger, HotkeySuppression, X11_KEYCODE_CTRL_L, X11HotkeyService,
     ctrl_release_keycodes, extract_paste_shortcut,
@@ -203,6 +206,7 @@ enum UiEvent {
     Plugins(PluginListSnapshot),
     GlobalHotkey(GlobalHotkeyTrigger),
     HotkeyConflicts(HashSet<ShortcutAction>),
+    KdeShortcutsBackendReady(bool),
     WaylandShortcutsState(WaylandShortcutsSnapshot),
     HideSearchForAutoPaste,
     OcrFinished(Result<Option<OcrOutcome>, OcrFailure>),
@@ -337,8 +341,14 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
 
         let existing = ACTIVE_SHELL.with(|slot| slot.borrow().clone());
         if let Some(shell) = existing {
-            if !options.start_minimized {
-                let activation_token = extract_activation_token(cmd_line);
+            let activation_token = extract_activation_token(cmd_line);
+            if let Some(action) = options.trigger_action {
+                shell.handle_global_hotkey(GlobalHotkeyTrigger {
+                    action,
+                    watched_release_keycodes: Vec::new(),
+                    activation_token,
+                });
+            } else if !options.start_minimized {
                 shell.reopen_window_with_token(activation_token);
             } else {
                 info!("CrossPaste is already running in the background");
@@ -350,23 +360,36 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
             icons::register_bundled_icons(&display);
         }
 
+        let start_minimized = options.start_minimized
+            || matches!(
+                options.trigger_action,
+                Some(ShortcutAction::ShowMain | ShortcutAction::HideWindow)
+            );
         let shell = ShellController::new(
             app,
             (*caps_for_cmd).clone(),
             lifecycle_for_cmd.clone(),
             hold_for_cmd.clone(),
-            options.start_minimized,
+            start_minimized,
         );
         ACTIVE_SHELL.with(|slot| {
             *slot.borrow_mut() = Some(shell.clone());
         });
 
-        if options.start_minimized {
+        if start_minimized {
             *hold_for_cmd.borrow_mut() = Some(app.hold());
             info!(
                 session = %caps_for_cmd.short_badge(),
                 "Started minimized; service host running without an open search window"
             );
+            if options.trigger_action == Some(ShortcutAction::ShowMain) {
+                let activation_token = extract_activation_token(cmd_line);
+                shell.open_main_window(
+                    MainWindowRoute::Devices,
+                    MainWindowTrigger::User,
+                    activation_token,
+                );
+            }
         } else {
             shell.present();
         }
@@ -456,8 +479,10 @@ struct ShellController {
     hold_guard: Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
     tray_handle: RefCell<Option<tray::TrayHandle>>,
     hotkey_service: RefCell<Option<Arc<X11HotkeyService>>>,
+    kde_shortcuts: RefCell<Option<KdeGlobalShortcutsService>>,
     wayland_shortcuts: RefCell<Option<WaylandGlobalShortcutsListener>>,
     wayland_shortcuts_state: RefCell<WaylandShortcutsSnapshot>,
+    hotkey_conflicts_state: RefCell<HashSet<ShortcutAction>>,
     wayland_suppression: Option<Arc<HotkeySuppression>>,
     network_monitor: RefCell<Option<LinuxNetworkWakeMonitor>>,
     portal_color_scheme: RefCell<Option<PortalColorSchemeHandle>>,
@@ -888,8 +913,10 @@ impl ShellController {
             hold_guard,
             tray_handle: RefCell::new(tray_handle),
             hotkey_service: RefCell::new(hotkey_service),
+            kde_shortcuts: RefCell::new(None),
             wayland_shortcuts: RefCell::new(None),
             wayland_shortcuts_state: RefCell::new(WaylandShortcutsSnapshot::default()),
+            hotkey_conflicts_state: RefCell::new(HashSet::new()),
             wayland_suppression,
             network_monitor: RefCell::new(None),
             portal_color_scheme: RefCell::new(Some(portal_color_scheme)),
@@ -1074,10 +1101,13 @@ impl ShellController {
                 }
             }),
             on_set_hotkeys_paused: Rc::new(move |paused| {
-                if let Some(shell) = shell_pause.upgrade()
-                    && let Some(svc) = shell.hotkey_service.borrow().as_ref()
-                {
-                    svc.set_paused(paused);
+                if let Some(shell) = shell_pause.upgrade() {
+                    if let Some(svc) = shell.hotkey_service.borrow().as_ref() {
+                        svc.set_paused(paused);
+                    }
+                    if let Some(kde) = shell.kde_shortcuts.borrow().as_ref() {
+                        kde.set_paused(paused);
+                    }
                 }
             }),
             on_configure_wayland_shortcuts: Rc::new(move || {
@@ -1103,6 +1133,7 @@ impl ShellController {
             callbacks,
         );
         mw.on_wayland_shortcuts_updated(self.wayland_shortcuts_state.borrow().clone());
+        mw.on_hotkey_conflicts_updated(self.hotkey_conflicts_state.borrow().clone());
         *self.main_window.borrow_mut() = Some(mw);
     }
 
@@ -1568,6 +1599,9 @@ impl ShellController {
         if let Some(svc) = self.hotkey_service.borrow_mut().take() {
             svc.shutdown();
         }
+        if let Some(mut kde) = self.kde_shortcuts.borrow_mut().take() {
+            kde.stop();
+        }
         if let Some(mut ws) = self.wayland_shortcuts.borrow_mut().take() {
             ws.stop();
         }
@@ -1985,25 +2019,34 @@ impl ShellController {
             *self.plugins_sub.borrow_mut() = Some(sub);
         }
         if self.capabilities.display_server == DisplayServer::Wayland
-            && self.wayland_shortcuts.borrow().is_none()
             && let Some(sup) = self.wayland_suppression.clone()
         {
             let snapshot = host
                 .current_shortcuts()
                 .unwrap_or_else(|_| self.shortcuts_snapshot.borrow().clone());
-            let events_for_wayland = self.events.clone();
-            let events_for_state = self.events.clone();
-            let listener = WaylandGlobalShortcutsListener::start(
-                snapshot,
-                sup,
-                move |trigger| {
-                    events_for_wayland.post(UiEvent::GlobalHotkey(trigger));
-                },
-                move |state| {
-                    events_for_state.post(UiEvent::WaylandShortcutsState(state));
-                },
-            );
-            *self.wayland_shortcuts.borrow_mut() = Some(listener);
+            if self.capabilities.desktop_environment == DesktopEnvironment::KdePlasma
+                && self.kde_shortcuts.borrow().is_none()
+            {
+                let events_for_trigger = self.events.clone();
+                let events_for_conflicts = self.events.clone();
+                let events_for_ready = self.events.clone();
+                let kde = KdeGlobalShortcutsService::start(
+                    snapshot,
+                    sup,
+                    move |trigger| {
+                        events_for_trigger.post(UiEvent::GlobalHotkey(trigger));
+                    },
+                    move |conflicts| {
+                        events_for_conflicts.post(UiEvent::HotkeyConflicts(conflicts));
+                    },
+                    move |ready| {
+                        events_for_ready.post(UiEvent::KdeShortcutsBackendReady(ready));
+                    },
+                );
+                *self.kde_shortcuts.borrow_mut() = Some(kde);
+            } else if self.wayland_shortcuts.borrow().is_none() {
+                self.start_wayland_portal_shortcuts(snapshot, sup);
+            }
         }
         if self.network_monitor.borrow().is_none() {
             let host_net = host.clone();
@@ -2023,6 +2066,26 @@ impl ShellController {
             *self.network_monitor.borrow_mut() = Some(mon);
         }
         self.spawn_refresh_tags();
+    }
+
+    fn start_wayland_portal_shortcuts(
+        &self,
+        snapshot: ShortcutsSnapshot,
+        sup: Arc<HotkeySuppression>,
+    ) {
+        let events_for_wayland = self.events.clone();
+        let events_for_state = self.events.clone();
+        let listener = WaylandGlobalShortcutsListener::start(
+            snapshot,
+            sup,
+            move |trigger| {
+                events_for_wayland.post(UiEvent::GlobalHotkey(trigger));
+            },
+            move |state| {
+                events_for_state.post(UiEvent::WaylandShortcutsState(state));
+            },
+        );
+        *self.wayland_shortcuts.borrow_mut() = Some(listener);
     }
 
     fn attach_history(&self) {
@@ -2258,6 +2321,9 @@ impl ShellController {
                     if let Some(svc) = self.hotkey_service.borrow().as_ref() {
                         svc.update_shortcuts(&snapshot);
                     }
+                    if let Some(kde) = self.kde_shortcuts.borrow().as_ref() {
+                        kde.update_shortcuts(&snapshot);
+                    }
                     *self.shortcuts_snapshot.borrow_mut() = snapshot;
                 }
                 UiEvent::Plugins(snapshot) => {
@@ -2267,6 +2333,7 @@ impl ShellController {
                     self.handle_global_hotkey(trigger);
                 }
                 UiEvent::HotkeyConflicts(conflicts) => {
+                    *self.hotkey_conflicts_state.borrow_mut() = conflicts.clone();
                     if !conflicts.is_empty() {
                         let names: Vec<String> = conflicts
                             .iter()
@@ -2274,7 +2341,7 @@ impl ShellController {
                             .collect();
                         let title = self.translate("shortcut_keys");
                         let detail = format!(
-                            "Could not register X11 global shortcut(s) (already in use): {}",
+                            "Could not register global shortcut(s) (already in use): {}",
                             names.join(", ")
                         );
                         self.notify_visible_or_desktop(
@@ -2287,6 +2354,28 @@ impl ShellController {
                     }
                     if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
                         mw.on_hotkey_conflicts_updated(conflicts);
+                    }
+                }
+                UiEvent::KdeShortcutsBackendReady(ready) => {
+                    if ready {
+                        let state = WaylandShortcutsSnapshot {
+                            backend: WaylandShortcutBackend::KdeKGlobalAccel,
+                            ..Default::default()
+                        };
+                        *self.wayland_shortcuts_state.borrow_mut() = state.clone();
+                        if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
+                            mw.on_wayland_shortcuts_updated(state);
+                        }
+                    } else {
+                        if let Some(mut kde) = self.kde_shortcuts.borrow_mut().take() {
+                            kde.stop();
+                        }
+                        if self.wayland_shortcuts.borrow().is_none()
+                            && let Some(sup) = self.wayland_suppression.clone()
+                        {
+                            let snapshot = self.shortcuts_snapshot.borrow().clone();
+                            self.start_wayland_portal_shortcuts(snapshot, sup);
+                        }
                     }
                 }
                 UiEvent::WaylandShortcutsState(state) => {

@@ -73,7 +73,11 @@ pub enum ShortcutSupport {
     /// Active X11 global key grabs via `x11rb` `GrabKey` (supports live updates and lock-mask
     /// normalization).
     X11GlobalGrab,
-    /// Wayland session can integrate with xdg-desktop-portal GlobalShortcuts when available.
+    /// KDE Plasma Wayland supports direct `org.kde.kglobalaccel` D-Bus global shortcuts with
+    /// in-app editing (falling back to xdg-desktop-portal GlobalShortcuts or `--trigger`).
+    KdeGlobalAccelOrPortal,
+    /// Wayland session can integrate with xdg-desktop-portal GlobalShortcuts when available
+    /// (or desktop custom shortcuts invoking `crosspaste-linux --trigger <action>`).
     PortalGlobalShortcutsCandidate,
     /// Unknown session; rely on desktop-environment custom shortcut or app launcher entry.
     LauncherOrManualOnly,
@@ -83,8 +87,11 @@ impl ShortcutSupport {
     pub fn description(self) -> &'static str {
         match self {
             Self::X11GlobalGrab => "X11 global key grabs (active for all configured shortcuts)",
+            Self::KdeGlobalAccelOrPortal => {
+                "KDE KGlobalAccel direct global shortcuts with live in-app editing (portal / --trigger fallback)"
+            }
             Self::PortalGlobalShortcutsCandidate => {
-                "xdg-desktop-portal GlobalShortcuts on supporting Wayland compositors (manual / WM shortcut fallback otherwise)"
+                "xdg-desktop-portal GlobalShortcuts on supporting Wayland compositors (desktop shortcut --trigger fallback otherwise)"
             }
             Self::LauncherOrManualOnly => "App launcher or desktop-environment shortcut required",
         }
@@ -204,10 +211,13 @@ impl SessionCapabilities {
             _ => WindowPlacementMode::NormalWindow,
         };
 
-        let shortcuts = match display_server {
-            DisplayServer::X11 => ShortcutSupport::X11GlobalGrab,
-            DisplayServer::Wayland => ShortcutSupport::PortalGlobalShortcutsCandidate,
-            DisplayServer::Unknown => ShortcutSupport::LauncherOrManualOnly,
+        let shortcuts = match (display_server, &desktop_environment) {
+            (DisplayServer::X11, _) => ShortcutSupport::X11GlobalGrab,
+            (DisplayServer::Wayland, DesktopEnvironment::KdePlasma) => {
+                ShortcutSupport::KdeGlobalAccelOrPortal
+            }
+            (DisplayServer::Wayland, _) => ShortcutSupport::PortalGlobalShortcutsCandidate,
+            (DisplayServer::Unknown, _) => ShortcutSupport::LauncherOrManualOnly,
         };
 
         let tray = match &desktop_environment {
@@ -393,6 +403,7 @@ mod tests {
             WindowPlacementMode::LayerShellCandidateFallbackNormal
         );
         assert_eq!(caps.tray, TraySupport::StatusNotifierCandidate);
+        assert_eq!(caps.shortcuts, ShortcutSupport::KdeGlobalAccelOrPortal);
         assert!(caps.background_capture.is_available());
     }
 
