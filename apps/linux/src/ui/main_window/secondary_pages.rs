@@ -562,22 +562,24 @@ pub fn build_extension_overview_page(ctrl: &Rc<MainWindowController>) -> gtk4::W
         }
         {
             let pref = proto_ref.clone();
-            let hb = http_btn.clone();
-            let sb = socks_btn.clone();
-            http_btn.connect_clicked(move |_| {
+            let sb = socks_btn.downgrade();
+            http_btn.connect_clicked(move |btn| {
                 *pref.borrow_mut() = "HTTP".to_owned();
-                hb.add_css_class("cp-active");
-                sb.remove_css_class("cp-active");
+                btn.add_css_class("cp-active");
+                if let Some(sb) = sb.upgrade() {
+                    sb.remove_css_class("cp-active");
+                }
             });
         }
         {
             let pref = proto_ref.clone();
-            let hb = http_btn.clone();
-            let sb = socks_btn.clone();
-            socks_btn.connect_clicked(move |_| {
+            let hb = http_btn.downgrade();
+            socks_btn.connect_clicked(move |btn| {
                 *pref.borrow_mut() = "SOCKS".to_owned();
-                sb.add_css_class("cp-active");
-                hb.remove_css_class("cp-active");
+                btn.add_css_class("cp-active");
+                if let Some(hb) = hb.upgrade() {
+                    hb.remove_css_class("cp-active");
+                }
             });
         }
         proto_track.append(&http_btn);
@@ -597,10 +599,13 @@ pub fn build_extension_overview_page(ctrl: &Rc<MainWindowController>) -> gtk4::W
         // Full-width pill primary save button
         let save_action: Rc<dyn Fn()> = {
             let c = ctrl.clone();
-            let he = host_entry.clone();
-            let pe = port_entry.clone();
+            let he = host_entry.downgrade();
+            let pe = port_entry.downgrade();
             let pref = proto_ref.clone();
             Rc::new(move || {
+                let (Some(he), Some(pe)) = (he.upgrade(), pe.upgrade()) else {
+                    return;
+                };
                 let Some((host, port)) =
                     ProxySettingsHelper::validate_manual_proxy(&he.text(), &pe.text())
                 else {

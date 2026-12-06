@@ -4424,6 +4424,38 @@ pub(crate) mod tests {
             assert!(radio_rings[0].has_css_class("cp-selected"));
             assert!(!radio_rings[1].has_css_class("cp-selected"));
             assert!(!save_btn.is_visible());
+
+            // Verify navigating away releases the Proxy card, protocol buttons, and Host/Port entries
+            let proxy_card_weak = proxy_card.downgrade();
+            let http_btn_weak = proto_btns[0].downgrade();
+            let socks_btn_weak = proto_btns[1].downgrade();
+            let host_entry_weak = proxy_entries[0].downgrade();
+            let port_entry_weak = proxy_entries[1].downgrade();
+            drop(manual_dot);
+            drop(proxy_entries);
+            drop(proxy_boxes);
+            drop(proxy_btns);
+            drop(proxy_images);
+            drop(revealer);
+            drop(boxes);
+            drop(ext_labels);
+
+            ctrl.navigate_and_clear_stack(MainWindowRoute::About, None);
+            for _ in 0..5 {
+                while ctx.iteration(false) {}
+            }
+            assert!(
+                proxy_card_weak.upgrade().is_none(),
+                "Proxy card must be dropped after leaving Extension page"
+            );
+            assert!(
+                http_btn_weak.upgrade().is_none() && socks_btn_weak.upgrade().is_none(),
+                "Proxy protocol buttons must not leak via signal reference cycles"
+            );
+            assert!(
+                host_entry_weak.upgrade().is_none() && port_entry_weak.upgrade().is_none(),
+                "Proxy Host/Port entries must not leak via save closure reference cycles"
+            );
         }
 
         // Verify rounded surface clipping on Main Window root overlay.
