@@ -4441,8 +4441,18 @@ pub(crate) mod tests {
             drop(ext_labels);
 
             ctrl.navigate_and_clear_stack(MainWindowRoute::About, None);
-            for _ in 0..5 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            while std::time::Instant::now() < deadline {
                 while ctx.iteration(false) {}
+                if proxy_card_weak.upgrade().is_none()
+                    && http_btn_weak.upgrade().is_none()
+                    && socks_btn_weak.upgrade().is_none()
+                    && host_entry_weak.upgrade().is_none()
+                    && port_entry_weak.upgrade().is_none()
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
             assert!(
                 proxy_card_weak.upgrade().is_none(),
