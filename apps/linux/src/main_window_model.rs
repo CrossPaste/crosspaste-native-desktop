@@ -3,7 +3,10 @@
 
 use std::path::PathBuf;
 
-use crosspaste_ui_core::{ChangelogEntry, ShortcutAction, ShortcutKeyViewModel};
+use crosspaste_ui_core::{
+    ChangelogEntry, PairedDeviceViewModel, PairingRole, PairingSessionState,
+    PairingSessionViewModel, ShortcutAction, ShortcutKeyViewModel, is_valid_ipv4, is_valid_port,
+};
 use qrcodegen::{QrCode, QrCodeEcc};
 
 use crate::icons::CrossPasteIcon;
@@ -1113,6 +1116,175 @@ pub fn compute_discovery_toggle(
     }
 }
 
+/// Exact metrics matching Kotlin `TokenView.kt`, `TokenInputRow.kt`, and `DesktopAppSize.kt`.
+pub struct TokenViewMetrics;
+
+impl TokenViewMetrics {
+    pub const CARD_WIDTH: i32 = 320;
+    pub const CARD_CORNER_RADIUS: i32 = 16;
+    pub const DIGIT_BOX_WIDTH: i32 = 36;
+    pub const DIGIT_BOX_HEIGHT: i32 = 48;
+    pub const DIGIT_BOX_CORNER_RADIUS: i32 = 12;
+    pub const DIGIT_BOX_SPACING: i32 = 14;
+    pub const PROGRESS_BAR_WIDTH_RATIO: f64 = 0.9;
+    pub const PROGRESS_BAR_HEIGHT: i32 = 6;
+    pub const TOP_OFFSET: i32 = 36;
+}
+
+/// Exact sizing and countdown helpers matching Kotlin `PairingCodeContentView.kt` and
+/// `DesktopQRCodeImage.kt`.
+pub struct PairingCodeMetrics;
+
+impl PairingCodeMetrics {
+    pub const QR_BITMAP_SIZE: i32 = 512;
+    pub const QR_QUIET_ZONE_MODULES: i32 = 4;
+    pub const QR_WIDTH_RATIO: f64 = 0.65;
+    pub const QR_MIN_DISPLAY_SIZE: i32 = 120;
+    pub const QR_MAX_DISPLAY_SIZE: i32 = 320;
+    pub const QR_LIFETIME_SECONDS: i64 = 30;
+
+    pub fn qr_display_size(available_width: i32) -> i32 {
+        let scaled = ((available_width as f64) * Self::QR_WIDTH_RATIO).round() as i32;
+        scaled.clamp(Self::QR_MIN_DISPLAY_SIZE, Self::QR_MAX_DISPLAY_SIZE)
+    }
+
+    /// Whole seconds remaining before the current QR payload expires, clamped to `0..=30`.
+    /// Returns `30` while loading (`expires_at <= 0`) so the countdown never flashes `0`.
+    pub fn qr_seconds_remaining(expires_at_ms: i64, now_epoch_ms: i64) -> i64 {
+        if expires_at_ms <= 0 {
+            return Self::QR_LIFETIME_SECONDS;
+        }
+        PairingTokenCardLogic::seconds_until(expires_at_ms, now_epoch_ms)
+            .min(Self::QR_LIFETIME_SECONDS)
+    }
+}
+
+/// Pure 1:1 helper logic ported from Kotlin `PairingV3TokenCards.kt`.
+pub struct PairingTokenCardLogic;
+
+impl PairingTokenCardLogic {
+    pub const DEFAULT_PIN_LIFETIME_SECONDS: f64 = 30.0;
+    pub const ACCEPTANCE_WINDOW_RENEW_INTERVAL_SECS: u64 = 150;
+
+    pub fn is_self_dismissing(state: PairingSessionState) -> bool {
+        matches!(
+            state,
+            PairingSessionState::Trusted | PairingSessionState::Cancelled
+        )
+    }
+
+    /// Sessions that need a visible floating token card on the acceptor side.
+    /// `TRUSTED` and `CANCELLED` auto-dismiss; `REJECTED` stays hidden without dismissing
+    /// so the initiator's next request still receives `PAIRING_REJECTED`.
+    pub fn visible_token_card_sessions(
+        sessions: &[PairingSessionViewModel],
+    ) -> Vec<PairingSessionViewModel> {
+        sessions
+            .iter()
+            .filter(|s| {
+                s.role == PairingRole::Acceptor
+                    && !Self::is_self_dismissing(s.state)
+                    && s.state != PairingSessionState::Rejected
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn self_dismissing_session_ids(sessions: &[PairingSessionViewModel]) -> Vec<String> {
+        sessions
+            .iter()
+            .filter(|s| s.role == PairingRole::Acceptor && Self::is_self_dismissing(s.state))
+            .map(|s| s.session_id.clone())
+            .collect()
+    }
+
+    pub fn latest_initiator_session(
+        sessions: &[PairingSessionViewModel],
+        peer_app_instance_id: &str,
+    ) -> Option<PairingSessionViewModel> {
+        sessions
+            .iter()
+            .filter(|s| {
+                s.role == PairingRole::Initiator && s.peer_app_instance_id == peer_app_instance_id
+            })
+            .max_by_key(|s| s.created_at)
+            .cloned()
+    }
+
+    pub fn latest_active_initiator_session(
+        sessions: &[PairingSessionViewModel],
+        peer_app_instance_id: &str,
+    ) -> Option<PairingSessionViewModel> {
+        sessions
+            .iter()
+            .filter(|s| {
+                s.role == PairingRole::Initiator
+                    && s.peer_app_instance_id == peer_app_instance_id
+                    && !s.state.is_terminal()
+            })
+            .max_by_key(|s| s.created_at)
+            .cloned()
+    }
+
+    /// Rounded-up whole seconds remaining before `expires_at_ms`, clamped at `0`.
+    pub fn seconds_until(expires_at_ms: i64, now_epoch_ms: i64) -> i64 {
+        let diff = expires_at_ms - now_epoch_ms;
+        if diff <= 0 { 0 } else { (diff + 999) / 1000 }
+    }
+
+    /// Draining progress bar fraction in `[0.0, 1.0]`.
+    pub fn pin_progress(seconds_remaining: i64) -> f64 {
+        ((seconds_remaining as f64) / Self::DEFAULT_PIN_LIFETIME_SECONDS).clamp(0.0, 1.0)
+    }
+}
+
+/// Pure input sanitizers and validators for Devices modal forms (1:1 Kotlin/macOS/Windows).
+pub struct DevicesInputValidation;
+
+impl DevicesInputValidation {
+    pub const PIN_LENGTH: usize = 6;
+    pub const DEFAULT_PORT: &'static str = "13129";
+
+    pub fn format_ip_input(raw: &str) -> String {
+        raw.chars()
+            .filter(|c| c.is_ascii_digit() || *c == '.')
+            .take(15)
+            .collect()
+    }
+
+    pub fn format_port_input(raw: &str) -> String {
+        raw.chars().filter(char::is_ascii_digit).take(5).collect()
+    }
+
+    pub fn sanitize_pin_input(raw: &str) -> String {
+        raw.chars()
+            .filter(char::is_ascii_digit)
+            .take(Self::PIN_LENGTH)
+            .collect()
+    }
+
+    pub fn parse_valid_port(raw: &str) -> Option<u16> {
+        let trimmed = raw.trim();
+        if !is_valid_port(trimmed) {
+            return None;
+        }
+        trimmed.parse::<u16>().ok()
+    }
+
+    pub fn is_valid_add_device_input(ip: &str, port: &str) -> bool {
+        is_valid_ipv4(ip) && Self::parse_valid_port(port).is_some()
+    }
+}
+
+/// Modal dialogs presented over the Main Window for device actions (1:1 with Kotlin/macOS/Windows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveDevicesDialog {
+    CurrentDevice,
+    AddDevice,
+    EditNote(PairedDeviceViewModel),
+    RemoveDevice(PairedDeviceViewModel),
+}
+
 #[cfg(test)]
 mod tests {
     use crosspaste_ui_core::current_platform_key_catalog;
@@ -1511,5 +1683,87 @@ mod tests {
         assert!(!tracker.complete_request(failed, false, false));
         assert_eq!(tracker.in_flight_count(), 0);
         assert!(tracker.begin_request(false, true).is_some());
+    }
+
+    #[test]
+    fn pairing_code_metrics_and_token_card_logic_match_kotlin() {
+        assert_eq!(PairingCodeMetrics::qr_display_size(100), 120);
+        assert_eq!(PairingCodeMetrics::qr_display_size(408), 265);
+        assert_eq!(PairingCodeMetrics::qr_display_size(800), 320);
+        assert_eq!(PairingCodeMetrics::qr_seconds_remaining(0, 10_000), 30);
+        assert_eq!(PairingCodeMetrics::qr_seconds_remaining(15_100, 10_000), 6);
+        assert_eq!(PairingCodeMetrics::qr_seconds_remaining(90_000, 10_000), 30);
+        assert_eq!(PairingCodeMetrics::qr_seconds_remaining(9_000, 10_000), 0);
+
+        let make_session =
+            |id: &str, role: PairingRole, state: PairingSessionState| PairingSessionViewModel {
+                session_id: id.into(),
+                role,
+                peer_display_name: "Peer".into(),
+                peer_app_instance_id: "peer-1".into(),
+                peer_key_fingerprint_display: "AA:BB".into(),
+                pin: Some("123456".into()),
+                pin_expires_at: 30_000,
+                token_generation: 1,
+                state,
+                created_at: 1,
+            };
+        let sessions = vec![
+            make_session(
+                "s1",
+                PairingRole::Acceptor,
+                PairingSessionState::PinAvailable,
+            ),
+            make_session("s2", PairingRole::Acceptor, PairingSessionState::Trusted),
+            make_session("s3", PairingRole::Acceptor, PairingSessionState::Cancelled),
+            make_session("s4", PairingRole::Acceptor, PairingSessionState::Rejected),
+            make_session("s5", PairingRole::Acceptor, PairingSessionState::Failed),
+            make_session(
+                "s6",
+                PairingRole::Initiator,
+                PairingSessionState::PinAvailable,
+            ),
+        ];
+
+        let visible: Vec<String> = PairingTokenCardLogic::visible_token_card_sessions(&sessions)
+            .into_iter()
+            .map(|s| s.session_id)
+            .collect();
+        assert_eq!(visible, vec!["s1", "s5"]);
+
+        let self_dismiss = PairingTokenCardLogic::self_dismissing_session_ids(&sessions);
+        assert_eq!(self_dismiss, vec!["s2", "s3"]);
+
+        assert!((PairingTokenCardLogic::pin_progress(15) - 0.5).abs() < 1e-6);
+        assert_eq!(PairingTokenCardLogic::pin_progress(45), 1.0);
+        assert_eq!(PairingTokenCardLogic::pin_progress(-5), 0.0);
+    }
+
+    #[test]
+    fn devices_input_validation_matches_kotlin_rules() {
+        assert_eq!(
+            DevicesInputValidation::format_ip_input("192.168.0.10abc999999"),
+            "192.168.0.10999"
+        );
+        assert_eq!(
+            DevicesInputValidation::format_port_input("13a1299"),
+            "13129"
+        );
+        assert_eq!(
+            DevicesInputValidation::sanitize_pin_input("12-34 5678"),
+            "123456"
+        );
+        assert!(DevicesInputValidation::is_valid_add_device_input(
+            "192.168.1.10",
+            "13129"
+        ));
+        assert!(!DevicesInputValidation::is_valid_add_device_input(
+            "999.1.1.1",
+            "13129"
+        ));
+        assert!(!DevicesInputValidation::is_valid_add_device_input(
+            "192.168.1.10",
+            "0"
+        ));
     }
 }
