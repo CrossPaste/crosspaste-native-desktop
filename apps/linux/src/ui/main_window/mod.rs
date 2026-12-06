@@ -313,7 +313,6 @@ pub struct MainWindowController {
     pub proxy_expanded: Cell<bool>,
     pub changelog_expanded: Cell<bool>,
     pub first_launch_completed: Cell<bool>,
-    pub about_logo_clicks: Cell<u8>,
     pub export_running: Cell<bool>,
     pub export_progress: Cell<f32>,
     pub import_running: Cell<bool>,
@@ -355,9 +354,12 @@ impl MainWindowController {
             .hide_on_close(true)
             .build();
         window.add_css_class("cp-main-window");
+        crate::wayland_layer_shell::apply_borderless_window_chrome(&window, display_server);
         window.set_size_request(win_w, win_h);
 
         let overlay = gtk4::Overlay::new();
+        overlay.add_css_class("cp-main-surface");
+        overlay.set_overflow(gtk4::Overflow::Hidden);
         overlay.set_hexpand(true);
         overlay.set_vexpand(true);
 
@@ -548,7 +550,6 @@ impl MainWindowController {
             proxy_expanded: Cell::new(false),
             changelog_expanded: Cell::new(false),
             first_launch_completed: Cell::new(false),
-            about_logo_clicks: Cell::new(0),
             export_running: Cell::new(false),
             export_progress: Cell::new(0.0),
             import_running: Cell::new(false),
@@ -3153,6 +3154,179 @@ pub(crate) mod tests {
             "QR expiry label should reflect updated countdown: {pairing_labels:?}"
         );
 
+        // --- About: animated brand logo, keyboard activation, social circles, heart icon,
+        //            and zero vertical scroll range with real application CSS mounted ---
+        let palette = theme_palette(false);
+        let css_provider = gtk4::CssProvider::new();
+        css_provider.load_from_data(&crate::ui::theme_css::build_search_window_css(
+            &palette,
+            crate::layout_metrics::SearchWindowMetrics::default(),
+            "",
+        ));
+        let display = gdk::Display::default().expect("default display");
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &css_provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+
+        ctrl.navigate_and_clear_stack(MainWindowRoute::About, None);
+
+        let mut all_buttons: Vec<gtk4::Button> = Vec::new();
+        collect_widgets(ctrl.content_container.upcast_ref(), &mut all_buttons);
+        let logo_btn = all_buttons
+            .iter()
+            .find(|b| b.has_css_class("cp-about-logo-btn"))
+            .expect("About page must wrap animated logo in a focusable GtkButton");
+        assert!(
+            logo_btn.is_focusable(),
+            "About logo button must remain keyboard focusable"
+        );
+        let logo_canvas: gtk4::DrawingArea = find_first_widget(logo_btn.upcast_ref())
+            .expect("About logo button must contain animated brand logo DrawingArea");
+        assert!(logo_canvas.has_css_class("cp-about-logo"));
+        assert_eq!(logo_canvas.content_width(), 64);
+        assert_eq!(logo_canvas.content_height(), 64);
+
+        // Verify shared GtkButton::clicked activation path (mouse + keyboard Enter/Space).
+        let debug_toggles = Rc::new(Cell::new(0_u8));
+        let debug_toggles_cb = Rc::clone(&debug_toggles);
+        let standalone_logo = crate::ui::animated_logo::build_animated_crosspaste_logo(
+            palette.brand_gradient,
+            64,
+            Some(Rc::new(move || {
+                debug_toggles_cb.set(debug_toggles_cb.get() + 1);
+            })),
+        );
+        let standalone_btn: gtk4::Button = standalone_logo
+            .downcast()
+            .expect("debug-enabled animated logo must be a GtkButton");
+        assert!(standalone_btn.is_focusable());
+        for _ in 0..4 {
+            standalone_btn.emit_clicked();
+        }
+        assert_eq!(debug_toggles.get(), 0);
+        standalone_btn.emit_clicked();
+        assert_eq!(debug_toggles.get(), 1);
+
+        let social_count = all_buttons
+            .iter()
+            .filter(|b| b.has_css_class("cp-social-circle"))
+            .count();
+        assert_eq!(social_count, 3, "expected 3 About social circle buttons");
+        let about_row_count = all_buttons
+            .iter()
+            .filter(|b| b.has_css_class("cp-about-row"))
+            .count();
+        assert_eq!(
+            about_row_count, 5,
+            "expected 5 compact About navigation rows"
+        );
+
+        let mut all_images: Vec<gtk4::Image> = Vec::new();
+        collect_widgets(ctrl.content_container.upcast_ref(), &mut all_images);
+        assert!(
+            all_images
+                .iter()
+                .any(|img| img.has_css_class("cp-about-heart")),
+            "expected red heart Favorite icon in About footer"
+        );
+
+        // Layout at the default 600x700 Main Window size with real application CSS active,
+        // then assert zero vertical scroll range on the ScrolledWindow.
+        ctrl.window.set_default_size(
+            MainWindowMetrics::DEFAULT_WIDTH,
+            MainWindowMetrics::DEFAULT_HEIGHT,
+        );
+        ctrl.window.set_size_request(
+            MainWindowMetrics::DEFAULT_WIDTH,
+            MainWindowMetrics::DEFAULT_HEIGHT,
+        );
+        ctrl.window.present();
+
+        let scrolled: gtk4::ScrolledWindow = ctrl
+            .content_container
+            .ancestor(gtk4::ScrolledWindow::static_type())
+            .and_downcast()
+            .expect("content_container must live inside a ScrolledWindow");
+        let content_pane_height =
+            MainWindowMetrics::DEFAULT_HEIGHT - MainWindowMetrics::WINDOW_DECORATION_HEIGHT;
+
+        let ctx = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        while std::time::Instant::now() < deadline {
+            while ctx.iteration(false) {}
+            if scrolled.height() >= content_pane_height && scrolled.vadjustment().page_size() > 0.0
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for _ in 0..5 {
+            while ctx.iteration(false) {}
+        }
+
+        let (_min_h, nat_h, _, _) = ctrl.content_container.measure(
+            gtk4::Orientation::Vertical,
+            MainWindowMetrics::CONTENT_WIDTH,
+        );
+        assert!(
+            nat_h <= content_pane_height,
+            "About page natural height ({nat_h}px) with app CSS must fit in {content_pane_height}px content pane"
+        );
+
+        let vadj = scrolled.vadjustment();
+        assert!(
+            vadj.page_size() >= f64::from(content_pane_height) - 1.0,
+            "expected default content pane page_size >= {} (got {})",
+            content_pane_height,
+            vadj.page_size()
+        );
+        assert!(
+            vadj.upper() <= vadj.page_size() + 0.5,
+            "About page must have zero vertical scroll range at default window size with app CSS (upper={}, page_size={}, nat_h={nat_h})",
+            vadj.upper(),
+            vadj.page_size()
+        );
+
+        // Verify rounded surface clipping on Main Window root overlay.
+        let main_surface = ctrl
+            .window
+            .child()
+            .expect("Main Window must have root surface overlay");
+        assert!(main_surface.has_css_class("cp-main-surface"));
+        assert_eq!(main_surface.overflow(), gtk4::Overflow::Hidden);
+
+        // Verify X11 keeps decorated(false) while Wayland uses CSD with a hidden 0px titlebar
+        // so compositors such as KDE KWin never attach a server-side titlebar.
+        assert!(
+            !ctrl.window.is_decorated(),
+            "X11 Main Window must stay undecorated"
+        );
+        let wayland_ctrl = MainWindowController::new(
+            &app,
+            DisplayServer::Wayland,
+            Arc::new(AppLifecycleController::<AppHost>::new()),
+            palette,
+            "en".to_owned(),
+            dummy_callbacks(),
+        );
+        assert!(
+            wayland_ctrl.window.is_decorated(),
+            "Wayland xdg_toplevel Main Window must request CSD to suppress KWin SSD titlebar"
+        );
+        let hidden_titlebar = wayland_ctrl
+            .window
+            .titlebar()
+            .expect("Wayland Main Window must attach an empty hidden titlebar");
+        assert!(
+            !hidden_titlebar.is_visible(),
+            "Wayland Main Window empty titlebar must be hidden (0px)"
+        );
+        wayland_ctrl.window.destroy();
+
         ctrl.window.destroy();
+        gtk4::style_context_remove_provider_for_display(&display, &css_provider);
+        while ctx.iteration(false) {}
     }
 }
