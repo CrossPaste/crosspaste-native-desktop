@@ -2032,6 +2032,11 @@ button.cp-social-circle:focus-visible {{
     box-shadow: {device_card_hover_shadow};
 }}
 
+.cp-device-card.cp-clickable:focus-visible {{
+    outline: 2px solid {primary};
+    outline-offset: 1px;
+}}
+
 .cp-device-platform-badge {{
     min-width: 48px;
     min-height: 48px;
@@ -3095,6 +3100,7 @@ mod tests {
             assert!(css.contains("button.cp-social-circle:focus-visible"));
             assert!(css.contains("button.cp-setting-row.cp-about-row"));
             assert!(css.contains(".cp-device-card"));
+            assert!(css.contains(".cp-device-card.cp-clickable:focus-visible"));
             assert!(css.contains(".cp-device-platform-badge"));
             assert!(css.contains(".cp-sync-tag"));
             assert!(css.contains("button.cp-device-circle-btn"));

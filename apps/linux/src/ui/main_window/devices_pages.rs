@@ -13,10 +13,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crosspaste_ui_core::{
-    AddDeviceOutcome, DeviceConnectState, DevicePlatformKind, DeviceVersionRelation,
-    DevicesSnapshot, LocalDeviceViewModel, NearbyDeviceViewModel, PairedDeviceViewModel,
-    PairingSessionState, PairingSessionViewModel, PairingV3Recovery, PairingV3UiError,
-    PairingV3UiResult, SettingsPatch, ThemePalette,
+    DeviceConnectState, DevicePlatformKind, DeviceVersionRelation, DevicesSnapshot,
+    LocalDeviceViewModel, NearbyDeviceViewModel, PairedDeviceViewModel, PairingSessionState,
+    PairingSessionViewModel, PairingV3Recovery, PairingV3UiError, PairingV3UiResult, SettingsPatch,
+    ThemePalette,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -580,20 +580,47 @@ fn device_card_container(
     card.append(&child);
 
     if is_clickable && let Some(cb) = on_click {
+        let cb: Rc<dyn Fn()> = Rc::from(cb);
         card.add_css_class("cp-clickable");
         card.set_cursor_from_name(Some("pointer"));
+        card.set_focusable(true);
+
         let gesture = gtk4::GestureClick::new();
         gesture.set_button(1);
         let card_weak = card.downgrade();
+        let click_cb = cb.clone();
         gesture.connect_released(move |_, _, x, y| {
             if let Some(c) = card_weak.upgrade() {
                 let picked = c.pick(x, y, gtk4::PickFlags::DEFAULT);
                 if !is_descendant_of_button(picked, c.upcast_ref()) {
-                    cb();
+                    click_cb();
                 }
             }
         });
         card.add_controller(gesture);
+
+        let key_ctrl = gtk4::EventControllerKey::new();
+        let card_weak = card.downgrade();
+        key_ctrl.connect_key_pressed(move |_, key, _, modifiers| {
+            if modifiers.intersects(
+                gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SUPER_MASK,
+            ) {
+                return glib::Propagation::Proceed;
+            }
+            if matches!(
+                key,
+                gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space | gdk::Key::KP_Space
+            ) && let Some(c) = card_weak.upgrade()
+                && c.is_focus()
+            {
+                cb();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        card.add_controller(key_ctrl);
     }
 
     card
@@ -1656,20 +1683,8 @@ pub struct ActiveAddDeviceModal {
 }
 
 impl ActiveAddDeviceModal {
-    pub fn is_busy(&self) -> bool {
-        self.is_loading.get()
-    }
-
-    pub fn handle_finished(
-        &self,
-        ctrl: &Rc<MainWindowController>,
-        outcome: Option<AddDeviceOutcome>,
-    ) {
-        self.is_loading.set(false);
-        if outcome == Some(AddDeviceOutcome::Added) {
-            ctrl.close_devices_dialog();
-            return;
-        }
+    pub fn set_loading(&self, loading: bool) {
+        self.is_loading.set(loading);
         self.sync_controls();
     }
 
@@ -2112,7 +2127,7 @@ fn dialog_header_row(
     icon_color_argb: u32,
     title: &str,
     close_cb: Option<Box<dyn Fn()>>,
-) -> gtk4::Box {
+) -> (gtk4::Box, Option<gtk4::Button>) {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
     row.set_valign(gtk4::Align::Center);
 
@@ -2130,16 +2145,17 @@ fn dialog_header_row(
     lbl.set_ellipsize(pango::EllipsizeMode::End);
     row.append(&lbl);
 
-    if let Some(cb) = close_cb {
-        let close_btn = gtk4::Button::new();
-        close_btn.add_css_class("cp-dialog-close-btn");
-        close_btn.set_size_request(32, 32);
-        close_btn.set_child(Some(&icon_image(CrossPasteIcon::Close, 18)));
-        close_btn.connect_clicked(move |_| cb());
-        row.append(&close_btn);
-    }
+    let close_btn = close_cb.map(|cb| {
+        let btn = gtk4::Button::new();
+        btn.add_css_class("cp-dialog-close-btn");
+        btn.set_size_request(32, 32);
+        btn.set_child(Some(&icon_image(CrossPasteIcon::Close, 18)));
+        btn.connect_clicked(move |_| cb());
+        row.append(&btn);
+        btn
+    });
 
-    row
+    (row, close_btn)
 }
 
 fn dialog_labeled_entry(
@@ -2195,15 +2211,17 @@ pub fn build_current_device_modal(
     ];
 
     let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
-    {
+    let close_btn = {
         let c = ctrl.clone();
-        stack.append(&dialog_header_row(
+        let (header_row, close_btn) = dialog_header_row(
             CrossPasteIcon::Devices,
             palette.scheme.primary,
             &ctrl.translate("current_device"),
             Some(Box::new(move || c.close_devices_dialog())),
-        ));
-    }
+        );
+        stack.append(&header_row);
+        close_btn
+    };
 
     let desc = gtk4::Label::new(Some(&ctrl.translate("current_device_desc")));
     desc.add_css_class("cp-dialog-desc");
@@ -2212,6 +2230,15 @@ pub fn build_current_device_modal(
     stack.append(&desc);
 
     stack.append(&build_device_info_card(&rows, true));
+
+    if let Some(btn) = close_btn {
+        let btn_weak = btn.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(b) = btn_weak.upgrade() {
+                b.grab_focus();
+            }
+        });
+    }
 
     wrap_modal_card(stack.upcast_ref()).upcast()
 }
@@ -2223,12 +2250,13 @@ pub fn build_add_device_modal(
     let palette = ctrl.palette.get();
     let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 20);
 
-    stack.append(&dialog_header_row(
+    let (header_row, _) = dialog_header_row(
         CrossPasteIcon::Add,
         palette.scheme.primary,
         &ctrl.translate("add_device_manually"),
         None,
-    ));
+    );
+    stack.append(&header_row);
 
     let desc = gtk4::Label::new(Some(&ctrl.translate("add_device_manually_desc")));
     desc.add_css_class("cp-dialog-desc");
@@ -2266,8 +2294,9 @@ pub fn build_add_device_modal(
         port_entry: port_entry.downgrade(),
         cancel_btn: cancel_btn.downgrade(),
         confirm_btn: confirm_btn.downgrade(),
-        is_loading: Rc::new(Cell::new(false)),
+        is_loading: Rc::new(Cell::new(ctrl.is_add_device_busy())),
     };
+    handle.sync_controls();
 
     // Real-time input sanitization + button sensitivity
     {
@@ -2345,9 +2374,8 @@ pub fn build_add_device_modal(
     }
     {
         let c = ctrl.clone();
-        let h = handle.clone();
         cancel_btn.connect_clicked(move |_| {
-            if !h.is_loading.get() {
+            if !c.is_add_device_busy() {
                 c.close_devices_dialog();
             }
         });
@@ -2371,12 +2399,13 @@ pub fn build_edit_note_modal(
     let palette = ctrl.palette.get();
     let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 20);
 
-    stack.append(&dialog_header_row(
+    let (header_row, _) = dialog_header_row(
         CrossPasteIcon::Edit,
         palette.scheme.primary,
         &ctrl.translate("nickname_hint"),
         None,
-    ));
+    );
+    stack.append(&header_row);
 
     let desc = gtk4::Label::new(Some(&ctrl.translate("nickname_desc")));
     desc.add_css_class("cp-dialog-desc");
@@ -2470,12 +2499,13 @@ pub fn build_remove_device_modal(
     let palette = ctrl.palette.get();
     let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 20);
 
-    stack.append(&dialog_header_row(
+    let (header_row, _) = dialog_header_row(
         CrossPasteIcon::Backspace,
         palette.scheme.error,
         &ctrl.translate("remove_device"),
         None,
-    ));
+    );
+    stack.append(&header_row);
 
     let body = gtk4::Label::new(Some(&format!(
         "{}\n\n{}",
@@ -2517,6 +2547,13 @@ pub fn build_remove_device_modal(
     actions.append(&remove_btn);
     stack.append(&actions);
 
+    let cancel_weak = cancel_btn.downgrade();
+    glib::idle_add_local_once(move || {
+        if let Some(b) = cancel_weak.upgrade() {
+            b.grab_focus();
+        }
+    });
+
     wrap_modal_card(stack.upcast_ref()).upcast()
 }
 
@@ -2530,12 +2567,13 @@ pub fn build_pairing_v3_trust_modal(
     let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 20);
 
     // 1. Header
-    stack.append(&dialog_header_row(
+    let (header_row, _) = dialog_header_row(
         CrossPasteIcon::Key,
         palette.scheme.primary,
         &ctrl.translate("pairing_v3_enter_pin_title"),
         None,
-    ));
+    );
+    stack.append(&header_row);
 
     // 2. Description
     let desc = gtk4::Label::new(Some(&ctrl.translate_arg(
@@ -2831,6 +2869,12 @@ pub fn build_pairing_v3_trust_modal(
         .is_none_or(|s| s.state.is_terminal());
     if needs_start {
         modal.start_pairing(ctrl);
+        let cancel_weak = cancel_btn.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(b) = cancel_weak.upgrade() {
+                b.grab_focus();
+            }
+        });
     } else {
         modal.focus_pin_row(ctrl);
     }
