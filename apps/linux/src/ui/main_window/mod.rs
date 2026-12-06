@@ -354,6 +354,7 @@ impl MainWindowController {
             .hide_on_close(true)
             .build();
         window.add_css_class("cp-main-window");
+        crate::wayland_layer_shell::apply_borderless_window_chrome(&window, display_server);
         window.set_size_request(win_w, win_h);
 
         let overlay = gtk4::Overlay::new();
@@ -3285,6 +3286,34 @@ pub(crate) mod tests {
             vadj.upper(),
             vadj.page_size()
         );
+
+        // Verify X11 keeps decorated(false) while Wayland uses CSD with a hidden 0px titlebar
+        // so compositors such as KDE KWin never attach a server-side titlebar.
+        assert!(
+            !ctrl.window.is_decorated(),
+            "X11 Main Window must stay undecorated"
+        );
+        let wayland_ctrl = MainWindowController::new(
+            &app,
+            DisplayServer::Wayland,
+            Arc::new(AppLifecycleController::<AppHost>::new()),
+            palette,
+            "en".to_owned(),
+            dummy_callbacks(),
+        );
+        assert!(
+            wayland_ctrl.window.is_decorated(),
+            "Wayland xdg_toplevel Main Window must request CSD to suppress KWin SSD titlebar"
+        );
+        let hidden_titlebar = wayland_ctrl
+            .window
+            .titlebar()
+            .expect("Wayland Main Window must attach an empty hidden titlebar");
+        assert!(
+            !hidden_titlebar.is_visible(),
+            "Wayland Main Window empty titlebar must be hidden (0px)"
+        );
+        wayland_ctrl.window.destroy();
 
         ctrl.window.destroy();
         gtk4::style_context_remove_provider_for_display(&display, &css_provider);
