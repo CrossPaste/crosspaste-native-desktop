@@ -4887,12 +4887,32 @@ pub(crate) mod tests {
 
             let mut import_boxes: Vec<gtk4::Box> = Vec::new();
             collect_widgets(ctrl.content_container.upcast_ref(), &mut import_boxes);
+            let hero_badge = import_boxes
+                .iter()
+                .find(|b| b.has_css_class("cp-import-hero-badge"))
+                .cloned()
+                .expect("Empty import state must render hero UploadFile badge");
+            let empty_card = import_boxes
+                .iter()
+                .find(|b| b.has_css_class("cp-setting-card"))
+                .cloned()
+                .expect("Empty import state must render setting card");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            while std::time::Instant::now() < deadline {
+                while ctx.iteration(false) {}
+                if hero_badge.height() > 0 && empty_card.height() > 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(hero_badge.width(), 64, "Hero badge must be 64px wide");
+            assert_eq!(hero_badge.height(), 64, "Hero badge must be 64px tall");
             assert!(
-                import_boxes
-                    .iter()
-                    .any(|b| b.has_css_class("cp-import-hero-badge")),
-                "Empty import state must render hero UploadFile badge"
+                empty_card.height() > 160 && empty_card.height() <= 290,
+                "Empty import card must stay compact instead of vertically stretching (got {}px)",
+                empty_card.height()
             );
+            drop((hero_badge, empty_card));
             assert!(
                 import_boxes
                     .iter()

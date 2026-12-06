@@ -2227,7 +2227,7 @@ button.cp-export-type-chip.cp-selected .cp-export-chip-label {{
 .cp-import-hero-badge {{
     min-width: 64px;
     min-height: 64px;
-    border-radius: 24px;
+    border-radius: 32px;
     background-color: {primary_container};
     color: {on_primary_container};
 }}
@@ -2245,9 +2245,9 @@ button.cp-export-type-chip.cp-selected .cp-export-chip-label {{
 }}
 
 button.cp-import-browse-btn {{
-    min-height: 36px;
+    min-height: 40px;
     min-width: 0;
-    padding: 0 20px;
+    padding: 0 24px;
     border-radius: 999px;
     background-image: none;
     background-color: {primary};
@@ -2255,8 +2255,8 @@ button.cp-import-browse-btn {{
     border: none;
     box-shadow: none;
     outline: none;
-    font-size: 13px;
-    font-weight: 600;
+    font-size: 14px;
+    font-weight: 500;
     transition: background-color 120ms ease;
 }}
 
@@ -2300,8 +2300,9 @@ button.cp-import-remove-btn:disabled {{
 }}
 
 .cp-inline-alert {{
-    border-radius: 12px;
-    padding: 12px 14px;
+    min-height: 32px;
+    border-radius: 16px;
+    padding: 12px 16px;
 }}
 
 .cp-inline-alert-info {{
@@ -2310,7 +2311,8 @@ button.cp-import-remove-btn:disabled {{
 }}
 
 .cp-inline-alert-info .cp-inline-alert-icon {{
-    color: {info_color};
+    color: {info_fg};
+    opacity: 0.80;
 }}
 
 .cp-inline-alert-success {{
@@ -2319,7 +2321,8 @@ button.cp-import-remove-btn:disabled {{
 }}
 
 .cp-inline-alert-success .cp-inline-alert-icon {{
-    color: {success_color};
+    color: {success_fg};
+    opacity: 0.80;
 }}
 
 .cp-inline-alert-warn {{
@@ -2328,7 +2331,8 @@ button.cp-import-remove-btn:disabled {{
 }}
 
 .cp-inline-alert-warn .cp-inline-alert-icon {{
-    color: {warning_color};
+    color: {warning_fg};
+    opacity: 0.80;
 }}
 
 .cp-inline-alert-error {{
@@ -2337,18 +2341,19 @@ button.cp-import-remove-btn:disabled {{
 }}
 
 .cp-inline-alert-error .cp-inline-alert-icon {{
-    color: {error};
+    color: {error_fg};
+    opacity: 0.80;
 }}
 
 .cp-inline-alert-title {{
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 500;
 }}
 
 .cp-inline-alert-message {{
     font-size: 12px;
     font-weight: 400;
-    opacity: 0.80;
+    opacity: 0.70;
 }}
 
 button.cp-inline-alert-dismiss {{
@@ -2359,7 +2364,7 @@ button.cp-inline-alert-dismiss {{
     background-image: none;
     background-color: transparent;
     color: inherit;
-    opacity: 0.80;
+    opacity: 0.50;
     border: none;
     box-shadow: none;
     outline: none;

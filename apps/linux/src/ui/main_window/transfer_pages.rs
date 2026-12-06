@@ -306,10 +306,12 @@ pub fn build_import_page(
     let is_importing = state.is_importing;
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
+    root.set_vexpand(false);
 
     // 1. File picker card (`EmptyFilePicker` or `SelectedFileRow`)
     let file_card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     file_card.add_css_class("cp-setting-card");
+    file_card.set_vexpand(false);
     file_card.set_overflow(gtk4::Overflow::Hidden);
 
     let file_content = if let Some(ref path) = state.selected_path {
@@ -372,17 +374,20 @@ fn build_empty_file_picker(ctrl: &Rc<MainWindowController>, enabled: bool) -> gt
     stack.set_halign(gtk4::Align::Fill);
     stack.set_hexpand(true);
 
-    // 64×64 primaryContainer rounded hero badge with 32px UploadFile icon
+    // 64×64 primaryContainer circular hero badge with 32px UploadFile icon
+    // (`enormous = 64dp`, `RoundedCornerShape(xxLarge = 32dp)` in `PasteImportContentView.kt`).
     let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     badge.add_css_class("cp-import-hero-badge");
     badge.set_size_request(64, 64);
+    badge.set_hexpand(false);
+    badge.set_vexpand(false);
     badge.set_halign(gtk4::Align::Center);
     badge.set_valign(gtk4::Align::Center);
     let icon = icon_image(CrossPasteIcon::UploadFile, 32);
     icon.set_halign(gtk4::Align::Center);
     icon.set_valign(gtk4::Align::Center);
     icon.set_hexpand(true);
-    icon.set_vexpand(true);
+    icon.set_vexpand(false);
     badge.append(&icon);
     stack.append(&badge);
 
@@ -514,17 +519,18 @@ pub fn build_inline_alert_card(
 
     let has_message = message.is_some_and(|m| !m.trim().is_empty());
 
-    let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
     card.add_css_class("cp-inline-alert");
     card.add_css_class(tone_class);
     card.set_hexpand(true);
+    card.set_vexpand(false);
     card.set_halign(gtk4::Align::Fill);
 
-    let icon = icon_image(icon_kind, 18);
+    let icon = icon_image(icon_kind, 24);
     icon.add_css_class("cp-inline-alert-icon");
     if has_message {
         icon.set_valign(gtk4::Align::Start);
-        icon.set_margin_top(1);
+        icon.set_margin_top(2);
     } else {
         icon.set_valign(gtk4::Align::Center);
     }
@@ -560,8 +566,8 @@ pub fn build_inline_alert_card(
         let dismiss_btn = gtk4::Button::new();
         dismiss_btn.add_css_class("cp-inline-alert-dismiss");
         dismiss_btn.set_size_request(24, 24);
-        dismiss_btn.set_valign(gtk4::Align::Start);
-        dismiss_btn.set_child(Some(&icon_image(CrossPasteIcon::Close, 14)));
+        dismiss_btn.set_valign(gtk4::Align::Center);
+        dismiss_btn.set_child(Some(&icon_image(CrossPasteIcon::Close, 18)));
         dismiss_btn.connect_clicked(move |_| dismiss_cb());
         card.append(&dismiss_btn);
     }
