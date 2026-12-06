@@ -1484,31 +1484,61 @@ fn populate_qr_box(qr_box: &gtk4::Box, payload: Option<&str>) {
             PairingCodeMetrics::QR_QUIET_ZONE_MODULES,
         )
     {
-        let bytes = glib::Bytes::from_owned(qr_rgba.rgba);
-        let tex = gdk::MemoryTexture::new(
-            qr_rgba.width,
-            qr_rgba.height,
-            gdk::MemoryFormat::R8g8b8a8,
-            &bytes,
-            (qr_rgba.width * 4) as usize,
-        );
-        let pic = gtk4::Picture::for_paintable(&tex);
-        pic.set_size_request(QR_DISPLAY_SIZE, QR_DISPLAY_SIZE);
-        pic.set_can_shrink(true);
-        pic.set_halign(gtk4::Align::Fill);
-        pic.set_valign(gtk4::Align::Fill);
-        pic.set_hexpand(true);
-        pic.set_vexpand(true);
-        qr_box.append(&pic);
-    } else {
-        let spinner_ic = icon_image(CrossPasteIcon::Autorenew, 40);
-        spinner_ic.add_css_class("cp-spinning");
-        spinner_ic.set_halign(gtk4::Align::Center);
-        spinner_ic.set_valign(gtk4::Align::Center);
-        spinner_ic.set_hexpand(true);
-        spinner_ic.set_vexpand(true);
-        qr_box.append(&spinner_ic);
+        let mut argb = Vec::with_capacity(qr_rgba.rgba.len());
+        for &[r, g, b, a] in qr_rgba.rgba.as_chunks::<4>().0 {
+            let pixel =
+                (u32::from(a) << 24) | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+            argb.extend_from_slice(&pixel.to_ne_bytes());
+        }
+        let src_w = qr_rgba.width;
+        let src_h = qr_rgba.height;
+        if let Ok(stride) = gtk4::cairo::Format::ARgb32.stride_for_width(src_w as u32)
+            && let Ok(surface) = gtk4::cairo::ImageSurface::create_for_data(
+                argb,
+                gtk4::cairo::Format::ARgb32,
+                src_w,
+                src_h,
+                stride,
+            )
+        {
+            // Use a fixed-size DrawingArea rather than GtkPicture: GtkPicture reports the
+            // 512x512 texture's intrinsic width as its natural width, stretching the white
+            // rounded card wider than tall and creating oversized left/right padding.
+            let area = gtk4::DrawingArea::new();
+            area.set_content_width(QR_DISPLAY_SIZE);
+            area.set_content_height(QR_DISPLAY_SIZE);
+            area.set_hexpand(false);
+            area.set_vexpand(false);
+            area.set_halign(gtk4::Align::Center);
+            area.set_valign(gtk4::Align::Center);
+            area.set_draw_func(move |_, cr, width, height| {
+                if width <= 0 || height <= 0 {
+                    return;
+                }
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                let _ = cr.paint();
+
+                let side = f64::from(width.min(height));
+                let ox = (f64::from(width) - side) * 0.5;
+                let oy = (f64::from(height) - side) * 0.5;
+                cr.translate(ox, oy);
+                cr.scale(side / f64::from(src_w), side / f64::from(src_h));
+                let _ = cr.set_source_surface(&surface, 0.0, 0.0);
+                cr.source().set_filter(gtk4::cairo::Filter::Good);
+                let _ = cr.paint();
+            });
+            qr_box.append(&area);
+            return;
+        }
     }
+
+    let spinner_ic = icon_image(CrossPasteIcon::Autorenew, 40);
+    spinner_ic.add_css_class("cp-spinning");
+    spinner_ic.set_halign(gtk4::Align::Center);
+    spinner_ic.set_valign(gtk4::Align::Center);
+    spinner_ic.set_hexpand(true);
+    spinner_ic.set_vexpand(true);
+    qr_box.append(&spinner_ic);
 }
 
 pub fn build_pairing_code_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {

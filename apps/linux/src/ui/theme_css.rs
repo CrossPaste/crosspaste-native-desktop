@@ -1766,6 +1766,145 @@ button.cp-segmented-item.cp-active:hover {{
     font-weight: 600;
 }}
 
+/* AnimatedSegmentedControl parity (`AnimatedSegmentedControl.kt` / macOS / Windows) */
+.cp-animated-segmented {{
+    background-color: {surface_highest};
+    border: none;
+    border-radius: 12px;
+    padding: 4px;
+}}
+
+button.cp-animated-segmented-item {{
+    min-height: 0;
+    min-width: 0;
+    padding: 8px 16px;
+    border-radius: 8px;
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    color: {on_surface_variant};
+    font-size: 12px;
+    font-weight: 400;
+    transition: background-color 150ms ease, color 200ms ease;
+}}
+
+button.cp-animated-segmented-item:hover:not(.cp-active) {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.06);
+}}
+
+button.cp-animated-segmented-item.cp-active,
+button.cp-animated-segmented-item.cp-active:hover {{
+    background-image: none;
+    background-color: transparent;
+    color: {primary};
+    font-weight: 700;
+}}
+
+.cp-animated-segmented-reserve {{
+    font-size: 12px;
+    font-weight: 700;
+    opacity: 0;
+}}
+
+.cp-animated-segmented-label {{
+    font-size: 12px;
+}}
+
+/* Extension Proxy Section (`ProxySection.kt` / macOS / Windows) */
+image.cp-proxy-chevron {{
+    transition: transform 200ms ease;
+}}
+
+image.cp-proxy-chevron.cp-expanded {{
+    transform: rotate(180deg);
+}}
+
+button.cp-proxy-radio-row {{
+    min-height: 36px;
+    padding: 8px;
+    border-radius: 10px;
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    transition: background-color 120ms ease;
+}}
+
+button.cp-proxy-radio-row:hover {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.05);
+}}
+
+button.cp-proxy-radio-row:active {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.10);
+}}
+
+button.cp-proxy-radio-row:focus-visible {{
+    outline: 2px solid {primary};
+    outline-offset: -2px;
+}}
+
+.cp-proxy-radio-ring {{
+    min-width: 14px;
+    min-height: 14px;
+    border-radius: 999px;
+    border: 2px solid {on_surface_variant};
+    background-color: transparent;
+    transition: border-color 120ms ease;
+}}
+
+.cp-proxy-radio-ring.cp-selected {{
+    border-color: {primary};
+}}
+
+.cp-proxy-radio-dot {{
+    min-width: 10px;
+    min-height: 10px;
+    border-radius: 999px;
+    background-color: transparent;
+    transition: background-color 120ms ease;
+}}
+
+.cp-proxy-radio-ring.cp-selected .cp-proxy-radio-dot {{
+    background-color: {primary};
+}}
+
+.cp-proxy-radio-label {{
+    color: {on_surface};
+    font-size: 14px;
+    font-weight: 400;
+}}
+
+button.cp-proxy-save-btn {{
+    min-height: 38px;
+    padding: 0 18px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {primary};
+    color: {on_primary};
+    border: none;
+    box-shadow: none;
+    outline: none;
+    font-size: 13px;
+    font-weight: 600;
+    transition: background-color 120ms ease;
+}}
+
+button.cp-proxy-save-btn:hover {{
+    background-image: none;
+    background-color: alpha({primary}, 0.88);
+}}
+
+button.cp-proxy-save-btn:active {{
+    background-image: none;
+    background-color: alpha({primary}, 0.80);
+}}
+
 .cp-status-pill {{
     padding: 2px 8px;
     border-radius: 999px;
@@ -3146,6 +3285,12 @@ mod tests {
             assert!(css.contains(".cp-devices-modal-card"));
             assert!(css.contains(".cp-pin-digit-box"));
             assert!(css.contains(".cp-token-popup-card"));
+            assert!(css.contains(".cp-animated-segmented"));
+            assert!(css.contains("button.cp-animated-segmented-item"));
+            assert!(css.contains("image.cp-proxy-chevron.cp-expanded"));
+            assert!(css.contains("button.cp-proxy-radio-row"));
+            assert!(css.contains(".cp-proxy-radio-ring.cp-selected"));
+            assert!(css.contains("button.cp-proxy-save-btn"));
         }
     }
 }

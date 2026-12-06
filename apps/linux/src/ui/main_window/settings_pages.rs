@@ -21,12 +21,13 @@ use crate::main_window_model::{
 };
 use crate::ui::icons::icon_image;
 use crate::ui::main_window::widgets::{
-    DIVIDER_INSET_COMPACT, DIVIDER_INSET_NORMAL, PopoverMenuOption, SettingCounterHandle,
-    SettingRowOptions, apply_inline_css, circle_remove_button, compact_checkbox_row,
-    open_file_chooser_in_dir, open_folder_chooser, row_divider, section_header, segmented_control,
-    setting_counter_control, setting_dropdown_button, setting_list_item,
-    setting_list_item_with_options, setting_popover_nav_row, setting_section_card,
-    setting_switch_item, setting_switch_item_with_options, show_confirm_dialog, theme_mode_slider,
+    AnimatedSegmentedHandle, DIVIDER_INSET_COMPACT, DIVIDER_INSET_NORMAL, PopoverMenuOption,
+    SettingCounterHandle, SettingRowOptions, animated_segmented_control_with_handle,
+    apply_inline_css, circle_remove_button, compact_checkbox_row, open_file_chooser_in_dir,
+    open_folder_chooser, row_divider, section_header, segmented_control, setting_counter_control,
+    setting_dropdown_button, setting_list_item, setting_list_item_with_options,
+    setting_popover_nav_row, setting_section_card, setting_switch_item,
+    setting_switch_item_with_options, show_confirm_dialog, theme_mode_slider,
 };
 use crate::ui::main_window::{MainWindowController, clear_box};
 use crate::ui::paste_card::sanitize_for_gtk_label;
@@ -1364,25 +1365,14 @@ type StorageStatSlotPair = (glib::WeakRef<gtk4::Box>, glib::WeakRef<gtk4::Box>);
 /// the rest of the `StorageSettings` page (preserving focused counter inputs and open popovers).
 #[derive(Clone)]
 pub struct ActiveStorageStatsTable {
-    all_btn: glib::WeakRef<gtk4::Button>,
-    tagged_btn: glib::WeakRef<gtk4::Button>,
+    filter_handle: AnimatedSegmentedHandle,
     slots: [StorageStatSlotPair; 8],
 }
 
 impl ActiveStorageStatsTable {
     pub fn set_tagged_only(&self, tagged_only: bool) -> bool {
-        let (Some(all_btn), Some(tagged_btn)) = (self.all_btn.upgrade(), self.tagged_btn.upgrade())
-        else {
-            return false;
-        };
-        if tagged_only {
-            all_btn.remove_css_class("cp-active");
-            tagged_btn.add_css_class("cp-active");
-        } else {
-            all_btn.add_css_class("cp-active");
-            tagged_btn.remove_css_class("cp-active");
-        }
-        true
+        self.filter_handle
+            .set_selected(usize::from(tagged_only), true)
     }
 
     pub fn update_stats(&self, stats: Option<&StorageStatisticsViewModel>) -> bool {
@@ -1440,34 +1430,18 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
         return root.upcast();
     };
 
-    // 1. Storage Statistics (with All / Tagged segmented toggle in header)
+    // 1. Storage Statistics (with All / Tagged AnimatedSegmentedControl in header)
     let tagged_only = ctrl.storage_stats_tagged_only.get();
-    let filter_toggle = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
-    filter_toggle.add_css_class("cp-segmented");
-    filter_toggle.set_valign(gtk4::Align::Center);
-
-    let all_btn = gtk4::Button::with_label(&sanitize_for_gtk_label(&ctrl.translate("all")));
-    all_btn.add_css_class("cp-segmented-item");
-    if !tagged_only {
-        all_btn.add_css_class("cp-active");
-    }
-    {
+    let filter_labels = vec![ctrl.translate("all"), ctrl.translate("tagged")];
+    let (filter_toggle, filter_handle) = {
         let c = ctrl.clone();
-        all_btn.connect_clicked(move |_| c.set_storage_stats_tagged_only(false));
-    }
-
-    let tagged_btn = gtk4::Button::with_label(&sanitize_for_gtk_label(&ctrl.translate("tagged")));
-    tagged_btn.add_css_class("cp-segmented-item");
-    if tagged_only {
-        tagged_btn.add_css_class("cp-active");
-    }
-    {
-        let c = ctrl.clone();
-        tagged_btn.connect_clicked(move |_| c.set_storage_stats_tagged_only(true));
-    }
-
-    filter_toggle.append(&all_btn);
-    filter_toggle.append(&tagged_btn);
+        animated_segmented_control_with_handle(
+            &filter_labels,
+            usize::from(tagged_only),
+            palette,
+            Rc::new(move |idx| c.set_storage_stats_tagged_only(idx == 1)),
+        )
+    };
 
     root.append(&section_header(
         &ctrl.translate("storage_statistics"),
@@ -1476,8 +1450,7 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
     ));
     let (stats_card, slots) = build_storage_statistics_card(ctrl);
     ctrl.register_storage_stats_table(ActiveStorageStatsTable {
-        all_btn: all_btn.downgrade(),
-        tagged_btn: tagged_btn.downgrade(),
+        filter_handle,
         slots,
     });
     root.append(&stats_card);
