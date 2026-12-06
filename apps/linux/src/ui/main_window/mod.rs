@@ -3151,16 +3151,61 @@ pub(crate) mod tests {
             "QR expiry label should reflect updated countdown: {pairing_labels:?}"
         );
 
-        // --- About: animated brand logo, social circles, heart icon, and no vertical scrollbar ---
+        // --- About: animated brand logo, keyboard activation, social circles, heart icon,
+        //            and zero vertical scroll range with real application CSS mounted ---
+        let palette = theme_palette(false);
+        let css_provider = gtk4::CssProvider::new();
+        css_provider.load_from_data(&crate::ui::theme_css::build_search_window_css(
+            &palette,
+            crate::layout_metrics::SearchWindowMetrics::default(),
+            "",
+        ));
+        let display = gdk::Display::default().expect("default display");
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &css_provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+
         ctrl.navigate_and_clear_stack(MainWindowRoute::About, None);
-        let logo_canvas: gtk4::DrawingArea = find_first_widget(ctrl.content_container.upcast_ref())
-            .expect("About page must render animated brand logo DrawingArea");
+
+        let mut all_buttons: Vec<gtk4::Button> = Vec::new();
+        collect_widgets(ctrl.content_container.upcast_ref(), &mut all_buttons);
+        let logo_btn = all_buttons
+            .iter()
+            .find(|b| b.has_css_class("cp-about-logo-btn"))
+            .expect("About page must wrap animated logo in a focusable GtkButton");
+        assert!(
+            logo_btn.is_focusable(),
+            "About logo button must remain keyboard focusable"
+        );
+        let logo_canvas: gtk4::DrawingArea = find_first_widget(logo_btn.upcast_ref())
+            .expect("About logo button must contain animated brand logo DrawingArea");
         assert!(logo_canvas.has_css_class("cp-about-logo"));
         assert_eq!(logo_canvas.content_width(), 64);
         assert_eq!(logo_canvas.content_height(), 64);
 
-        let mut all_buttons: Vec<gtk4::Button> = Vec::new();
-        collect_widgets(ctrl.content_container.upcast_ref(), &mut all_buttons);
+        // Verify shared GtkButton::clicked activation path (mouse + keyboard Enter/Space).
+        let debug_toggles = Rc::new(Cell::new(0_u8));
+        let debug_toggles_cb = Rc::clone(&debug_toggles);
+        let standalone_logo = crate::ui::animated_logo::build_animated_crosspaste_logo(
+            palette.brand_gradient,
+            64,
+            Some(Rc::new(move || {
+                debug_toggles_cb.set(debug_toggles_cb.get() + 1);
+            })),
+        );
+        let standalone_btn: gtk4::Button = standalone_logo
+            .downcast()
+            .expect("debug-enabled animated logo must be a GtkButton");
+        assert!(standalone_btn.is_focusable());
+        for _ in 0..4 {
+            standalone_btn.emit_clicked();
+        }
+        assert_eq!(debug_toggles.get(), 0);
+        standalone_btn.emit_clicked();
+        assert_eq!(debug_toggles.get(), 1);
+
         let social_count = all_buttons
             .iter()
             .filter(|b| b.has_css_class("cp-social-circle"))
@@ -3184,17 +3229,65 @@ pub(crate) mod tests {
             "expected red heart Favorite icon in About footer"
         );
 
+        // Layout at the default 600x700 Main Window size with real application CSS active,
+        // then assert zero vertical scroll range on the ScrolledWindow.
+        ctrl.window.set_default_size(
+            MainWindowMetrics::DEFAULT_WIDTH,
+            MainWindowMetrics::DEFAULT_HEIGHT,
+        );
+        ctrl.window.set_size_request(
+            MainWindowMetrics::DEFAULT_WIDTH,
+            MainWindowMetrics::DEFAULT_HEIGHT,
+        );
+        ctrl.window.present();
+
+        let scrolled: gtk4::ScrolledWindow = ctrl
+            .content_container
+            .ancestor(gtk4::ScrolledWindow::static_type())
+            .and_downcast()
+            .expect("content_container must live inside a ScrolledWindow");
         let content_pane_height =
             MainWindowMetrics::DEFAULT_HEIGHT - MainWindowMetrics::WINDOW_DECORATION_HEIGHT;
+
+        let ctx = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        while std::time::Instant::now() < deadline {
+            while ctx.iteration(false) {}
+            if scrolled.height() >= content_pane_height && scrolled.vadjustment().page_size() > 0.0
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for _ in 0..5 {
+            while ctx.iteration(false) {}
+        }
+
         let (_min_h, nat_h, _, _) = ctrl.content_container.measure(
             gtk4::Orientation::Vertical,
             MainWindowMetrics::CONTENT_WIDTH,
         );
         assert!(
             nat_h <= content_pane_height,
-            "About page natural height ({nat_h}px) must fit in {content_pane_height}px content pane without vertical scrollbar"
+            "About page natural height ({nat_h}px) with app CSS must fit in {content_pane_height}px content pane"
+        );
+
+        let vadj = scrolled.vadjustment();
+        assert!(
+            vadj.page_size() >= f64::from(content_pane_height) - 1.0,
+            "expected default content pane page_size >= {} (got {})",
+            content_pane_height,
+            vadj.page_size()
+        );
+        assert!(
+            vadj.upper() <= vadj.page_size() + 0.5,
+            "About page must have zero vertical scroll range at default window size with app CSS (upper={}, page_size={}, nat_h={nat_h})",
+            vadj.upper(),
+            vadj.page_size()
         );
 
         ctrl.window.destroy();
+        gtk4::style_context_remove_provider_for_display(&display, &css_provider);
+        while ctx.iteration(false) {}
     }
 }

@@ -1789,6 +1789,30 @@ button.cp-segmented-item.cp-active:hover {{
     color: {on_surface};
 }}
 
+button.cp-about-logo-btn {{
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+    border: none;
+    border-radius: 16px;
+    background-image: none;
+    background-color: transparent;
+    box-shadow: none;
+    outline: none;
+}}
+
+button.cp-about-logo-btn:hover,
+button.cp-about-logo-btn:active {{
+    background-image: none;
+    background-color: transparent;
+    box-shadow: none;
+}}
+
+button.cp-about-logo-btn:focus-visible {{
+    outline: 2px solid {primary};
+    outline-offset: 2px;
+}}
+
 button.cp-social-circle {{
     min-width: 36px;
     min-height: 36px;
@@ -1815,6 +1839,15 @@ button.cp-social-circle:active {{
     background-color: alpha({primary}, 0.20);
     border-color: alpha({primary}, 0.45);
     color: {primary};
+}}
+
+button.cp-social-circle:focus-visible {{
+    background-image: none;
+    background-color: {primary_container};
+    border-color: {primary};
+    color: {primary};
+    outline: 2px solid {primary};
+    outline-offset: 2px;
 }}
 
 .cp-drop-overlay {{
@@ -2294,6 +2327,9 @@ mod tests {
             assert!(css.contains("scale.cp-height-slider > trough > highlight"));
             assert!(css.contains(".cp-compact-checkbox"));
             assert!(css.contains("button.cp-remove-circle-btn"));
+            assert!(css.contains("button.cp-about-logo-btn:focus-visible"));
+            assert!(css.contains("button.cp-social-circle:focus-visible"));
+            assert!(css.contains("button.cp-setting-row.cp-about-row"));
         }
     }
 }

@@ -19,11 +19,14 @@ use crate::crosspaste_glyph::{
 
 /// Builds a `size × size` brand-gradient CrossPaste logo widget with a one-shot 1.6 s self-tracing
 /// glyph animation and optional hidden 5-tap (within 5 s) debug-mode toggle.
+///
+/// When `on_debug_toggle` is provided, the drawing canvas is wrapped in a frameless `gtk4::Button`
+/// so pointer clicks and keyboard activation (Tab + Enter/Space) share the same `clicked` path.
 pub fn build_animated_crosspaste_logo(
     brand_gradient: BrandGradient,
     size: i32,
     on_debug_toggle: Option<Rc<dyn Fn()>>,
-) -> gtk4::DrawingArea {
+) -> gtk4::Widget {
     let area = gtk4::DrawingArea::new();
     area.add_css_class("cp-about-logo");
     area.set_content_width(size);
@@ -33,7 +36,6 @@ pub fn build_animated_crosspaste_logo(
     area.set_valign(gtk4::Align::Center);
     area.set_hexpand(false);
     area.set_vexpand(false);
-    area.update_property(&[gtk4::accessible::Property::Label("CrossPaste Logo")]);
 
     let initial_progress = if system_animations_enabled() {
         0.0
@@ -107,29 +109,30 @@ pub fn build_animated_crosspaste_logo(
     }
 
     if let Some(on_toggle) = on_debug_toggle {
-        let click = gtk4::GestureClick::new();
-        click.set_button(1);
+        let btn = gtk4::Button::new();
+        btn.add_css_class("cp-about-logo-btn");
+        btn.set_has_frame(false);
+        btn.set_size_request(size, size);
+        btn.set_halign(gtk4::Align::Center);
+        btn.set_valign(gtk4::Align::Center);
+        btn.set_hexpand(false);
+        btn.set_vexpand(false);
+        btn.update_property(&[gtk4::accessible::Property::Label("CrossPaste Logo")]);
+        btn.set_child(Some(&area));
+
         let origin = Instant::now();
         let tracker = Rc::new(RefCell::new(DebugTapTracker::new()));
-        let area_weak = area.downgrade();
-        click.connect_released(move |_, _, x, y| {
-            let Some(widget) = area_weak.upgrade() else {
-                return;
-            };
-            let w = f64::from(widget.width());
-            let h = f64::from(widget.height());
-            if x < 0.0 || y < 0.0 || x > w || y > h {
-                return;
-            }
+        btn.connect_clicked(move |_| {
             let now_ms = origin.elapsed().as_millis() as u64;
             if tracker.borrow_mut().record_tap(now_ms) {
                 on_toggle();
             }
         });
-        area.add_controller(click);
+        btn.upcast()
+    } else {
+        area.update_property(&[gtk4::accessible::Property::Label("CrossPaste Logo")]);
+        area.upcast()
     }
-
-    area
 }
 
 fn system_animations_enabled() -> bool {
