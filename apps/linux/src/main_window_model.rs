@@ -1,11 +1,13 @@
 //! Pure-Rust Main Window metrics, router, URL builders, changelog parser, share platforms,
 //! shortcut key capture helpers, and QR bitmap rendering matching Kotlin Desktop 1:1.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use crosspaste_ui_core::{
-    ChangelogEntry, PairedDeviceViewModel, PairingRole, PairingSessionState,
-    PairingSessionViewModel, ShortcutAction, ShortcutKeyViewModel, is_valid_ipv4, is_valid_port,
+    ChangelogEntry, ExportRequest, ImportResult, NotificationMessageType, PairedDeviceViewModel,
+    PairingRole, PairingSessionState, PairingSessionViewModel, PasteKind, ShortcutAction,
+    ShortcutKeyViewModel, format_storage_bytes, is_valid_ipv4, is_valid_port,
 };
 use qrcodegen::{QrCode, QrCodeEcc};
 
@@ -1285,6 +1287,399 @@ pub enum ActiveDevicesDialog {
     RemoveDevice(PairedDeviceViewModel),
 }
 
+// ============================================================================
+// Import / Export State Models & Wrap-Flow Layout Math
+// (1:1 Kotlin `PasteExportContentView.kt`, `PasteImportContentView.kt`,
+// `PasteImportSelection.kt`, macOS `StorageStore.swift`, Windows `StorageStore.cs`)
+// ============================================================================
+
+/// Ordered exportable paste types matching Kotlin `PasteType.TYPES`, macOS
+/// `StorageStore.exportableKinds`, and Windows `StorageStore.ExportableKinds`.
+pub const EXPORTABLE_PASTE_KINDS: [PasteKind; 7] = [
+    PasteKind::Text,
+    PasteKind::Url,
+    PasteKind::Html,
+    PasteKind::Rtf,
+    PasteKind::Image,
+    PasteKind::File,
+    PasteKind::Color,
+];
+
+/// Fluent localization key for an exportable `PasteKind` chip label.
+pub const fn export_kind_label_key(kind: PasteKind) -> &'static str {
+    match kind {
+        PasteKind::Text | PasteKind::Unknown => "text",
+        PasteKind::Url => "link",
+        PasteKind::Html => "html",
+        PasteKind::Rtf => "rtf",
+        PasteKind::Image => "image",
+        PasteKind::File => "file",
+        PasteKind::Color => "color",
+    }
+}
+
+/// Shared icon for a `PasteKind` matching Kotlin `PasteTypeExt.kt` and Windows `IconForKind`.
+pub const fn export_kind_icon(kind: PasteKind) -> CrossPasteIcon {
+    match kind {
+        PasteKind::Text | PasteKind::Unknown => CrossPasteIcon::Title,
+        PasteKind::Url => CrossPasteIcon::Link,
+        PasteKind::Html => CrossPasteIcon::Code,
+        PasteKind::Rtf => CrossPasteIcon::Article,
+        PasteKind::Image => CrossPasteIcon::Image,
+        PasteKind::File => CrossPasteIcon::Docs,
+        PasteKind::Color => CrossPasteIcon::Palette,
+    }
+}
+
+/// Clamps raw transfer progress values into `0.0..=1.0`, mapping NaN/negative to `0.0`.
+#[inline]
+pub fn clamp_transfer_progress(raw: f32) -> f32 {
+    if raw.is_nan() || raw.is_infinite() {
+        return 0.0;
+    }
+    raw.clamp(0.0, 1.0)
+}
+
+/// Converts normalized progress (`0.0..=1.0`) to truncated integer percentage (`0..=100`),
+/// matching Kotlin `(progress * 100).toInt()`, macOS `Int(progress * 100)`, and Windows.
+#[inline]
+pub fn transfer_progress_percent(progress: f32) -> u8 {
+    (clamp_transfer_progress(progress) * 100.0) as u8
+}
+
+/// Persistent Export page state owned by `MainWindowController` so filter selections and
+/// in-flight export progress survive route navigation.
+#[derive(Debug, Clone)]
+pub struct ExportPageState {
+    pub selected_kinds: HashSet<PasteKind>,
+    pub tagged_only: bool,
+    pub size_filter_enabled: bool,
+    pub max_file_size_mib: i64,
+    pub has_synced_default_limit: bool,
+    pub is_exporting: bool,
+    pub progress: f32,
+}
+
+impl Default for ExportPageState {
+    fn default() -> Self {
+        Self {
+            selected_kinds: EXPORTABLE_PASTE_KINDS.into_iter().collect(),
+            tagged_only: false,
+            size_filter_enabled: false,
+            max_file_size_mib: 512,
+            has_synced_default_limit: false,
+            is_exporting: false,
+            progress: 0.0,
+        }
+    }
+}
+
+impl ExportPageState {
+    /// Seeds `max_file_size_mib` once from `settings.max_sync_file_size_mib` before the user
+    /// edits it manually (matching macOS `syncDefaultExportLimitIfUnset` and Windows).
+    pub fn sync_default_limit_if_unset(&mut self, limit_mib: i64) -> bool {
+        if self.has_synced_default_limit {
+            return false;
+        }
+        let next = limit_mib.max(0);
+        let changed = self.max_file_size_mib != next;
+        self.max_file_size_mib = next;
+        self.has_synced_default_limit = true;
+        changed
+    }
+
+    pub fn toggle_kind(&mut self, kind: PasteKind) -> bool {
+        if self.is_exporting {
+            return false;
+        }
+        if !self.selected_kinds.remove(&kind) {
+            self.selected_kinds.insert(kind);
+        }
+        true
+    }
+
+    pub fn set_tagged_only(&mut self, value: bool) -> bool {
+        if self.is_exporting || self.tagged_only == value {
+            return false;
+        }
+        self.tagged_only = value;
+        true
+    }
+
+    pub fn set_size_filter_enabled(&mut self, value: bool) -> bool {
+        if self.is_exporting || self.size_filter_enabled == value {
+            return false;
+        }
+        self.size_filter_enabled = value;
+        true
+    }
+
+    pub fn set_max_file_size_mib(&mut self, value: i64) -> bool {
+        if self.is_exporting {
+            return false;
+        }
+        let next = value.max(0);
+        self.has_synced_default_limit = true;
+        if self.max_file_size_mib == next {
+            return false;
+        }
+        self.max_file_size_mib = next;
+        true
+    }
+
+    pub fn can_export(&self) -> bool {
+        !self.is_exporting && !self.selected_kinds.is_empty()
+    }
+
+    pub fn ordered_selected_kinds(&self) -> Vec<PasteKind> {
+        EXPORTABLE_PASTE_KINDS
+            .into_iter()
+            .filter(|k| self.selected_kinds.contains(k))
+            .collect()
+    }
+
+    pub fn build_request(&self, export_dir: String) -> Option<ExportRequest> {
+        if !self.can_export() || export_dir.trim().is_empty() {
+            return None;
+        }
+        Some(ExportRequest {
+            kinds: self.ordered_selected_kinds(),
+            only_tagged: self.tagged_only,
+            max_file_size_mib: self
+                .size_filter_enabled
+                .then_some(self.max_file_size_mib.max(0)),
+            export_dir,
+        })
+    }
+
+    pub fn begin_export(&mut self) {
+        self.is_exporting = true;
+        self.progress = 0.0;
+    }
+
+    pub fn set_progress(&mut self, raw: f32) {
+        if self.is_exporting {
+            self.progress = clamp_transfer_progress(raw);
+        }
+    }
+
+    pub fn finish_export(&mut self) {
+        self.is_exporting = false;
+        self.progress = 0.0;
+    }
+}
+
+/// Persisted import outcome card payload surviving route switches (Kotlin `ImportOutcome`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportOutcomeModel {
+    pub file_name: String,
+    pub result: ImportResult,
+}
+
+/// Localization + semantic classification for `ImportOutcomeCard` (1:1 Kotlin/macOS/Windows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportOutcomePresentation {
+    Failed,
+    Empty,
+    Partial { imported: u64, total: u64 },
+    All { count: u64 },
+}
+
+impl ImportOutcomePresentation {
+    pub fn classify(result: &ImportResult) -> Self {
+        match result {
+            ImportResult::Failed { .. } => Self::Failed,
+            ImportResult::Completed {
+                success_count,
+                total_count,
+            } => {
+                if *total_count == 0 {
+                    Self::Empty
+                } else if *success_count == 0 {
+                    Self::Failed
+                } else if success_count < total_count {
+                    Self::Partial {
+                        imported: *success_count,
+                        total: *total_count,
+                    }
+                } else {
+                    Self::All {
+                        count: *success_count,
+                    }
+                }
+            }
+        }
+    }
+
+    pub const fn message_type(&self) -> NotificationMessageType {
+        match self {
+            Self::Failed => NotificationMessageType::Error,
+            Self::Empty | Self::Partial { .. } => NotificationMessageType::Warning,
+            Self::All { .. } => NotificationMessageType::Success,
+        }
+    }
+}
+
+/// Persistent Import page state matching Kotlin `PasteImportSelection.kt`, macOS `StorageStore`,
+/// and Windows `StorageStore`.
+#[derive(Debug, Default, Clone)]
+pub struct ImportPageState {
+    pub selected_path: Option<PathBuf>,
+    pub is_importing: bool,
+    pub progress: f32,
+    pub outcome: Option<ImportOutcomeModel>,
+}
+
+impl ImportPageState {
+    pub fn select_file(&mut self, path: PathBuf) -> bool {
+        if self.is_importing {
+            return false;
+        }
+        self.selected_path = Some(path);
+        self.outcome = None;
+        true
+    }
+
+    pub fn clear_selected_file(&mut self) -> bool {
+        if self.is_importing || self.selected_path.is_none() {
+            return false;
+        }
+        self.selected_path = None;
+        true
+    }
+
+    pub fn dismiss_outcome(&mut self) -> bool {
+        if self.outcome.is_none() {
+            return false;
+        }
+        self.outcome = None;
+        true
+    }
+
+    pub fn can_import(&self) -> bool {
+        self.selected_path.is_some() && !self.is_importing
+    }
+
+    /// Transitions into the importing state and returns `(archive_path, file_name)`.
+    pub fn begin_import(&mut self) -> Option<(String, String)> {
+        if self.is_importing {
+            return None;
+        }
+        let path = self.selected_path.clone()?;
+        let file_name = import_file_display_name(&path);
+        let archive_path = path.to_string_lossy().into_owned();
+        self.is_importing = true;
+        self.progress = 0.0;
+        self.outcome = None;
+        Some((archive_path, file_name))
+    }
+
+    pub fn set_progress(&mut self, raw: f32) {
+        if self.is_importing {
+            self.progress = clamp_transfer_progress(raw);
+        }
+    }
+
+    pub fn finish_import(&mut self, file_name: String, result: ImportResult) {
+        self.is_importing = false;
+        self.progress = 0.0;
+        self.selected_path = None;
+        self.outcome = Some(ImportOutcomeModel { file_name, result });
+    }
+}
+
+/// Returns the display file name for a selected import archive path.
+pub fn import_file_display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// Formats `(file_name, "{size} · {parent_dir}")` for `SelectedFileRow`
+/// (matching Kotlin `SelectedFileRow`, macOS `selectedFileRow`, and Windows `BuildSelectedFileRow`).
+pub fn format_selected_import_file_details(path: &Path) -> (String, String) {
+    let file_name = import_file_display_name(path);
+    let size_bytes = std::fs::metadata(path)
+        .map(|m| m.len().min(i64::MAX as u64) as i64)
+        .unwrap_or(0);
+    let size_text = format_storage_bytes(size_bytes);
+    let parent_dir = path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let details = if parent_dir.is_empty() {
+        size_text
+    } else {
+        format!("{size_text} · {parent_dir}")
+    };
+    (file_name, details)
+}
+
+/// Placement rectangle produced by [`compute_wrap_flow_layout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrapFlowPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Pure horizontal wrapping flow layout algorithm matching Compose `FlowRow`, macOS
+/// `WrappingFlowLayout`, and Windows `FlowWrapPanel`.
+///
+/// Returns `(placements, total_height)` for children with natural `(width, height)` sizes
+/// inside `max_width` with `h_spacing` / `v_spacing` gaps.
+pub fn compute_wrap_flow_layout(
+    sizes: &[(i32, i32)],
+    max_width: i32,
+    h_spacing: i32,
+    v_spacing: i32,
+) -> (Vec<WrapFlowPlacement>, i32) {
+    if sizes.is_empty() {
+        return (Vec::new(), 0);
+    }
+
+    let limit = max_width.max(1);
+    let h_gap = h_spacing.max(0);
+    let v_gap = v_spacing.max(0);
+
+    let mut placements: Vec<WrapFlowPlacement> = Vec::with_capacity(sizes.len());
+    let mut x = 0i32;
+    let mut y = 0i32;
+    let mut line_height = 0i32;
+    let mut line_start_idx = 0usize;
+
+    for &(raw_w, raw_h) in sizes {
+        let w = raw_w.max(0).min(limit);
+        let h = raw_h.max(0);
+        if x > 0 && x.saturating_add(w) > limit {
+            // Vertically center items on the finished line when heights differ.
+            for item in &mut placements[line_start_idx..] {
+                item.y += (line_height - item.height) / 2;
+            }
+            x = 0;
+            y = y.saturating_add(line_height).saturating_add(v_gap);
+            line_height = 0;
+            line_start_idx = placements.len();
+        }
+        placements.push(WrapFlowPlacement {
+            x,
+            y,
+            width: w,
+            height: h,
+        });
+        line_height = line_height.max(h);
+        x = x.saturating_add(w).saturating_add(h_gap);
+    }
+
+    for item in &mut placements[line_start_idx..] {
+        item.y += (line_height - item.height) / 2;
+    }
+
+    (placements, y.saturating_add(line_height))
+}
+
 #[cfg(test)]
 mod tests {
     use crosspaste_ui_core::current_platform_key_catalog;
@@ -1765,5 +2160,210 @@ mod tests {
             "192.168.1.10",
             "0"
         ));
+    }
+
+    #[test]
+    fn export_page_state_tracks_kinds_filters_progress_and_requests() {
+        let mut st = ExportPageState::default();
+        assert_eq!(st.selected_kinds.len(), EXPORTABLE_PASTE_KINDS.len());
+        assert!(st.can_export());
+        assert_eq!(st.ordered_selected_kinds(), EXPORTABLE_PASTE_KINDS.to_vec());
+
+        // Sync default limit once; subsequent snapshots do not overwrite manual edits.
+        assert!(st.sync_default_limit_if_unset(256));
+        assert_eq!(st.max_file_size_mib, 256);
+        assert!(!st.sync_default_limit_if_unset(1024));
+        assert_eq!(st.max_file_size_mib, 256);
+
+        assert!(st.set_tagged_only(true));
+        assert!(st.set_size_filter_enabled(true));
+        assert!(st.set_max_file_size_mib(128));
+        assert!(st.toggle_kind(PasteKind::Color));
+
+        let req = st
+            .build_request("/tmp/out".into())
+            .expect("valid export request");
+        assert_eq!(req.kinds.len(), 6);
+        assert!(!req.kinds.contains(&PasteKind::Color));
+        assert!(req.only_tagged);
+        assert_eq!(req.max_file_size_mib, Some(128));
+        assert_eq!(req.export_dir, "/tmp/out");
+
+        // Exporting locks mutations and clamps progress safely.
+        st.begin_export();
+        assert!(!st.can_export());
+        assert!(!st.toggle_kind(PasteKind::Text));
+        assert!(!st.set_tagged_only(false));
+        assert!(!st.set_size_filter_enabled(false));
+        assert!(!st.set_max_file_size_mib(64));
+
+        st.set_progress(f32::NAN);
+        assert_eq!(st.progress, 0.0);
+        st.set_progress(0.759);
+        assert_eq!(transfer_progress_percent(st.progress), 75);
+        st.set_progress(1.5);
+        assert_eq!(st.progress, 1.0);
+        assert_eq!(transfer_progress_percent(st.progress), 100);
+
+        st.finish_export();
+        assert!(!st.is_exporting);
+        assert_eq!(st.progress, 0.0);
+        assert!(st.can_export());
+
+        // Deselecting all kinds disables export.
+        for kind in EXPORTABLE_PASTE_KINDS {
+            st.selected_kinds.remove(&kind);
+        }
+        assert!(!st.can_export());
+        assert!(st.build_request("/tmp/out".into()).is_none());
+    }
+
+    #[test]
+    fn import_page_state_and_outcome_classification_match_kotlin_parity() {
+        let mut st = ImportPageState::default();
+        assert!(!st.can_import());
+
+        assert!(st.select_file(PathBuf::from("/tmp/backup.data")));
+        assert!(st.can_import());
+
+        let (archive_path, file_name) = st.begin_import().expect("begin import");
+        assert_eq!(archive_path, "/tmp/backup.data");
+        assert_eq!(file_name, "backup.data");
+        assert!(!st.can_import());
+        // Selection cannot be mutated while importing.
+        assert!(!st.select_file(PathBuf::from("/tmp/other.data")));
+        assert!(!st.clear_selected_file());
+
+        st.set_progress(0.428);
+        assert_eq!(transfer_progress_percent(st.progress), 42);
+
+        st.finish_import(
+            file_name,
+            ImportResult::Completed {
+                success_count: 3,
+                total_count: 5,
+            },
+        );
+        assert!(!st.is_importing);
+        assert!(st.selected_path.is_none());
+        assert_eq!(
+            st.outcome,
+            Some(ImportOutcomeModel {
+                file_name: "backup.data".into(),
+                result: ImportResult::Completed {
+                    success_count: 3,
+                    total_count: 5,
+                },
+            })
+        );
+
+        // Selecting a new file clears previous outcome card.
+        assert!(st.select_file(PathBuf::from("/tmp/next.data")));
+        assert!(st.outcome.is_none());
+        assert!(st.clear_selected_file());
+        assert!(st.selected_path.is_none());
+
+        // Classification table matches Kotlin `ImportOutcomeCard`.
+        assert_eq!(
+            ImportOutcomePresentation::classify(&ImportResult::Failed {
+                message: "bad zip".into()
+            }),
+            ImportOutcomePresentation::Failed
+        );
+        assert_eq!(
+            ImportOutcomePresentation::Failed.message_type(),
+            NotificationMessageType::Error
+        );
+        assert_eq!(
+            ImportOutcomePresentation::classify(&ImportResult::Completed {
+                success_count: 0,
+                total_count: 0,
+            }),
+            ImportOutcomePresentation::Empty
+        );
+        assert_eq!(
+            ImportOutcomePresentation::Empty.message_type(),
+            NotificationMessageType::Warning
+        );
+        assert_eq!(
+            ImportOutcomePresentation::classify(&ImportResult::Completed {
+                success_count: 0,
+                total_count: 4,
+            }),
+            ImportOutcomePresentation::Failed
+        );
+        assert_eq!(
+            ImportOutcomePresentation::classify(&ImportResult::Completed {
+                success_count: 2,
+                total_count: 5,
+            }),
+            ImportOutcomePresentation::Partial {
+                imported: 2,
+                total: 5
+            }
+        );
+        assert_eq!(
+            ImportOutcomePresentation::Partial {
+                imported: 2,
+                total: 5
+            }
+            .message_type(),
+            NotificationMessageType::Warning
+        );
+        assert_eq!(
+            ImportOutcomePresentation::classify(&ImportResult::Completed {
+                success_count: 5,
+                total_count: 5,
+            }),
+            ImportOutcomePresentation::All { count: 5 }
+        );
+        assert_eq!(
+            ImportOutcomePresentation::All { count: 5 }.message_type(),
+            NotificationMessageType::Success
+        );
+    }
+
+    #[test]
+    fn wrap_flow_layout_wraps_variable_width_chips_cleanly() {
+        // Row 1: 70 + 8 + 80 + 8 + 90 = 256 <= 280
+        // Row 2: 110 + 8 + 95 = 213 <= 280
+        let sizes = [(70, 32), (80, 32), (90, 32), (110, 32), (95, 32)];
+        let (placements, total_h) = compute_wrap_flow_layout(&sizes, 280, 8, 8);
+        assert_eq!(total_h, 72); // 32 + 8 + 32
+        assert_eq!(
+            placements,
+            vec![
+                WrapFlowPlacement {
+                    x: 0,
+                    y: 0,
+                    width: 70,
+                    height: 32
+                },
+                WrapFlowPlacement {
+                    x: 78,
+                    y: 0,
+                    width: 80,
+                    height: 32
+                },
+                WrapFlowPlacement {
+                    x: 166,
+                    y: 0,
+                    width: 90,
+                    height: 32
+                },
+                WrapFlowPlacement {
+                    x: 0,
+                    y: 40,
+                    width: 110,
+                    height: 32
+                },
+                WrapFlowPlacement {
+                    x: 118,
+                    y: 40,
+                    width: 95,
+                    height: 32
+                },
+            ]
+        );
     }
 }

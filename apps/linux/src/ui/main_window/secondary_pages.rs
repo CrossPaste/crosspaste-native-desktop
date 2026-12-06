@@ -1,13 +1,13 @@
-//! Shortcuts, Extensions (Proxy, MCP, OCR, CLI Tool, Plugins), Import/Export,
+//! Shortcuts, Extensions (Proxy, MCP, OCR, CLI Tool, Plugins),
 //! Notification Center, ChangeLog, About, and Share pages for the GTK4 Main Window.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use crosspaste_ui_core::{
-    CliSymlinkState, ExportRequest, ImportResult, NotificationMessageType, PasteKind,
-    PluginEnableApproval, PluginItemViewModel, SettingsPatch, ShortcutAction, ShortcutKeyViewModel,
-    current_platform_key_catalog, normalize_proxy_type,
+    CliSymlinkState, NotificationMessageType, PluginEnableApproval, PluginItemViewModel,
+    SettingsPatch, ShortcutAction, ShortcutKeyViewModel, current_platform_key_catalog,
+    normalize_proxy_type,
 };
 use gtk4::gdk;
 use gtk4::pango;
@@ -27,9 +27,9 @@ use crate::ui::icons::icon_image;
 use crate::ui::main_window::MainWindowController;
 use crate::ui::main_window::widgets::{
     DIVIDER_INSET_NORMAL, SettingRowOptions, animated_segmented_control, apply_inline_css,
-    keycap_row, keycap_row_with_error, open_file_chooser, open_folder_chooser, row_divider,
-    section_header, setting_list_item, setting_list_item_with_options, setting_section_card,
-    setting_switch_item, show_confirm_dialog, status_pill, wire_entry_commit_on_activate_and_blur,
+    keycap_row, keycap_row_with_error, row_divider, section_header, setting_list_item,
+    setting_list_item_with_options, setting_section_card, setting_switch_item, show_confirm_dialog,
+    status_pill, wire_entry_commit_on_activate_and_blur,
 };
 use crate::ui::paste_card::sanitize_for_gtk_label;
 
@@ -1260,222 +1260,6 @@ fn show_enable_plugin_consent_dialog(
             c.spawn_set_plugin_enabled(plugin_id, true, Some(approval));
         }),
     );
-}
-
-// ============================================================================
-// Import / Export Pages
-// ============================================================================
-
-pub fn build_import_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
-    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-    let palette = ctrl.palette.get();
-    let running = ctrl.import_running.get();
-
-    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-    card.add_css_class("cp-setting-card");
-    card.set_margin_top(6);
-
-    let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-    inner.set_margin_top(18);
-    inner.set_margin_bottom(18);
-    inner.set_margin_start(16);
-    inner.set_margin_end(16);
-    inner.set_halign(gtk4::Align::Center);
-
-    inner.append(&crate::ui::main_window::widgets::icon_badge(
-        CrossPasteIcon::Download,
-        palette.icon_colors.blue,
-    ));
-
-    let hint = gtk4::Label::new(Some(&ctrl.translate("import_file_hint")));
-    hint.add_css_class("cp-row-title");
-    hint.set_wrap(true);
-    hint.set_justify(gtk4::Justification::Center);
-    inner.append(&hint);
-
-    let merge_note = gtk4::Label::new(Some(&ctrl.translate("import_data_merge_notice")));
-    merge_note.add_css_class("cp-row-subtitle");
-    merge_note.set_wrap(true);
-    merge_note.set_justify(gtk4::Justification::Center);
-    inner.append(&merge_note);
-
-    let pick_btn = gtk4::Button::with_label(&ctrl.translate("select_import_file"));
-    pick_btn.add_css_class("cp-primary-btn");
-    pick_btn.set_sensitive(!running);
-    {
-        let c = ctrl.clone();
-        pick_btn.connect_clicked(move |_| {
-            let c2 = c.clone();
-            open_file_chooser(
-                &c.window,
-                &c.translate("select_import_file"),
-                &c.translate("confirm"),
-                &c.translate("cancel"),
-                Some(("CrossPaste Archive (*.data)", "*.data")),
-                Box::new(move |path| c2.spawn_import_pastes(path)),
-            );
-        });
-    }
-    inner.append(&pick_btn);
-
-    if running {
-        let pct = (ctrl.import_progress.get() * 100.0).round() as i32;
-        let bar = gtk4::ProgressBar::new();
-        bar.set_fraction(f64::from(ctrl.import_progress.get().clamp(0.0, 1.0)));
-        bar.set_show_text(true);
-        bar.set_text(Some(&ctrl.translate_arg(
-            "importing_progress",
-            "percent",
-            &pct.to_string(),
-        )));
-        bar.set_size_request(280, -1);
-        inner.append(&bar);
-    }
-
-    card.append(&inner);
-    root.append(&card);
-
-    if let Some(outcome) = ctrl.last_import_result.borrow().clone() {
-        let (css, text) = match outcome {
-            ImportResult::Completed {
-                success_count: _,
-                total_count: 0,
-            } => ("cp-alert-card-info", ctrl.translate("nothing_to_import")),
-            ImportResult::Completed {
-                success_count,
-                total_count,
-            } if success_count == total_count => (
-                "cp-alert-card-success",
-                ctrl.translate_arg("import_result_all", "count", &success_count.to_string()),
-            ),
-            ImportResult::Completed {
-                success_count,
-                total_count,
-            } => (
-                "cp-alert-card-warn",
-                format!(
-                    "{}: {success_count}/{total_count}",
-                    ctrl.translate("import_partial")
-                ),
-            ),
-            ImportResult::Failed { message } => (
-                "cp-alert-card-error",
-                format!("{}: {message}", ctrl.translate("import_fail")),
-            ),
-        };
-        let box_res = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        box_res.add_css_class(css);
-        let lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(&text)));
-        lbl.set_xalign(0.0);
-        lbl.set_wrap(true);
-        box_res.append(&lbl);
-        root.append(&box_res);
-    }
-
-    root.upcast()
-}
-
-pub fn build_export_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
-    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-    let running = ctrl.export_running.get();
-
-    root.append(&section_header(
-        &ctrl.translate("select_export_type"),
-        4,
-        None,
-    ));
-
-    let kind_specs: [(&str, PasteKind); 7] = [
-        ("text", PasteKind::Text),
-        ("link", PasteKind::Url),
-        ("html", PasteKind::Html),
-        ("rtf", PasteKind::Rtf),
-        ("image", PasteKind::Image),
-        ("file", PasteKind::File),
-        ("color", PasteKind::Color),
-    ];
-
-    let checks: Rc<RefCell<Vec<(PasteKind, gtk4::CheckButton)>>> =
-        Rc::new(RefCell::new(Vec::new()));
-    let mut type_rows = Vec::new();
-    for (key, kind) in kind_specs {
-        let cb = gtk4::CheckButton::new();
-        cb.set_active(true);
-        cb.set_sensitive(!running);
-        checks.borrow_mut().push((kind, cb.clone()));
-        type_rows.push(setting_list_item(
-            None,
-            &ctrl.translate(key),
-            None,
-            Some(cb.upcast()),
-            false,
-            None,
-        ));
-    }
-    root.append(&setting_section_card(type_rows, 14));
-
-    let tagged_only = Rc::new(std::cell::Cell::new(false));
-    let tagged_ref = tagged_only.clone();
-    let opt_rows = vec![setting_switch_item(
-        None,
-        &ctrl.translate("export_tagged_only"),
-        None,
-        false,
-        !running,
-        Box::new(move |v| tagged_ref.set(v)),
-    )];
-    root.append(&setting_section_card(opt_rows, 14));
-
-    if running {
-        let bar = gtk4::ProgressBar::new();
-        bar.set_fraction(f64::from(ctrl.export_progress.get().clamp(0.0, 1.0)));
-        root.append(&bar);
-    }
-
-    let export_btn = gtk4::Button::with_label(&ctrl.translate("export"));
-    export_btn.add_css_class("cp-primary-btn");
-    export_btn.set_halign(gtk4::Align::End);
-    export_btn.set_sensitive(!running);
-    {
-        let c = ctrl.clone();
-        let checks_c = checks.clone();
-        let tagged_c = tagged_only.clone();
-        export_btn.connect_clicked(move |_| {
-            let kinds: Vec<PasteKind> = checks_c
-                .borrow()
-                .iter()
-                .filter_map(|(k, cb)| cb.is_active().then_some(*k))
-                .collect();
-            if kinds.is_empty() {
-                c.show_toast(
-                    &c.translate("nothing_to_export"),
-                    None,
-                    NotificationMessageType::Info,
-                    2_500,
-                );
-                return;
-            }
-            let c2 = c.clone();
-            let only_tagged = tagged_c.get();
-            open_folder_chooser(
-                &c.window,
-                &c.translate("export"),
-                &c.translate("confirm"),
-                &c.translate("cancel"),
-                Box::new(move |export_dir| {
-                    c2.spawn_export_pastes(ExportRequest {
-                        kinds,
-                        only_tagged,
-                        max_file_size_mib: None,
-                        export_dir,
-                    });
-                }),
-            );
-        });
-    }
-    root.append(&export_btn);
-
-    root.upcast()
 }
 
 // ============================================================================

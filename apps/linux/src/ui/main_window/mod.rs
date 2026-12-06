@@ -10,6 +10,7 @@
 pub mod devices_pages;
 pub mod secondary_pages;
 pub mod settings_pages;
+pub mod transfer_pages;
 pub mod widgets;
 
 use std::cell::{Cell, RefCell};
@@ -26,7 +27,7 @@ use crosspaste_ui_core::{
     NetworkInterfacesListener, NetworkInterfacesSnapshot, NetworkInterfacesSubscriptionHandle,
     NotificationCenterListener, NotificationCenterSnapshot, NotificationCenterSubscriptionHandle,
     NotificationMessageType, PairedDeviceViewModel, PairingSessionState, PairingV3UiError,
-    PairingV3UiResult, PluginEnableApproval, PluginListSnapshot, PluginsListener,
+    PairingV3UiResult, PasteKind, PluginEnableApproval, PluginListSnapshot, PluginsListener,
     PluginsSubscriptionHandle, SettingsPatch, SettingsSnapshot, ShortcutAction,
     ShortcutKeyViewModel, ShortcutUpdateResult, ShortcutsListener, ShortcutsSnapshot,
     ShortcutsSubscriptionHandle, StorageStatisticsViewModel, TextArg, ThemePalette,
@@ -42,8 +43,8 @@ use crate::icons::CrossPasteIcon;
 use crate::layout_metrics::{MonitorGeometry, select_active_monitor};
 use crate::lifecycle::AppLifecycleController;
 use crate::main_window_model::{
-    ActiveDevicesDialog, CrossPasteWebUrl, MainWindowDropAction, MainWindowMetrics,
-    MainWindowRoute, MainWindowRouter, MainWindowTrigger, PairingTokenCardLogic,
+    ActiveDevicesDialog, CrossPasteWebUrl, ExportPageState, ImportPageState, MainWindowDropAction,
+    MainWindowMetrics, MainWindowRoute, MainWindowRouter, MainWindowTrigger, PairingTokenCardLogic,
     StorageStatsRequestToken, StorageStatsRequestTracker, TokenViewMetrics, classify_dropped_paths,
     effective_usable_logical_height, should_wake_on_pairing_code_seq,
 };
@@ -81,7 +82,10 @@ pub enum MainEvent {
     ExportProgress(f32),
     ExportFinished(Result<ExportResult, UiError>),
     ImportProgress(f32),
-    ImportFinished(Result<ImportResult, UiError>),
+    ImportFinished {
+        file_name: String,
+        result: Result<ImportResult, UiError>,
+    },
     CliStatus(CliToolStatus),
     CliInstallFinished(CliInstallResult),
     OcrEnv(crate::ocr::LinuxOcrEnvironment),
@@ -234,6 +238,7 @@ pub struct MainWindowController {
     sidebar_box: gtk4::Box,
     decoration_bar: gtk4::Box,
     content_container: gtk4::Box,
+    content_bottom_bar_host: gtk4::Box,
     content_fab_host: gtk4::Box,
     toast_stack: gtk4::Box,
     drop_overlay: gtk4::Box,
@@ -272,6 +277,7 @@ pub struct MainWindowController {
     active_storage_counters: RefCell<Option<settings_pages::ActiveStorageCounters>>,
     active_network_counters: RefCell<Option<settings_pages::ActiveNetworkCounters>>,
     pub active_pairing_code_view: RefCell<Option<devices_pages::ActivePairingCodeView>>,
+    active_transfer_bottom_bar: RefCell<Option<transfer_pages::TransferBottomBarHandle>>,
     pub cli_status: RefCell<Option<CliToolStatus>>,
     pub ocr_env: RefCell<Option<crate::ocr::LinuxOcrEnvironment>>,
     pub cli_installing: Cell<bool>,
@@ -284,12 +290,9 @@ pub struct MainWindowController {
     pub proxy_expanded: Cell<bool>,
     pub changelog_expanded: Cell<bool>,
     pub first_launch_completed: Cell<bool>,
-    pub export_running: Cell<bool>,
-    pub export_progress: Cell<f32>,
-    pub import_running: Cell<bool>,
-    pub import_progress: Cell<f32>,
+    pub export_state: RefCell<ExportPageState>,
+    pub import_state: RefCell<ImportPageState>,
     pub is_migrating: Cell<bool>,
-    pub last_import_result: RefCell<Option<ImportResult>>,
 
     // Devices modal, floating token popup, and single-device refresh state
     active_devices_dialog: RefCell<Option<ActiveDevicesDialog>>,
@@ -443,8 +446,13 @@ impl MainWindowController {
         content_fab_host.set_visible(false);
         content_overlay.add_overlay(&content_fab_host);
 
+        let content_bottom_bar_host = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        content_bottom_bar_host.set_hexpand(true);
+        content_bottom_bar_host.set_visible(false);
+
         right_col.append(&decoration_handle);
         right_col.append(&content_overlay);
+        right_col.append(&content_bottom_bar_host);
 
         main_row.append(&sidebar_col);
         main_row.append(&divider);
@@ -516,6 +524,7 @@ impl MainWindowController {
             sidebar_box,
             decoration_bar,
             content_container,
+            content_bottom_bar_host,
             content_fab_host,
             toast_stack,
             drop_overlay,
@@ -549,6 +558,7 @@ impl MainWindowController {
             active_storage_counters: RefCell::new(None),
             active_network_counters: RefCell::new(None),
             active_pairing_code_view: RefCell::new(None),
+            active_transfer_bottom_bar: RefCell::new(None),
             cli_status: RefCell::new(None),
             ocr_env: RefCell::new(None),
             cli_installing: Cell::new(false),
@@ -559,12 +569,9 @@ impl MainWindowController {
             proxy_expanded: Cell::new(false),
             changelog_expanded: Cell::new(false),
             first_launch_completed: Cell::new(false),
-            export_running: Cell::new(false),
-            export_progress: Cell::new(0.0),
-            import_running: Cell::new(false),
-            import_progress: Cell::new(0.0),
+            export_state: RefCell::new(ExportPageState::default()),
+            import_state: RefCell::new(ImportPageState::default()),
             is_migrating: Cell::new(false),
-            last_import_result: RefCell::new(None),
             active_devices_dialog: RefCell::new(None),
             rendered_devices_dialog: RefCell::new(None),
             active_add_device_modal: RefCell::new(None),
@@ -751,8 +758,8 @@ impl MainWindowController {
                 };
                 match action {
                     MainWindowDropAction::ImportSingle(path) => {
+                        ctrl.select_import_file(path);
                         ctrl.navigate_and_clear_stack(MainWindowRoute::ImportData, None);
-                        ctrl.spawn_import_pastes(path.to_string_lossy().into_owned());
                     }
                     MainWindowDropAction::RejectImport => {
                         ctrl.show_toast(
@@ -962,6 +969,15 @@ impl MainWindowController {
             self.mark_changelog_seen();
         }
 
+        // Entering ExportData seeds default max file size limit once from settings.
+        if next == MainWindowRoute::ExportData
+            && let Some(s) = self.settings.borrow().as_ref()
+        {
+            self.export_state
+                .borrow_mut()
+                .sync_default_limit_if_unset(s.max_sync_file_size_mib);
+        }
+
         // Entering NotificationCenter refreshes saved notifications.
         if next == MainWindowRoute::NotificationCenter
             && let Some(host) = self.lifecycle.active_host()
@@ -1154,6 +1170,10 @@ impl MainWindowController {
     pub fn on_settings_updated(self: &Rc<Self>, snapshot: SettingsSnapshot) {
         let prev = self.settings.borrow().clone();
         *self.settings.borrow_mut() = Some(snapshot.clone());
+        let export_limit_synced = self
+            .export_state
+            .borrow_mut()
+            .sync_default_limit_if_unset(snapshot.max_sync_file_size_mib);
         if prev.as_ref().is_none_or(|p| {
             p.show_changelog_badge != snapshot.show_changelog_badge
                 || p.show_tutorial != snapshot.show_tutorial
@@ -1161,6 +1181,10 @@ impl MainWindowController {
             self.render_sidebar();
         }
         let route = self.router.borrow().current_route();
+        if route == MainWindowRoute::ExportData && export_limit_synced {
+            self.render_content();
+            return;
+        }
         // Do not destroy the active Appearance height slider mid-preview when an echoed
         // height-only snapshot arrives.
         if route == MainWindowRoute::AppearanceSettings
@@ -1575,75 +1599,75 @@ impl MainWindowController {
                     }
                 },
                 MainEvent::ExportProgress(p) => {
-                    self.export_progress.set(p);
+                    let (running, progress, can_export) = {
+                        let mut st = self.export_state.borrow_mut();
+                        st.set_progress(p);
+                        (st.is_exporting, st.progress, st.can_export())
+                    };
                     if self.router.borrow().current_route() == MainWindowRoute::ExportData {
-                        self.render_content();
+                        let updated_in_place = self
+                            .active_transfer_bottom_bar
+                            .borrow()
+                            .as_ref()
+                            .filter(|h| h.mode() == transfer_pages::TransferBottomBarMode::Export)
+                            .is_some_and(|h| h.sync(self, running, progress, can_export));
+                        if !updated_in_place {
+                            self.render_content();
+                        }
                     }
                 }
                 MainEvent::ExportFinished(res) => {
-                    self.export_running.set(false);
-                    match res {
-                        Ok(ExportResult::Success { file_name, .. }) => {
-                            self.show_toast(
-                                &self.translate("export_successful"),
-                                Some(&file_name),
-                                NotificationMessageType::Success,
-                                4_000,
-                            );
-                        }
-                        Ok(ExportResult::Partial { file_name, .. }) => {
-                            self.show_toast(
-                                &self.translate("export_partial"),
-                                Some(&file_name),
-                                NotificationMessageType::Warning,
-                                4_000,
-                            );
-                        }
-                        Ok(ExportResult::Empty) => {
-                            self.show_toast(
-                                &self.translate("nothing_to_export"),
-                                None,
-                                NotificationMessageType::Info,
-                                3_500,
-                            );
-                        }
-                        Ok(ExportResult::Failed { message }) => {
-                            self.show_toast(
-                                &self.translate("export_fail"),
-                                Some(&message),
-                                NotificationMessageType::Error,
-                                4_500,
-                            );
-                        }
-                        Err(err) => {
-                            self.show_toast(
-                                &self.translate("export_fail"),
-                                Some(&err.to_string()),
-                                NotificationMessageType::Error,
-                                4_500,
-                            );
-                        }
+                    self.export_state.borrow_mut().finish_export();
+                    // `StorageTransferCoordinator::run_export` already posts localized
+                    // success/partial/empty/failed notifications for `Ok(...)`; only surface
+                    // host-level transport/concurrency errors locally (matching macOS/Windows).
+                    if let Err(err) = res {
+                        self.show_toast(
+                            &err.to_string(),
+                            None,
+                            NotificationMessageType::Error,
+                            4_500,
+                        );
                     }
                     if self.router.borrow().current_route() == MainWindowRoute::ExportData {
                         self.render_content();
                     }
                 }
                 MainEvent::ImportProgress(p) => {
-                    self.import_progress.set(p);
+                    let (running, progress, can_import) = {
+                        let mut st = self.import_state.borrow_mut();
+                        st.set_progress(p);
+                        (st.is_importing, st.progress, st.can_import())
+                    };
                     if self.router.borrow().current_route() == MainWindowRoute::ImportData {
-                        self.render_content();
+                        let updated_in_place = self
+                            .active_transfer_bottom_bar
+                            .borrow()
+                            .as_ref()
+                            .filter(|h| h.mode() == transfer_pages::TransferBottomBarMode::Import)
+                            .is_some_and(|h| h.sync(self, running, progress, can_import));
+                        if !updated_in_place {
+                            self.render_content();
+                        }
                     }
                 }
-                MainEvent::ImportFinished(res) => {
-                    self.import_running.set(false);
-                    match res {
+                MainEvent::ImportFinished { file_name, result } => {
+                    match result {
                         Ok(outcome) => {
-                            *self.last_import_result.borrow_mut() = Some(outcome);
+                            self.import_state
+                                .borrow_mut()
+                                .finish_import(file_name, outcome);
+                            self.spawn_load_storage_stats();
                         }
                         Err(err) => {
-                            *self.last_import_result.borrow_mut() = Some(ImportResult::Failed {
-                                message: err.to_string(),
-                            });
+                            let message = err.to_string();
+                            self.import_state.borrow_mut().finish_import(
+                                file_name,
+                                ImportResult::Failed {
+                                    message: message.clone(),
+                                },
+                            );
+                            self.show_toast(&message, None, NotificationMessageType::Error, 4_500);
                         }
                     }
                     if self.router.borrow().current_route() == MainWindowRoute::ImportData {
@@ -2291,7 +2315,10 @@ impl MainWindowController {
         self.active_storage_counters.borrow_mut().take();
         self.active_network_counters.borrow_mut().take();
         self.active_pairing_code_view.borrow_mut().take();
+        self.active_transfer_bottom_bar.borrow_mut().take();
         clear_box(&self.content_container);
+        clear_box(&self.content_bottom_bar_host);
+        self.content_bottom_bar_host.set_visible(false);
 
         let route = self.router.borrow().current_route();
         let param = self
@@ -2325,8 +2352,20 @@ impl MainWindowController {
             MainWindowRoute::OcrSettings => secondary_pages::build_ocr_settings_page(self),
             MainWindowRoute::CliTool => secondary_pages::build_cli_tool_page(self),
             MainWindowRoute::Plugins => secondary_pages::build_plugins_page(self),
-            MainWindowRoute::ImportData => secondary_pages::build_import_page(self),
-            MainWindowRoute::ExportData => secondary_pages::build_export_page(self),
+            MainWindowRoute::ImportData => {
+                let (body, bottom_bar, handle) = transfer_pages::build_import_page(self);
+                self.content_bottom_bar_host.append(&bottom_bar);
+                self.content_bottom_bar_host.set_visible(true);
+                *self.active_transfer_bottom_bar.borrow_mut() = Some(handle);
+                body
+            }
+            MainWindowRoute::ExportData => {
+                let (body, bottom_bar, handle) = transfer_pages::build_export_page(self);
+                self.content_bottom_bar_host.append(&bottom_bar);
+                self.content_bottom_bar_host.set_visible(true);
+                *self.active_transfer_bottom_bar.borrow_mut() = Some(handle);
+                body
+            }
             MainWindowRoute::NotificationCenter => {
                 secondary_pages::build_notification_center_page(self)
             }
@@ -2608,10 +2647,14 @@ impl MainWindowController {
 
     pub fn translate_arg(&self, key: &str, name: &str, value: &str) -> String {
         let arg = [TextArg::new(name, value)];
+        self.translate_args(key, &arg)
+    }
+
+    pub fn translate_args(&self, key: &str, args: &[TextArg]) -> String {
         if let Some(host) = self.lifecycle.active_host() {
-            host.translate(key, &arg)
+            host.translate(key, args)
         } else {
-            translate_for_locale(&self.locale_code.borrow(), key, &arg)
+            translate_for_locale(&self.locale_code.borrow(), key, args)
         }
     }
 
@@ -2745,13 +2788,48 @@ impl MainWindowController {
         });
     }
 
+    pub fn toggle_export_kind(self: &Rc<Self>, kind: PasteKind) {
+        if self.export_state.borrow_mut().toggle_kind(kind)
+            && self.router.borrow().current_route() == MainWindowRoute::ExportData
+        {
+            self.render_content();
+        }
+    }
+
+    pub fn set_export_tagged_only(self: &Rc<Self>, enabled: bool) {
+        let _ = self.export_state.borrow_mut().set_tagged_only(enabled);
+    }
+
+    pub fn set_export_size_filter_enabled(self: &Rc<Self>, enabled: bool) {
+        if self
+            .export_state
+            .borrow_mut()
+            .set_size_filter_enabled(enabled)
+            && self.router.borrow().current_route() == MainWindowRoute::ExportData
+        {
+            self.render_content();
+        }
+    }
+
+    pub fn set_export_max_file_size_mib(&self, value: i64) {
+        let _ = self.export_state.borrow_mut().set_max_file_size_mib(value);
+    }
+
+    pub fn start_configured_export(self: &Rc<Self>, export_dir: String) {
+        let Some(request) = self.export_state.borrow().build_request(export_dir) else {
+            return;
+        };
+        self.spawn_export_pastes(request);
+    }
+
     pub fn spawn_export_pastes(self: &Rc<Self>, request: ExportRequest) {
         let Some(host) = self.lifecycle.active_host() else {
             return;
         };
-        self.export_running.set(true);
-        self.export_progress.set(0.0);
-        self.render_content();
+        self.export_state.borrow_mut().begin_export();
+        if self.router.borrow().current_route() == MainWindowRoute::ExportData {
+            self.render_content();
+        }
 
         let events = self.events.clone();
         let listener = Arc::new(BridgeTransferProgress {
@@ -2764,14 +2842,40 @@ impl MainWindowController {
         });
     }
 
-    pub fn spawn_import_pastes(self: &Rc<Self>, path: String) {
+    pub fn select_import_file(self: &Rc<Self>, path: PathBuf) {
+        if self.import_state.borrow_mut().select_file(path)
+            && self.router.borrow().current_route() == MainWindowRoute::ImportData
+        {
+            self.render_content();
+        }
+    }
+
+    pub fn clear_selected_import_file(self: &Rc<Self>) {
+        if self.import_state.borrow_mut().clear_selected_file()
+            && self.router.borrow().current_route() == MainWindowRoute::ImportData
+        {
+            self.render_content();
+        }
+    }
+
+    pub fn dismiss_import_outcome(self: &Rc<Self>) {
+        if self.import_state.borrow_mut().dismiss_outcome()
+            && self.router.borrow().current_route() == MainWindowRoute::ImportData
+        {
+            self.render_content();
+        }
+    }
+
+    pub fn start_selected_import(self: &Rc<Self>) {
         let Some(host) = self.lifecycle.active_host() else {
             return;
         };
-        self.import_running.set(true);
-        self.import_progress.set(0.0);
-        *self.last_import_result.borrow_mut() = None;
-        self.render_content();
+        let Some((archive_path, file_name)) = self.import_state.borrow_mut().begin_import() else {
+            return;
+        };
+        if self.router.borrow().current_route() == MainWindowRoute::ImportData {
+            self.render_content();
+        }
 
         let events = self.events.clone();
         let listener = Arc::new(BridgeTransferProgress {
@@ -2779,8 +2883,8 @@ impl MainWindowController {
             is_export: false,
         });
         std::thread::spawn(move || {
-            let res = host.import_pastes(path, Some(listener));
-            events.post(MainEvent::ImportFinished(res));
+            let result = host.import_pastes(archive_path, Some(listener));
+            events.post(MainEvent::ImportFinished { file_name, result });
         });
     }
 
@@ -4507,6 +4611,309 @@ pub(crate) mod tests {
                 host_entry_weak.upgrade().is_none() && port_entry_weak.upgrade().is_none(),
                 "Proxy Host/Port entries must not leak via save closure reference cycles"
             );
+        }
+
+        // Verify Export & Import UI parity: WrapFlowBox multi-row chips, advanced filtering
+        // counter toggle, fixed bottom bar with in-place progress updates, selected file row,
+        // persistent cross-route state, dismissible outcome banner, and clean widget teardown.
+        {
+            // 1. Export page
+            ctrl.navigate_and_clear_stack(MainWindowRoute::ExportData, None);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            while std::time::Instant::now() < deadline {
+                while ctx.iteration(false) {}
+                if ctrl.content_bottom_bar_host.is_visible() && ctrl.content_container.width() > 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                ctrl.content_bottom_bar_host.is_visible(),
+                "ExportData must mount fixed bottom bar"
+            );
+
+            let mut export_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut export_btns);
+            let chips: Vec<gtk4::Button> = export_btns
+                .iter()
+                .filter(|b| b.has_css_class("cp-export-type-chip"))
+                .cloned()
+                .collect();
+            assert_eq!(chips.len(), 7, "Export page must render all 7 type chips");
+            assert!(
+                chips.iter().all(|c| c.has_css_class("cp-selected")),
+                "All 7 export type chips start selected"
+            );
+
+            // Wait until chips receive layout allocations and verify wrapping onto >= 2 rows.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            while std::time::Instant::now() < deadline {
+                while ctx.iteration(false) {}
+                if chips.iter().all(|c| c.width() > 0 && c.height() > 0) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let flow_parent = chips[0]
+                .parent()
+                .expect("Export chips must sit inside WrapFlowBox");
+            let mut row_ys: Vec<i32> = chips
+                .iter()
+                .filter_map(|c| c.compute_bounds(&flow_parent).map(|r| r.y().round() as i32))
+                .collect();
+            row_ys.sort_unstable();
+            row_ys.dedup();
+            assert!(
+                row_ys.len() >= 2,
+                "7 export chips should wrap across at least 2 rows inside 439px pane (got y={row_ys:?})"
+            );
+
+            // Toggle Max backup file size switch to reveal counter row.
+            assert!(
+                !ctrl.export_state.borrow().size_filter_enabled,
+                "size filter starts disabled"
+            );
+            ctrl.set_export_size_filter_enabled(true);
+            while ctx.iteration(false) {}
+            let mut counters: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut counters);
+            assert!(
+                counters.iter().any(|b| b.has_css_class("cp-counter")),
+                "Enabling size filter must reveal MB counter row"
+            );
+
+            // Deselecting all kinds disables the bottom Export action button.
+            for kind in crate::main_window_model::EXPORTABLE_PASTE_KINDS {
+                ctrl.toggle_export_kind(kind);
+            }
+            while ctx.iteration(false) {}
+            let mut bottom_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(ctrl.content_bottom_bar_host.upcast_ref(), &mut bottom_btns);
+            let export_action_btn = bottom_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-transfer-action-btn"))
+                .cloned()
+                .expect("Export fixed bottom bar must contain action button");
+            assert!(
+                !export_action_btn.is_sensitive(),
+                "Export button must disable when zero types are selected"
+            );
+
+            // Re-select Text, verify button re-enables, and verify in-place progress update.
+            ctrl.toggle_export_kind(PasteKind::Text);
+            while ctx.iteration(false) {}
+            let mut bottom_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(ctrl.content_bottom_bar_host.upcast_ref(), &mut bottom_btns);
+            let export_action_btn = bottom_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-transfer-action-btn"))
+                .cloned()
+                .expect("Export bottom action button");
+            assert!(export_action_btn.is_sensitive());
+
+            ctrl.export_state.borrow_mut().begin_export();
+            ctrl.render_content();
+            while ctx.iteration(false) {}
+            let mut bottom_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(ctrl.content_bottom_bar_host.upcast_ref(), &mut bottom_btns);
+            let active_export_btn = bottom_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-transfer-action-btn"))
+                .cloned()
+                .expect("Export action button during progress");
+            let active_export_btn_weak = active_export_btn.downgrade();
+            ctrl.events.post(MainEvent::ExportProgress(0.45));
+            ctrl.drain_events();
+            while ctx.iteration(false) {}
+            assert!(
+                active_export_btn_weak.upgrade().is_some(),
+                "ExportProgress must update bottom bar in place without rebuilding widgets"
+            );
+            let export_lbl_text = active_export_btn
+                .child()
+                .and_downcast::<gtk4::Label>()
+                .map(|l| l.text().to_string())
+                .unwrap_or_default();
+            assert_eq!(export_lbl_text, "45%");
+            ctrl.events.post(MainEvent::ExportFinished(Ok(
+                crosspaste_ui_core::ExportResult::Empty,
+            )));
+            ctrl.drain_events();
+            while ctx.iteration(false) {}
+
+            // Capture WeakRef before leaving ExportData to confirm clean teardown.
+            let flow_weak = flow_parent.downgrade();
+            drop(flow_parent);
+            drop(chips);
+            drop(export_btns);
+            drop(counters);
+            drop(bottom_btns);
+            drop(export_action_btn);
+            drop(active_export_btn);
+
+            // 2. Import page: empty picker -> selected file row -> route persistence ->
+            //    in-place progress -> dismissible outcome banner -> clean teardown.
+            ctrl.navigate_and_clear_stack(MainWindowRoute::ImportData, None);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            while std::time::Instant::now() < deadline {
+                while ctx.iteration(false) {}
+                if flow_weak.upgrade().is_none() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                flow_weak.upgrade().is_none(),
+                "WrapFlowBox must drop cleanly when leaving ExportData"
+            );
+            assert!(ctrl.content_bottom_bar_host.is_visible());
+
+            let mut import_boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut import_boxes);
+            assert!(
+                import_boxes
+                    .iter()
+                    .any(|b| b.has_css_class("cp-import-hero-badge")),
+                "Empty import state must render hero UploadFile badge"
+            );
+            assert!(
+                import_boxes
+                    .iter()
+                    .any(|b| b.has_css_class("cp-inline-alert-info")),
+                "Import page must render merge notice info banner"
+            );
+            let mut import_bottom_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(
+                ctrl.content_bottom_bar_host.upcast_ref(),
+                &mut import_bottom_btns,
+            );
+            let import_btn = import_bottom_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-transfer-action-btn"))
+                .cloned()
+                .expect("Import bottom action button");
+            assert!(
+                !import_btn.is_sensitive(),
+                "Import button must stay disabled before a .data file is chosen"
+            );
+
+            // Select a real temp .data file and verify SelectedFileRow + persistence across routes.
+            let tmp_archive = std::env::temp_dir().join("crosspaste_xvfb_test_backup.data");
+            let _ = std::fs::write(&tmp_archive, vec![0u8; 2048]);
+            ctrl.select_import_file(tmp_archive.clone());
+            while ctx.iteration(false) {}
+
+            let mut selected_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut selected_btns);
+            assert!(
+                selected_btns
+                    .iter()
+                    .any(|b| b.has_css_class("cp-import-remove-btn")),
+                "Selected file row must include remove icon button"
+            );
+            let mut selected_labels: Vec<gtk4::Label> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut selected_labels);
+            assert!(
+                selected_labels
+                    .iter()
+                    .any(|l| l.text() == "crosspaste_xvfb_test_backup.data"),
+                "Selected file row must display chosen filename"
+            );
+
+            // Navigate away and back; selected archive must persist.
+            ctrl.navigate_and_clear_stack(MainWindowRoute::About, None);
+            while ctx.iteration(false) {}
+            assert!(
+                !ctrl.content_bottom_bar_host.is_visible(),
+                "Leaving ImportData must hide fixed bottom bar"
+            );
+            ctrl.navigate_and_clear_stack(MainWindowRoute::ImportData, None);
+            while ctx.iteration(false) {}
+            assert_eq!(
+                ctrl.import_state.borrow().selected_path.as_deref(),
+                Some(tmp_archive.as_path())
+            );
+
+            // Simulate importing + in-place progress + partial outcome dismissal.
+            let _ = ctrl.import_state.borrow_mut().begin_import();
+            ctrl.render_content();
+            while ctx.iteration(false) {}
+            let mut active_imp_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(
+                ctrl.content_bottom_bar_host.upcast_ref(),
+                &mut active_imp_btns,
+            );
+            let active_imp_btn = active_imp_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-transfer-action-btn"))
+                .cloned()
+                .expect("Import action button during progress");
+            let active_imp_weak = active_imp_btn.downgrade();
+            ctrl.events.post(MainEvent::ImportProgress(0.62));
+            ctrl.drain_events();
+            while ctx.iteration(false) {}
+            assert!(
+                active_imp_weak.upgrade().is_some(),
+                "ImportProgress must update bottom bar in place"
+            );
+            let imp_lbl_text = active_imp_btn
+                .child()
+                .and_downcast::<gtk4::Label>()
+                .map(|l| l.text().to_string())
+                .unwrap_or_default();
+            assert!(
+                imp_lbl_text.contains("62%"),
+                "Import button label should show 62% progress, got {imp_lbl_text:?}"
+            );
+
+            ctrl.events.post(MainEvent::ImportFinished {
+                file_name: "crosspaste_xvfb_test_backup.data".into(),
+                result: Ok(ImportResult::Completed {
+                    success_count: 3,
+                    total_count: 5,
+                }),
+            });
+            ctrl.drain_events();
+            while ctx.iteration(false) {}
+            let mut outcome_boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut outcome_boxes);
+            assert!(
+                outcome_boxes
+                    .iter()
+                    .any(|b| b.has_css_class("cp-inline-alert-warn")),
+                "Partial import must render warning outcome alert card"
+            );
+            let mut dismiss_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut dismiss_btns);
+            let dismiss_btn = dismiss_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-inline-alert-dismiss"))
+                .cloned()
+                .expect("Outcome alert card must have dismiss button");
+            dismiss_btn.emit_clicked();
+            while ctx.iteration(false) {}
+            assert!(
+                ctrl.import_state.borrow().outcome.is_none(),
+                "Clicking outcome dismiss button must clear outcome card"
+            );
+
+            let _ = std::fs::remove_file(&tmp_archive);
+            drop((
+                import_boxes,
+                import_bottom_btns,
+                import_btn,
+                selected_btns,
+                selected_labels,
+                active_imp_btns,
+                active_imp_btn,
+                outcome_boxes,
+                dismiss_btns,
+                dismiss_btn,
+            ));
+
+            ctrl.navigate_and_clear_stack(MainWindowRoute::About, None);
+            while ctx.iteration(false) {}
+            assert!(!ctrl.content_bottom_bar_host.is_visible());
         }
 
         // Verify rounded surface clipping on Main Window root overlay.
