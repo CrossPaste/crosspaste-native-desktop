@@ -13,24 +13,25 @@ pub mod settings_pages;
 pub mod widgets;
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crosspaste_ui_core::{
-    AddDeviceOutcome, AppHost, CliInstallResult, CliToolStatus, DevicesListener, DevicesSnapshot,
-    DevicesSubscriptionHandle, DroppedPastePayload, ExportRequest, ExportResult, ImportResult,
-    LocaleInfo, NetworkInterfacesListener, NetworkInterfacesSnapshot,
-    NetworkInterfacesSubscriptionHandle, NotificationCenterListener, NotificationCenterSnapshot,
-    NotificationCenterSubscriptionHandle, NotificationMessageType, PairingRole,
-    PairingSessionState, PairingV3UiError, PairingV3UiResult, PluginEnableApproval,
-    PluginListSnapshot, PluginsListener, PluginsSubscriptionHandle, SettingsPatch,
-    SettingsSnapshot, ShortcutAction, ShortcutKeyViewModel, ShortcutUpdateResult,
-    ShortcutsListener, ShortcutsSnapshot, ShortcutsSubscriptionHandle, StorageStatisticsViewModel,
-    TextArg, ThemePalette, TransferProgressListener, UiError, UpdateCheckEvaluation,
-    default_shortcuts_snapshot, inspect_cli_tool, install_cli_tool, translate_for_locale,
+    AddDeviceOutcome, AppHost, CliInstallResult, CliToolStatus, DeviceConnectState,
+    DevicesListener, DevicesSnapshot, DevicesSubscriptionHandle, DroppedPastePayload,
+    ExportRequest, ExportResult, ImportResult, LocaleInfo, NearbyDeviceViewModel,
+    NetworkInterfacesListener, NetworkInterfacesSnapshot, NetworkInterfacesSubscriptionHandle,
+    NotificationCenterListener, NotificationCenterSnapshot, NotificationCenterSubscriptionHandle,
+    NotificationMessageType, PairedDeviceViewModel, PairingSessionState, PairingV3UiError,
+    PairingV3UiResult, PluginEnableApproval, PluginListSnapshot, PluginsListener,
+    PluginsSubscriptionHandle, SettingsPatch, SettingsSnapshot, ShortcutAction,
+    ShortcutKeyViewModel, ShortcutUpdateResult, ShortcutsListener, ShortcutsSnapshot,
+    ShortcutsSubscriptionHandle, StorageStatisticsViewModel, TextArg, ThemePalette,
+    TransferProgressListener, UiError, UpdateCheckEvaluation, default_shortcuts_snapshot,
+    inspect_cli_tool, install_cli_tool, translate_for_locale,
 };
 use gtk4::gdk;
 use gtk4::gio;
@@ -41,9 +42,10 @@ use crate::icons::CrossPasteIcon;
 use crate::layout_metrics::{MonitorGeometry, select_active_monitor};
 use crate::lifecycle::AppLifecycleController;
 use crate::main_window_model::{
-    CrossPasteWebUrl, MainWindowDropAction, MainWindowMetrics, MainWindowRoute, MainWindowRouter,
-    MainWindowTrigger, StorageStatsRequestToken, StorageStatsRequestTracker,
-    classify_dropped_paths, effective_usable_logical_height, should_wake_on_pairing_code_seq,
+    ActiveDevicesDialog, CrossPasteWebUrl, MainWindowDropAction, MainWindowMetrics,
+    MainWindowRoute, MainWindowRouter, MainWindowTrigger, PairingTokenCardLogic,
+    StorageStatsRequestToken, StorageStatsRequestTracker, TokenViewMetrics, classify_dropped_paths,
+    effective_usable_logical_height, should_wake_on_pairing_code_seq,
 };
 use crate::session::DisplayServer;
 use crate::ui::icons::icon_image;
@@ -84,17 +86,23 @@ pub enum MainEvent {
     CliInstallFinished(CliInstallResult),
     OcrEnv(crate::ocr::LinuxOcrEnvironment),
     AddDeviceFinished {
+        dialog_seq: u64,
         ip: String,
         port: u16,
         result: Result<AddDeviceOutcome, UiError>,
     },
+    DeviceRefreshFinished {
+        app_instance_id: String,
+        started_at_ms: i64,
+    },
     PairingStartFinished {
         peer_app_instance_id: String,
-        peer_name: String,
         result: Result<PairingV3UiResult, UiError>,
     },
     PairingStepFinished {
+        peer_app_instance_id: String,
         session_id: String,
+        from_submit_pin: bool,
         result: Result<PairingV3UiResult, UiError>,
     },
     SourcesLoaded(Vec<String>),
@@ -219,55 +227,18 @@ fn drain_main_events_on_main_thread() {
     });
 }
 
-/// Active initiator Pairing v3 modal state.
-#[derive(Debug, Clone)]
-pub struct InitiatorPairingModalState {
-    pub session_id: String,
-    pub peer_app_instance_id: String,
-    pub peer_name: String,
-    pub fingerprint: String,
-    pub pin_expires_at: i64,
-    pub submitting: bool,
-    pub error_message: Option<String>,
-    pub recovery: crosspaste_ui_core::PairingV3Recovery,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TokenOverlayKey {
-    Initiator {
-        session_id: String,
-        peer_name: String,
-        fingerprint: String,
-        submitting: bool,
-        error_message: Option<String>,
-        recovery: crosspaste_ui_core::PairingV3Recovery,
-        locale: String,
-    },
-    Acceptor {
-        session_id: String,
-        peer_display_name: String,
-        pin: Option<String>,
-        state: PairingSessionState,
-        fingerprint: String,
-        locale: String,
-    },
-}
-
-struct ActiveTokenOverlay {
-    key: TokenOverlayKey,
-    countdown_label: gtk4::Label,
-    expires_at_ms: i64,
-}
-
 /// Owns the GTK4 Main Window, its navigation router, reactive subscriptions, and overlays.
 pub struct MainWindowController {
     pub window: gtk4::Window,
+    main_row: gtk4::Box,
     sidebar_box: gtk4::Box,
     decoration_bar: gtk4::Box,
     content_container: gtk4::Box,
+    content_fab_host: gtk4::Box,
     toast_stack: gtk4::Box,
     drop_overlay: gtk4::Box,
     drop_overlay_label: gtk4::Label,
+    devices_modal_host: gtk4::Box,
     token_overlay_host: gtk4::Box,
 
     display_server: DisplayServer,
@@ -319,12 +290,25 @@ pub struct MainWindowController {
     pub import_progress: Cell<f32>,
     pub is_migrating: Cell<bool>,
     pub last_import_result: RefCell<Option<ImportResult>>,
-    pub initiator_modal: RefCell<Option<InitiatorPairingModalState>>,
-    active_token_overlay: RefCell<Option<ActiveTokenOverlay>>,
-    pub dismissed_acceptor_session_id: RefCell<Option<String>>,
+
+    // Devices modal, floating token popup, and single-device refresh state
+    active_devices_dialog: RefCell<Option<ActiveDevicesDialog>>,
+    rendered_devices_dialog: RefCell<Option<ActiveDevicesDialog>>,
+    active_add_device_modal: RefCell<Option<devices_pages::ActiveAddDeviceModal>>,
+    add_device_dialog_seq: Cell<u64>,
+    in_flight_add_device_seq: Cell<Option<u64>>,
+    devices_modal_open: Cell<bool>,
+    previously_focused_widget: RefCell<Option<glib::WeakRef<gtk4::Widget>>>,
+    active_pairing_modal: RefCell<Option<Rc<devices_pages::ActivePairingV3Modal>>>,
+    active_token_popup: RefCell<Option<devices_pages::ActiveTokenPopupStack>>,
+    known_visible_acceptor_ids: RefCell<HashSet<String>>,
+    dismissing_session_ids: RefCell<HashSet<String>>,
+    has_observed_initial_devices: Cell<bool>,
+    manual_refreshing_devices: RefCell<HashSet<String>>,
     last_show_pairing_code_seq: Cell<Option<u64>>,
     pairing_code_active: Cell<bool>,
     pairing_countdown_source: RefCell<Option<glib::SourceId>>,
+    acceptance_renew_source: RefCell<Option<glib::SourceId>>,
     storage_stats_refresh_source: RefCell<Option<glib::SourceId>>,
     height_preview_hide_source: RefCell<Option<glib::SourceId>>,
     height_commit_debounce: RefCell<Option<glib::SourceId>>,
@@ -429,6 +413,10 @@ impl MainWindowController {
         decoration_handle.set_size_request(-1, MainWindowMetrics::WINDOW_DECORATION_HEIGHT);
         decoration_handle.set_child(Some(&decoration_bar));
 
+        let content_overlay = gtk4::Overlay::new();
+        content_overlay.set_hexpand(true);
+        content_overlay.set_vexpand(true);
+
         let content_scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
@@ -445,8 +433,18 @@ impl MainWindowController {
         content_container.set_vexpand(true);
         content_scroll.set_child(Some(&content_container));
 
+        content_overlay.set_child(Some(&content_scroll));
+
+        let content_fab_host = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        content_fab_host.set_halign(gtk4::Align::End);
+        content_fab_host.set_valign(gtk4::Align::End);
+        content_fab_host.set_margin_end(16);
+        content_fab_host.set_margin_bottom(16);
+        content_fab_host.set_visible(false);
+        content_overlay.add_overlay(&content_fab_host);
+
         right_col.append(&decoration_handle);
-        right_col.append(&content_scroll);
+        right_col.append(&content_overlay);
 
         main_row.append(&sidebar_col);
         main_row.append(&divider);
@@ -481,11 +479,19 @@ impl MainWindowController {
         drop_overlay.append(&drop_inner);
         overlay.add_overlay(&drop_overlay);
 
-        // Token / Pairing v3 modal overlay host
+        // Centered in-window Devices modal overlay (`DevicesModalOverlay`: scrim + 380px card)
+        let devices_modal_host = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        devices_modal_host.add_css_class("cp-devices-modal-scrim");
+        devices_modal_host.set_halign(gtk4::Align::Fill);
+        devices_modal_host.set_valign(gtk4::Align::Fill);
+        devices_modal_host.set_visible(false);
+        overlay.add_overlay(&devices_modal_host);
+
+        // Top-centered floating Acceptor PIN token card stack (`TokenPopupOverlay`, clicks outside pass through)
         let token_overlay_host = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        token_overlay_host.add_css_class("cp-modal-scrim");
-        token_overlay_host.set_halign(gtk4::Align::Fill);
-        token_overlay_host.set_valign(gtk4::Align::Fill);
+        token_overlay_host.set_halign(gtk4::Align::Center);
+        token_overlay_host.set_valign(gtk4::Align::Start);
+        token_overlay_host.set_margin_top(TokenViewMetrics::TOP_OFFSET);
         token_overlay_host.set_visible(false);
         overlay.add_overlay(&token_overlay_host);
 
@@ -506,12 +512,15 @@ impl MainWindowController {
 
         let controller = Rc::new(Self {
             window,
+            main_row,
             sidebar_box,
             decoration_bar,
             content_container,
+            content_fab_host,
             toast_stack,
             drop_overlay,
             drop_overlay_label,
+            devices_modal_host,
             token_overlay_host,
             display_server,
             lifecycle,
@@ -556,12 +565,23 @@ impl MainWindowController {
             import_progress: Cell::new(0.0),
             is_migrating: Cell::new(false),
             last_import_result: RefCell::new(None),
-            initiator_modal: RefCell::new(None),
-            active_token_overlay: RefCell::new(None),
-            dismissed_acceptor_session_id: RefCell::new(None),
+            active_devices_dialog: RefCell::new(None),
+            rendered_devices_dialog: RefCell::new(None),
+            active_add_device_modal: RefCell::new(None),
+            add_device_dialog_seq: Cell::new(0),
+            in_flight_add_device_seq: Cell::new(None),
+            devices_modal_open: Cell::new(false),
+            previously_focused_widget: RefCell::new(None),
+            active_pairing_modal: RefCell::new(None),
+            active_token_popup: RefCell::new(None),
+            known_visible_acceptor_ids: RefCell::new(HashSet::new()),
+            dismissing_session_ids: RefCell::new(HashSet::new()),
+            has_observed_initial_devices: Cell::new(false),
+            manual_refreshing_devices: RefCell::new(HashSet::new()),
             last_show_pairing_code_seq: Cell::new(None),
             pairing_code_active: Cell::new(false),
             pairing_countdown_source: RefCell::new(None),
+            acceptance_renew_source: RefCell::new(None),
             storage_stats_refresh_source: RefCell::new(None),
             height_preview_hide_source: RefCell::new(None),
             height_commit_debounce: RefCell::new(None),
@@ -591,14 +611,55 @@ impl MainWindowController {
             });
         }
 
+        // Backdrop scrim click dismisses open in-window Devices modal (1:1 Kotlin/macOS/Windows).
+        // Hit-test via `pick()` rather than claiming `pressed` on the modal card, so child
+        // GtkButtons, GtkEntries, and selectable labels receive uninterrupted pointer events.
+        {
+            let ctrl = self.clone();
+            let scrim_click = gtk4::GestureClick::new();
+            scrim_click.set_button(1);
+            let pressed_on_scrim = Rc::new(Cell::new(false));
+            let host_weak = self.devices_modal_host.downgrade();
+            {
+                let pressed = pressed_on_scrim.clone();
+                let host_w = host_weak.clone();
+                scrim_click.connect_pressed(move |_, _, x, y| {
+                    let on_scrim = host_w.upgrade().is_some_and(|host| {
+                        let picked = host.pick(x, y, gtk4::PickFlags::DEFAULT);
+                        !is_inside_devices_modal_card(picked, host.upcast_ref())
+                    });
+                    pressed.set(on_scrim);
+                });
+            }
+            scrim_click.connect_released(move |_, _, x, y| {
+                if !pressed_on_scrim.replace(false) {
+                    return;
+                }
+                let released_on_scrim = host_weak.upgrade().is_some_and(|host| {
+                    let picked = host.pick(x, y, gtk4::PickFlags::DEFAULT);
+                    !is_inside_devices_modal_card(picked, host.upcast_ref())
+                });
+                if released_on_scrim {
+                    ctrl.handle_devices_modal_backdrop_click();
+                }
+            });
+            self.devices_modal_host.add_controller(scrim_click);
+        }
+
         // Esc closes modal overlay or navigates back when on a sub-page.
         {
             let ctrl = self.clone();
             let key_ctrl = gtk4::EventControllerKey::new();
             key_ctrl.connect_key_pressed(move |_, key, _, modifiers| {
                 if key == gdk::Key::Escape {
-                    if ctrl.initiator_modal.borrow().is_some() {
-                        ctrl.close_initiator_modal();
+                    if let Some(modal) = ctrl.active_pairing_modal.borrow().clone() {
+                        modal.cancel_pairing(&ctrl);
+                        return glib::Propagation::Stop;
+                    }
+                    if ctrl.active_devices_dialog.borrow().is_some() {
+                        if !ctrl.is_add_device_busy() {
+                            ctrl.close_devices_dialog();
+                        }
                         return glib::Propagation::Stop;
                     }
                     if ctrl.router.borrow().can_navigate_back() {
@@ -788,6 +849,29 @@ impl MainWindowController {
         }
     }
 
+    /// Brings the Main Window to the foreground on its current route without switching pages
+    /// or re-arming local pairing acceptance (1:1 with macOS `show(route: nil, trigger: .system)`
+    /// and Windows `OpenManagementWindow(route: null, trigger: MainWindowTrigger.System)`).
+    pub fn present_current_route_for_system_wake(self: &Rc<Self>) {
+        let was_visible = self.window.is_visible();
+        if !was_visible {
+            let usable_h = active_monitor_usable_height(self.display_server);
+            let (win_w, win_h) = MainWindowMetrics::clamped_logical_size(usable_h);
+            self.window.set_default_size(win_w, win_h);
+            self.window.set_size_request(win_w, win_h);
+        }
+
+        if !was_visible && self.router.borrow().current_route() == MainWindowRoute::PairingCode {
+            self.start_pairing_code_session(MainWindowTrigger::System);
+        }
+
+        self.window.set_visible(true);
+        self.window.present();
+        if self.always_on_top.get() {
+            self.apply_x11_always_on_top();
+        }
+    }
+
     pub fn navigate(self: &Rc<Self>, route: MainWindowRoute, parameter: Option<String>) {
         let prev = self.router.borrow().current_route();
         if self.router.borrow_mut().navigate(route, parameter) {
@@ -829,6 +913,11 @@ impl MainWindowController {
             && next != MainWindowRoute::AppearanceSettings
         {
             self.end_search_height_preview();
+        }
+
+        // Entering Devices refreshes all devices (1:1 Kotlin `DevicesContentView.kt`).
+        if next == MainWindowRoute::Devices {
+            self.spawn_refresh_all_devices();
         }
 
         // Entering/leaving PairingCode manages QR rotation & local Pairing v3 acceptance window.
@@ -1029,7 +1118,10 @@ impl MainWindowController {
         if !self.window.is_visible() {
             return false;
         }
-        if self.token_overlay_host.is_visible() || widgets::has_active_native_file_chooser() {
+        if self.devices_modal_host.is_visible()
+            || self.token_overlay_host.is_visible()
+            || widgets::has_active_native_file_chooser()
+        {
             return false;
         }
         // Check all GTK toplevel windows (not just `app.windows()`), because modal child dialogs
@@ -1336,12 +1428,42 @@ impl MainWindowController {
         let _ = host.pairing_qr_start();
         if trigger == MainWindowTrigger::User {
             let _ = host.pairing_v3_open_acceptance_window();
+            self.start_acceptance_renew_timer();
         }
         self.ensure_pairing_countdown_timer();
     }
 
+    fn start_acceptance_renew_timer(self: &Rc<Self>) {
+        if let Some(src) = self.acceptance_renew_source.borrow_mut().take() {
+            src.remove();
+        }
+        let ctrl_weak = Rc::downgrade(self);
+        let src = glib::timeout_add_local(
+            Duration::from_secs(PairingTokenCardLogic::ACCEPTANCE_WINDOW_RENEW_INTERVAL_SECS),
+            move || {
+                let Some(ctrl) = ctrl_weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                if !ctrl.pairing_code_active.get()
+                    || !ctrl.window.is_visible()
+                    || ctrl.router.borrow().current_route() != MainWindowRoute::PairingCode
+                {
+                    ctrl.acceptance_renew_source.borrow_mut().take();
+                    return glib::ControlFlow::Break;
+                }
+                if let Some(h) = ctrl.lifecycle.active_host() {
+                    std::thread::spawn(move || {
+                        let _ = h.pairing_v3_renew_acceptance_window();
+                    });
+                }
+                glib::ControlFlow::Continue
+            },
+        );
+        *self.acceptance_renew_source.borrow_mut() = Some(src);
+    }
+
     fn stop_pairing_code_session(&self) {
-        if let Some(src) = self.pairing_countdown_source.borrow_mut().take() {
+        if let Some(src) = self.acceptance_renew_source.borrow_mut().take() {
             src.remove();
         }
         if !self.pairing_code_active.replace(false) {
@@ -1358,21 +1480,24 @@ impl MainWindowController {
             return;
         }
         let ctrl_weak = Rc::downgrade(self);
-        let src = glib::timeout_add_local(Duration::from_secs(1), move || {
+        let src = glib::timeout_add_local(Duration::from_millis(250), move || {
             let Some(ctrl) = ctrl_weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
             let on_pairing = ctrl.router.borrow().current_route() == MainWindowRoute::PairingCode;
-            let has_modal =
-                ctrl.initiator_modal.borrow().is_some() || ctrl.active_acceptor_session().is_some();
-            if !on_pairing && !has_modal {
+            let has_token_pin = ctrl
+                .active_token_popup
+                .borrow()
+                .as_ref()
+                .is_some_and(devices_pages::ActiveTokenPopupStack::has_any_active_pin);
+            if !on_pairing && !has_token_pin {
                 ctrl.pairing_countdown_source.borrow_mut().take();
                 return glib::ControlFlow::Break;
             }
             if on_pairing {
                 devices_pages::refresh_pairing_code_countdown(&ctrl);
             }
-            if has_modal {
+            if has_token_pin {
                 ctrl.refresh_token_overlay_countdown();
             }
             glib::ControlFlow::Continue
@@ -1560,141 +1685,104 @@ impl MainWindowController {
                     }
                     self.spawn_inspect_cli_tool();
                 }
-                MainEvent::AddDeviceFinished { ip, port, result } => match result {
-                    Ok(AddDeviceOutcome::Added) => {
-                        self.show_toast(
-                            &self.translate("save_successful"),
-                            Some(&format!("{ip}:{port}")),
-                            NotificationMessageType::Success,
-                            3_000,
-                        );
-                    }
-                    Ok(AddDeviceOutcome::NotDiscoverable) => {
-                        self.show_toast(
-                            &self.translate("add_device_failed"),
-                            Some(&self.translate("add_device_check_discoverable")),
-                            NotificationMessageType::Warning,
-                            4_500,
-                        );
-                    }
-                    Ok(AddDeviceOutcome::Unreachable) => {
-                        self.show_toast(
-                            &self.translate("add_device_failed"),
-                            Some(&self.translate("add_device_check_address")),
-                            NotificationMessageType::Error,
-                            4_500,
-                        );
-                    }
-                    Err(err) => {
-                        self.show_toast(
-                            &self.translate("add_device_failed"),
-                            Some(&err.to_string()),
-                            NotificationMessageType::Error,
-                            4_500,
-                        );
-                    }
-                },
-                MainEvent::PairingStartFinished {
-                    peer_app_instance_id,
-                    peer_name,
+                MainEvent::AddDeviceFinished {
+                    dialog_seq,
+                    ip,
+                    port,
                     result,
-                } => match result {
-                    Ok(PairingV3UiResult::SessionReady {
-                        session_id,
-                        pin_expires_at,
-                        peer_key_fingerprint_display,
-                        ..
-                    }) => {
-                        *self.initiator_modal.borrow_mut() = Some(InitiatorPairingModalState {
-                            session_id,
-                            peer_app_instance_id,
-                            peer_name,
-                            fingerprint: peer_key_fingerprint_display,
-                            pin_expires_at,
-                            submitting: false,
-                            error_message: None,
-                            recovery: crosspaste_ui_core::PairingV3Recovery::None,
-                        });
-                        self.ensure_pairing_countdown_timer();
-                        self.render_token_overlay();
+                } => {
+                    if self.in_flight_add_device_seq.get() == Some(dialog_seq) {
+                        self.in_flight_add_device_seq.set(None);
                     }
-                    Ok(PairingV3UiResult::Paired) => {
-                        self.close_initiator_modal();
-                        self.show_toast(
-                            &self.translate("pairing_v3_trusted"),
-                            Some(&peer_name),
-                            NotificationMessageType::Success,
-                            3_500,
-                        );
-                    }
-                    Ok(PairingV3UiResult::Error { reason, .. }) => {
-                        self.show_toast(
-                            &self.translate("pairing_v3_failed"),
-                            Some(&self.pairing_error_text(reason)),
-                            NotificationMessageType::Error,
-                            4_500,
-                        );
-                    }
-                    Err(err) => {
-                        self.show_toast(
-                            &self.translate("pairing_v3_failed"),
-                            Some(&err.to_string()),
-                            NotificationMessageType::Error,
-                            4_500,
-                        );
-                    }
-                },
-                MainEvent::PairingStepFinished { session_id, result } => {
-                    let mut modal = self.initiator_modal.borrow_mut();
-                    let matches_modal = modal.as_ref().is_some_and(|m| m.session_id == session_id);
+                    let outcome_opt = result.as_ref().ok().copied();
                     match result {
-                        Ok(PairingV3UiResult::Paired) => {
-                            let peer = modal
-                                .as_ref()
-                                .map(|m| m.peer_name.clone())
-                                .unwrap_or_default();
-                            *modal = None;
-                            drop(modal);
+                        Ok(AddDeviceOutcome::Added) => {
                             self.show_toast(
-                                &self.translate("pairing_v3_trusted"),
-                                if peer.is_empty() { None } else { Some(&peer) },
+                                &self.translate("save_successful"),
+                                Some(&format!("{ip}:{port}")),
                                 NotificationMessageType::Success,
-                                3_500,
+                                3_000,
                             );
                         }
-                        Ok(PairingV3UiResult::SessionReady {
-                            session_id: new_id,
-                            pin_expires_at,
-                            peer_key_fingerprint_display,
-                            ..
-                        }) => {
-                            if let Some(m) = modal.as_mut() {
-                                m.session_id = new_id;
-                                m.pin_expires_at = pin_expires_at;
-                                m.fingerprint = peer_key_fingerprint_display;
-                                m.submitting = false;
-                                m.error_message = None;
-                                m.recovery = crosspaste_ui_core::PairingV3Recovery::None;
-                            }
-                            drop(modal);
+                        Ok(AddDeviceOutcome::NotDiscoverable) => {
+                            self.show_toast(
+                                &self.translate("add_device_failed"),
+                                Some(&self.translate("add_device_check_discoverable")),
+                                NotificationMessageType::Warning,
+                                4_500,
+                            );
                         }
-                        Ok(PairingV3UiResult::Error { reason, recovery }) => {
-                            if matches_modal && let Some(m) = modal.as_mut() {
-                                m.submitting = false;
-                                m.error_message = Some(self.pairing_error_text(reason));
-                                m.recovery = recovery;
-                            }
-                            drop(modal);
+                        Ok(AddDeviceOutcome::Unreachable) => {
+                            self.show_toast(
+                                &self.translate("add_device_failed"),
+                                Some(&self.translate("add_device_check_address")),
+                                NotificationMessageType::Error,
+                                4_500,
+                            );
                         }
                         Err(err) => {
-                            if matches_modal && let Some(m) = modal.as_mut() {
-                                m.submitting = false;
-                                m.error_message = Some(err.to_string());
-                            }
-                            drop(modal);
+                            self.show_toast(
+                                &self.translate("add_device_failed"),
+                                Some(&err.to_string()),
+                                NotificationMessageType::Error,
+                                4_500,
+                            );
                         }
                     }
-                    self.render_token_overlay();
+                    let is_matching_add_dialog = self.add_device_dialog_seq.get() == dialog_seq
+                        && self.active_devices_dialog.borrow().as_ref()
+                            == Some(&ActiveDevicesDialog::AddDevice);
+                    if is_matching_add_dialog {
+                        if outcome_opt == Some(AddDeviceOutcome::Added) {
+                            self.close_devices_dialog();
+                        } else {
+                            let modal = self.active_add_device_modal.borrow().clone();
+                            if let Some(m) = modal {
+                                m.set_loading(false);
+                            }
+                        }
+                    }
+                }
+                MainEvent::DeviceRefreshFinished {
+                    app_instance_id,
+                    started_at_ms,
+                } => {
+                    let elapsed = now_epoch_ms().saturating_sub(started_at_ms);
+                    let remaining = (1_000 - elapsed).max(0) as u64;
+                    if remaining == 0 {
+                        self.finish_device_manual_refresh(&app_instance_id);
+                    } else {
+                        let ctrl_weak = Rc::downgrade(self);
+                        glib::timeout_add_local_once(Duration::from_millis(remaining), move || {
+                            if let Some(ctrl) = ctrl_weak.upgrade() {
+                                ctrl.finish_device_manual_refresh(&app_instance_id);
+                            }
+                        });
+                    }
+                }
+                MainEvent::PairingStartFinished {
+                    peer_app_instance_id,
+                    result,
+                } => {
+                    let modal = self.active_pairing_modal.borrow().clone();
+                    if let Some(m) = modal
+                        && m.peer_app_instance_id == peer_app_instance_id
+                    {
+                        m.handle_start_result(self, result);
+                    }
+                }
+                MainEvent::PairingStepFinished {
+                    peer_app_instance_id,
+                    session_id,
+                    from_submit_pin,
+                    result,
+                } => {
+                    let modal = self.active_pairing_modal.borrow().clone();
+                    if let Some(m) = modal
+                        && m.peer_app_instance_id == peer_app_instance_id
+                    {
+                        m.handle_step_result(self, &session_id, result, from_submit_pin);
+                    }
                 }
                 MainEvent::SourcesLoaded(sources) => {
                     *self.distinct_sources.borrow_mut() = sources;
@@ -1776,51 +1864,92 @@ impl MainWindowController {
         let next_seq = snapshot.show_pairing_code_seq;
         let prev_seq = self.last_show_pairing_code_seq.replace(Some(next_seq));
 
-        let has_incoming_acceptor = snapshot.pairing_sessions.iter().any(|s| {
-            s.role == PairingRole::Acceptor
-                && !s.state.is_terminal()
-                && self.dismissed_acceptor_session_id.borrow().as_deref()
-                    != Some(s.session_id.as_str())
-        });
+        let visible_acceptors =
+            PairingTokenCardLogic::visible_token_card_sessions(&snapshot.pairing_sessions);
+        let visible_acceptor_ids: HashSet<String> = visible_acceptors
+            .iter()
+            .map(|s| s.session_id.clone())
+            .collect();
+        let current_session_ids: HashSet<String> = snapshot
+            .pairing_sessions
+            .iter()
+            .map(|s| s.session_id.clone())
+            .collect();
+        self.dismissing_session_ids
+            .borrow_mut()
+            .retain(|id| current_session_ids.contains(id));
 
-        let prev_pairing_state = self
-            .devices
-            .borrow()
-            .as_ref()
-            .map(|d| (d.qr_code_payload.clone(), d.acceptance_locked));
-        let next_pairing_state = (snapshot.qr_code_payload.clone(), snapshot.acceptance_locked);
+        let has_new_visible_acceptor = if !self.has_observed_initial_devices.replace(true) {
+            !visible_acceptor_ids.is_empty()
+        } else {
+            let known = self.known_visible_acceptor_ids.borrow();
+            visible_acceptor_ids.iter().any(|id| !known.contains(id))
+        };
+        *self.known_visible_acceptor_ids.borrow_mut() = visible_acceptor_ids;
+
+        // Auto-dismiss `TRUSTED` and `CANCELLED` acceptor sessions (Kotlin `PairingV3SelfDismissEffect`).
+        let self_dismiss_ids =
+            PairingTokenCardLogic::self_dismissing_session_ids(&snapshot.pairing_sessions);
+        if !self_dismiss_ids.is_empty()
+            && let Some(host) = self.lifecycle.active_host()
+        {
+            let mut dismissing = self.dismissing_session_ids.borrow_mut();
+            for sid in self_dismiss_ids {
+                if dismissing.insert(sid.clone()) {
+                    let h = host.clone();
+                    std::thread::spawn(move || {
+                        let _ = h.pairing_v3_dismiss(&sid);
+                    });
+                }
+            }
+        }
 
         *self.devices.borrow_mut() = Some(snapshot);
 
-        // Remote `/sync/showPairingCode` wakeup: open Main Window with `MainWindowTrigger::System`
-        // so we do NOT falsely re-arm the local acceptance window.
-        let mut routed = false;
-        if should_wake_on_pairing_code_seq(prev_seq, next_seq) {
-            self.show_route(
-                MainWindowRoute::PairingCode,
-                MainWindowTrigger::System,
-                None,
-            );
-            routed = true;
-        } else if has_incoming_acceptor && !self.window.is_visible() {
-            self.show_route(MainWindowRoute::Devices, MainWindowTrigger::System, None);
-            routed = true;
+        // Remote `/sync/showPairingCode` wakeup or incoming acceptor PIN token: bring Main Window
+        // forward on its current route so `TokenPopupOverlay` displays over whichever page is open
+        // without hijacking navigation to `PairingCode` (1:1 macOS/Windows).
+        if should_wake_on_pairing_code_seq(prev_seq, next_seq) || has_new_visible_acceptor {
+            self.present_current_route_for_system_wake();
         }
 
-        if has_incoming_acceptor {
+        self.render_devices_modal();
+        self.render_token_overlay();
+        if self
+            .active_token_popup
+            .borrow()
+            .as_ref()
+            .is_some_and(devices_pages::ActiveTokenPopupStack::has_any_active_pin)
+        {
             self.ensure_pairing_countdown_timer();
         }
-        self.render_token_overlay();
 
-        if routed {
+        // Auto-return to Devices when the device shown in a detail page disappears (1:1 Kotlin/macOS/Windows).
+        let route = self.router.borrow().current_route();
+        let param = self
+            .router
+            .borrow()
+            .current_parameter()
+            .map(ToOwned::to_owned);
+        if route == MainWindowRoute::DeviceDetail
+            && param
+                .as_deref()
+                .is_none_or(|id| self.paired_device(id).is_none())
+        {
+            self.navigate_and_clear_stack(MainWindowRoute::Devices, None);
+            return;
+        }
+        if route == MainWindowRoute::NearbyDeviceDetail
+            && param
+                .as_deref()
+                .is_none_or(|id| self.nearby_device(id).is_none())
+        {
+            self.navigate_and_clear_stack(MainWindowRoute::Devices, None);
             return;
         }
 
-        let route = self.router.borrow().current_route();
         if route == MainWindowRoute::PairingCode {
-            if prev_pairing_state.as_ref() == Some(&next_pairing_state)
-                && devices_pages::refresh_pairing_code_countdown(self)
-            {
+            if devices_pages::refresh_pairing_code_countdown(self) {
                 return;
             }
             self.render_content();
@@ -1836,13 +1965,14 @@ impl MainWindowController {
     }
 
     // ========================================================================
-    // Rendering: Sidebar, Decoration Bar, Content, Token Overlay
+    // Rendering: Sidebar, Decoration Bar, Content, Devices Modal, Token Overlay
     // ========================================================================
 
     pub fn render_all(self: &Rc<Self>) {
         self.render_sidebar();
         self.render_decoration_bar();
         self.render_content();
+        self.rebuild_devices_modal_for_appearance();
         self.render_token_overlay();
     }
 
@@ -2206,120 +2336,262 @@ impl MainWindowController {
         };
 
         self.content_container.append(&page);
+
+        // Floating `+ Add Device Manually` button is pinned bottom-right only on Devices root page.
+        clear_box(&self.content_fab_host);
+        if route == MainWindowRoute::Devices && self.devices.borrow().is_some() {
+            self.content_fab_host
+                .append(&devices_pages::build_add_device_fab(self));
+            self.content_fab_host.set_visible(true);
+        } else {
+            self.content_fab_host.set_visible(false);
+        }
     }
 
-    pub fn active_acceptor_session(&self) -> Option<crosspaste_ui_core::PairingSessionViewModel> {
-        let dismissed = self.dismissed_acceptor_session_id.borrow();
-        let devices = self.devices.borrow();
-        devices.as_ref()?.pairing_sessions.iter().find_map(|s| {
-            if s.role == PairingRole::Acceptor
-                && !s.state.is_terminal()
-                && dismissed.as_deref() != Some(s.session_id.as_str())
+    pub fn paired_device(&self, app_instance_id: &str) -> Option<PairedDeviceViewModel> {
+        let snap = self.devices.borrow();
+        let s = snap.as_ref()?;
+        s.online_devices
+            .iter()
+            .chain(s.offline_devices.iter())
+            .find(|d| d.app_instance_id == app_instance_id)
+            .cloned()
+    }
+
+    pub fn nearby_device(&self, app_instance_id: &str) -> Option<NearbyDeviceViewModel> {
+        let snap = self.devices.borrow();
+        let s = snap.as_ref()?;
+        s.nearby_devices
+            .iter()
+            .find(|d| d.app_instance_id == app_instance_id)
+            .cloned()
+    }
+
+    pub fn is_device_connecting_visual(&self, dev: &PairedDeviceViewModel) -> bool {
+        dev.connect_state == DeviceConnectState::Connecting
+            || self
+                .manual_refreshing_devices
+                .borrow()
+                .contains(&dev.app_instance_id)
+    }
+
+    pub fn is_add_device_busy(&self) -> bool {
+        self.in_flight_add_device_seq.get() == Some(self.add_device_dialog_seq.get())
+            && self.active_devices_dialog.borrow().as_ref() == Some(&ActiveDevicesDialog::AddDevice)
+    }
+
+    pub fn open_devices_dialog(self: &Rc<Self>, dialog: ActiveDevicesDialog) {
+        if matches!(dialog, ActiveDevicesDialog::AddDevice) {
+            self.add_device_dialog_seq
+                .set(self.add_device_dialog_seq.get().wrapping_add(1));
+            self.in_flight_add_device_seq.set(None);
+        }
+        *self.active_devices_dialog.borrow_mut() = Some(dialog);
+        self.render_devices_modal();
+    }
+
+    pub fn close_devices_dialog(self: &Rc<Self>) {
+        *self.active_devices_dialog.borrow_mut() = None;
+        self.render_devices_modal();
+    }
+
+    fn set_devices_modal_visible(self: &Rc<Self>, is_open: bool) {
+        let was_open = self.devices_modal_open.replace(is_open);
+        if is_open && !was_open {
+            if let Some(focused) = gtk4::prelude::RootExt::focus(&self.window)
+                && !focused.is_ancestor(&self.devices_modal_host)
             {
-                Some(s.clone())
+                *self.previously_focused_widget.borrow_mut() = Some(focused.downgrade());
             } else {
-                None
+                *self.previously_focused_widget.borrow_mut() = None;
             }
-        })
+            self.main_row.set_can_focus(false);
+            self.main_row.set_can_target(false);
+            self.devices_modal_host.set_visible(true);
+        } else if !is_open && was_open {
+            self.devices_modal_host.set_visible(false);
+            self.main_row.set_can_focus(true);
+            self.main_row.set_can_target(true);
+            if let Some(prev_weak) = self.previously_focused_widget.borrow_mut().take() {
+                let ctrl_weak = Rc::downgrade(self);
+                glib::idle_add_local_once(move || {
+                    if let Some(ctrl) = ctrl_weak.upgrade()
+                        && !ctrl.devices_modal_open.get()
+                        && let Some(prev) = prev_weak.upgrade()
+                        && prev.is_visible()
+                        && prev.is_sensitive()
+                        && prev.is_focusable()
+                    {
+                        prev.grab_focus();
+                    }
+                });
+            }
+        } else {
+            self.devices_modal_host.set_visible(is_open);
+        }
+    }
+
+    fn handle_devices_modal_backdrop_click(self: &Rc<Self>) {
+        if let Some(modal) = self.active_pairing_modal.borrow().clone() {
+            modal.cancel_pairing(self);
+            return;
+        }
+        if !self.is_add_device_busy() && self.active_devices_dialog.borrow().is_some() {
+            self.close_devices_dialog();
+        }
+    }
+
+    fn teardown_pairing_modal(&self, cancel_active: bool) {
+        if let Some(modal) = self.active_pairing_modal.borrow_mut().take() {
+            modal.dispose(self, cancel_active);
+        }
+    }
+
+    fn rebuild_devices_modal_for_appearance(self: &Rc<Self>) {
+        // Never tear down an open Pairing v3 input or busy AddDevice dialog on theme/locale refresh.
+        if self.active_pairing_modal.borrow().is_some() {
+            if let Some(unverified) = self
+                .devices
+                .borrow()
+                .as_ref()
+                .and_then(|s| s.unverified_device.clone())
+                && let Some(modal) = self.active_pairing_modal.borrow().clone()
+            {
+                modal.update_from_snapshot(self, unverified);
+            }
+            return;
+        }
+        if self.is_add_device_busy() {
+            return;
+        }
+        *self.rendered_devices_dialog.borrow_mut() = None;
+        self.render_devices_modal();
+    }
+
+    pub fn render_devices_modal(self: &Rc<Self>) {
+        let unverified = self
+            .devices
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.unverified_device.clone());
+
+        if let Some(dev) = unverified {
+            // Preserve `active_devices_dialog` behind unverified overlay so an in-flight AddDevice
+            // completion can still cleanly dismiss itself.
+            *self.rendered_devices_dialog.borrow_mut() = None;
+            *self.active_add_device_modal.borrow_mut() = None;
+
+            let existing = self.active_pairing_modal.borrow().clone();
+            if let Some(modal) = existing
+                && modal.peer_app_instance_id == dev.app_instance_id
+            {
+                modal.update_from_snapshot(self, dev);
+                self.set_devices_modal_visible(true);
+                return;
+            }
+
+            self.teardown_pairing_modal(true);
+            clear_box(&self.devices_modal_host);
+            let (widget, modal) = devices_pages::build_pairing_v3_trust_modal(self, &dev);
+            self.devices_modal_host.append(&widget);
+            *self.active_pairing_modal.borrow_mut() = Some(modal);
+            self.set_devices_modal_visible(true);
+            return;
+        }
+
+        // Unverified device cleared: tear down pairing modal cleanly.
+        self.teardown_pairing_modal(true);
+
+        let dialog = self.active_devices_dialog.borrow().clone();
+        let Some(dialog) = dialog else {
+            *self.rendered_devices_dialog.borrow_mut() = None;
+            *self.active_add_device_modal.borrow_mut() = None;
+            clear_box(&self.devices_modal_host);
+            self.set_devices_modal_visible(false);
+            return;
+        };
+
+        if self.rendered_devices_dialog.borrow().as_ref() == Some(&dialog)
+            && self.devices_modal_host.first_child().is_some()
+        {
+            self.set_devices_modal_visible(true);
+            return;
+        }
+
+        *self.rendered_devices_dialog.borrow_mut() = Some(dialog.clone());
+        *self.active_add_device_modal.borrow_mut() = None;
+        clear_box(&self.devices_modal_host);
+
+        let card_widget = match dialog {
+            ActiveDevicesDialog::CurrentDevice => {
+                let Some(local) = self
+                    .devices
+                    .borrow()
+                    .as_ref()
+                    .map(|s| s.local_device.clone())
+                else {
+                    self.set_devices_modal_visible(false);
+                    return;
+                };
+                devices_pages::build_current_device_modal(self, &local)
+            }
+            ActiveDevicesDialog::AddDevice => {
+                let (w, handle) = devices_pages::build_add_device_modal(self);
+                *self.active_add_device_modal.borrow_mut() = Some(handle);
+                w
+            }
+            ActiveDevicesDialog::EditNote(ref dev) => {
+                devices_pages::build_edit_note_modal(self, dev)
+            }
+            ActiveDevicesDialog::RemoveDevice(ref dev) => {
+                devices_pages::build_remove_device_modal(self, dev)
+            }
+        };
+
+        self.devices_modal_host.append(&card_widget);
+        self.set_devices_modal_visible(true);
     }
 
     pub fn render_token_overlay(self: &Rc<Self>) {
         let locale = self.locale_code.borrow().clone();
+        let visible = self
+            .devices
+            .borrow()
+            .as_ref()
+            .map(|s| PairingTokenCardLogic::visible_token_card_sessions(&s.pairing_sessions))
+            .unwrap_or_default();
 
-        if let Some(modal) = self.initiator_modal.borrow().clone() {
-            let key = TokenOverlayKey::Initiator {
-                session_id: modal.session_id.clone(),
-                peer_name: modal.peer_name.clone(),
-                fingerprint: modal.fingerprint.clone(),
-                submitting: modal.submitting,
-                error_message: modal.error_message.clone(),
-                recovery: modal.recovery,
-                locale,
-            };
-            if let Some(active) = self.active_token_overlay.borrow_mut().as_mut()
-                && active.key == key
-            {
-                active.expires_at_ms = modal.pin_expires_at;
-                devices_pages::update_pairing_countdown_label(
-                    self,
-                    &active.countdown_label,
-                    active.expires_at_ms,
-                );
-                self.token_overlay_host.set_visible(true);
-                return;
-            }
+        if visible.is_empty() {
             clear_box(&self.token_overlay_host);
-            let (widget, countdown_label) =
-                devices_pages::build_initiator_pin_overlay(self, &modal);
-            self.token_overlay_host.append(&widget);
-            self.token_overlay_host.set_visible(true);
-            *self.active_token_overlay.borrow_mut() = Some(ActiveTokenOverlay {
-                key,
-                countdown_label,
-                expires_at_ms: modal.pin_expires_at,
-            });
+            *self.active_token_popup.borrow_mut() = None;
+            self.token_overlay_host.set_visible(false);
             return;
         }
 
-        if let Some(session) = self.active_acceptor_session() {
-            let key = TokenOverlayKey::Acceptor {
-                session_id: session.session_id.clone(),
-                peer_display_name: session.peer_display_name.clone(),
-                pin: session.pin.clone(),
-                state: session.state,
-                fingerprint: session.peer_key_fingerprint_display.clone(),
-                locale,
-            };
-            if let Some(active) = self.active_token_overlay.borrow_mut().as_mut()
-                && active.key == key
-            {
-                active.expires_at_ms = session.pin_expires_at;
-                devices_pages::update_pairing_countdown_label(
-                    self,
-                    &active.countdown_label,
-                    active.expires_at_ms,
-                );
-                self.token_overlay_host.set_visible(true);
-                return;
-            }
-            clear_box(&self.token_overlay_host);
-            let (widget, countdown_label) =
-                devices_pages::build_acceptor_pin_overlay(self, &session);
-            self.token_overlay_host.append(&widget);
+        let signature = devices_pages::token_popup_signature(&visible, &locale);
+        if let Some(active) = self.active_token_popup.borrow().as_ref()
+            && active.signature == signature
+        {
+            active.update_countdowns(self);
             self.token_overlay_host.set_visible(true);
-            *self.active_token_overlay.borrow_mut() = Some(ActiveTokenOverlay {
-                key,
-                countdown_label,
-                expires_at_ms: session.pin_expires_at,
-            });
             return;
         }
 
         clear_box(&self.token_overlay_host);
-        *self.active_token_overlay.borrow_mut() = None;
-        self.token_overlay_host.set_visible(false);
+        let (widget, active) = devices_pages::build_token_popup_stack(self, &visible, signature);
+        let has_pin = active.has_any_active_pin();
+        self.token_overlay_host.append(&widget);
+        *self.active_token_popup.borrow_mut() = Some(active);
+        self.token_overlay_host.set_visible(true);
+        if has_pin {
+            self.ensure_pairing_countdown_timer();
+        }
     }
 
     fn refresh_token_overlay_countdown(&self) {
-        if let Some(active) = self.active_token_overlay.borrow().as_ref() {
-            devices_pages::update_pairing_countdown_label(
-                self,
-                &active.countdown_label,
-                active.expires_at_ms,
-            );
+        if let Some(active) = self.active_token_popup.borrow().as_ref() {
+            active.update_countdowns(self);
         }
-    }
-
-    pub fn close_initiator_modal(self: &Rc<Self>) {
-        if let Some(modal) = self.initiator_modal.borrow_mut().take()
-            && let Some(host) = self.lifecycle.active_host()
-        {
-            let sid = modal.session_id;
-            std::thread::spawn(move || {
-                let _ = host.pairing_v3_cancel(&sid);
-            });
-        }
-        self.render_token_overlay();
     }
 
     // ========================================================================
@@ -2601,89 +2873,163 @@ impl MainWindowController {
         });
     }
 
-    pub fn spawn_add_device_manually(&self, ip: String, port: u16) {
+    pub fn spawn_refresh_all_devices(&self) {
         let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let _ = host.refresh_all_devices();
+        });
+    }
+
+    pub fn spawn_refresh_device(self: &Rc<Self>, app_instance_id: String) {
+        if !self
+            .manual_refreshing_devices
+            .borrow_mut()
+            .insert(app_instance_id.clone())
+        {
+            return;
+        }
+        self.render_content();
+        let started_at_ms = now_epoch_ms();
+        let Some(host) = self.lifecycle.active_host() else {
+            self.finish_device_manual_refresh(&app_instance_id);
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let _ = host.refresh_device(&app_instance_id);
+            events.post(MainEvent::DeviceRefreshFinished {
+                app_instance_id,
+                started_at_ms,
+            });
+        });
+    }
+
+    fn finish_device_manual_refresh(self: &Rc<Self>, app_instance_id: &str) {
+        if self
+            .manual_refreshing_devices
+            .borrow_mut()
+            .remove(app_instance_id)
+            && matches!(
+                self.router.borrow().current_route(),
+                MainWindowRoute::Devices | MainWindowRoute::DeviceDetail
+            )
+        {
+            self.render_content();
+        }
+    }
+
+    pub fn spawn_add_device_manually(&self, ip: String, port: u16) {
+        let dialog_seq = self.add_device_dialog_seq.get();
+        self.in_flight_add_device_seq.set(Some(dialog_seq));
+        let Some(host) = self.lifecycle.active_host() else {
+            self.events.post(MainEvent::AddDeviceFinished {
+                dialog_seq,
+                ip,
+                port,
+                result: Err(UiError::HostStopped),
+            });
             return;
         };
         let events = self.events.clone();
         std::thread::spawn(move || {
             let result = host.add_device_manually(&ip, port);
-            events.post(MainEvent::AddDeviceFinished { ip, port, result });
-        });
-    }
-
-    pub fn spawn_start_pairing_v3(
-        &self,
-        app_instance_id: String,
-        peer_name: String,
-        upsert_nearby_first: bool,
-    ) {
-        let Some(host) = self.lifecycle.active_host() else {
-            return;
-        };
-        let events = self.events.clone();
-        std::thread::spawn(move || {
-            if upsert_nearby_first {
-                let _ = host.pair_nearby_device(&app_instance_id);
-            }
-            let result = host.pairing_v3_start(&app_instance_id);
-            events.post(MainEvent::PairingStartFinished {
-                peer_app_instance_id: app_instance_id,
-                peer_name,
+            events.post(MainEvent::AddDeviceFinished {
+                dialog_seq,
+                ip,
+                port,
                 result,
             });
         });
     }
 
-    pub fn spawn_submit_pairing_pin(self: &Rc<Self>, session_id: String, pin: String) {
-        if let Some(m) = self.initiator_modal.borrow_mut().as_mut() {
-            m.submitting = true;
-            m.error_message = None;
-        }
-        self.render_token_overlay();
+    pub fn spawn_pairing_v3_start(&self, peer_app_instance_id: String) {
         let Some(host) = self.lifecycle.active_host() else {
+            self.events.post(MainEvent::PairingStartFinished {
+                peer_app_instance_id,
+                result: Err(UiError::HostStopped),
+            });
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = host.pairing_v3_start(&peer_app_instance_id);
+            events.post(MainEvent::PairingStartFinished {
+                peer_app_instance_id,
+                result,
+            });
+        });
+    }
+
+    pub fn spawn_pairing_v3_submit_pin(
+        &self,
+        peer_app_instance_id: String,
+        session_id: String,
+        pin: String,
+    ) {
+        let Some(host) = self.lifecycle.active_host() else {
+            self.events.post(MainEvent::PairingStepFinished {
+                peer_app_instance_id,
+                session_id,
+                from_submit_pin: true,
+                result: Err(UiError::HostStopped),
+            });
             return;
         };
         let events = self.events.clone();
         std::thread::spawn(move || {
             let result = host.pairing_v3_submit_pin(&session_id, &pin);
-            events.post(MainEvent::PairingStepFinished { session_id, result });
+            events.post(MainEvent::PairingStepFinished {
+                peer_app_instance_id,
+                session_id,
+                from_submit_pin: true,
+                result,
+            });
         });
     }
 
-    pub fn spawn_recover_pairing(self: &Rc<Self>, session_id: String) {
-        if let Some(m) = self.initiator_modal.borrow_mut().as_mut() {
-            m.submitting = true;
-            m.error_message = None;
-        }
-        self.render_token_overlay();
+    pub fn spawn_pairing_v3_recover(&self, peer_app_instance_id: String, session_id: String) {
         let Some(host) = self.lifecycle.active_host() else {
+            self.events.post(MainEvent::PairingStepFinished {
+                peer_app_instance_id,
+                session_id,
+                from_submit_pin: false,
+                result: Err(UiError::HostStopped),
+            });
             return;
         };
         let events = self.events.clone();
         std::thread::spawn(move || {
             let result = host.pairing_v3_recover(&session_id);
-            events.post(MainEvent::PairingStepFinished { session_id, result });
+            events.post(MainEvent::PairingStepFinished {
+                peer_app_instance_id,
+                session_id,
+                from_submit_pin: false,
+                result,
+            });
         });
     }
 
-    pub fn spawn_restart_pairing(
-        self: &Rc<Self>,
-        session_id: String,
-        peer_app_instance_id: String,
-    ) {
-        if let Some(m) = self.initiator_modal.borrow_mut().as_mut() {
-            m.submitting = true;
-            m.error_message = None;
-        }
-        self.render_token_overlay();
+    pub fn spawn_pairing_v3_restart(&self, peer_app_instance_id: String, session_id: String) {
         let Some(host) = self.lifecycle.active_host() else {
+            self.events.post(MainEvent::PairingStepFinished {
+                peer_app_instance_id,
+                session_id,
+                from_submit_pin: false,
+                result: Err(UiError::HostStopped),
+            });
             return;
         };
         let events = self.events.clone();
         std::thread::spawn(move || {
             let result = host.pairing_v3_restart(&session_id, &peer_app_instance_id);
-            events.post(MainEvent::PairingStepFinished { session_id, result });
+            events.post(MainEvent::PairingStepFinished {
+                peer_app_instance_id,
+                session_id,
+                from_submit_pin: false,
+                result,
+            });
         });
     }
 
@@ -2815,6 +3161,20 @@ pub fn now_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn is_inside_devices_modal_card(widget: Option<gtk4::Widget>, stop_at: &gtk4::Widget) -> bool {
+    let mut current = widget;
+    while let Some(w) = current {
+        if w == *stop_at {
+            return false;
+        }
+        if w.has_css_class("cp-devices-modal-card") {
+            return true;
+        }
+        current = w.parent();
+    }
+    false
 }
 
 fn active_monitor_usable_height(display_server: DisplayServer) -> i32 {
@@ -3288,6 +3648,574 @@ pub(crate) mod tests {
             vadj.upper(),
             vadj.page_size()
         );
+
+        // --- Devices page: 1:1 cards, FAB, in-window modals, Pairing v3 boxes & token popup ---
+        {
+            use crosspaste_ui_core::{DeviceVersionRelation, PairingRole, PairingSessionViewModel};
+
+            let online_dev = PairedDeviceViewModel {
+                app_instance_id: "peer-online".to_owned(),
+                device_id: "dev-online".to_owned(),
+                device_name: "MacBook Pro".to_owned(),
+                note_name: None,
+                display_name: "MacBook Pro".to_owned(),
+                user_name: "alice".to_owned(),
+                app_version: "3.0.0".to_owned(),
+                platform_kind: DevicePlatformKind::Macos,
+                platform_display_name: "macOS".to_owned(),
+                platform_version: "15.0".to_owned(),
+                arch: "aarch64".to_owned(),
+                connect_host_address: Some("192.168.1.20".to_owned()),
+                port: 13135,
+                connect_state: DeviceConnectState::Connected,
+                allow_send: true,
+                allow_receive: true,
+                version_relation: DeviceVersionRelation::EqualTo,
+            };
+            let offline_dev = PairedDeviceViewModel {
+                app_instance_id: "peer-offline".to_owned(),
+                device_id: "dev-offline".to_owned(),
+                device_name: "Win Desktop".to_owned(),
+                note_name: None,
+                display_name: "Win Desktop".to_owned(),
+                user_name: "bob".to_owned(),
+                app_version: "3.0.0".to_owned(),
+                platform_kind: DevicePlatformKind::Windows,
+                platform_display_name: "Windows".to_owned(),
+                platform_version: "11".to_owned(),
+                arch: "x86_64".to_owned(),
+                connect_host_address: None,
+                port: 13135,
+                connect_state: DeviceConnectState::Disconnected,
+                allow_send: true,
+                allow_receive: true,
+                version_relation: DeviceVersionRelation::EqualTo,
+            };
+            let mut devices_snap = dummy_devices_snapshot(now + 30_000, now + 60_000);
+            devices_snap.online_devices = vec![online_dev.clone()];
+            devices_snap.offline_devices = vec![offline_dev];
+            ctrl.handle_devices_snapshot(devices_snap.clone());
+            ctrl.navigate_and_clear_stack(MainWindowRoute::Devices, None);
+
+            // Individual device cards (Local + Online = 2) + NotFound card with StoreBadge
+            let mut boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut boxes);
+            let device_cards: Vec<&gtk4::Box> = boxes
+                .iter()
+                .filter(|b| b.has_css_class("cp-device-card"))
+                .collect();
+            assert_eq!(
+                device_cards.len(),
+                2,
+                "expected 2 individual device cards (local + 1 online)"
+            );
+            let mut local_main_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(device_cards[0].upcast_ref(), &mut local_main_btns);
+            let local_main_btn = local_main_btns
+                .into_iter()
+                .find(|b| b.has_css_class("cp-device-card-main"))
+                .expect("local device card must wrap its primary action in a GtkButton");
+            let mut paired_card_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(device_cards[1].upcast_ref(), &mut paired_card_btns);
+            let paired_main_btn = paired_card_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-device-card-main"))
+                .cloned()
+                .expect("paired device card must expose its primary action as a GtkButton");
+            let paired_trailing_btn = paired_card_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-device-circle-btn"))
+                .cloned()
+                .expect(
+                    "paired device card must keep trailing circular buttons as sibling GtkButtons",
+                );
+
+            // Regression (P1): real GTK4 TabForward traversal across Devices page must visit
+            // the local card button, the paired card primary button, AND its trailing button.
+            // Also verify device cards never vertically expand to fill the viewport.
+            let layout_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < layout_deadline {
+                while ctx.iteration(false) {}
+                if device_cards.iter().all(|c| c.height() > 0) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let mut initial_card_heights: Vec<i32> = Vec::new();
+            for card in &device_cards {
+                assert!(
+                    !card.vexpands(),
+                    "device cards must not propagate vexpand into the Devices list"
+                );
+                let h = card.height();
+                assert!(
+                    (64..=96).contains(&h),
+                    "device card allocated height ({h}px) must stay at natural row height, not stretch"
+                );
+                initial_card_heights.push(h);
+            }
+
+            // Regression: clicking local device card opens CurrentDeviceDialog; the modal card
+            // must NOT attach a GestureClick that steals presses from its close button.
+            local_main_btn.emit_clicked();
+            while ctx.iteration(false) {}
+            assert!(
+                ctrl.devices_modal_host.is_visible(),
+                "clicking local device card must open CurrentDeviceDialog"
+            );
+            let mut current_modal_boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(
+                ctrl.devices_modal_host.upcast_ref(),
+                &mut current_modal_boxes,
+            );
+            let modal_card = current_modal_boxes
+                .iter()
+                .find(|b| b.has_css_class("cp-devices-modal-card"))
+                .expect("expected CurrentDeviceDialog modal card");
+            let modal_card_controllers = modal_card.observe_controllers();
+            for i in 0..modal_card_controllers.n_items() {
+                if let Some(obj) = modal_card_controllers.item(i) {
+                    assert!(
+                        !obj.is::<gtk4::GestureClick>(),
+                        "modal card must not attach GestureClick that cancels child GtkButton clicks"
+                    );
+                }
+            }
+            let mut current_modal_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(modal_card.upcast_ref(), &mut current_modal_btns);
+            let close_btn = current_modal_btns
+                .into_iter()
+                .find(|b| b.has_css_class("cp-dialog-close-btn"))
+                .expect("CurrentDeviceDialog must render a close button");
+            assert!(is_inside_devices_modal_card(
+                Some(close_btn.clone().upcast()),
+                ctrl.devices_modal_host.upcast_ref()
+            ));
+            assert!(!is_inside_devices_modal_card(
+                Some(ctrl.devices_modal_host.clone().upcast()),
+                ctrl.devices_modal_host.upcast_ref()
+            ));
+            close_btn.emit_clicked();
+            while ctx.iteration(false) {}
+            assert!(
+                !ctrl.devices_modal_host.is_visible(),
+                "clicking CurrentDeviceDialog close button must dismiss the modal"
+            );
+
+            assert!(local_main_btn.grab_focus());
+            let mut reached_paired_main = false;
+            let mut reached_paired_trailing = false;
+            for _ in 0..24 {
+                ctrl.window.child_focus(gtk4::DirectionType::TabForward);
+                if let Some(focused) = gtk4::prelude::RootExt::focus(&ctrl.window) {
+                    if focused == *paired_main_btn.upcast_ref::<gtk4::Widget>() {
+                        reached_paired_main = true;
+                    }
+                    if focused == *paired_trailing_btn.upcast_ref::<gtk4::Widget>() {
+                        reached_paired_trailing = true;
+                    }
+                }
+                if reached_paired_main && reached_paired_trailing {
+                    break;
+                }
+            }
+            assert!(
+                reached_paired_main,
+                "TabForward traversal must reach the paired device card primary GtkButton"
+            );
+            assert!(
+                reached_paired_trailing,
+                "TabForward traversal must also reach the paired device card trailing action button"
+            );
+            assert!(
+                boxes.iter().any(|b| b.has_css_class("cp-sync-tag-synced")),
+                "expected synced state tag"
+            );
+            assert!(
+                boxes
+                    .iter()
+                    .any(|b| b.has_css_class("cp-device-large-card")),
+                "expected empty nearby card"
+            );
+
+            // Floating Add Device button pinned in content_fab_host
+            assert!(ctrl.content_fab_host.is_visible());
+            let fab: gtk4::Button = find_first_widget(ctrl.content_fab_host.upcast_ref())
+                .expect("expected floating Add Device button");
+            assert!(fab.has_css_class("cp-add-device-fab"));
+            assert!(
+                fab.grab_focus(),
+                "FAB must accept focus before opening modal"
+            );
+            while ctx.iteration(false) {}
+
+            // Open AddDeviceDialog -> focus traps strictly inside devices_modal_host
+            fab.emit_clicked();
+            while ctx.iteration(false) {}
+            assert!(
+                ctrl.devices_modal_host.is_visible(),
+                "clicking FAB must open centered in-window AddDeviceDialog"
+            );
+            assert!(
+                !ctrl.main_row.can_focus() && !ctrl.main_row.can_target(),
+                "background main_row must be excluded from focus and pointer targeting while modal is open"
+            );
+            let initial_focus = gtk4::prelude::RootExt::focus(&ctrl.window)
+                .expect("opening AddDeviceDialog must move focus into the modal");
+            assert!(
+                initial_focus.is_ancestor(&ctrl.devices_modal_host),
+                "initial modal focus must be inside devices_modal_host"
+            );
+            for _ in 0..8 {
+                ctrl.window.child_focus(gtk4::DirectionType::TabForward);
+                let focused = gtk4::prelude::RootExt::focus(&ctrl.window)
+                    .expect("TabForward inside modal must retain focus");
+                assert!(
+                    focused.is_ancestor(&ctrl.devices_modal_host),
+                    "TabForward must not escape open devices modal into background widgets"
+                );
+            }
+            for _ in 0..4 {
+                ctrl.window.child_focus(gtk4::DirectionType::TabBackward);
+                let focused = gtk4::prelude::RootExt::focus(&ctrl.window)
+                    .expect("TabBackward inside modal must retain focus");
+                assert!(
+                    focused.is_ancestor(&ctrl.devices_modal_host),
+                    "TabBackward must not escape open devices modal into background widgets"
+                );
+            }
+
+            // Regression (P0): AddDeviceFinished(Added) while AddDeviceDialog is mounted must
+            // close cleanly without panicking on a double RefCell borrow, and restore main_row focus.
+            let seq_direct = ctrl.add_device_dialog_seq.get();
+            ctrl.in_flight_add_device_seq.set(Some(seq_direct));
+            ctrl.events.post(MainEvent::AddDeviceFinished {
+                dialog_seq: seq_direct,
+                ip: "192.168.1.99".to_owned(),
+                port: 13135,
+                result: Ok(AddDeviceOutcome::Added),
+            });
+            ctrl.drain_events();
+            while ctx.iteration(false) {}
+            assert!(
+                !ctrl.devices_modal_host.is_visible(),
+                "AddDeviceFinished(Added) must close the AddDevice modal"
+            );
+            assert!(ctrl.active_devices_dialog.borrow().is_none());
+            assert!(ctrl.active_add_device_modal.borrow().is_none());
+            assert!(!ctrl.is_add_device_busy());
+            assert!(
+                ctrl.main_row.can_focus() && ctrl.main_row.can_target(),
+                "closing modal must restore main_row focusability and pointer targeting"
+            );
+            let restored_focus = gtk4::prelude::RootExt::focus(&ctrl.window)
+                .expect("closing modal must restore focus to previously focused control");
+            assert!(
+                restored_focus.is_ancestor(&ctrl.main_row),
+                "restored focus must return inside main_row"
+            );
+
+            // Regression (P1): unverified_device arriving before AddDeviceFinished(Added) must
+            // still dismiss the underlying AddDevice dialog so it does not reappear after pairing.
+            fab.emit_clicked();
+            while ctx.iteration(false) {}
+            let seq_raced = ctrl.add_device_dialog_seq.get();
+            ctrl.in_flight_add_device_seq.set(Some(seq_raced));
+
+            // Unverified device auto-opens PairingV3TrustDeviceDialog with 6 PIN boxes in place
+            let mut unverified_dev = online_dev.clone();
+            unverified_dev.app_instance_id = "peer-unverified".to_owned();
+            unverified_dev.connect_state = DeviceConnectState::Unverified;
+            let mut snap_unverified = devices_snap.clone();
+            snap_unverified.unverified_device = Some(unverified_dev.clone());
+            ctrl.handle_devices_snapshot(snap_unverified.clone());
+            assert!(ctrl.devices_modal_host.is_visible());
+            assert!(ctrl.active_add_device_modal.borrow().is_none());
+            assert!(ctrl.active_pairing_modal.borrow().is_some());
+
+            // In-flight AddDeviceFinished(Added) completes while pairing modal is on top
+            ctrl.events.post(MainEvent::AddDeviceFinished {
+                dialog_seq: seq_raced,
+                ip: "192.168.1.100".to_owned(),
+                port: 13135,
+                result: Ok(AddDeviceOutcome::Added),
+            });
+            ctrl.drain_events();
+            assert!(
+                ctrl.active_devices_dialog.borrow().is_none(),
+                "AddDeviceFinished(Added) must clear underlying AddDevice dialog even while pairing modal is active"
+            );
+            assert!(
+                ctrl.active_pairing_modal.borrow().is_some()
+                    && ctrl.devices_modal_host.is_visible(),
+                "closing underlying AddDevice dialog must keep active pairing modal undisturbed"
+            );
+
+            let mut modal_boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(ctrl.devices_modal_host.upcast_ref(), &mut modal_boxes);
+            let pin_boxes: Vec<gtk4::Box> = modal_boxes
+                .into_iter()
+                .filter(|b| b.has_css_class("cp-pin-digit-box"))
+                .collect();
+            assert_eq!(pin_boxes.len(), 6, "expected 6 PIN input boxes");
+            let first_pin_weak = pin_boxes[0].downgrade();
+
+            // Background snapshot update preserves the Pairing v3 modal widgets in place
+            snap_unverified.revision += 1;
+            ctrl.handle_devices_snapshot(snap_unverified);
+            assert!(
+                first_pin_weak.upgrade().is_some(),
+                "DevicesSnapshot update must update Pairing v3 modal in place"
+            );
+
+            // Clearing unverified_device must close the modal overlay completely (no stale AddDevice form).
+            // Also verify remote `show_pairing_code_seq` + incoming acceptor token keeps the current
+            // route (even a non-Devices page such as Settings) instead of jumping to PairingCode,
+            // while displaying TokenPopupOverlay over it (1:1 macOS/Windows).
+            ctrl.navigate_and_clear_stack(MainWindowRoute::Settings, None);
+            assert_eq!(
+                ctrl.router.borrow().current_route(),
+                MainWindowRoute::Settings
+            );
+            let mut snap_token = devices_snap.clone();
+            snap_token.revision += 2;
+            snap_token.show_pairing_code_seq += 1;
+            snap_token.pairing_sessions = vec![PairingSessionViewModel {
+                session_id: "acc-1".to_owned(),
+                role: PairingRole::Acceptor,
+                peer_display_name: "iPhone".to_owned(),
+                peer_app_instance_id: "iphone-1".to_owned(),
+                peer_key_fingerprint_display: "11:22:33:44".to_owned(),
+                pin: Some("654321".to_owned()),
+                pin_expires_at: now + 25_000,
+                token_generation: 1,
+                state: PairingSessionState::PinAvailable,
+                created_at: now,
+            }];
+            ctrl.handle_devices_snapshot(snap_token);
+            assert_eq!(
+                ctrl.router.borrow().current_route(),
+                MainWindowRoute::Settings,
+                "remote showPairingCode + incoming acceptor token must keep current route instead of jumping to PairingCode"
+            );
+            assert!(
+                !ctrl.devices_modal_host.is_visible(),
+                "clearing unverified_device must not resurface a stale AddDevice form"
+            );
+            assert!(ctrl.active_add_device_modal.borrow().is_none());
+            assert!(ctrl.token_overlay_host.is_visible());
+            let mut token_boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(ctrl.token_overlay_host.upcast_ref(), &mut token_boxes);
+            assert_eq!(
+                token_boxes
+                    .iter()
+                    .filter(|b| b.has_css_class("cp-token-display"))
+                    .count(),
+                6,
+                "expected 6 OTP display boxes in TokenPopupOverlay"
+            );
+            assert!(
+                token_boxes
+                    .iter()
+                    .any(|b| b.has_css_class("cp-token-progress-fill")),
+                "expected draining progress bar in TokenPopupOverlay"
+            );
+            ctrl.navigate_and_clear_stack(MainWindowRoute::Devices, None);
+
+            // Regression (P1): Tab traversal + keyboard activation (GtkWidget::activate, bound to
+            // Return/Space on GtkButton) opens NearbyDeviceDetail and DeviceDetail cleanly.
+            let nearby_dev = crosspaste_ui_core::NearbyDeviceViewModel {
+                app_instance_id: "nearby-1".to_owned(),
+                device_id: "dev-nearby-1".to_owned(),
+                device_name: "Pixel Phone".to_owned(),
+                user_name: "carol".to_owned(),
+                app_version: "3.0.0".to_owned(),
+                platform_kind: DevicePlatformKind::Android,
+                platform_display_name: "Android".to_owned(),
+                platform_version: "15".to_owned(),
+                arch: "arm64".to_owned(),
+                host_addresses: vec!["192.168.1.55".to_owned()],
+                port: 13135,
+            };
+            let mut snap_with_nearby = devices_snap.clone();
+            snap_with_nearby.revision += 3;
+            snap_with_nearby.nearby_devices = vec![nearby_dev];
+            ctrl.handle_devices_snapshot(snap_with_nearby.clone());
+            while ctx.iteration(false) {}
+
+            let mut all_card_boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut all_card_boxes);
+            let all_cards: Vec<&gtk4::Box> = all_card_boxes
+                .iter()
+                .filter(|b| b.has_css_class("cp-device-card"))
+                .collect();
+            assert_eq!(all_cards.len(), 3, "expected local + online + nearby cards");
+            let layout_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < layout_deadline {
+                while ctx.iteration(false) {}
+                if all_cards.iter().all(|c| c.height() > 0) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(
+                all_cards[0].height(),
+                initial_card_heights[0],
+                "local device card height must stay constant when nearby devices appear"
+            );
+            assert_eq!(
+                all_cards[1].height(),
+                initial_card_heights[1],
+                "paired device card height must stay constant when nearby devices appear"
+            );
+            assert!(
+                !all_cards[2].vexpands() && (64..=96).contains(&all_cards[2].height()),
+                "nearby device card must stay at natural row height (got {}px)",
+                all_cards[2].height()
+            );
+
+            let mut nearby_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(all_cards[2].upcast_ref(), &mut nearby_btns);
+            let nearby_main_btn = nearby_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-device-card-main"))
+                .cloned()
+                .expect("nearby device card must expose primary GtkButton");
+            let nearby_trailing_count = nearby_btns
+                .iter()
+                .filter(|b| b.has_css_class("cp-device-circle-btn"))
+                .count();
+            assert_eq!(
+                nearby_trailing_count, 2,
+                "nearby card must have Block + Pair buttons"
+            );
+
+            let mut online_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(all_cards[1].upcast_ref(), &mut online_btns);
+            let online_main_btn = online_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-device-card-main"))
+                .cloned()
+                .expect("online device card must expose primary GtkButton");
+
+            assert!(online_main_btn.grab_focus());
+            let mut reached_nearby_main = false;
+            for _ in 0..24 {
+                ctrl.window.child_focus(gtk4::DirectionType::TabForward);
+                if gtk4::prelude::RootExt::focus(&ctrl.window)
+                    .is_some_and(|w| w == *nearby_main_btn.upcast_ref::<gtk4::Widget>())
+                {
+                    reached_nearby_main = true;
+                    break;
+                }
+            }
+            assert!(
+                reached_nearby_main,
+                "TabForward traversal must reach nearby device card primary GtkButton"
+            );
+            assert!(
+                nearby_main_btn.activate(),
+                "activating focused nearby card button (Enter/Space) must trigger primary action"
+            );
+            let activate_deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(600);
+            while ctrl.router.borrow().current_route() != MainWindowRoute::NearbyDeviceDetail
+                && std::time::Instant::now() < activate_deadline
+            {
+                while ctx.iteration(false) {}
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(
+                ctrl.router.borrow().current_route(),
+                MainWindowRoute::NearbyDeviceDetail
+            );
+            ctrl.navigate_back();
+            assert_eq!(
+                ctrl.router.borrow().current_route(),
+                MainWindowRoute::Devices
+            );
+            while ctx.iteration(false) {}
+
+            // Re-locate paired card primary button after returning to Devices, Tab to it, and activate
+            let mut back_boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut back_boxes);
+            let back_cards: Vec<&gtk4::Box> = back_boxes
+                .iter()
+                .filter(|b| b.has_css_class("cp-device-card"))
+                .collect();
+            let mut back_local_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(back_cards[0].upcast_ref(), &mut back_local_btns);
+            let back_local_main = back_local_btns
+                .into_iter()
+                .find(|b| b.has_css_class("cp-device-card-main"))
+                .expect("local card main button");
+            let mut back_paired_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(back_cards[1].upcast_ref(), &mut back_paired_btns);
+            let back_paired_main = back_paired_btns
+                .into_iter()
+                .find(|b| b.has_css_class("cp-device-card-main"))
+                .expect("paired card main button");
+
+            assert!(back_local_main.grab_focus());
+            let mut tabbed_to_paired_main = false;
+            for _ in 0..16 {
+                ctrl.window.child_focus(gtk4::DirectionType::TabForward);
+                if gtk4::prelude::RootExt::focus(&ctrl.window)
+                    .is_some_and(|w| w == *back_paired_main.upcast_ref::<gtk4::Widget>())
+                {
+                    tabbed_to_paired_main = true;
+                    break;
+                }
+            }
+            assert!(
+                tabbed_to_paired_main,
+                "TabForward from local card must focus paired card primary GtkButton"
+            );
+            assert!(
+                back_paired_main.activate(),
+                "activating focused paired card button (Enter/Space) must open DeviceDetail"
+            );
+            let activate_deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(600);
+            while ctrl.router.borrow().current_route() != MainWindowRoute::DeviceDetail
+                && std::time::Instant::now() < activate_deadline
+            {
+                while ctx.iteration(false) {}
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(
+                ctrl.router.borrow().current_route(),
+                MainWindowRoute::DeviceDetail
+            );
+            assert!(!ctrl.content_fab_host.is_visible());
+            let mut detail_boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut detail_boxes);
+            let detail_header = detail_boxes
+                .iter()
+                .find(|b| b.has_css_class("cp-device-card"))
+                .expect("expected non-clickable device header card on DeviceDetail");
+            assert!(
+                !detail_header.is_focusable(),
+                "non-clickable DeviceDetail header card must not be keyboard-focusable"
+            );
+            let mut detail_header_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(detail_header.upcast_ref(), &mut detail_header_btns);
+            assert!(
+                !detail_header_btns
+                    .iter()
+                    .any(|b| b.has_css_class("cp-device-card-main")),
+                "non-clickable DeviceDetail header card must not wrap primary content in a GtkButton"
+            );
+            let mut snap_removed = snap_with_nearby;
+            snap_removed.revision += 1;
+            snap_removed.online_devices.clear();
+            ctrl.handle_devices_snapshot(snap_removed);
+            assert_eq!(
+                ctrl.router.borrow().current_route(),
+                MainWindowRoute::Devices,
+                "removing the inspected device must return to Devices root"
+            );
+        }
 
         // Verify rounded surface clipping on Main Window root overlay.
         let main_surface = ctrl

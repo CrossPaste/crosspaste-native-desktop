@@ -2,9 +2,7 @@
 
 use std::rc::Rc;
 
-use crosspaste_ui_core::{
-    DeviceConnectState, DevicePlatformKind, IconColorPair, ShortcutKeyViewModel,
-};
+use crosspaste_ui_core::{DevicePlatformKind, IconColorPair, ShortcutKeyViewModel};
 use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
@@ -1020,27 +1018,6 @@ pub const fn platform_icon(kind: DevicePlatformKind) -> CrossPasteIcon {
         DevicePlatformKind::Harmony => CrossPasteIcon::DeviceHarmony,
         DevicePlatformKind::ChromeExtension => CrossPasteIcon::ChromeExtension,
         DevicePlatformKind::Unknown => CrossPasteIcon::DesktopWindows,
-    }
-}
-
-/// Returns `(status_i18n_key, css_class)` for a paired device's connection state & sync flags.
-pub fn device_status_badge(
-    state: DeviceConnectState,
-    allow_send: bool,
-    allow_receive: bool,
-) -> (&'static str, &'static str) {
-    match state {
-        DeviceConnectState::Connected => match (allow_send, allow_receive) {
-            (true, true) => ("sync_status_synced", "cp-status-success"),
-            (true, false) => ("sync_status_outgoing_only", "cp-status-info"),
-            (false, true) => ("sync_status_incoming_only", "cp-status-info"),
-            (false, false) => ("sync_status_paused", "cp-status-neutral"),
-        },
-        DeviceConnectState::Connecting => ("sync_status_connecting", "cp-status-info"),
-        DeviceConnectState::Disconnected => ("sync_status_disconnected", "cp-status-neutral"),
-        DeviceConnectState::Unmatched => ("sync_status_unmatched", "cp-status-error"),
-        DeviceConnectState::Unverified => ("sync_status_unverified", "cp-status-warn"),
-        DeviceConnectState::Incompatible => ("sync_status_incompatible", "cp-status-error"),
     }
 }
 
