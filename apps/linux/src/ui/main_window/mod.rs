@@ -358,6 +358,8 @@ impl MainWindowController {
         window.set_size_request(win_w, win_h);
 
         let overlay = gtk4::Overlay::new();
+        overlay.add_css_class("cp-main-surface");
+        overlay.set_overflow(gtk4::Overflow::Hidden);
         overlay.set_hexpand(true);
         overlay.set_vexpand(true);
 
@@ -3286,6 +3288,14 @@ pub(crate) mod tests {
             vadj.upper(),
             vadj.page_size()
         );
+
+        // Verify rounded surface clipping on Main Window root overlay.
+        let main_surface = ctrl
+            .window
+            .child()
+            .expect("Main Window must have root surface overlay");
+        assert!(main_surface.has_css_class("cp-main-surface"));
+        assert_eq!(main_surface.overflow(), gtk4::Overflow::Hidden);
 
         // Verify X11 keeps decorated(false) while Wayland uses CSD with a hidden 0px titlebar
         // so compositors such as KDE KWin never attach a server-side titlebar.

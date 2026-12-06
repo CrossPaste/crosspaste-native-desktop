@@ -911,14 +911,20 @@ popover.cp-context-popover button.cp-tag-swatch-btn:focus-visible {{
  * Main Window (600x700: 160 sidebar + 1 divider + 439 content, 64 decoration)
  * ============================================================================ */
 
-window.cp-main-window {{
+window.cp-main-window,
+window.cp-main-window.csd {{
     background-color: {content_bg};
     color: {on_surface};
-    border-radius: 0;
+    border-radius: 10px;
+}}
+
+.cp-main-surface {{
+    border-radius: 10px;
 }}
 
 .cp-main-outline {{
     border: 1px solid {card_border};
+    border-radius: 10px;
     background-color: transparent;
 }}
 
@@ -2314,6 +2320,8 @@ mod tests {
                 SearchWindowMetrics::default(),
                 "Inter",
             );
+            assert!(css.contains("window.cp-main-window.csd"));
+            assert!(css.contains(".cp-main-surface"));
             assert!(css.contains(".cp-main-outline"));
             assert!(css.contains(".cp-main-sidebar-drag"));
             assert!(css.contains("button.cp-main-close-btn"));
