@@ -612,12 +612,36 @@ impl MainWindowController {
         }
 
         // Backdrop scrim click dismisses open in-window Devices modal (1:1 Kotlin/macOS/Windows).
+        // Hit-test via `pick()` rather than claiming `pressed` on the modal card, so child
+        // GtkButtons, GtkEntries, and selectable labels receive uninterrupted pointer events.
         {
             let ctrl = self.clone();
             let scrim_click = gtk4::GestureClick::new();
             scrim_click.set_button(1);
-            scrim_click.connect_released(move |_, _, _, _| {
-                ctrl.handle_devices_modal_backdrop_click();
+            let pressed_on_scrim = Rc::new(Cell::new(false));
+            let host_weak = self.devices_modal_host.downgrade();
+            {
+                let pressed = pressed_on_scrim.clone();
+                let host_w = host_weak.clone();
+                scrim_click.connect_pressed(move |_, _, x, y| {
+                    let on_scrim = host_w.upgrade().is_some_and(|host| {
+                        let picked = host.pick(x, y, gtk4::PickFlags::DEFAULT);
+                        !is_inside_devices_modal_card(picked, host.upcast_ref())
+                    });
+                    pressed.set(on_scrim);
+                });
+            }
+            scrim_click.connect_released(move |_, _, x, y| {
+                if !pressed_on_scrim.replace(false) {
+                    return;
+                }
+                let released_on_scrim = host_weak.upgrade().is_some_and(|host| {
+                    let picked = host.pick(x, y, gtk4::PickFlags::DEFAULT);
+                    !is_inside_devices_modal_card(picked, host.upcast_ref())
+                });
+                if released_on_scrim {
+                    ctrl.handle_devices_modal_backdrop_click();
+                }
             });
             self.devices_modal_host.add_controller(scrim_click);
         }
@@ -818,6 +842,29 @@ impl MainWindowController {
         if let Some(token) = activation_token {
             self.window.set_startup_id(&token);
         }
+        self.window.set_visible(true);
+        self.window.present();
+        if self.always_on_top.get() {
+            self.apply_x11_always_on_top();
+        }
+    }
+
+    /// Brings the Main Window to the foreground on its current route without switching pages
+    /// or re-arming local pairing acceptance (1:1 with macOS `show(route: nil, trigger: .system)`
+    /// and Windows `OpenManagementWindow(route: null, trigger: MainWindowTrigger.System)`).
+    pub fn present_current_route_for_system_wake(self: &Rc<Self>) {
+        let was_visible = self.window.is_visible();
+        if !was_visible {
+            let usable_h = active_monitor_usable_height(self.display_server);
+            let (win_w, win_h) = MainWindowMetrics::clamped_logical_size(usable_h);
+            self.window.set_default_size(win_w, win_h);
+            self.window.set_size_request(win_w, win_h);
+        }
+
+        if !was_visible && self.router.borrow().current_route() == MainWindowRoute::PairingCode {
+            self.start_pairing_code_session(MainWindowTrigger::System);
+        }
+
         self.window.set_visible(true);
         self.window.present();
         if self.always_on_top.get() {
@@ -1859,19 +1906,11 @@ impl MainWindowController {
 
         *self.devices.borrow_mut() = Some(snapshot);
 
-        // Remote `/sync/showPairingCode` wakeup: open Main Window with `MainWindowTrigger::System`
-        // so we do NOT falsely re-arm the local acceptance window.
-        let mut routed = false;
-        if should_wake_on_pairing_code_seq(prev_seq, next_seq) {
-            self.show_route(
-                MainWindowRoute::PairingCode,
-                MainWindowTrigger::System,
-                None,
-            );
-            routed = true;
-        } else if has_new_visible_acceptor && !self.window.is_visible() {
-            self.show_route(MainWindowRoute::Devices, MainWindowTrigger::System, None);
-            routed = true;
+        // Remote `/sync/showPairingCode` wakeup or incoming acceptor PIN token: bring Main Window
+        // forward on its current route so `TokenPopupOverlay` displays over whichever page is open
+        // without hijacking navigation to `PairingCode` (1:1 macOS/Windows).
+        if should_wake_on_pairing_code_seq(prev_seq, next_seq) || has_new_visible_acceptor {
+            self.present_current_route_for_system_wake();
         }
 
         self.render_devices_modal();
@@ -1883,10 +1922,6 @@ impl MainWindowController {
             .is_some_and(devices_pages::ActiveTokenPopupStack::has_any_active_pin)
         {
             self.ensure_pairing_countdown_timer();
-        }
-
-        if routed {
-            return;
         }
 
         // Auto-return to Devices when the device shown in a detail page disappears (1:1 Kotlin/macOS/Windows).
@@ -3128,6 +3163,20 @@ pub fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn is_inside_devices_modal_card(widget: Option<gtk4::Widget>, stop_at: &gtk4::Widget) -> bool {
+    let mut current = widget;
+    while let Some(w) = current {
+        if w == *stop_at {
+            return false;
+        }
+        if w.has_css_class("cp-devices-modal-card") {
+            return true;
+        }
+        current = w.parent();
+    }
+    false
+}
+
 fn active_monitor_usable_height(display_server: DisplayServer) -> i32 {
     let pointer = if display_server == DisplayServer::X11 {
         x11_window::query_x11_pointer_position()
@@ -3683,7 +3732,76 @@ pub(crate) mod tests {
 
             // Regression (P1): real GTK4 TabForward traversal across Devices page must visit
             // the local card button, the paired card primary button, AND its trailing button.
+            // Also verify device cards never vertically expand to fill the viewport.
+            let layout_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < layout_deadline {
+                while ctx.iteration(false) {}
+                if device_cards.iter().all(|c| c.height() > 0) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let mut initial_card_heights: Vec<i32> = Vec::new();
+            for card in &device_cards {
+                assert!(
+                    !card.vexpands(),
+                    "device cards must not propagate vexpand into the Devices list"
+                );
+                let h = card.height();
+                assert!(
+                    (64..=96).contains(&h),
+                    "device card allocated height ({h}px) must stay at natural row height, not stretch"
+                );
+                initial_card_heights.push(h);
+            }
+
+            // Regression: clicking local device card opens CurrentDeviceDialog; the modal card
+            // must NOT attach a GestureClick that steals presses from its close button.
+            local_main_btn.emit_clicked();
             while ctx.iteration(false) {}
+            assert!(
+                ctrl.devices_modal_host.is_visible(),
+                "clicking local device card must open CurrentDeviceDialog"
+            );
+            let mut current_modal_boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(
+                ctrl.devices_modal_host.upcast_ref(),
+                &mut current_modal_boxes,
+            );
+            let modal_card = current_modal_boxes
+                .iter()
+                .find(|b| b.has_css_class("cp-devices-modal-card"))
+                .expect("expected CurrentDeviceDialog modal card");
+            let modal_card_controllers = modal_card.observe_controllers();
+            for i in 0..modal_card_controllers.n_items() {
+                if let Some(obj) = modal_card_controllers.item(i) {
+                    assert!(
+                        !obj.is::<gtk4::GestureClick>(),
+                        "modal card must not attach GestureClick that cancels child GtkButton clicks"
+                    );
+                }
+            }
+            let mut current_modal_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(modal_card.upcast_ref(), &mut current_modal_btns);
+            let close_btn = current_modal_btns
+                .into_iter()
+                .find(|b| b.has_css_class("cp-dialog-close-btn"))
+                .expect("CurrentDeviceDialog must render a close button");
+            assert!(is_inside_devices_modal_card(
+                Some(close_btn.clone().upcast()),
+                ctrl.devices_modal_host.upcast_ref()
+            ));
+            assert!(!is_inside_devices_modal_card(
+                Some(ctrl.devices_modal_host.clone().upcast()),
+                ctrl.devices_modal_host.upcast_ref()
+            ));
+            close_btn.emit_clicked();
+            while ctx.iteration(false) {}
+            assert!(
+                !ctrl.devices_modal_host.is_visible(),
+                "clicking CurrentDeviceDialog close button must dismiss the modal"
+            );
+
             assert!(local_main_btn.grab_focus());
             let mut reached_paired_main = false;
             let mut reached_paired_trailing = false;
@@ -3850,9 +3968,18 @@ pub(crate) mod tests {
                 "DevicesSnapshot update must update Pairing v3 modal in place"
             );
 
-            // Clearing unverified_device must close the modal overlay completely (no stale AddDevice form)
+            // Clearing unverified_device must close the modal overlay completely (no stale AddDevice form).
+            // Also verify remote `show_pairing_code_seq` + incoming acceptor token keeps the current
+            // route (even a non-Devices page such as Settings) instead of jumping to PairingCode,
+            // while displaying TokenPopupOverlay over it (1:1 macOS/Windows).
+            ctrl.navigate_and_clear_stack(MainWindowRoute::Settings, None);
+            assert_eq!(
+                ctrl.router.borrow().current_route(),
+                MainWindowRoute::Settings
+            );
             let mut snap_token = devices_snap.clone();
             snap_token.revision += 2;
+            snap_token.show_pairing_code_seq += 1;
             snap_token.pairing_sessions = vec![PairingSessionViewModel {
                 session_id: "acc-1".to_owned(),
                 role: PairingRole::Acceptor,
@@ -3866,6 +3993,11 @@ pub(crate) mod tests {
                 created_at: now,
             }];
             ctrl.handle_devices_snapshot(snap_token);
+            assert_eq!(
+                ctrl.router.borrow().current_route(),
+                MainWindowRoute::Settings,
+                "remote showPairingCode + incoming acceptor token must keep current route instead of jumping to PairingCode"
+            );
             assert!(
                 !ctrl.devices_modal_host.is_visible(),
                 "clearing unverified_device must not resurface a stale AddDevice form"
@@ -3888,6 +4020,7 @@ pub(crate) mod tests {
                     .any(|b| b.has_css_class("cp-token-progress-fill")),
                 "expected draining progress bar in TokenPopupOverlay"
             );
+            ctrl.navigate_and_clear_stack(MainWindowRoute::Devices, None);
 
             // Regression (P1): Tab traversal + keyboard activation (GtkWidget::activate, bound to
             // Return/Space on GtkButton) opens NearbyDeviceDetail and DeviceDetail cleanly.
@@ -3917,6 +4050,29 @@ pub(crate) mod tests {
                 .filter(|b| b.has_css_class("cp-device-card"))
                 .collect();
             assert_eq!(all_cards.len(), 3, "expected local + online + nearby cards");
+            let layout_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < layout_deadline {
+                while ctx.iteration(false) {}
+                if all_cards.iter().all(|c| c.height() > 0) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(
+                all_cards[0].height(),
+                initial_card_heights[0],
+                "local device card height must stay constant when nearby devices appear"
+            );
+            assert_eq!(
+                all_cards[1].height(),
+                initial_card_heights[1],
+                "paired device card height must stay constant when nearby devices appear"
+            );
+            assert!(
+                !all_cards[2].vexpands() && (64..=96).contains(&all_cards[2].height()),
+                "nearby device card must stay at natural row height (got {}px)",
+                all_cards[2].height()
+            );
 
             let mut nearby_btns: Vec<gtk4::Button> = Vec::new();
             collect_widgets(all_cards[2].upcast_ref(), &mut nearby_btns);

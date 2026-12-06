@@ -172,6 +172,8 @@ pub fn build_devices_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     // clearance so the last item never hides behind the bottom-right floating Add button.
     list.set_margin_bottom(64);
     list.set_hexpand(true);
+    list.set_vexpand(false);
+    list.set_valign(gtk4::Align::Start);
 
     let devices_opt = ctrl.devices.borrow().clone();
     let Some(snapshot) = devices_opt else {
@@ -264,6 +266,9 @@ pub fn build_device_detail_page(
     app_instance_id: &str,
 ) -> gtk4::Widget {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 24);
+    root.set_hexpand(true);
+    root.set_vexpand(false);
+    root.set_valign(gtk4::Align::Start);
     let device = ctrl.paired_device(app_instance_id);
 
     let Some(dev) = device else {
@@ -318,6 +323,9 @@ pub fn build_nearby_device_detail_page(
     app_instance_id: &str,
 ) -> gtk4::Widget {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 24);
+    root.set_hexpand(true);
+    root.set_vexpand(false);
+    root.set_valign(gtk4::Align::Start);
     let device = ctrl.nearby_device(app_instance_id);
 
     let Some(dev) = device else {
@@ -563,6 +571,8 @@ fn device_card_container(
     let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     card.add_css_class("cp-device-card");
     card.set_hexpand(true);
+    card.set_vexpand(false);
+    card.set_valign(gtk4::Align::Start);
 
     primary.set_hexpand(true);
     primary.set_halign(gtk4::Align::Fill);
@@ -576,8 +586,9 @@ fn device_card_container(
             main_btn.add_css_class("cp-has-trailing");
         }
         main_btn.set_hexpand(true);
-        main_btn.set_vexpand(true);
+        main_btn.set_vexpand(false);
         main_btn.set_halign(gtk4::Align::Fill);
+        main_btn.set_valign(gtk4::Align::Fill);
         main_btn.set_cursor_from_name(Some("pointer"));
         main_btn.set_child(Some(&primary));
         main_btn.connect_clicked(move |_| cb());
@@ -1294,6 +1305,8 @@ fn build_sync_control_row(
     let tile = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     tile.add_css_class("cp-sync-icon-tile");
     tile.set_size_request(48, 48);
+    tile.set_hexpand(false);
+    tile.set_vexpand(false);
     tile.set_halign(gtk4::Align::Start);
     tile.set_valign(gtk4::Align::Center);
     let ic = icon_image(icon, 22);
@@ -1521,6 +1534,8 @@ pub fn build_pairing_code_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
     let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     badge.add_css_class("cp-pairing-scanner-badge");
     badge.set_size_request(48, 48);
+    badge.set_hexpand(false);
+    badge.set_vexpand(false);
     badge.set_halign(gtk4::Align::Center);
     let badge_ic = icon_image(CrossPasteIcon::QrCodeScanner, 32);
     badge_ic.set_halign(gtk4::Align::Center);
@@ -1562,6 +1577,8 @@ pub fn build_pairing_code_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
     let qr_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     qr_box.add_css_class("cp-pairing-qr-box");
     qr_box.set_size_request(QR_DISPLAY_SIZE, QR_DISPLAY_SIZE);
+    qr_box.set_hexpand(false);
+    qr_box.set_vexpand(false);
     qr_box.set_halign(gtk4::Align::Center);
     qr_box.set_valign(gtk4::Align::Center);
     qr_box.set_margin_top(16);
@@ -2091,14 +2108,6 @@ fn wrap_modal_card(content: &gtk4::Widget) -> gtk4::Box {
     card.set_size_request(380, -1);
     card.append(content);
 
-    // Absorb pointer clicks inside the modal card so backdrop scrim clicks do not dismiss it.
-    let stop_click = gtk4::GestureClick::new();
-    stop_click.set_button(0);
-    stop_click.connect_pressed(|g, _, _, _| {
-        g.set_state(gtk4::EventSequenceState::Claimed);
-    });
-    card.add_controller(stop_click);
-
     center.append(&card);
     center
 }
@@ -2627,6 +2636,8 @@ pub fn build_pairing_v3_trust_modal(
             TokenViewMetrics::DIGIT_BOX_WIDTH,
             TokenViewMetrics::DIGIT_BOX_HEIGHT,
         );
+        digit_box.set_hexpand(false);
+        digit_box.set_vexpand(false);
         digit_box.set_valign(gtk4::Align::Center);
 
         let digit_lbl = gtk4::Label::new(None);
@@ -3140,6 +3151,8 @@ fn build_acceptor_token_card(
                 TokenViewMetrics::DIGIT_BOX_WIDTH,
                 TokenViewMetrics::DIGIT_BOX_HEIGHT,
             );
+            box_w.set_hexpand(false);
+            box_w.set_vexpand(false);
             let mut buf = [0u8; 4];
             let lbl = gtk4::Label::new(Some(ch.encode_utf8(&mut buf)));
             lbl.add_css_class("cp-pin-digit-lbl");
