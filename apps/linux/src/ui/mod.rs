@@ -229,6 +229,13 @@ struct OcrOutcome {
     written_to_clipboard: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShortcutSettingToggle {
+    PastePanelButton,
+    PasteboardMonitoring,
+    EncryptSync,
+}
+
 enum UiEvent {
     Lifecycle(HostLifecycleState),
     TailFetched {
@@ -264,6 +271,10 @@ enum UiEvent {
     HotkeyConflicts(HashSet<ShortcutAction>),
     KdeShortcutsBackendReady(bool),
     KdeKeymapChanged,
+    SettingToggleFinished {
+        toggle: ShortcutSettingToggle,
+        result: Result<(Box<SettingsSnapshot>, bool), UiError>,
+    },
     WaylandShortcutsState(WaylandShortcutsSnapshot),
     HideSearchForAutoPaste,
     OcrFinished(Result<Option<OcrOutcome>, OcrFailure>),
@@ -546,6 +557,8 @@ struct ShellController {
     hotkey_conflicts_state: RefCell<HashSet<ShortcutAction>>,
     wayland_suppression: Option<Arc<HotkeySuppression>>,
     pending_cli_triggers: RefCell<VecDeque<GlobalHotkeyTrigger>>,
+    pending_setting_toggles: RefCell<VecDeque<ShortcutSettingToggle>>,
+    setting_toggle_in_flight: Cell<bool>,
     has_initial_settings: Cell<bool>,
     has_initial_shortcuts: Cell<bool>,
     network_monitor: RefCell<Option<LinuxNetworkWakeMonitor>>,
@@ -983,6 +996,8 @@ impl ShellController {
             hotkey_conflicts_state: RefCell::new(HashSet::new()),
             wayland_suppression,
             pending_cli_triggers: RefCell::new(VecDeque::new()),
+            pending_setting_toggles: RefCell::new(VecDeque::new()),
+            setting_toggle_in_flight: Cell::new(false),
             has_initial_settings: Cell::new(false),
             has_initial_shortcuts: Cell::new(false),
             network_monitor: RefCell::new(None),
@@ -2457,6 +2472,70 @@ impl ShellController {
                         kde.update_shortcuts(&snapshot);
                     }
                 }
+                UiEvent::SettingToggleFinished { toggle, result } => {
+                    self.setting_toggle_in_flight.set(false);
+                    match result {
+                        Ok((snapshot, next_enabled)) => {
+                            self.handle_settings_snapshot(*snapshot);
+                            match toggle {
+                                ShortcutSettingToggle::PastePanelButton => {}
+                                ShortcutSettingToggle::PasteboardMonitoring => {
+                                    self.play_sound(if next_enabled {
+                                        SoundEffect::EnablePasteboardListening
+                                    } else {
+                                        SoundEffect::DisablePasteboardListening
+                                    });
+                                    let title = self.translate("clipboard_monitoring");
+                                    let status_label = if next_enabled {
+                                        self.translate("available")
+                                    } else {
+                                        self.translate("unavailable")
+                                    };
+                                    self.notify_visible_or_desktop(
+                                        "toggle-monitoring",
+                                        &title,
+                                        Some(&status_label),
+                                        NotificationMessageType::Info,
+                                        2_500,
+                                    );
+                                }
+                                ShortcutSettingToggle::EncryptSync => {
+                                    let title = self.translate("encrypted_sync");
+                                    let status_label = if next_enabled {
+                                        self.translate("available")
+                                    } else {
+                                        self.translate("unavailable")
+                                    };
+                                    self.notify_visible_or_desktop(
+                                        "toggle-encrypt",
+                                        &title,
+                                        Some(&status_label),
+                                        NotificationMessageType::Info,
+                                        2_500,
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let prefix = match toggle {
+                                ShortcutSettingToggle::PastePanelButton => {
+                                    "Failed to toggle floating paste panel button"
+                                }
+                                ShortcutSettingToggle::PasteboardMonitoring => {
+                                    "Failed to toggle clipboard monitoring"
+                                }
+                                ShortcutSettingToggle::EncryptSync => "Failed to toggle encryption",
+                            };
+                            self.show_toast(
+                                &format!("{prefix}: {err}"),
+                                None,
+                                NotificationMessageType::Error,
+                                4_000,
+                            );
+                        }
+                    }
+                    self.pump_next_setting_toggle();
+                }
                 UiEvent::WaylandShortcutsState(state) => {
                     *self.wayland_shortcuts_state.borrow_mut() = state.clone();
                     if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
@@ -3506,31 +3585,7 @@ impl ShellController {
                 {
                     return;
                 }
-                let Some(host) = self.lifecycle.active_host() else {
-                    return;
-                };
-                let next_visible = {
-                    let mut settings_ref = self.last_settings.borrow_mut();
-                    let next = !settings_ref
-                        .as_ref()
-                        .is_some_and(|s| s.show_paste_panel_button);
-                    if let Some(s) = settings_ref.as_mut() {
-                        s.show_paste_panel_button = next;
-                    }
-                    next
-                };
-                let events = self.events.clone();
-                std::thread::spawn(move || {
-                    let patch = SettingsPatch {
-                        show_paste_panel_button: Some(next_visible),
-                        ..Default::default()
-                    };
-                    if let Err(err) = host.update_settings(patch) {
-                        events.post(UiEvent::SimpleError(format!(
-                            "Failed to toggle floating paste panel button: {err}"
-                        )));
-                    }
-                });
+                self.enqueue_setting_toggle(ShortcutSettingToggle::PastePanelButton);
             }
             ShortcutAction::HideWindow => {
                 // Never hide the Search Window mid-IME composition.
@@ -3589,89 +3644,74 @@ impl ShellController {
                 );
             }
             ShortcutAction::TogglePasteboardMonitoring => {
-                let Some(host) = self.lifecycle.active_host() else {
-                    return;
-                };
-                let next_enabled = {
-                    let mut settings_ref = self.last_settings.borrow_mut();
-                    let next = !settings_ref
-                        .as_ref()
-                        .is_some_and(|s| s.enable_pasteboard_listening);
-                    if let Some(s) = settings_ref.as_mut() {
-                        s.enable_pasteboard_listening = next;
-                    }
-                    next
-                };
-                self.play_sound(if next_enabled {
-                    SoundEffect::EnablePasteboardListening
-                } else {
-                    SoundEffect::DisablePasteboardListening
-                });
-                let title = self.translate("clipboard_monitoring");
-                let status_label = if next_enabled {
-                    self.translate("available")
-                } else {
-                    self.translate("unavailable")
-                };
-                self.notify_visible_or_desktop(
-                    "toggle-monitoring",
-                    &title,
-                    Some(&status_label),
-                    NotificationMessageType::Info,
-                    2_500,
-                );
-                let events = self.events.clone();
-                std::thread::spawn(move || {
-                    let patch = SettingsPatch {
-                        enable_pasteboard_listening: Some(next_enabled),
-                        ..Default::default()
-                    };
-                    if let Err(err) = host.update_settings(patch) {
-                        events.post(UiEvent::SimpleError(format!(
-                            "Failed to toggle clipboard monitoring: {err}"
-                        )));
-                    }
-                });
+                self.enqueue_setting_toggle(ShortcutSettingToggle::PasteboardMonitoring);
             }
             ShortcutAction::ToggleEncrypt => {
-                let Some(host) = self.lifecycle.active_host() else {
-                    return;
-                };
-                let next_enabled = {
-                    let mut settings_ref = self.last_settings.borrow_mut();
-                    let next = !settings_ref.as_ref().is_some_and(|s| s.enable_encrypt_sync);
-                    if let Some(s) = settings_ref.as_mut() {
-                        s.enable_encrypt_sync = next;
-                    }
-                    next
-                };
-                let title = self.translate("encrypted_sync");
-                let status_label = if next_enabled {
-                    self.translate("available")
-                } else {
-                    self.translate("unavailable")
-                };
-                self.notify_visible_or_desktop(
-                    "toggle-encrypt",
-                    &title,
-                    Some(&status_label),
-                    NotificationMessageType::Info,
-                    2_500,
-                );
-                let events = self.events.clone();
-                std::thread::spawn(move || {
-                    let patch = SettingsPatch {
-                        enable_encrypt_sync: Some(next_enabled),
-                        ..Default::default()
-                    };
-                    if let Err(err) = host.update_settings(patch) {
-                        events.post(UiEvent::SimpleError(format!(
-                            "Failed to toggle encryption: {err}"
-                        )));
-                    }
-                });
+                self.enqueue_setting_toggle(ShortcutSettingToggle::EncryptSync);
             }
         }
+    }
+
+    fn enqueue_setting_toggle(&self, toggle: ShortcutSettingToggle) {
+        if self.lifecycle.active_host().is_none() {
+            return;
+        }
+        self.pending_setting_toggles.borrow_mut().push_back(toggle);
+        self.pump_next_setting_toggle();
+    }
+
+    fn pump_next_setting_toggle(&self) {
+        if self.setting_toggle_in_flight.get() {
+            return;
+        }
+        let Some(toggle) = self.pending_setting_toggles.borrow_mut().pop_front() else {
+            return;
+        };
+        let Some(host) = self.lifecycle.active_host() else {
+            self.pending_setting_toggles.borrow_mut().clear();
+            return;
+        };
+        self.setting_toggle_in_flight.set(true);
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = host.current_settings().and_then(|current| {
+                let (next_val, patch) = match toggle {
+                    ShortcutSettingToggle::PastePanelButton => {
+                        let next = !current.show_paste_panel_button;
+                        (
+                            next,
+                            SettingsPatch {
+                                show_paste_panel_button: Some(next),
+                                ..Default::default()
+                            },
+                        )
+                    }
+                    ShortcutSettingToggle::PasteboardMonitoring => {
+                        let next = !current.enable_pasteboard_listening;
+                        (
+                            next,
+                            SettingsPatch {
+                                enable_pasteboard_listening: Some(next),
+                                ..Default::default()
+                            },
+                        )
+                    }
+                    ShortcutSettingToggle::EncryptSync => {
+                        let next = !current.enable_encrypt_sync;
+                        (
+                            next,
+                            SettingsPatch {
+                                enable_encrypt_sync: Some(next),
+                                ..Default::default()
+                            },
+                        )
+                    }
+                };
+                let updated = host.update_settings(patch)?;
+                Ok((Box::new(updated), next_val))
+            });
+            events.post(UiEvent::SettingToggleFinished { toggle, result });
+        });
     }
 
     fn runnable_plugins_for_kind(&self, kind: PasteKind) -> Vec<PluginItemViewModel> {
