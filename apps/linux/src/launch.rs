@@ -4,6 +4,64 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crosspaste_ui_core::ShortcutAction;
+
+/// Parses a CLI `--trigger <action>` name into a triggerable [`ShortcutAction`].
+///
+/// Accepts the canonical snake_case keys (matching `ShortcutAction::as_key()`) as well as
+/// kebab-case aliases (e.g. `show-search`), case-insensitively. Excludes `ShortcutAction::Paste`.
+pub fn parse_trigger_action(raw: &str) -> Option<ShortcutAction> {
+    let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match normalized.as_str() {
+        "show_search" => Some(ShortcutAction::ShowSearch),
+        "show_main" => Some(ShortcutAction::ShowMain),
+        "show_paste_panel" => Some(ShortcutAction::ShowPastePanel),
+        "hide_window" => Some(ShortcutAction::HideWindow),
+        "paste_plain_text" => Some(ShortcutAction::PastePlainText),
+        "paste_primary_type" => Some(ShortcutAction::PastePrimaryType),
+        "paste_local_last" => Some(ShortcutAction::PasteLocalLast),
+        "paste_remote_last" => Some(ShortcutAction::PasteRemoteLast),
+        "toggle_pasteboard_monitoring" => Some(ShortcutAction::TogglePasteboardMonitoring),
+        "toggle_encrypt" => Some(ShortcutAction::ToggleEncrypt),
+        _ => None,
+    }
+}
+
+/// Formats a ready-to-paste desktop-shortcut command for invoking `action` via CLI IPC.
+pub fn format_trigger_command(action: ShortcutAction) -> String {
+    let exe_str = std::env::current_exe()
+        .ok()
+        .map(|exe| {
+            let target = resolve_relaunch_executable(
+                &exe,
+                std::env::var_os("APPIMAGE").as_deref(),
+                std::env::var_os("APPDIR").as_deref(),
+                std::env::var_os("APPIMAGE_EXTRACT_AND_RUN").as_deref(),
+            );
+            target.executable
+        })
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "crosspaste-linux".to_owned());
+
+    format_trigger_command_for_executable(&exe_str, action)
+}
+
+/// Pure helper formatting `<executable> --trigger <action_key>` with minimal POSIX quoting when
+/// the executable path contains whitespace or shell metacharacters.
+pub fn format_trigger_command_for_executable(executable: &str, action: ShortcutAction) -> String {
+    let needs_quotes = executable
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '`'));
+    let quoted_exe = if needs_quotes {
+        let escaped = executable.replace('\'', "'\\''");
+        format!("'{escaped}'")
+    } else {
+        executable.to_owned()
+    };
+    format!("{quoted_exe} --trigger {}", action.as_key())
+}
+
 /// Parsed CLI options for `crosspaste-linux`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LaunchOptions {
@@ -13,6 +71,8 @@ pub struct LaunchOptions {
     pub probe_session: bool,
     /// Print CLI usage information and exit.
     pub show_help: bool,
+    /// Trigger a global shortcut action on the running instance (or on startup).
+    pub trigger_action: Option<ShortcutAction>,
 }
 
 impl LaunchOptions {
@@ -22,11 +82,23 @@ impl LaunchOptions {
         S: AsRef<str>,
     {
         let mut options = Self::default();
-        for arg in args {
-            match arg.as_ref().to_ascii_lowercase().as_str() {
+        let mut iter = args.into_iter();
+        while let Some(arg) = iter.next() {
+            let s = arg.as_ref();
+            let lower = s.to_ascii_lowercase();
+            if let Some(val) = lower.strip_prefix("--trigger=") {
+                options.trigger_action = parse_trigger_action(val);
+                continue;
+            }
+            match lower.as_str() {
                 "--minimize" => options.start_minimized = true,
                 "--probe-session" => options.probe_session = true,
                 "-h" | "--help" => options.show_help = true,
+                "--trigger" => {
+                    if let Some(next_arg) = iter.next() {
+                        options.trigger_action = parse_trigger_action(next_arg.as_ref());
+                    }
+                }
                 _ => {}
             }
         }
@@ -37,9 +109,13 @@ impl LaunchOptions {
         "Usage: crosspaste-linux [OPTIONS]\n\
          \n\
          Options:\n\
-         \x20 --minimize        Start the service host without opening the history window\n\
-         \x20 --probe-session   Print detected Linux session capabilities and exit\n\
-         \x20 -h, --help        Show this help message"
+         \x20 --minimize             Start the service host without opening the history window\n\
+         \x20 --trigger <ACTION>     Trigger a global shortcut action on the running instance\n\
+         \x20                        (show_search, show_main, show_paste_panel, hide_window,\n\
+         \x20                        paste_plain_text, paste_primary_type, paste_local_last,\n\
+         \x20                        paste_remote_last, toggle_pasteboard_monitoring, toggle_encrypt)\n\
+         \x20 --probe-session        Print detected Linux session capabilities and exit\n\
+         \x20 -h, --help             Show this help message"
     }
 }
 
@@ -228,6 +304,44 @@ mod tests {
     fn parses_help_short_and_long() {
         assert!(LaunchOptions::parse(["crosspaste-linux", "-h"]).show_help);
         assert!(LaunchOptions::parse(["crosspaste-linux", "--help"]).show_help);
+    }
+
+    #[test]
+    fn parses_trigger_action_variants_and_formats_command() {
+        assert_eq!(
+            LaunchOptions::parse(["crosspaste-linux", "--trigger", "show_search"]).trigger_action,
+            Some(ShortcutAction::ShowSearch)
+        );
+        assert_eq!(
+            LaunchOptions::parse(["crosspaste-linux", "--trigger=show-main"]).trigger_action,
+            Some(ShortcutAction::ShowMain)
+        );
+        assert_eq!(
+            LaunchOptions::parse(["crosspaste-linux", "--TRIGGER=Paste_Plain_Text"]).trigger_action,
+            Some(ShortcutAction::PastePlainText)
+        );
+        assert_eq!(
+            LaunchOptions::parse(["crosspaste-linux", "--trigger", "paste"]).trigger_action,
+            None
+        );
+        assert_eq!(
+            LaunchOptions::parse(["crosspaste-linux", "--trigger", "unknown"]).trigger_action,
+            None
+        );
+        assert_eq!(
+            format_trigger_command_for_executable(
+                "/usr/bin/crosspaste-linux",
+                ShortcutAction::ShowSearch
+            ),
+            "/usr/bin/crosspaste-linux --trigger show_search"
+        );
+        assert_eq!(
+            format_trigger_command_for_executable(
+                "/home/user/My Apps/crosspaste-linux",
+                ShortcutAction::PastePlainText
+            ),
+            "'/home/user/My Apps/crosspaste-linux' --trigger paste_plain_text"
+        );
     }
 
     #[test]
