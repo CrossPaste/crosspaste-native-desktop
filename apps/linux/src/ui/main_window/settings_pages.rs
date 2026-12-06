@@ -23,8 +23,8 @@ use crate::ui::icons::icon_image;
 use crate::ui::main_window::widgets::{
     DIVIDER_INSET_COMPACT, DIVIDER_INSET_NORMAL, PopoverMenuOption, SettingCounterHandle,
     SettingRowOptions, apply_inline_css, circle_remove_button, compact_checkbox_row,
-    open_file_chooser_in_dir, open_folder_chooser, platform_icon, row_divider, section_header,
-    segmented_control, setting_counter_control, setting_dropdown_button, setting_list_item,
+    open_file_chooser_in_dir, open_folder_chooser, row_divider, section_header, segmented_control,
+    setting_counter_control, setting_dropdown_button, setting_list_item,
     setting_list_item_with_options, setting_popover_nav_row, setting_section_card,
     setting_switch_item, setting_switch_item_with_options, show_confirm_dialog, theme_mode_slider,
 };
@@ -1262,32 +1262,13 @@ pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
             0,
         ));
     } else {
+        let list = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         for dev in blocked {
-            let unblock_btn = gtk4::Button::with_label(&ctrl.translate("remove_blacklist"));
-            unblock_btn.add_css_class("cp-tonal-btn");
-            let host = ctrl.lifecycle.active_host();
-            let id = dev.app_instance_id.clone();
-            unblock_btn.connect_clicked(move |_| {
-                if let Some(h) = host.clone() {
-                    let id_c = id.clone();
-                    std::thread::spawn(move || {
-                        let _ = h.unblock_device(&id_c);
-                    });
-                }
-            });
-            root.append(&setting_section_card(
-                vec![setting_list_item_with_options(
-                    Some((platform_icon(dev.platform_kind), palette.icon_colors.red)),
-                    &dev.device_name,
-                    Some(&dev.platform_display_name),
-                    Some(unblock_btn.upcast()),
-                    false,
-                    small_opts,
-                    None,
-                )],
-                DIVIDER_INSET_NORMAL,
-            ));
+            list.append(
+                &crate::ui::main_window::devices_pages::build_blocked_device_row_card(ctrl, &dev),
+            );
         }
+        root.append(&list);
     }
 
     root.upcast()
