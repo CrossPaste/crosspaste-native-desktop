@@ -1251,6 +1251,13 @@ button.cp-setting-row.cp-setting-row-small {{
     padding: 6px 16px;
 }}
 
+/* Total min-height 44px = 28px content + 8px*2 padding (matches macOS/Windows 44px Source Control exclusion & candidate rows) */
+.cp-setting-row.cp-source-exclusion-row,
+button.cp-setting-row.cp-source-exclusion-row {{
+    min-height: 28px;
+    padding: 8px 16px;
+}}
+
 .cp-setting-row.cp-about-row,
 button.cp-setting-row.cp-about-row {{
     min-height: 48px;
@@ -4011,6 +4018,12 @@ mod tests {
         );
         assert!(small.contains("min-height: 36px;"));
         assert!(small.contains("padding: 6px 16px;"));
+
+        let source_exclusion = block_for(
+            ".cp-setting-row.cp-source-exclusion-row,\nbutton.cp-setting-row.cp-source-exclusion-row {",
+        );
+        assert!(source_exclusion.contains("min-height: 28px;"));
+        assert!(source_exclusion.contains("padding: 8px 16px;"));
 
         let theme_slider = block_for(".cp-theme-slider {");
         assert!(theme_slider.contains("min-height: 28px;"));

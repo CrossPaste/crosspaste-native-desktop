@@ -616,7 +616,7 @@ pub fn build_source_control_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widge
         patterns_card.append(&row_divider(DIVIDER_INSET_NORMAL));
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
         row.add_css_class("cp-setting-row");
-        row.add_css_class("cp-setting-row-small");
+        row.add_css_class("cp-source-exclusion-row");
         row.set_valign(gtk4::Align::Center);
 
         let search_ic = icon_image(CrossPasteIcon::Search, 18);
@@ -666,7 +666,7 @@ pub fn build_source_control_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widge
         for app in &settings.source_exclusions {
             let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
             row.add_css_class("cp-setting-row");
-            row.add_css_class("cp-setting-row-small");
+            row.add_css_class("cp-source-exclusion-row");
             row.set_valign(gtk4::Align::Center);
 
             row.append(&build_source_app_icon_widget(ctrl, app, 28));
@@ -808,7 +808,7 @@ pub fn build_exclude_app_picker_modal(ctrl: &Rc<MainWindowController>) -> gtk4::
 
             let btn = gtk4::Button::new();
             btn.add_css_class("cp-setting-row");
-            btn.add_css_class("cp-setting-row-small");
+            btn.add_css_class("cp-source-exclusion-row");
             let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
             inner.set_valign(gtk4::Align::Center);
             inner.append(&build_source_app_icon_widget(ctrl, &cand, 24));
