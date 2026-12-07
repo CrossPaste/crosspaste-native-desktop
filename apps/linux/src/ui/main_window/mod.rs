@@ -27,8 +27,8 @@ use crosspaste_ui_core::{
     NetworkInterfacesListener, NetworkInterfacesSnapshot, NetworkInterfacesSubscriptionHandle,
     NotificationCenterListener, NotificationCenterSnapshot, NotificationCenterSubscriptionHandle,
     NotificationMessageType, PairedDeviceViewModel, PairingSessionState, PairingV3UiError,
-    PairingV3UiResult, PasteKind, PluginEnableApproval, PluginListSnapshot, PluginsListener,
-    PluginsSubscriptionHandle, SettingsPatch, SettingsSnapshot, ShortcutAction,
+    PairingV3UiResult, PasteKind, PluginEnableApproval, PluginItemViewModel, PluginListSnapshot,
+    PluginsListener, PluginsSubscriptionHandle, SettingsPatch, SettingsSnapshot, ShortcutAction,
     ShortcutKeyViewModel, ShortcutUpdateResult, ShortcutsListener, ShortcutsSnapshot,
     ShortcutsSubscriptionHandle, StorageStatisticsViewModel, TextArg, ThemePalette,
     TransferProgressListener, UiError, UpdateCheckEvaluation, default_shortcuts_snapshot,
@@ -44,9 +44,12 @@ use crate::layout_metrics::{MonitorGeometry, select_active_monitor};
 use crate::lifecycle::AppLifecycleController;
 use crate::main_window_model::{
     ActiveDevicesDialog, CrossPasteWebUrl, ExportPageState, ImportPageState, MainWindowDropAction,
-    MainWindowMetrics, MainWindowRoute, MainWindowRouter, MainWindowTrigger, PairingTokenCardLogic,
+    MainWindowMetrics, MainWindowRoute, MainWindowRouter, MainWindowTrigger, McpExtensionConfig,
+    OcrLanguageSaveQueue, PairingTokenCardLogic, SHARE_COPY_BEFORE_OPEN_DELAY_MS, SharePlatform,
     StorageStatsRequestToken, StorageStatsRequestTracker, TokenViewMetrics, classify_dropped_paths,
-    effective_usable_logical_height, should_wake_on_pairing_code_seq,
+    effective_usable_logical_height, notification_relative_time_interval_ms,
+    plugin_consent_still_valid, should_apply_notification_snapshot, should_apply_settings_snapshot,
+    should_wake_on_pairing_code_seq,
 };
 use crate::session::DisplayServer;
 use crate::ui::icons::icon_image;
@@ -68,12 +71,48 @@ pub struct MainWindowCallbacks {
     pub on_configure_wayland_shortcuts: Rc<dyn Fn() -> bool>,
 }
 
+/// Linux local-only clipboard MIME marker matching `crosspaste_platform::linux::mime::CROSSPASTE_ORIGIN_MIME`.
+const CROSSPASTE_LOCAL_ONLY_MIME: &str = "application/x-crosspaste-origin";
+const CROSSPASTE_LOCAL_ONLY_MARKER: &[u8] = b"crosspaste";
+
+/// Confirmation payload for centered in-window confirmation modals (Storage clear/migration, etc.).
+#[derive(Clone)]
+pub struct PendingConfirmModal {
+    pub title: String,
+    pub body: String,
+    pub cancel_label: String,
+    pub confirm_label: String,
+    pub destructive: bool,
+    pub on_confirm: Rc<dyn Fn()>,
+}
+
+/// Active non-Devices centered in-window modal presented inside the Main Window scrim overlay.
+#[derive(Clone)]
+pub enum ActiveAppModal {
+    EnablePlugin(PluginItemViewModel),
+    ClearSavedNotifications,
+    SetShortcut {
+        action: ShortcutAction,
+    },
+    WaylandCliShortcut {
+        action: ShortcutAction,
+        portal_active: bool,
+    },
+    ExcludeAppPicker,
+    Confirm(PendingConfirmModal),
+}
+
 pub enum MainEvent {
     Devices(Box<DevicesSnapshot>),
     NetworkInterfaces(NetworkInterfacesSnapshot),
     Shortcuts(ShortcutsSnapshot),
     SavedNotifications(NotificationCenterSnapshot),
+    SavedNotificationsLoadResult(Result<NotificationCenterSnapshot, UiError>),
+    SavedNotificationsClearResult(Result<NotificationCenterSnapshot, UiError>),
     Plugins(PluginListSnapshot),
+    PluginsReloadFinished(Result<(), UiError>),
+    McpSettingsUpdateFinished(Result<Box<SettingsSnapshot>, String>),
+    OcrLanguageSaveFinished(Result<Box<SettingsSnapshot>, String>),
     StorageStats {
         token: StorageStatsRequestToken,
         result: Box<Result<StorageStatisticsViewModel, UiError>>,
@@ -113,6 +152,7 @@ pub enum MainEvent {
     MigrateFinished(Result<(), UiError>),
     ShortcutUpdated {
         action: ShortcutAction,
+        modal_seq: u64,
         result: Result<ShortcutUpdateResult, UiError>,
     },
     ActionError(String),
@@ -269,13 +309,26 @@ pub struct MainWindowController {
     pub hotkey_conflicts: RefCell<std::collections::HashSet<ShortcutAction>>,
     pub wayland_shortcuts: RefCell<WaylandShortcutsSnapshot>,
     pub saved_notifications: RefCell<Option<NotificationCenterSnapshot>>,
+    pub notifications_loaded: Cell<bool>,
+    pub notifications_load_failed: Cell<bool>,
+    pub notifications_clear_failed: Cell<bool>,
+    pub notifications_clearing: Cell<bool>,
     pub plugins: RefCell<Option<PluginListSnapshot>>,
+    pub plugins_reloading: Cell<bool>,
+    pub mcp_updating: Cell<bool>,
+    in_flight_mcp_toggle: Cell<Option<bool>>,
+    pending_mcp_toggle: Cell<Option<bool>>,
+    pending_mcp_copy: Cell<bool>,
+    ocr_save_queue: RefCell<OcrLanguageSaveQueue>,
     pub storage_stats: RefCell<Option<StorageStatisticsViewModel>>,
     pub storage_stats_tagged_only: Cell<bool>,
     storage_stats_tracker: RefCell<StorageStatsRequestTracker>,
     active_storage_stats_table: RefCell<Option<settings_pages::ActiveStorageStatsTable>>,
     active_storage_counters: RefCell<Option<settings_pages::ActiveStorageCounters>>,
     active_network_counters: RefCell<Option<settings_pages::ActiveNetworkCounters>>,
+    active_mcp_page: RefCell<Option<secondary_pages::ActiveMcpPageHandle>>,
+    active_notification_center: RefCell<Option<secondary_pages::ActiveNotificationCenterHandle>>,
+    active_set_shortcut_modal: RefCell<Option<secondary_pages::ActiveSetShortcutModal>>,
     pub active_pairing_code_view: RefCell<Option<devices_pages::ActivePairingCodeView>>,
     active_transfer_bottom_bar: RefCell<Option<transfer_pages::TransferBottomBarHandle>>,
     active_export_chips: RefCell<Option<transfer_pages::ActiveExportChipsHandle>>,
@@ -295,9 +348,13 @@ pub struct MainWindowController {
     pub import_state: RefCell<ImportPageState>,
     pub is_migrating: Cell<bool>,
 
-    // Devices modal, floating token popup, and single-device refresh state
+    // Devices modal, generic in-window app modal, floating token popup, and single-device refresh state
     active_devices_dialog: RefCell<Option<ActiveDevicesDialog>>,
     rendered_devices_dialog: RefCell<Option<ActiveDevicesDialog>>,
+    active_app_modal: RefCell<Option<ActiveAppModal>>,
+    app_modal_seq: Cell<u64>,
+    rendered_app_modal_seq: Cell<Option<u64>>,
+    app_modal_cleanup: RefCell<Option<Rc<dyn Fn()>>>,
     active_add_device_modal: RefCell<Option<devices_pages::ActiveAddDeviceModal>>,
     add_device_dialog_seq: Cell<u64>,
     in_flight_add_device_seq: Cell<Option<u64>>,
@@ -314,6 +371,8 @@ pub struct MainWindowController {
     pairing_countdown_source: RefCell<Option<glib::SourceId>>,
     acceptance_renew_source: RefCell<Option<glib::SourceId>>,
     storage_stats_refresh_source: RefCell<Option<glib::SourceId>>,
+    notification_time_refresh_source: RefCell<Option<glib::SourceId>>,
+    share_pending_source: RefCell<Option<glib::SourceId>>,
     height_preview_hide_source: RefCell<Option<glib::SourceId>>,
     height_commit_debounce: RefCell<Option<glib::SourceId>>,
     pending_search_height: Cell<Option<u32>>,
@@ -551,13 +610,26 @@ impl MainWindowController {
             hotkey_conflicts: RefCell::new(std::collections::HashSet::new()),
             wayland_shortcuts: RefCell::new(WaylandShortcutsSnapshot::default()),
             saved_notifications: RefCell::new(None),
+            notifications_loaded: Cell::new(false),
+            notifications_load_failed: Cell::new(false),
+            notifications_clear_failed: Cell::new(false),
+            notifications_clearing: Cell::new(false),
             plugins: RefCell::new(None),
+            plugins_reloading: Cell::new(false),
+            mcp_updating: Cell::new(false),
+            in_flight_mcp_toggle: Cell::new(None),
+            pending_mcp_toggle: Cell::new(None),
+            pending_mcp_copy: Cell::new(false),
+            ocr_save_queue: RefCell::new(OcrLanguageSaveQueue::default()),
             storage_stats: RefCell::new(None),
             storage_stats_tagged_only: Cell::new(false),
             storage_stats_tracker: RefCell::new(StorageStatsRequestTracker::default()),
             active_storage_stats_table: RefCell::new(None),
             active_storage_counters: RefCell::new(None),
             active_network_counters: RefCell::new(None),
+            active_mcp_page: RefCell::new(None),
+            active_notification_center: RefCell::new(None),
+            active_set_shortcut_modal: RefCell::new(None),
             active_pairing_code_view: RefCell::new(None),
             active_transfer_bottom_bar: RefCell::new(None),
             active_export_chips: RefCell::new(None),
@@ -576,6 +648,10 @@ impl MainWindowController {
             is_migrating: Cell::new(false),
             active_devices_dialog: RefCell::new(None),
             rendered_devices_dialog: RefCell::new(None),
+            active_app_modal: RefCell::new(None),
+            app_modal_seq: Cell::new(0),
+            rendered_app_modal_seq: Cell::new(None),
+            app_modal_cleanup: RefCell::new(None),
             active_add_device_modal: RefCell::new(None),
             add_device_dialog_seq: Cell::new(0),
             in_flight_add_device_seq: Cell::new(None),
@@ -592,6 +668,8 @@ impl MainWindowController {
             pairing_countdown_source: RefCell::new(None),
             acceptance_renew_source: RefCell::new(None),
             storage_stats_refresh_source: RefCell::new(None),
+            notification_time_refresh_source: RefCell::new(None),
+            share_pending_source: RefCell::new(None),
             height_preview_hide_source: RefCell::new(None),
             height_commit_debounce: RefCell::new(None),
             pending_search_height: Cell::new(None),
@@ -669,6 +747,10 @@ impl MainWindowController {
                         if !ctrl.is_add_device_busy() {
                             ctrl.close_devices_dialog();
                         }
+                        return glib::Propagation::Stop;
+                    }
+                    if ctrl.active_app_modal.borrow().is_some() {
+                        ctrl.close_app_modal();
                         return glib::Propagation::Stop;
                     }
                     if ctrl.router.borrow().can_navigate_back() {
@@ -980,11 +1062,25 @@ impl MainWindowController {
                 .sync_default_limit_if_unset(s.max_sync_file_size_mib);
         }
 
-        // Entering NotificationCenter refreshes saved notifications.
-        if next == MainWindowRoute::NotificationCenter
-            && let Some(host) = self.lifecycle.active_host()
+        // Leaving McpSettings discards any queued copy-after-save action.
+        if prev == MainWindowRoute::McpSettings && next != MainWindowRoute::McpSettings {
+            self.pending_mcp_copy.set(false);
+        }
+
+        // Leaving Share cancels any pending delayed share action (1:1 macOS/Windows).
+        if prev == MainWindowRoute::Share && next != MainWindowRoute::Share {
+            self.cancel_pending_share_action();
+        }
+
+        // Entering/leaving NotificationCenter manages async load + relative-time timer.
+        if prev == MainWindowRoute::NotificationCenter
+            && next != MainWindowRoute::NotificationCenter
         {
-            let _ = host.load_saved_notifications();
+            self.stop_notification_time_refresh();
+        }
+        if next == MainWindowRoute::NotificationCenter {
+            self.spawn_load_saved_notifications();
+            self.reschedule_notification_time_refresh();
         }
 
         self.render_all();
@@ -993,13 +1089,137 @@ impl MainWindowController {
     fn on_window_hidden(&self) {
         self.stop_pairing_code_session();
         self.stop_storage_stats_refresh();
+        self.stop_notification_time_refresh();
+        self.pending_mcp_copy.set(false);
+        self.cancel_pending_share_action();
         self.end_search_height_preview();
+        if self.active_app_modal.borrow_mut().take().is_some() {
+            self.run_app_modal_cleanup();
+            self.active_set_shortcut_modal.borrow_mut().take();
+            self.rendered_app_modal_seq.set(None);
+            if self.active_pairing_modal.borrow().is_none()
+                && self.active_devices_dialog.borrow().is_none()
+            {
+                clear_box(&self.devices_modal_host);
+                self.devices_modal_open.set(false);
+                self.devices_modal_host.set_visible(false);
+                self.main_row.set_can_focus(true);
+                self.main_row.set_can_target(true);
+            }
+        }
     }
 
     pub fn hide_window(&self) {
         self.on_window_hidden();
         self.window.set_visible(false);
         (self.callbacks.on_hidden)();
+    }
+
+    fn reschedule_notification_time_refresh(self: &Rc<Self>) {
+        self.stop_notification_time_refresh();
+        if self.router.borrow().current_route() != MainWindowRoute::NotificationCenter {
+            return;
+        }
+        let newest_ms = self
+            .saved_notifications
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.entries.first())
+            .map(|e| e.created_at_ms);
+        let Some(newest_ms) = newest_ms else {
+            return;
+        };
+        let interval_ms = notification_relative_time_interval_ms(newest_ms, now_epoch_ms());
+        let ctrl_weak = Rc::downgrade(self);
+        let src = glib::timeout_add_local_once(Duration::from_millis(interval_ms), move || {
+            let Some(ctrl) = ctrl_weak.upgrade() else {
+                return;
+            };
+            ctrl.notification_time_refresh_source.borrow_mut().take();
+            if !ctrl.window.is_visible()
+                || ctrl.router.borrow().current_route() != MainWindowRoute::NotificationCenter
+            {
+                return;
+            }
+            if let Some(host) = ctrl.lifecycle.active_host() {
+                let refreshed = host.current_saved_notifications();
+                if ctrl.apply_saved_notifications_snapshot(refreshed) {
+                    // Update relative-time labels in place so keyboard focus on buttons (such as
+                    // "Clear all") is preserved across 1s/30s ticks.
+                    if !ctrl.sync_notification_relative_times_in_place() {
+                        ctrl.render_content();
+                    }
+                }
+            }
+            ctrl.reschedule_notification_time_refresh();
+        });
+        *self.notification_time_refresh_source.borrow_mut() = Some(src);
+    }
+
+    /// Applies `snapshot` only if its revision does not regress behind the currently held snapshot.
+    /// Returns `true` when `saved_notifications` was updated.
+    pub fn apply_saved_notifications_snapshot(&self, snapshot: NotificationCenterSnapshot) -> bool {
+        let should_apply = should_apply_notification_snapshot(
+            self.saved_notifications.borrow().as_ref(),
+            &snapshot,
+        );
+        if !should_apply {
+            return false;
+        }
+        let loaded = snapshot.loaded;
+        *self.saved_notifications.borrow_mut() = Some(snapshot);
+        if loaded {
+            self.notifications_loaded.set(true);
+            self.notifications_load_failed.set(false);
+        }
+        true
+    }
+
+    pub fn sync_notification_relative_times_in_place(&self) -> bool {
+        let snap = self.saved_notifications.borrow();
+        let Some(entries) = snap.as_ref().map(|s| s.entries.as_slice()) else {
+            return false;
+        };
+        self.active_notification_center
+            .borrow()
+            .as_ref()
+            .is_some_and(|handle| handle.update_relative_times(entries))
+    }
+
+    pub fn apply_settings_snapshot(&self, snapshot: SettingsSnapshot) -> bool {
+        if !should_apply_settings_snapshot(self.settings.borrow().as_ref(), &snapshot) {
+            return false;
+        }
+        *self.settings.borrow_mut() = Some(snapshot);
+        true
+    }
+
+    pub fn effective_mcp_server_enabled(&self, persisted: bool) -> bool {
+        self.pending_mcp_toggle
+            .get()
+            .or_else(|| self.in_flight_mcp_toggle.get())
+            .unwrap_or(persisted)
+    }
+
+    pub fn sync_mcp_page_in_place(&self, settings: &SettingsSnapshot, force_port: bool) -> bool {
+        let updating = self.mcp_updating.get();
+        let effective_enabled = self.effective_mcp_server_enabled(settings.enable_mcp_server);
+        self.active_mcp_page
+            .borrow()
+            .as_ref()
+            .is_some_and(|handle| handle.sync(settings, effective_enabled, updating, force_port))
+    }
+
+    fn stop_notification_time_refresh(&self) {
+        if let Some(src) = self.notification_time_refresh_source.borrow_mut().take() {
+            src.remove();
+        }
+    }
+
+    pub fn cancel_pending_share_action(&self) {
+        if let Some(src) = self.share_pending_source.borrow_mut().take() {
+            src.remove();
+        }
     }
 
     fn start_storage_stats_refresh(self: &Rc<Self>) {
@@ -1171,7 +1391,9 @@ impl MainWindowController {
 
     pub fn on_settings_updated(self: &Rc<Self>, snapshot: SettingsSnapshot) {
         let prev = self.settings.borrow().clone();
-        *self.settings.borrow_mut() = Some(snapshot.clone());
+        if !self.apply_settings_snapshot(snapshot.clone()) {
+            return;
+        }
         let export_limit_synced = self
             .export_state
             .borrow_mut()
@@ -1216,6 +1438,12 @@ impl MainWindowController {
             })
             && self.sync_network_counters_in_place(&snapshot)
         {
+            return;
+        }
+        if route == MainWindowRoute::McpSettings && self.sync_mcp_page_in_place(&snapshot, false) {
+            return;
+        }
+        if route == MainWindowRoute::OcrSettings && self.ocr_save_queue.borrow().is_busy() {
             return;
         }
         if matches!(
@@ -1552,15 +1780,177 @@ impl MainWindowController {
                     }
                 }
                 MainEvent::SavedNotifications(snapshot) => {
-                    *self.saved_notifications.borrow_mut() = Some(snapshot);
-                    self.render_decoration_bar();
+                    if self.apply_saved_notifications_snapshot(snapshot) {
+                        self.render_decoration_bar();
+                        if self.router.borrow().current_route()
+                            == MainWindowRoute::NotificationCenter
+                        {
+                            if !self.sync_notification_relative_times_in_place() {
+                                self.render_content();
+                            }
+                            self.reschedule_notification_time_refresh();
+                        }
+                    }
+                }
+                MainEvent::SavedNotificationsLoadResult(res) => match res {
+                    Ok(snapshot) => {
+                        let was_loaded = self.notifications_loaded.get();
+                        let had_load_failed = self.notifications_load_failed.get();
+                        let applied = self.apply_saved_notifications_snapshot(snapshot);
+                        self.notifications_loaded.set(true);
+                        self.notifications_load_failed.set(false);
+                        if applied {
+                            self.render_decoration_bar();
+                        }
+                        if self.router.borrow().current_route()
+                            == MainWindowRoute::NotificationCenter
+                        {
+                            let needs_render = !was_loaded
+                                || had_load_failed
+                                || (applied && !self.sync_notification_relative_times_in_place());
+                            if needs_render {
+                                self.render_content();
+                            }
+                            self.reschedule_notification_time_refresh();
+                        }
+                    }
+                    Err(_) => {
+                        if !self.notifications_loaded.get() {
+                            self.notifications_load_failed.set(true);
+                        }
+                        if self.router.borrow().current_route()
+                            == MainWindowRoute::NotificationCenter
+                        {
+                            self.render_content();
+                        }
+                    }
+                },
+                MainEvent::SavedNotificationsClearResult(res) => {
+                    self.notifications_clearing.set(false);
+                    match res {
+                        Ok(snapshot) => {
+                            let applied = self.apply_saved_notifications_snapshot(snapshot);
+                            self.notifications_loaded.set(true);
+                            self.notifications_clear_failed.set(false);
+                            if applied {
+                                self.render_decoration_bar();
+                            }
+                        }
+                        Err(_) => {
+                            self.notifications_clear_failed.set(true);
+                        }
+                    }
                     if self.router.borrow().current_route() == MainWindowRoute::NotificationCenter {
                         self.render_content();
+                        self.reschedule_notification_time_refresh();
                     }
                 }
                 MainEvent::Plugins(snapshot) => {
+                    // Manifest drift guard: dismiss an open EnablePlugin consent modal if the
+                    // plugin manifest or eligibility changed since the dialog was opened.
+                    let should_dismiss_consent = matches!(
+                        self.active_app_modal.borrow().as_ref(),
+                        Some(ActiveAppModal::EnablePlugin(pending))
+                            if !plugin_consent_still_valid(pending, &snapshot.plugins)
+                    );
                     *self.plugins.borrow_mut() = Some(snapshot);
+                    if should_dismiss_consent {
+                        self.close_app_modal();
+                    }
                     if self.router.borrow().current_route() == MainWindowRoute::Plugins {
+                        self.render_content();
+                    }
+                }
+                MainEvent::PluginsReloadFinished(res) => {
+                    self.plugins_reloading.set(false);
+                    if let Err(err) = res {
+                        self.show_toast(
+                            &err.to_string(),
+                            None,
+                            NotificationMessageType::Error,
+                            4_000,
+                        );
+                    }
+                    if self.router.borrow().current_route() == MainWindowRoute::Plugins {
+                        self.render_content();
+                    }
+                }
+                MainEvent::McpSettingsUpdateFinished(res) => {
+                    self.mcp_updating.set(false);
+                    self.in_flight_mcp_toggle.set(None);
+                    let failed = res.is_err();
+                    match res {
+                        Err(err_msg) => {
+                            self.pending_mcp_copy.set(false);
+                            self.show_toast(
+                                &self.translate("mcp_server_update_failed"),
+                                Some(&err_msg),
+                                NotificationMessageType::Error,
+                                3_500,
+                            );
+                        }
+                        Ok(updated_snapshot) => {
+                            let _ = self.apply_settings_snapshot(*updated_snapshot);
+                            if self.pending_mcp_copy.replace(false)
+                                && self.window.is_visible()
+                                && self.router.borrow().current_route()
+                                    == MainWindowRoute::McpSettings
+                            {
+                                let port = self
+                                    .settings
+                                    .borrow()
+                                    .as_ref()
+                                    .map(|s| McpExtensionConfig::resolve_port(s.mcp_server_port))
+                                    .unwrap_or(McpExtensionConfig::DEFAULT_PORT);
+                                let cmd = McpExtensionConfig::claude_command(port);
+                                let copied_title = self.translate("mcp_config_copied");
+                                self.copy_text_to_clipboard_with_toast(&cmd, &copied_title);
+                            }
+                        }
+                    }
+                    let next_toggle = self.pending_mcp_toggle.take().filter(|&desired| {
+                        !self
+                            .settings
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|s| s.enable_mcp_server == desired)
+                    });
+                    if let Some(next_enabled) = next_toggle {
+                        self.spawn_update_mcp_settings(SettingsPatch {
+                            enable_mcp_server: Some(next_enabled),
+                            ..Default::default()
+                        });
+                    } else if self.router.borrow().current_route() == MainWindowRoute::McpSettings {
+                        let synced = self
+                            .settings
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|s| self.sync_mcp_page_in_place(s, failed));
+                        if !synced {
+                            self.render_content();
+                        }
+                    }
+                }
+                MainEvent::OcrLanguageSaveFinished(res) => {
+                    let succeeded = match res {
+                        Ok(updated_snapshot) => {
+                            let _ = self.apply_settings_snapshot(*updated_snapshot);
+                            true
+                        }
+                        Err(err_msg) => {
+                            self.show_toast(
+                                &self.translate("failed_to_save_config"),
+                                Some(&err_msg),
+                                NotificationMessageType::Error,
+                                4_000,
+                            );
+                            false
+                        }
+                    };
+                    let next_to_save = self.ocr_save_queue.borrow_mut().finish(succeeded);
+                    if let Some(next_lang) = next_to_save {
+                        self.dispatch_ocr_language_save(next_lang);
+                    } else if self.router.borrow().current_route() == MainWindowRoute::OcrSettings {
                         self.render_content();
                     }
                 }
@@ -1841,36 +2231,68 @@ impl MainWindowController {
                         }
                     }
                 }
-                MainEvent::ShortcutUpdated { result, .. } => match result {
-                    Ok(ShortcutUpdateResult::Updated { snapshot }) => {
-                        *self.shortcuts.borrow_mut() = snapshot;
-                        if self.router.borrow().current_route() == MainWindowRoute::ShortcutKeys {
-                            self.render_content();
+                MainEvent::ShortcutUpdated {
+                    modal_seq, result, ..
+                } => {
+                    let matches_current_modal = self.app_modal_seq.get() == modal_seq
+                        && self
+                            .active_set_shortcut_modal
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|m| m.modal_seq == modal_seq);
+                    match result {
+                        Ok(ShortcutUpdateResult::Updated { snapshot }) => {
+                            *self.shortcuts.borrow_mut() = snapshot;
+                            if matches_current_modal {
+                                self.close_app_modal();
+                            }
+                            if self.router.borrow().current_route() == MainWindowRoute::ShortcutKeys
+                            {
+                                self.render_content();
+                            }
+                        }
+                        Ok(ShortcutUpdateResult::ReservedForPaste) => {
+                            if matches_current_modal
+                                && let Some(m) = self.active_set_shortcut_modal.borrow().as_ref()
+                            {
+                                m.set_submitting(false);
+                            }
+                            self.show_toast(
+                                &self.translate("shortcut_reserved_for_paste"),
+                                None,
+                                NotificationMessageType::Error,
+                                3_500,
+                            );
+                        }
+                        Ok(ShortcutUpdateResult::AlreadyAssigned { conflicting_action }) => {
+                            if matches_current_modal
+                                && let Some(m) = self.active_set_shortcut_modal.borrow().as_ref()
+                            {
+                                m.set_submitting(false);
+                            }
+                            let action_name = self.translate(conflicting_action.as_key());
+                            let msg = self.translate_arg(
+                                "shortcut_already_assigned",
+                                "action",
+                                &action_name,
+                            );
+                            self.show_toast(&msg, None, NotificationMessageType::Warning, 3_500);
+                        }
+                        Err(err) => {
+                            if matches_current_modal
+                                && let Some(m) = self.active_set_shortcut_modal.borrow().as_ref()
+                            {
+                                m.set_submitting(false);
+                            }
+                            self.show_toast(
+                                &self.translate("save_failed"),
+                                Some(&err.to_string()),
+                                NotificationMessageType::Error,
+                                4_000,
+                            );
                         }
                     }
-                    Ok(ShortcutUpdateResult::ReservedForPaste) => {
-                        self.show_toast(
-                            &self.translate("shortcut_reserved_for_paste"),
-                            None,
-                            NotificationMessageType::Warning,
-                            3_500,
-                        );
-                    }
-                    Ok(ShortcutUpdateResult::AlreadyAssigned { conflicting_action }) => {
-                        let action_name = self.translate(conflicting_action.as_key());
-                        let msg =
-                            self.translate_arg("shortcut_already_assigned", "action", &action_name);
-                        self.show_toast(&msg, None, NotificationMessageType::Warning, 3_500);
-                    }
-                    Err(err) => {
-                        self.show_toast(
-                            &self.translate("save_failed"),
-                            Some(&err.to_string()),
-                            NotificationMessageType::Error,
-                            4_000,
-                        );
-                    }
-                },
+                }
                 MainEvent::ActionError(msg) => {
                     self.show_toast(&msg, None, NotificationMessageType::Error, 4_000);
                 }
@@ -2316,6 +2738,8 @@ impl MainWindowController {
         self.active_storage_stats_table.borrow_mut().take();
         self.active_storage_counters.borrow_mut().take();
         self.active_network_counters.borrow_mut().take();
+        self.active_mcp_page.borrow_mut().take();
+        self.active_notification_center.borrow_mut().take();
         self.active_pairing_code_view.borrow_mut().take();
         self.active_transfer_bottom_bar.borrow_mut().take();
         self.active_export_chips.borrow_mut().take();
@@ -2351,7 +2775,11 @@ impl MainWindowController {
             MainWindowRoute::StorageSettings => settings_pages::build_storage_settings_page(self),
             MainWindowRoute::ShortcutKeys => secondary_pages::build_shortcuts_page(self),
             MainWindowRoute::Extension => secondary_pages::build_extension_overview_page(self),
-            MainWindowRoute::McpSettings => secondary_pages::build_mcp_settings_page(self),
+            MainWindowRoute::McpSettings => {
+                let (widget, handle) = secondary_pages::build_mcp_settings_page(self);
+                *self.active_mcp_page.borrow_mut() = handle;
+                widget
+            }
             MainWindowRoute::OcrSettings => secondary_pages::build_ocr_settings_page(self),
             MainWindowRoute::CliTool => secondary_pages::build_cli_tool_page(self),
             MainWindowRoute::Plugins => secondary_pages::build_plugins_page(self),
@@ -2372,7 +2800,9 @@ impl MainWindowController {
                 body
             }
             MainWindowRoute::NotificationCenter => {
-                secondary_pages::build_notification_center_page(self)
+                let (widget, handle) = secondary_pages::build_notification_center_page(self);
+                *self.active_notification_center.borrow_mut() = handle;
+                widget
             }
             MainWindowRoute::ChangeLog => secondary_pages::build_changelog_page(self),
             MainWindowRoute::About => secondary_pages::build_about_page(self),
@@ -2475,6 +2905,51 @@ impl MainWindowController {
         }
     }
 
+    pub fn open_app_modal(self: &Rc<Self>, modal: ActiveAppModal) {
+        self.run_app_modal_cleanup();
+        self.app_modal_seq
+            .set(self.app_modal_seq.get().wrapping_add(1));
+        *self.active_app_modal.borrow_mut() = Some(modal);
+        self.render_devices_modal();
+    }
+
+    pub fn close_app_modal(self: &Rc<Self>) {
+        self.run_app_modal_cleanup();
+        self.active_set_shortcut_modal.borrow_mut().take();
+        *self.active_app_modal.borrow_mut() = None;
+        self.rendered_app_modal_seq.set(None);
+        self.render_devices_modal();
+    }
+
+    pub fn open_confirm_modal(
+        self: &Rc<Self>,
+        title: String,
+        body: String,
+        cancel_label: String,
+        confirm_label: String,
+        destructive: bool,
+        on_confirm: Rc<dyn Fn()>,
+    ) {
+        self.open_app_modal(ActiveAppModal::Confirm(PendingConfirmModal {
+            title,
+            body,
+            cancel_label,
+            confirm_label,
+            destructive,
+            on_confirm,
+        }));
+    }
+
+    fn set_app_modal_cleanup(&self, cleanup: Option<Rc<dyn Fn()>>) {
+        *self.app_modal_cleanup.borrow_mut() = cleanup;
+    }
+
+    fn run_app_modal_cleanup(&self) {
+        if let Some(cb) = self.app_modal_cleanup.borrow_mut().take() {
+            cb();
+        }
+    }
+
     fn handle_devices_modal_backdrop_click(self: &Rc<Self>) {
         if let Some(modal) = self.active_pairing_modal.borrow().clone() {
             modal.cancel_pairing(self);
@@ -2482,6 +2957,10 @@ impl MainWindowController {
         }
         if !self.is_add_device_busy() && self.active_devices_dialog.borrow().is_some() {
             self.close_devices_dialog();
+            return;
+        }
+        if self.active_app_modal.borrow().is_some() {
+            self.close_app_modal();
         }
     }
 
@@ -2492,7 +2971,7 @@ impl MainWindowController {
     }
 
     fn rebuild_devices_modal_for_appearance(self: &Rc<Self>) {
-        // Never tear down an open Pairing v3 input or busy AddDevice dialog on theme/locale refresh.
+        // Never tear down an open Pairing v3 input, SetShortcut capture modal, or busy AddDevice dialog.
         if self.active_pairing_modal.borrow().is_some() {
             if let Some(unverified) = self
                 .devices
@@ -2508,7 +2987,14 @@ impl MainWindowController {
         if self.is_add_device_busy() {
             return;
         }
+        if matches!(
+            self.active_app_modal.borrow().as_ref(),
+            Some(ActiveAppModal::SetShortcut { .. })
+        ) {
+            return;
+        }
         *self.rendered_devices_dialog.borrow_mut() = None;
+        self.rendered_app_modal_seq.set(None);
         self.render_devices_modal();
     }
 
@@ -2523,6 +3009,9 @@ impl MainWindowController {
             // Preserve `active_devices_dialog` behind unverified overlay so an in-flight AddDevice
             // completion can still cleanly dismiss itself.
             *self.rendered_devices_dialog.borrow_mut() = None;
+            self.rendered_app_modal_seq.set(None);
+            self.run_app_modal_cleanup();
+            self.active_set_shortcut_modal.borrow_mut().take();
             *self.active_add_device_modal.borrow_mut() = None;
 
             let existing = self.active_pairing_modal.borrow().clone();
@@ -2546,54 +3035,108 @@ impl MainWindowController {
         // Unverified device cleared: tear down pairing modal cleanly.
         self.teardown_pairing_modal(true);
 
-        let dialog = self.active_devices_dialog.borrow().clone();
-        let Some(dialog) = dialog else {
-            *self.rendered_devices_dialog.borrow_mut() = None;
+        if let Some(dialog) = self.active_devices_dialog.borrow().clone() {
+            self.rendered_app_modal_seq.set(None);
+            self.run_app_modal_cleanup();
+            self.active_set_shortcut_modal.borrow_mut().take();
+            if self.rendered_devices_dialog.borrow().as_ref() == Some(&dialog)
+                && self.devices_modal_host.first_child().is_some()
+            {
+                self.set_devices_modal_visible(true);
+                return;
+            }
+
+            *self.rendered_devices_dialog.borrow_mut() = Some(dialog.clone());
             *self.active_add_device_modal.borrow_mut() = None;
             clear_box(&self.devices_modal_host);
-            self.set_devices_modal_visible(false);
-            return;
-        };
 
-        if self.rendered_devices_dialog.borrow().as_ref() == Some(&dialog)
-            && self.devices_modal_host.first_child().is_some()
-        {
+            let card_widget = match dialog {
+                ActiveDevicesDialog::CurrentDevice => {
+                    let Some(local) = self
+                        .devices
+                        .borrow()
+                        .as_ref()
+                        .map(|s| s.local_device.clone())
+                    else {
+                        self.set_devices_modal_visible(false);
+                        return;
+                    };
+                    devices_pages::build_current_device_modal(self, &local)
+                }
+                ActiveDevicesDialog::AddDevice => {
+                    let (w, handle) = devices_pages::build_add_device_modal(self);
+                    *self.active_add_device_modal.borrow_mut() = Some(handle);
+                    w
+                }
+                ActiveDevicesDialog::EditNote(ref dev) => {
+                    devices_pages::build_edit_note_modal(self, dev)
+                }
+                ActiveDevicesDialog::RemoveDevice(ref dev) => {
+                    devices_pages::build_remove_device_modal(self, dev)
+                }
+            };
+
+            self.devices_modal_host.append(&card_widget);
             self.set_devices_modal_visible(true);
             return;
         }
 
-        *self.rendered_devices_dialog.borrow_mut() = Some(dialog.clone());
+        *self.rendered_devices_dialog.borrow_mut() = None;
         *self.active_add_device_modal.borrow_mut() = None;
+
+        if let Some(app_modal) = self.active_app_modal.borrow().clone() {
+            let seq = self.app_modal_seq.get();
+            if self.rendered_app_modal_seq.get() == Some(seq)
+                && self.devices_modal_host.first_child().is_some()
+            {
+                self.set_devices_modal_visible(true);
+                return;
+            }
+
+            self.run_app_modal_cleanup();
+            self.active_set_shortcut_modal.borrow_mut().take();
+            self.rendered_app_modal_seq.set(Some(seq));
+            clear_box(&self.devices_modal_host);
+
+            let (card_widget, cleanup): (gtk4::Widget, Option<Rc<dyn Fn()>>) = match app_modal {
+                ActiveAppModal::EnablePlugin(plugin) => (
+                    secondary_pages::build_enable_plugin_consent_modal(self, &plugin),
+                    None,
+                ),
+                ActiveAppModal::ClearSavedNotifications => {
+                    (secondary_pages::build_clear_notifications_modal(self), None)
+                }
+                ActiveAppModal::SetShortcut { action } => {
+                    let (widget, cleanup, handle) =
+                        secondary_pages::build_set_shortcut_modal(self, action, seq);
+                    *self.active_set_shortcut_modal.borrow_mut() = Some(handle);
+                    (widget, Some(cleanup))
+                }
+                ActiveAppModal::WaylandCliShortcut {
+                    action,
+                    portal_active,
+                } => (
+                    secondary_pages::build_wayland_cli_shortcut_modal(self, action, portal_active),
+                    None,
+                ),
+                ActiveAppModal::ExcludeAppPicker => {
+                    (settings_pages::build_exclude_app_picker_modal(self), None)
+                }
+                ActiveAppModal::Confirm(pending) => {
+                    (widgets::build_in_window_confirm_modal(self, pending), None)
+                }
+            };
+            self.set_app_modal_cleanup(cleanup);
+            self.devices_modal_host.append(&card_widget);
+            self.set_devices_modal_visible(true);
+            return;
+        }
+
+        self.run_app_modal_cleanup();
+        self.active_set_shortcut_modal.borrow_mut().take();
+        self.rendered_app_modal_seq.set(None);
         clear_box(&self.devices_modal_host);
-
-        let card_widget = match dialog {
-            ActiveDevicesDialog::CurrentDevice => {
-                let Some(local) = self
-                    .devices
-                    .borrow()
-                    .as_ref()
-                    .map(|s| s.local_device.clone())
-                else {
-                    self.set_devices_modal_visible(false);
-                    return;
-                };
-                devices_pages::build_current_device_modal(self, &local)
-            }
-            ActiveDevicesDialog::AddDevice => {
-                let (w, handle) = devices_pages::build_add_device_modal(self);
-                *self.active_add_device_modal.borrow_mut() = Some(handle);
-                w
-            }
-            ActiveDevicesDialog::EditNote(ref dev) => {
-                devices_pages::build_edit_note_modal(self, dev)
-            }
-            ActiveDevicesDialog::RemoveDevice(ref dev) => {
-                devices_pages::build_remove_device_modal(self, dev)
-            }
-        };
-
-        self.devices_modal_host.append(&card_widget);
-        self.set_devices_modal_visible(true);
+        self.set_devices_modal_visible(false);
     }
 
     pub fn render_token_overlay(self: &Rc<Self>) {
@@ -2703,15 +3246,139 @@ impl MainWindowController {
         });
     }
 
+    pub fn spawn_update_mcp_settings(self: &Rc<Self>, patch: SettingsPatch) {
+        if self.mcp_updating.replace(true) {
+            if let Some(enabled) = patch.enable_mcp_server {
+                self.pending_mcp_toggle.set(Some(enabled));
+            }
+            return;
+        }
+        self.in_flight_mcp_toggle.set(patch.enable_mcp_server);
+        // Update MCP controls in place without rebuilding the page so pointer release on a
+        // sibling button (switch or Copy) after port Entry focus-leave is never swallowed.
+        if let Some(ref settings) = *self.settings.borrow() {
+            let _ = self.sync_mcp_page_in_place(settings, false);
+        }
+        let Some(host) = self.lifecycle.active_host() else {
+            self.mcp_updating.set(false);
+            self.in_flight_mcp_toggle.set(None);
+            if let Some(ref settings) = *self.settings.borrow() {
+                let _ = self.sync_mcp_page_in_place(settings, false);
+            }
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let res = host
+                .update_settings(patch)
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            events.post(MainEvent::McpSettingsUpdateFinished(res));
+        });
+    }
+
+    pub fn request_toggle_mcp_server(self: &Rc<Self>, enabled: bool) {
+        if self.mcp_updating.get() {
+            self.pending_mcp_toggle.set(Some(enabled));
+            if let Some(ref settings) = *self.settings.borrow() {
+                let _ = self.sync_mcp_page_in_place(settings, false);
+            }
+            return;
+        }
+        self.spawn_update_mcp_settings(SettingsPatch {
+            enable_mcp_server: Some(enabled),
+            ..Default::default()
+        });
+    }
+
+    pub fn request_copy_mcp_config(&self) {
+        if self.mcp_updating.get() {
+            self.pending_mcp_copy.set(true);
+            return;
+        }
+        let port = self
+            .settings
+            .borrow()
+            .as_ref()
+            .map(|s| McpExtensionConfig::resolve_port(s.mcp_server_port))
+            .unwrap_or(McpExtensionConfig::DEFAULT_PORT);
+        let cmd = McpExtensionConfig::claude_command(port);
+        let copied_title = self.translate("mcp_config_copied");
+        self.copy_text_to_clipboard_with_toast(&cmd, &copied_title);
+    }
+
+    /// Returns the effective OCR language string (latest queued/in-flight edit if any, else persisted).
+    pub fn effective_ocr_language(&self) -> String {
+        let persisted = self
+            .settings
+            .borrow()
+            .as_ref()
+            .map(|s| s.ocr_language.clone())
+            .unwrap_or_default();
+        self.ocr_save_queue
+            .borrow()
+            .effective_language(&persisted)
+            .to_owned()
+    }
+
+    /// Applies an OCR language list mutation sequentially onto the latest draft and serializes
+    /// background persistence so rapid consecutive edits never overwrite each other.
+    pub fn mutate_ocr_languages(self: &Rc<Self>, transform: impl FnOnce(&[String]) -> Vec<String>) {
+        let persisted = self
+            .settings
+            .borrow()
+            .as_ref()
+            .map(|s| s.ocr_language.clone())
+            .unwrap_or_default();
+        let current_effective = self
+            .ocr_save_queue
+            .borrow()
+            .effective_language(&persisted)
+            .to_owned();
+        let current_langs = crate::ocr::split_ocr_languages(&current_effective);
+        let next_langs = transform(&current_langs);
+        let next_str = crate::ocr::join_ocr_languages(&next_langs);
+        if next_str == current_effective {
+            return;
+        }
+        let to_dispatch = self
+            .ocr_save_queue
+            .borrow_mut()
+            .enqueue(next_str, &persisted);
+        if self.router.borrow().current_route() == MainWindowRoute::OcrSettings {
+            self.render_content();
+        }
+        if let Some(val) = to_dispatch {
+            self.dispatch_ocr_language_save(val);
+        }
+    }
+
+    fn dispatch_ocr_language_save(&self, ocr_language: String) {
+        let Some(host) = self.lifecycle.active_host() else {
+            self.ocr_save_queue.borrow_mut().finish(false);
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let res = host
+                .update_settings(SettingsPatch {
+                    ocr_language: Some(ocr_language),
+                    ..Default::default()
+                })
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            events.post(MainEvent::OcrLanguageSaveFinished(res));
+        });
+    }
+
     pub fn copy_text_to_clipboard(&self, text: &str) {
+        self.copy_text_to_clipboard_with_toast(text, &self.translate("copy_successful"));
+    }
+
+    pub fn copy_text_to_clipboard_with_toast(&self, text: &str, success_title: &str) {
         if let Some(display) = gdk::Display::default() {
             display.clipboard().set_text(text);
-            self.show_toast(
-                &self.translate("copy_successful"),
-                None,
-                NotificationMessageType::Success,
-                2_500,
-            );
+            self.show_toast(success_title, None, NotificationMessageType::Success, 2_500);
         } else {
             self.show_toast(
                 &self.translate("copy_failed"),
@@ -2719,6 +3386,79 @@ impl MainWindowController {
                 NotificationMessageType::Error,
                 3_000,
             );
+        }
+    }
+
+    /// Writes `text` to the system clipboard with CrossPaste's local-only MIME marker so
+    /// CrossPaste's own pasteboard listener ignores the self-write (1:1 macOS `com.crosspaste`
+    /// and Windows `"CrossPaste"` local-only writes).
+    pub fn copy_text_local_only(&self, text: &str) -> bool {
+        let Some(display) = gdk::Display::default() else {
+            return false;
+        };
+        let text_bytes = glib::Bytes::from(text.as_bytes());
+        let marker_bytes = glib::Bytes::from_static(CROSSPASTE_LOCAL_ONLY_MARKER);
+        let text_provider =
+            gdk::ContentProvider::for_bytes("text/plain;charset=utf-8", &text_bytes);
+        let plain_provider = gdk::ContentProvider::for_bytes("text/plain", &text_bytes);
+        let marker_provider =
+            gdk::ContentProvider::for_bytes(CROSSPASTE_LOCAL_ONLY_MIME, &marker_bytes);
+        let union =
+            gdk::ContentProvider::new_union(&[text_provider, plain_provider, marker_provider]);
+        display.clipboard().set_content(Some(&union)).is_ok()
+    }
+
+    /// Executes the Kotlin/macOS/Windows-parity Share action for `platform`:
+    /// - For `Facebook` / `LinkedIn` / `Mail` / `Clipboard`: copies `share_text` locally (no
+    ///   self-capture), emits `copy_successful` toast, and opens the target URL after 2s (unless
+    ///   cancelled by route exit, window hide, or another click).
+    /// - For `X` / `Weibo` / `Reddit` / `Telegram`: opens the target URL immediately.
+    pub fn trigger_share_platform(
+        self: &Rc<Self>,
+        platform: SharePlatform,
+        title: String,
+        content: String,
+        download_url: String,
+    ) {
+        self.cancel_pending_share_action();
+        let share_text = format!("{content}\n{download_url}");
+        let mut did_copy = false;
+        if platform.copies_before_opening() {
+            did_copy = self.copy_text_local_only(&share_text);
+            if did_copy {
+                self.show_toast(
+                    &self.translate("copy_successful"),
+                    None,
+                    NotificationMessageType::Success,
+                    2_500,
+                );
+            } else {
+                self.show_toast(
+                    &self.translate("copy_failed"),
+                    None,
+                    NotificationMessageType::Error,
+                    3_000,
+                );
+            }
+        }
+        let Some(target_url) = platform.build_url(&title, &content, &download_url) else {
+            return;
+        };
+        if did_copy {
+            let ctrl_weak = Rc::downgrade(self);
+            let src = glib::timeout_add_local_once(
+                Duration::from_millis(SHARE_COPY_BEFORE_OPEN_DELAY_MS),
+                move || {
+                    let Some(ctrl) = ctrl_weak.upgrade() else {
+                        return;
+                    };
+                    ctrl.share_pending_source.borrow_mut().take();
+                    (ctrl.callbacks.on_open_external)(&target_url);
+                },
+            );
+            *self.share_pending_source.borrow_mut() = Some(src);
+        } else {
+            (self.callbacks.on_open_external)(&target_url);
         }
     }
 
@@ -2977,21 +3717,30 @@ impl MainWindowController {
         });
     }
 
-    pub fn spawn_reload_plugins(&self) {
+    pub fn spawn_reload_plugins(self: &Rc<Self>) {
+        if self.plugins_reloading.replace(true) {
+            return;
+        }
+        if self.router.borrow().current_route() == MainWindowRoute::Plugins {
+            self.render_content();
+        }
         let Some(host) = self.lifecycle.active_host() else {
+            self.plugins_reloading.set(false);
+            if self.router.borrow().current_route() == MainWindowRoute::Plugins {
+                self.render_content();
+            }
             return;
         };
         let events = self.events.clone();
         std::thread::spawn(move || {
-            if let Err(err) = host.reload_plugins() {
-                events.post(MainEvent::ActionError(err.to_string()));
-            }
+            let res = host.reload_plugins().map(|_| ());
+            events.post(MainEvent::PluginsReloadFinished(res));
         });
     }
 
     pub fn spawn_set_plugin_enabled(
         &self,
-        plugin_id: String,
+        directory_path: String,
         enabled: bool,
         approval: Option<PluginEnableApproval>,
     ) {
@@ -3000,7 +3749,7 @@ impl MainWindowController {
         };
         let events = self.events.clone();
         std::thread::spawn(move || {
-            if let Err(err) = host.set_plugin_enabled(plugin_id, enabled, approval) {
+            if let Err(err) = host.set_plugin_enabled(directory_path, enabled, approval) {
                 events.post(MainEvent::ActionError(err.to_string()));
             }
         });
@@ -3166,7 +3915,12 @@ impl MainWindowController {
         });
     }
 
-    pub fn spawn_update_shortcut(&self, action: ShortcutAction, keys: Vec<ShortcutKeyViewModel>) {
+    pub fn spawn_update_shortcut(
+        &self,
+        action: ShortcutAction,
+        keys: Vec<ShortcutKeyViewModel>,
+        modal_seq: u64,
+    ) {
         let Some(host) = self.lifecycle.active_host() else {
             return;
         };
@@ -3174,25 +3928,45 @@ impl MainWindowController {
         let events = self.events.clone();
         std::thread::spawn(move || {
             let result = host.update_shortcut(action, codes);
-            events.post(MainEvent::ShortcutUpdated { action, result });
+            events.post(MainEvent::ShortcutUpdated {
+                action,
+                modal_seq,
+                result,
+            });
         });
     }
 
-    pub fn spawn_clear_saved_notifications(&self) {
+    pub fn spawn_load_saved_notifications(self: &Rc<Self>) {
+        self.notifications_load_failed.set(false);
         let Some(host) = self.lifecycle.active_host() else {
             return;
         };
         let events = self.events.clone();
-        let fail_title = self.translate("notification_center_clear_failed");
         std::thread::spawn(move || {
-            if let Err(err) = host.clear_saved_notifications() {
-                events.post(MainEvent::Toast {
-                    title: fail_title,
-                    message: Some(err.to_string()),
-                    kind: NotificationMessageType::Error,
-                    duration_ms: 4_000,
-                });
+            let res = host.load_saved_notifications();
+            events.post(MainEvent::SavedNotificationsLoadResult(res));
+        });
+    }
+
+    pub fn spawn_clear_saved_notifications(self: &Rc<Self>) {
+        if self.notifications_clearing.replace(true) {
+            return;
+        }
+        self.notifications_clear_failed.set(false);
+        if self.router.borrow().current_route() == MainWindowRoute::NotificationCenter {
+            self.render_content();
+        }
+        let Some(host) = self.lifecycle.active_host() else {
+            self.notifications_clearing.set(false);
+            if self.router.borrow().current_route() == MainWindowRoute::NotificationCenter {
+                self.render_content();
             }
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let res = host.clear_saved_notifications();
+            events.post(MainEvent::SavedNotificationsClearResult(res));
         });
     }
 
@@ -5051,6 +5825,475 @@ pub(crate) mod tests {
             ctrl.navigate_and_clear_stack(MainWindowRoute::About, None);
             while ctx.iteration(false) {}
             assert!(!ctrl.content_bottom_bar_host.is_visible());
+        }
+
+        // Verify Secondary Settings Sub-Pages parity (MCP, OCR, CLI Tool, Plugins + consent modal
+        // & drift guard, Notification Center + clear modal, ChangeLog, Share, Shortcuts + modal).
+        {
+            // 1. MCP Settings (including in-place state sync without destroying sibling buttons)
+            ctrl.navigate_and_clear_stack(MainWindowRoute::McpSettings, None);
+            while ctx.iteration(false) {}
+            let mut mcp_boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut mcp_boxes);
+            assert!(
+                mcp_boxes.iter().any(|b| b.has_css_class("cp-counter")),
+                "MCP Settings must use unified numeric counter control for port"
+            );
+            let mut mcp_labels: Vec<gtk4::Label> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut mcp_labels);
+            let mcp_cmd_lbl = mcp_labels
+                .iter()
+                .find(|l| l.has_css_class("cp-code-text") && l.text().contains("claude mcp add"))
+                .cloned()
+                .expect("MCP Settings must render selectable monospace Claude CLI command");
+            let mut mcp_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut mcp_btns);
+            let mcp_copy_btn = mcp_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-dialog-filled-btn"))
+                .cloned()
+                .expect("MCP Settings must render Copy button");
+            let mut updated_mcp_settings = ctrl.settings.borrow().clone().unwrap();
+            updated_mcp_settings.revision = updated_mcp_settings.revision.saturating_add(1);
+            updated_mcp_settings.mcp_server_port = 9123;
+            ctrl.mcp_updating.set(true);
+            assert!(
+                ctrl.sync_mcp_page_in_place(&updated_mcp_settings, false),
+                "MCP page must update in place while saving"
+            );
+            mcp_copy_btn.emit_clicked();
+            while ctx.iteration(false) {}
+            assert!(
+                ctrl.pending_mcp_copy.get(),
+                "Clicking Copy while MCP port save is in flight must queue copy instead of dropping"
+            );
+            ctrl.events
+                .post(MainEvent::McpSettingsUpdateFinished(Ok(Box::new(
+                    updated_mcp_settings.clone(),
+                ))));
+            ctrl.drain_events();
+            assert!(
+                mcp_copy_btn.parent().is_some(),
+                "MCP in-place update must keep sibling Copy button mounted without rebuilding"
+            );
+            assert!(
+                mcp_cmd_lbl.text().contains("9123"),
+                "MCP command label must update in place to the newly saved port"
+            );
+            assert!(!ctrl.pending_mcp_copy.get());
+
+            // Queued MCP copy must be cancelled on window hide and must not clobber clipboard.
+            ctrl.mcp_updating.set(true);
+            mcp_copy_btn.emit_clicked();
+            assert!(ctrl.pending_mcp_copy.get());
+            ctrl.on_window_hidden();
+            assert!(
+                !ctrl.pending_mcp_copy.get(),
+                "Hiding the window must cancel any queued MCP copy action"
+            );
+            ctrl.mcp_updating.set(false);
+
+            // Toggling MCP switch twice while an enable save is in flight must reverse to false.
+            let mcp_switch_row = mcp_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-setting-row"))
+                .cloned()
+                .expect("MCP Settings must render clickable switch row button");
+            ctrl.mcp_updating.set(true);
+            ctrl.in_flight_mcp_toggle.set(Some(true));
+            assert!(
+                ctrl.sync_mcp_page_in_place(&updated_mcp_settings, false),
+                "In-flight MCP toggle must reflect optimistic target state"
+            );
+            mcp_switch_row.emit_clicked();
+            while ctx.iteration(false) {}
+            assert_eq!(
+                ctrl.pending_mcp_toggle.get(),
+                Some(false),
+                "Second click while enable toggle is in flight must queue disabling (false)"
+            );
+            ctrl.mcp_updating.set(false);
+            ctrl.in_flight_mcp_toggle.set(None);
+            ctrl.pending_mcp_toggle.set(None);
+
+            // Stale older-revision MCP/OCR save completions must not overwrite newer settings.
+            let mut stale_settings = updated_mcp_settings.clone();
+            stale_settings.revision = updated_mcp_settings.revision.saturating_sub(1);
+            stale_settings.mcp_server_port = 13130;
+            stale_settings.ocr_language = "stale_lang".into();
+            ctrl.events
+                .post(MainEvent::McpSettingsUpdateFinished(Ok(Box::new(
+                    stale_settings.clone(),
+                ))));
+            ctrl.events
+                .post(MainEvent::OcrLanguageSaveFinished(Ok(Box::new(
+                    stale_settings,
+                ))));
+            ctrl.drain_events();
+            assert_eq!(
+                ctrl.settings
+                    .borrow()
+                    .as_ref()
+                    .map(|s| (s.revision, s.mcp_server_port)),
+                Some((updated_mcp_settings.revision, 9123)),
+                "Stale older-revision save results must not regress cached settings"
+            );
+
+            // 2. OCR Settings + queued sequential edits
+            if let Some(ref mut s) = *ctrl.settings.borrow_mut() {
+                s.ocr_language = "chi_sim+eng".into();
+            }
+            ctrl.navigate_and_clear_stack(MainWindowRoute::OcrSettings, None);
+            while ctx.iteration(false) {}
+            *ctrl.ocr_env.borrow_mut() = Some(crate::ocr::LinuxOcrEnvironment {
+                binary_path: Some(PathBuf::from("/usr/bin/tesseract")),
+                version_line: Some("tesseract 5.3.0".into()),
+                installed_languages: vec!["eng".into(), "chi_sim".into(), "jpn".into()],
+                custom_tessdata_dir: None,
+            });
+            ctrl.render_content();
+            let mut ocr_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut ocr_btns);
+            assert!(
+                ocr_btns.iter().any(|b| b.has_css_class("cp-ocr-move-btn")),
+                "OCR Settings with 2+ languages must render reorder arrow buttons"
+            );
+            assert!(
+                ocr_btns
+                    .iter()
+                    .any(|b| b.has_css_class("cp-ocr-pill-remove")),
+                "OCR Settings must render Remove pills for loaded languages"
+            );
+            assert!(
+                ocr_btns.iter().any(|b| b.has_css_class("cp-ocr-pill-add")),
+                "OCR Settings must render Add pills for installed available languages"
+            );
+            // Simulate an in-flight OCR save and verify rapid consecutive mutations compose
+            let _ = ctrl
+                .ocr_save_queue
+                .borrow_mut()
+                .enqueue("eng+chi_sim".into(), "chi_sim+eng");
+            ctrl.mutate_ocr_languages(|langs| {
+                let mut next = langs.to_vec();
+                next.push("jpn".into());
+                next
+            });
+            assert_eq!(
+                ctrl.effective_ocr_language(),
+                "eng+chi_sim+jpn",
+                "Subsequent OCR edit during an in-flight save must build on the latest draft"
+            );
+            ctrl.ocr_save_queue.borrow_mut().finish(false);
+
+            // 3. CLI Tool
+            ctrl.navigate_and_clear_stack(MainWindowRoute::CliTool, None);
+            while ctx.iteration(false) {}
+            *ctrl.cli_status.borrow_mut() = Some(CliToolStatus {
+                state: crosspaste_ui_core::CliSymlinkState::NotInstalled,
+                command_name: "crosspaste".into(),
+                binary_path: Some("/usr/lib/crosspaste/crosspaste-cli".into()),
+                link_path: "/usr/local/bin/crosspaste".into(),
+                shells: vec![crosspaste_ui_core::ShellAvailability {
+                    shell: "zsh".into(),
+                    available: true,
+                    resolved_path: Some("/usr/local/bin/crosspaste".into()),
+                }],
+            });
+            ctrl.render_content();
+            let mut cli_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut cli_btns);
+            assert!(
+                cli_btns
+                    .iter()
+                    .any(|b| b.has_css_class("cp-cli-action-btn")),
+                "CLI Tool NotInstalled state must render inline action button inside status card"
+            );
+            let mut cli_labels: Vec<gtk4::Label> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut cli_labels);
+            assert!(
+                cli_labels.iter().any(|l| {
+                    l.has_css_class("cp-code-text")
+                        && l.text() == "/usr/lib/crosspaste/crosspaste-cli"
+                }),
+                "CLI Tool must render monospace executable path card"
+            );
+            assert!(
+                cli_labels
+                    .iter()
+                    .any(|l| l.has_css_class("cp-cli-shell-name") && l.text() == "zsh"),
+                "CLI Tool must render shell availability row"
+            );
+
+            // 4. Plugins + EnablePlugin in-window consent modal + manifest drift guard
+            let sample_plugin = PluginItemViewModel {
+                id: Some("com.crosspaste.translate".into()),
+                directory_name: "translate".into(),
+                directory_path: "/tmp/plugins/translate".into(),
+                display_name: "Translate".into(),
+                version: Some("1.0.0".into()),
+                paste_types: vec!["text".into()],
+                supported_kinds: vec![PasteKind::Text],
+                hosts: vec!["api.example.com".into()],
+                actions: Vec::new(),
+                enabled: false,
+                toggleable: true,
+                runnable: false,
+                status_text: "Ready".into(),
+                has_error_status: false,
+            };
+            ctrl.events.post(MainEvent::Plugins(PluginListSnapshot {
+                revision: 1,
+                plugins_directory: "/tmp/plugins".into(),
+                plugins: vec![sample_plugin.clone()],
+            }));
+            ctrl.drain_events();
+            ctrl.navigate_and_clear_stack(MainWindowRoute::Plugins, None);
+            while ctx.iteration(false) {}
+            let mut plg_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut plg_btns);
+            let plg_row = plg_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-plugin-row"))
+                .cloned()
+                .expect("Toggleable plugin must render clickable cp-plugin-row");
+            plg_row.emit_clicked();
+            while ctx.iteration(false) {}
+            assert!(
+                ctrl.devices_modal_host.is_visible(),
+                "Clicking disabled plugin row must open centered in-window consent modal"
+            );
+            let mut modal_labels: Vec<gtk4::Label> = Vec::new();
+            collect_widgets(ctrl.devices_modal_host.upcast_ref(), &mut modal_labels);
+            assert!(
+                modal_labels
+                    .iter()
+                    .any(|l| l.text().contains("com.crosspaste.translate 1.0.0")),
+                "EnablePlugin modal must display plugin metadata line"
+            );
+            // Trigger manifest drift -> modal must auto-dismiss
+            let mut drifted = sample_plugin;
+            drifted.hosts.push("changed.example.com".into());
+            ctrl.events.post(MainEvent::Plugins(PluginListSnapshot {
+                revision: 2,
+                plugins_directory: "/tmp/plugins".into(),
+                plugins: vec![drifted],
+            }));
+            ctrl.drain_events();
+            while ctx.iteration(false) {}
+            assert!(
+                !ctrl.devices_modal_host.is_visible(),
+                "Manifest drift must auto-dismiss open EnablePlugin consent modal"
+            );
+
+            // 5. Notification Center + Clear All modal
+            ctrl.events
+                .post(MainEvent::SavedNotifications(NotificationCenterSnapshot {
+                    revision: 1,
+                    loaded: true,
+                    has_saved_notifications: true,
+                    entries: vec![crosspaste_ui_core::SavedNotificationViewModel {
+                        id: "n1".into(),
+                        title_key: "sync_warning".into(),
+                        title: "Sync warning".into(),
+                        message: Some("File skipped".into()),
+                        message_type: NotificationMessageType::Warning,
+                        created_at_ms: now_epoch_ms(),
+                        relative_time: "Just now".into(),
+                    }],
+                }));
+            ctrl.drain_events();
+            ctrl.navigate_and_clear_stack(MainWindowRoute::NotificationCenter, None);
+            while ctx.iteration(false) {}
+            let mut notif_boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut notif_boxes);
+            assert!(
+                notif_boxes
+                    .iter()
+                    .any(|b| b.has_css_class("cp-notif-entry-card")),
+                "Notification Center must render card-based entry rows"
+            );
+            let mut notif_labels: Vec<gtk4::Label> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut notif_labels);
+            assert!(
+                notif_labels
+                    .iter()
+                    .any(|l| l.has_css_class("cp-notif-time-lbl") && l.text() == "Just now"),
+                "Notification Center must render relative time label above each card"
+            );
+            let mut notif_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut notif_btns);
+            let clear_notif_btn = notif_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-notif-header-btn"))
+                .cloned()
+                .expect("Notification Center must render Clear all header button");
+            let time_lbl = notif_labels
+                .iter()
+                .find(|l| l.has_css_class("cp-notif-time-lbl"))
+                .cloned()
+                .expect("Notification Center must have relative time label");
+            // In-place relative-time update must preserve mounted header button & update label text.
+            ctrl.events
+                .post(MainEvent::SavedNotifications(NotificationCenterSnapshot {
+                    revision: 2,
+                    loaded: true,
+                    has_saved_notifications: true,
+                    entries: vec![crosspaste_ui_core::SavedNotificationViewModel {
+                        id: "n1".into(),
+                        title_key: "sync_warning".into(),
+                        title: "Sync warning".into(),
+                        message: Some("File skipped".into()),
+                        message_type: NotificationMessageType::Warning,
+                        created_at_ms: now_epoch_ms().saturating_sub(30_000),
+                        relative_time: "30s ago".into(),
+                    }],
+                }));
+            ctrl.drain_events();
+            assert!(
+                clear_notif_btn.parent().is_some(),
+                "Relative-time update must not destroy/rebuild Clear all button"
+            );
+            assert_eq!(time_lbl.text().as_str(), "30s ago");
+            // Re-localized snapshot with same entry IDs must rebuild cards with updated title/message.
+            ctrl.events
+                .post(MainEvent::SavedNotifications(NotificationCenterSnapshot {
+                    revision: 2,
+                    loaded: true,
+                    has_saved_notifications: true,
+                    entries: vec![crosspaste_ui_core::SavedNotificationViewModel {
+                        id: "n1".into(),
+                        title_key: "sync_warning".into(),
+                        title: "同步警告".into(),
+                        message: Some("文件已跳过".into()),
+                        message_type: NotificationMessageType::Warning,
+                        created_at_ms: now_epoch_ms().saturating_sub(30_000),
+                        relative_time: "30 秒前".into(),
+                    }],
+                }));
+            ctrl.drain_events();
+            let mut relocalized_labels: Vec<gtk4::Label> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut relocalized_labels);
+            assert!(
+                relocalized_labels.iter().any(|l| l.text() == "同步警告"),
+                "Re-localized notification title with unchanged entry ID must refresh in UI"
+            );
+            assert!(
+                relocalized_labels.iter().any(|l| l.text() == "文件已跳过"),
+                "Re-localized notification message with unchanged entry ID must refresh in UI"
+            );
+            // Stale older-revision clear result must not overwrite newer snapshot (rev 2).
+            ctrl.events
+                .post(MainEvent::SavedNotificationsClearResult(Ok(
+                    NotificationCenterSnapshot {
+                        revision: 1,
+                        loaded: true,
+                        has_saved_notifications: false,
+                        entries: Vec::new(),
+                    },
+                )));
+            ctrl.drain_events();
+            assert_eq!(
+                ctrl.saved_notifications
+                    .borrow()
+                    .as_ref()
+                    .map(|s| (s.revision, s.entries.len())),
+                Some((2, 1)),
+                "Stale older-revision clear result must not regress newer notification snapshot"
+            );
+            // Re-collect Clear all button after clear-result render and open confirm modal.
+            let mut notif_btns_after: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut notif_btns_after);
+            let clear_notif_btn_after = notif_btns_after
+                .iter()
+                .find(|b| b.has_css_class("cp-notif-header-btn"))
+                .cloned()
+                .expect("Clear all button must remain visible for retained rev 2 notification");
+            clear_notif_btn_after.emit_clicked();
+            while ctx.iteration(false) {}
+            assert!(
+                ctrl.devices_modal_host.is_visible(),
+                "Clear all button must open centered in-window confirmation modal"
+            );
+            ctrl.close_app_modal();
+            while ctx.iteration(false) {}
+            assert!(!ctrl.devices_modal_host.is_visible());
+
+            // 6. ChangeLog
+            ctrl.navigate_and_clear_stack(MainWindowRoute::ChangeLog, None);
+            while ctx.iteration(false) {}
+            let mut cl_labels: Vec<gtk4::Label> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut cl_labels);
+            assert!(
+                cl_labels
+                    .iter()
+                    .any(|l| l.has_css_class("cp-changelog-version")),
+                "ChangeLog must render flat version header"
+            );
+
+            // 7. Share
+            ctrl.navigate_and_clear_stack(MainWindowRoute::Share, None);
+            while ctx.iteration(false) {}
+            let mut share_btns: Vec<gtk4::Button> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut share_btns);
+            let tile_count = share_btns
+                .iter()
+                .filter(|b| b.has_css_class("cp-share-tile-btn"))
+                .count();
+            assert_eq!(tile_count, 8, "Share page must render 8 platform tiles");
+
+            // 8. Shortcuts + SetShortcut in-window modal + modal_seq guard
+            ctrl.navigate_and_clear_stack(MainWindowRoute::ShortcutKeys, None);
+            while ctx.iteration(false) {}
+            ctrl.open_app_modal(ActiveAppModal::SetShortcut {
+                action: crate::main_window_model::SHORTCUT_WINDOW_ACTIONS[0],
+            });
+            while ctx.iteration(false) {}
+            let first_modal_seq = ctrl.app_modal_seq.get();
+            assert!(
+                ctrl.devices_modal_host.is_visible(),
+                "SetShortcut must open centered in-window modal"
+            );
+            let mut sc_boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(ctrl.devices_modal_host.upcast_ref(), &mut sc_boxes);
+            assert!(
+                sc_boxes
+                    .iter()
+                    .any(|b| b.has_css_class("cp-shortcut-capture-box")),
+                "SetShortcut modal must render bordered capture box"
+            );
+            // Open a second modal and post a stale ShortcutUpdated for the first modal_seq.
+            ctrl.open_app_modal(ActiveAppModal::SetShortcut {
+                action: crate::main_window_model::SHORTCUT_WINDOW_ACTIONS[1],
+            });
+            while ctx.iteration(false) {}
+            let second_modal_seq = ctrl.app_modal_seq.get();
+            assert_ne!(first_modal_seq, second_modal_seq);
+            let current_shortcuts = ctrl.shortcuts.borrow().clone();
+            ctrl.events.post(MainEvent::ShortcutUpdated {
+                action: crate::main_window_model::SHORTCUT_WINDOW_ACTIONS[0],
+                modal_seq: first_modal_seq,
+                result: Ok(ShortcutUpdateResult::Updated {
+                    snapshot: current_shortcuts.clone(),
+                }),
+            });
+            ctrl.drain_events();
+            assert!(
+                ctrl.devices_modal_host.is_visible(),
+                "Stale ShortcutUpdated from an older modal_seq must not close a newer modal"
+            );
+            ctrl.events.post(MainEvent::ShortcutUpdated {
+                action: crate::main_window_model::SHORTCUT_WINDOW_ACTIONS[1],
+                modal_seq: second_modal_seq,
+                result: Ok(ShortcutUpdateResult::Updated {
+                    snapshot: current_shortcuts,
+                }),
+            });
+            ctrl.drain_events();
+            while ctx.iteration(false) {}
+            assert!(
+                !ctrl.devices_modal_host.is_visible(),
+                "Matching ShortcutUpdated modal_seq must close the active SetShortcut modal"
+            );
         }
 
         // Verify rounded surface clipping on Main Window root overlay.
