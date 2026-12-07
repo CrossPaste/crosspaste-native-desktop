@@ -3368,25 +3368,38 @@ button.cp-changelog-toggle-btn:hover {{
 
 .cp-share-preview-text {{
     font-size: 14px;
+    font-weight: 400;
     color: {on_surface_variant};
 }}
 
 button.cp-share-tile-btn {{
-    padding: 8px 4px;
+    min-width: 0;
+    min-height: 0;
+    padding: 8px 0;
     border-radius: 12px;
     background-image: none;
     background-color: transparent;
     border: none;
     box-shadow: none;
+    outline: none;
     transition: background-color 120ms ease;
 }}
 
 button.cp-share-tile-btn:hover {{
+    background-image: none;
     background-color: alpha({on_surface}, 0.06);
 }}
 
 button.cp-share-tile-btn:active {{
+    background-image: none;
     background-color: alpha({on_surface}, 0.10);
+}}
+
+button.cp-share-tile-btn:focus-visible {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.06);
+    outline: 2px solid {primary};
+    outline-offset: 1px;
 }}
 
 .cp-share-tile-label {{
@@ -3954,6 +3967,7 @@ mod tests {
             assert!(css.contains(".cp-changelog-update-banner"));
             assert!(css.contains(".cp-changelog-version"));
             assert!(css.contains("button.cp-share-tile-btn"));
+            assert!(css.contains("button.cp-share-tile-btn:focus-visible"));
             assert!(css.contains(".cp-share-tile-label"));
         }
     }
