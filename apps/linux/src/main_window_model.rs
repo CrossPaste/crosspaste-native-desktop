@@ -5,10 +5,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crosspaste_ui_core::{
-    ChangelogEntry, CliSymlinkState, ExportRequest, ImportResult, NotificationMessageType,
-    PairedDeviceViewModel, PairingRole, PairingSessionState, PairingSessionViewModel, PasteKind,
-    PluginItemViewModel, ShortcutAction, ShortcutKeyViewModel, format_storage_bytes, is_valid_ipv4,
-    is_valid_port,
+    ChangelogEntry, CliSymlinkState, ExportRequest, ImportResult, NotificationCenterSnapshot,
+    NotificationMessageType, PairedDeviceViewModel, PairingRole, PairingSessionState,
+    PairingSessionViewModel, PasteKind, PluginItemViewModel, ShortcutAction, ShortcutKeyViewModel,
+    format_storage_bytes, is_valid_ipv4, is_valid_port,
 };
 use qrcodegen::{QrCode, QrCodeEcc};
 
@@ -597,6 +597,86 @@ pub fn notification_relative_time_interval_ms(newest_created_at_ms: i64, now_ms:
         1_000
     } else {
         30_000
+    }
+}
+
+/// Returns `true` when `incoming` should replace `current` without regressing to an older
+/// Notification Center snapshot revision.
+///
+/// Same-revision snapshots are accepted when they transition `loaded` from `false` to `true` or
+/// refresh localized relative times (`incoming.loaded || !current.loaded`), while strictly older
+/// revisions are ignored.
+pub fn should_apply_notification_snapshot(
+    current: Option<&NotificationCenterSnapshot>,
+    incoming: &NotificationCenterSnapshot,
+) -> bool {
+    let Some(cur) = current else {
+        return true;
+    };
+    if incoming.revision > cur.revision {
+        return true;
+    }
+    if incoming.revision == cur.revision {
+        return incoming.loaded || !cur.loaded;
+    }
+    false
+}
+
+/// Serializes rapid OCR language list mutations (add / remove / reorder) onto a single latest
+/// draft so consecutive clicks never overwrite each other across concurrent background saves.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OcrLanguageSaveQueue {
+    /// Target value currently being persisted on a background thread.
+    in_flight: Option<String>,
+    /// Newer user-edited target queued while `in_flight` is still running.
+    queued: Option<String>,
+}
+
+impl OcrLanguageSaveQueue {
+    /// Returns the authoritative draft string if any save is in flight or queued, otherwise
+    /// falls back to `persisted`.
+    pub fn effective_language<'a>(&'a self, persisted: &'a str) -> &'a str {
+        self.queued
+            .as_deref()
+            .or(self.in_flight.as_deref())
+            .unwrap_or(persisted)
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.in_flight.is_some() || self.queued.is_some()
+    }
+
+    /// Records a new desired `ocr_language` value. Returns `Some(to_dispatch)` when a background
+    /// save should be started immediately, or `None` if a save is already running (the new value
+    /// will be dispatched automatically when the current save completes) or nothing changed.
+    pub fn enqueue(&mut self, next: String, persisted: &str) -> Option<String> {
+        if self.effective_language(persisted) == next {
+            return None;
+        }
+        if self.in_flight.is_none() {
+            self.in_flight = Some(next.clone());
+            Some(next)
+        } else {
+            self.queued = Some(next);
+            None
+        }
+    }
+
+    /// Completes the current in-flight save. Returns `Some(next_to_dispatch)` if another edit was
+    /// queued while saving, or `None` when idle. On error, clears any stale queue so UI reverts
+    /// cleanly to the persisted snapshot.
+    pub fn finish(&mut self, succeeded: bool) -> Option<String> {
+        self.in_flight = None;
+        if !succeeded {
+            self.queued = None;
+            return None;
+        }
+        if let Some(next) = self.queued.take() {
+            self.in_flight = Some(next.clone());
+            Some(next)
+        } else {
+            None
+        }
     }
 }
 
@@ -2116,6 +2196,76 @@ mod tests {
             notification_relative_time_interval_ms(10_000, 75_000),
             30_000
         );
+    }
+
+    #[test]
+    fn notification_snapshot_revision_guard_rejects_stale_revisions() {
+        let rev1_unloaded = NotificationCenterSnapshot {
+            revision: 1,
+            loaded: false,
+            entries: Vec::new(),
+            has_saved_notifications: false,
+        };
+        let rev1_loaded = NotificationCenterSnapshot {
+            revision: 1,
+            loaded: true,
+            entries: Vec::new(),
+            has_saved_notifications: false,
+        };
+        let rev2_loaded = NotificationCenterSnapshot {
+            revision: 2,
+            loaded: true,
+            entries: Vec::new(),
+            has_saved_notifications: true,
+        };
+
+        assert!(should_apply_notification_snapshot(None, &rev1_unloaded));
+        assert!(should_apply_notification_snapshot(
+            Some(&rev1_unloaded),
+            &rev1_loaded
+        ));
+        assert!(!should_apply_notification_snapshot(
+            Some(&rev1_loaded),
+            &rev1_unloaded
+        ));
+        assert!(should_apply_notification_snapshot(
+            Some(&rev1_loaded),
+            &rev2_loaded
+        ));
+        assert!(!should_apply_notification_snapshot(
+            Some(&rev2_loaded),
+            &rev1_loaded
+        ));
+    }
+
+    #[test]
+    fn ocr_language_save_queue_serializes_rapid_consecutive_edits() {
+        let mut q = OcrLanguageSaveQueue::default();
+        let persisted = "eng+chi_sim+jpn";
+        assert_eq!(q.effective_language(persisted), "eng+chi_sim+jpn");
+
+        let first = q.enqueue("eng+jpn+chi_sim".into(), persisted);
+        assert_eq!(first.as_deref(), Some("eng+jpn+chi_sim"));
+        assert!(q.is_busy());
+
+        let second = q.enqueue("jpn+chi_sim".into(), persisted);
+        assert_eq!(second, None);
+        assert_eq!(q.effective_language(persisted), "jpn+chi_sim");
+
+        let dispatched = q.finish(true);
+        assert_eq!(dispatched.as_deref(), Some("jpn+chi_sim"));
+        assert!(q.is_busy());
+
+        assert_eq!(q.finish(true), None);
+        assert!(!q.is_busy());
+
+        assert_eq!(
+            q.enqueue("eng".into(), "jpn+chi_sim").as_deref(),
+            Some("eng")
+        );
+        assert_eq!(q.enqueue("kor".into(), "jpn+chi_sim"), None);
+        assert_eq!(q.finish(false), None);
+        assert!(!q.is_busy());
     }
 
     #[test]

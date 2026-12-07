@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use crosspaste_ui_core::{
     CliSymlinkState, NotificationMessageType, PluginEnableApproval, PluginItemViewModel,
-    SettingsPatch, ShortcutAction, ShortcutKeyViewModel, current_platform_key_catalog,
-    normalize_proxy_type,
+    SavedNotificationViewModel, SettingsPatch, SettingsSnapshot, ShortcutAction,
+    ShortcutKeyViewModel, current_platform_key_catalog, normalize_proxy_type,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -30,10 +30,10 @@ use crate::ui::animated_logo::build_animated_crosspaste_logo;
 use crate::ui::icons::icon_image;
 use crate::ui::main_window::transfer_pages::build_inline_alert_card;
 use crate::ui::main_window::widgets::{
-    DIVIDER_INSET_NORMAL, SettingRowOptions, animated_segmented_control, apply_inline_css,
-    icon_badge, keycap_row, keycap_row_with_error, row_divider, section_header,
+    DIVIDER_INSET_NORMAL, SettingCounterHandle, SettingRowOptions, animated_segmented_control,
+    apply_inline_css, icon_badge, keycap_row, keycap_row_with_error, row_divider, section_header,
     setting_counter_control, setting_list_item, setting_list_item_with_options,
-    setting_section_card, setting_switch_item, wrap_centered_modal_card,
+    setting_section_card, wrap_centered_modal_card,
 };
 use crate::ui::main_window::{ActiveAppModal, MainWindowController};
 use crate::ui::paste_card::sanitize_for_gtk_label;
@@ -180,10 +180,7 @@ pub fn build_shortcuts_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
                 Some(trailing_box.upcast()),
                 false,
                 Some(Box::new(move || {
-                    c.open_app_modal(ActiveAppModal::SetShortcut {
-                        action,
-                        initial_keys: keys.clone(),
-                    });
+                    c.open_app_modal(ActiveAppModal::SetShortcut { action });
                 })),
             );
             if has_conflict {
@@ -208,13 +205,31 @@ pub fn build_shortcuts_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     root.upcast()
 }
 
+/// Weak handle for an active `SetShortcut` in-window modal so async persistence replies only
+/// close or re-enable the exact modal instance that submitted them.
+#[derive(Clone)]
+pub struct ActiveSetShortcutModal {
+    pub modal_seq: u64,
+    confirm_btn: glib::WeakRef<gtk4::Button>,
+    submitting: Rc<std::cell::Cell<bool>>,
+}
+
+impl ActiveSetShortcutModal {
+    pub fn set_submitting(&self, submitting: bool) {
+        self.submitting.set(submitting);
+        if let Some(btn) = self.confirm_btn.upgrade() {
+            btn.set_sensitive(!submitting);
+        }
+    }
+}
+
 /// Builds the centered in-window `SetShortcutKeysDialog` (`SetShortcutKeysDialog.kt` 1:1,
 /// macOS `SetShortcutKeysDialogView`, Windows `ShortcutsModalOverlay`: 360 px width, 24 px radius).
 pub fn build_set_shortcut_modal(
     ctrl: &Rc<MainWindowController>,
     action: ShortcutAction,
-    _initial_keys: Vec<ShortcutKeyViewModel>,
-) -> (gtk4::Widget, Rc<dyn Fn()>) {
+    modal_seq: u64,
+) -> (gtk4::Widget, Rc<dyn Fn()>, ActiveSetShortcutModal) {
     // Pause X11 / KDE global hotkey grabs while the capture modal is open so already-assigned
     // chords reach GTK and trigger our duplicate-binding check instead of firing globally.
     (ctrl.callbacks.on_set_hotkeys_paused)(true);
@@ -353,16 +368,27 @@ pub fn build_set_shortcut_modal(
     let confirm_btn = gtk4::Button::with_label(&ctrl.translate("confirm"));
     confirm_btn.add_css_class("cp-dialog-tonal-btn");
     confirm_btn.set_focus_on_click(false);
+    let submitting = Rc::new(std::cell::Cell::new(false));
+    let modal_handle = ActiveSetShortcutModal {
+        modal_seq,
+        confirm_btn: confirm_btn.downgrade(),
+        submitting: submitting.clone(),
+    };
     {
         let c = ctrl.clone();
         let cap = captured.clone();
+        let handle_c = modal_handle.clone();
         confirm_btn.connect_clicked(move |_| {
+            if handle_c.submitting.get() {
+                return;
+            }
             let keys = cap.borrow().clone();
             if !is_valid_shortcut_combination(&keys) {
                 c.show_toast(&invalid_txt, None, NotificationMessageType::Error, 3_000);
                 return;
             }
-            c.spawn_update_shortcut(action, keys);
+            handle_c.set_submitting(true);
+            c.spawn_update_shortcut(action, keys, modal_seq);
         });
     }
 
@@ -382,7 +408,7 @@ pub fn build_set_shortcut_modal(
         let cleanup_destroy = cleanup.clone();
         card.connect_destroy(move |_| cleanup_destroy());
     }
-    (card.upcast(), cleanup)
+    (card.upcast(), cleanup, modal_handle)
 }
 
 /// Builds the centered in-window CLI trigger command helper modal for Wayland compositors without
@@ -802,18 +828,68 @@ pub fn build_extension_overview_page(ctrl: &Rc<MainWindowController>) -> gtk4::W
 // MCP Settings (`McpContentView.kt` / macOS `McpExtensionView` / Windows `McpExtensionPageView`)
 // ============================================================================
 
-pub fn build_mcp_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
+/// Weak widget handles for the mounted `McpSettings` page so port focus-leave saves and async
+/// snapshot echoes update controls in place without tearing down sibling buttons mid-click.
+#[derive(Clone)]
+pub struct ActiveMcpPageHandle {
+    switch_widget: glib::WeakRef<gtk4::Switch>,
+    switch_state: Rc<std::cell::Cell<bool>>,
+    port_counter: SettingCounterHandle,
+    command_label: glib::WeakRef<gtk4::Label>,
+    current_port: Rc<std::cell::Cell<u16>>,
+}
+
+impl ActiveMcpPageHandle {
+    pub fn sync(
+        &self,
+        settings: &SettingsSnapshot,
+        effective_enabled: bool,
+        updating: bool,
+        force_port: bool,
+    ) -> bool {
+        let (Some(sw), Some(cmd_lbl)) =
+            (self.switch_widget.upgrade(), self.command_label.upgrade())
+        else {
+            return false;
+        };
+        let port = McpExtensionConfig::resolve_port(settings.mcp_server_port);
+        self.current_port.set(port);
+        self.switch_state.set(effective_enabled);
+        if sw.is_active() != effective_enabled {
+            sw.set_active(effective_enabled);
+        }
+        let port_ok = if force_port {
+            self.port_counter.force_sync_value(i64::from(port))
+        } else {
+            self.port_counter.sync_value(i64::from(port))
+        };
+        if !port_ok || !self.port_counter.set_enabled(!updating) {
+            return false;
+        }
+        let cmd = McpExtensionConfig::claude_command(port);
+        if cmd_lbl.text().as_str() != cmd {
+            cmd_lbl.set_text(&cmd);
+        }
+        true
+    }
+}
+
+pub fn build_mcp_settings_page(
+    ctrl: &Rc<MainWindowController>,
+) -> (gtk4::Widget, Option<ActiveMcpPageHandle>) {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
     let Some(settings) = ctrl.settings.borrow().clone() else {
-        return root.upcast();
+        return (root.upcast(), None);
     };
     let port = McpExtensionConfig::resolve_port(settings.mcp_server_port);
+    let current_port = Rc::new(std::cell::Cell::new(port));
     let updating = ctrl.mcp_updating.get();
 
     // Card 1: MCP server toggle + Server port counter (1024..65535)
-    let (port_counter, _port_handle) = {
+    let (port_counter, port_handle) = {
         let c = ctrl.clone();
+        let cur_port = current_port.clone();
         setting_counter_control(
             i64::from(port),
             i64::from(McpExtensionConfig::MIN_PORT),
@@ -826,7 +902,7 @@ pub fn build_mcp_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
                     i64::from(McpExtensionConfig::MIN_PORT),
                     i64::from(McpExtensionConfig::MAX_PORT),
                 ) as u16;
-                if next_port != port {
+                if next_port != cur_port.get() {
                     c.spawn_update_mcp_settings(SettingsPatch {
                         mcp_server_port: Some(next_port),
                         ..Default::default()
@@ -836,21 +912,43 @@ pub fn build_mcp_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
         )
     };
 
-    let c_en = ctrl.clone();
-    let rows = vec![
-        setting_switch_item(
+    // Keep the switch row interactive during port focus-leave saves so clicking the toggle right
+    // after editing the port is never swallowed; `request_toggle_mcp_server` queues it cleanly.
+    let effective_enabled = ctrl
+        .pending_mcp_toggle
+        .get()
+        .unwrap_or(settings.enable_mcp_server);
+    let sw = gtk4::Switch::new();
+    sw.add_css_class("cp-setting-switch");
+    sw.set_active(effective_enabled);
+    sw.set_valign(gtk4::Align::Center);
+    sw.set_can_target(false);
+    sw.set_focusable(false);
+
+    let switch_state = Rc::new(std::cell::Cell::new(effective_enabled));
+    let switch_row = {
+        let c = ctrl.clone();
+        let st = switch_state.clone();
+        let sw_weak = sw.downgrade();
+        setting_list_item(
             Some((CrossPasteIcon::Code, palette.icon_colors.indigo)),
             &ctrl.translate("mcp_server"),
             None,
-            settings.enable_mcp_server,
-            !updating,
-            Box::new(move |enabled| {
-                c_en.spawn_update_mcp_settings(SettingsPatch {
-                    enable_mcp_server: Some(enabled),
-                    ..Default::default()
-                });
-            }),
-        ),
+            Some(sw.clone().upcast()),
+            false,
+            Some(Box::new(move || {
+                let next = !st.get();
+                st.set(next);
+                if let Some(s) = sw_weak.upgrade() {
+                    s.set_active(next);
+                }
+                c.request_toggle_mcp_server(next);
+            })),
+        )
+    };
+
+    let rows = vec![
+        switch_row,
         setting_list_item(
             Some((CrossPasteIcon::Code, palette.icon_colors.indigo)),
             &ctrl.translate("mcp_server_port"),
@@ -893,17 +991,23 @@ pub fn build_mcp_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
     copy_btn.set_halign(gtk4::Align::Start);
     {
         let c = ctrl.clone();
-        let cmd_c = claude_cmd.clone();
-        let copied_title = ctrl.translate("mcp_config_copied");
         copy_btn.connect_clicked(move |_| {
-            c.copy_text_to_clipboard_with_toast(&cmd_c, &copied_title);
+            c.request_copy_mcp_config();
         });
     }
     inner.append(&copy_btn);
     cmd_card.append(&inner);
     root.append(&cmd_card);
 
-    root.upcast()
+    let handle = ActiveMcpPageHandle {
+        switch_widget: sw.downgrade(),
+        switch_state,
+        port_counter: port_handle,
+        command_label: cmd_lbl.downgrade(),
+        current_port,
+    };
+
+    (root.upcast(), Some(handle))
 }
 
 // ============================================================================
@@ -912,16 +1016,11 @@ pub fn build_mcp_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
 // ============================================================================
 
 pub fn build_ocr_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
-    use crate::ocr::{KNOWN_OCR_LANGUAGES, join_ocr_languages, split_ocr_languages};
+    use crate::ocr::{KNOWN_OCR_LANGUAGES, split_ocr_languages};
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
-    let current_lang = ctrl
-        .settings
-        .borrow()
-        .as_ref()
-        .map(|s| s.ocr_language.clone())
-        .unwrap_or_default();
+    let current_lang = ctrl.effective_ocr_language();
     let active_langs = split_ocr_languages(&current_lang);
     let ocr_env = ctrl.ocr_env.borrow().clone();
 
@@ -1055,12 +1154,16 @@ pub fn build_ocr_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
                 up_btn.set_sensitive(idx > 0);
                 if idx > 0 {
                     let c = ctrl.clone();
-                    let langs_c = active_langs.clone();
+                    let code_c = code.clone();
                     up_btn.connect_clicked(move |_| {
-                        let reordered = move_ocr_language(&langs_c, idx, idx - 1);
-                        c.update_settings_patch(SettingsPatch {
-                            ocr_language: Some(join_ocr_languages(&reordered)),
-                            ..Default::default()
+                        c.mutate_ocr_languages(|langs| {
+                            if let Some(pos) = langs.iter().position(|x| x == &code_c)
+                                && pos > 0
+                            {
+                                move_ocr_language(langs, pos, pos - 1)
+                            } else {
+                                langs.to_vec()
+                            }
                         });
                     });
                 }
@@ -1072,12 +1175,16 @@ pub fn build_ocr_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
                 down_btn.set_sensitive(idx + 1 < total);
                 if idx + 1 < total {
                     let c = ctrl.clone();
-                    let langs_c = active_langs.clone();
+                    let code_c = code.clone();
                     down_btn.connect_clicked(move |_| {
-                        let reordered = move_ocr_language(&langs_c, idx, idx + 1);
-                        c.update_settings_patch(SettingsPatch {
-                            ocr_language: Some(join_ocr_languages(&reordered)),
-                            ..Default::default()
+                        c.mutate_ocr_languages(|langs| {
+                            if let Some(pos) = langs.iter().position(|x| x == &code_c)
+                                && pos + 1 < langs.len()
+                            {
+                                move_ocr_language(langs, pos, pos + 1)
+                            } else {
+                                langs.to_vec()
+                            }
                         });
                     });
                 }
@@ -1090,14 +1197,9 @@ pub fn build_ocr_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
             rm_btn.set_valign(gtk4::Align::Center);
             {
                 let c = ctrl.clone();
-                let langs_c = active_langs.clone();
                 let code_c = code.clone();
                 rm_btn.connect_clicked(move |_| {
-                    let next = remove_ocr_language(&langs_c, &code_c);
-                    c.update_settings_patch(SettingsPatch {
-                        ocr_language: Some(join_ocr_languages(&next)),
-                        ..Default::default()
-                    });
+                    c.mutate_ocr_languages(|langs| remove_ocr_language(langs, &code_c));
                 });
             }
             row.append(&rm_btn);
@@ -1171,14 +1273,9 @@ pub fn build_ocr_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
                 add_btn.add_css_class("cp-ocr-pill-add");
                 add_btn.set_valign(gtk4::Align::Center);
                 let c = ctrl.clone();
-                let langs_c = active_langs.clone();
                 let code_c = code.clone();
                 add_btn.connect_clicked(move |_| {
-                    let next = add_ocr_language(&langs_c, &code_c);
-                    c.update_settings_patch(SettingsPatch {
-                        ocr_language: Some(join_ocr_languages(&next)),
-                        ..Default::default()
-                    });
+                    c.mutate_ocr_languages(|langs| add_ocr_language(langs, &code_c));
                 });
                 row.append(&add_btn);
             } else {
@@ -1546,11 +1643,8 @@ fn build_plugin_row(ctrl: &Rc<MainWindowController>, plugin: PluginItemViewModel
         let c = ctrl.clone();
         let plg = plugin.clone();
         btn.connect_clicked(move |_| {
-            let Some(pid) = plg.id.clone() else {
-                return;
-            };
             if plg.enabled {
-                c.spawn_set_plugin_enabled(pid, false, None);
+                c.spawn_set_plugin_enabled(plg.directory_path.clone(), false, None);
             } else {
                 // Enabling a plugin requires explicit user consent matching Kotlin `PluginsContentView.kt`.
                 c.open_app_modal(ActiveAppModal::EnablePlugin(plg.clone()));
@@ -1631,7 +1725,7 @@ pub fn build_enable_plugin_consent_modal(
     enable_btn.add_css_class("cp-dialog-filled-btn");
     {
         let c = ctrl.clone();
-        let plugin_id = plugin.id.clone();
+        let directory_path = plugin.directory_path.clone();
         let approval = plugin
             .id
             .clone()
@@ -1644,9 +1738,7 @@ pub fn build_enable_plugin_consent_modal(
             });
         enable_btn.connect_clicked(move |_| {
             c.close_app_modal();
-            if let Some(pid) = plugin_id.clone() {
-                c.spawn_set_plugin_enabled(pid, true, approval.clone());
-            }
+            c.spawn_set_plugin_enabled(directory_path.clone(), true, approval.clone());
         });
     }
 
@@ -1669,7 +1761,43 @@ pub fn build_enable_plugin_consent_modal(
 // `NotificationCenterView` / Windows `NotificationCenterPageView`)
 // ============================================================================
 
-pub fn build_notification_center_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
+/// Weak handles to mounted Notification Center relative-time labels so 1s / 30s timer ticks
+/// update timestamps in place without rebuilding the page or dropping keyboard focus.
+#[derive(Clone)]
+pub struct ActiveNotificationCenterHandle {
+    entry_ids: Vec<String>,
+    time_labels: Vec<glib::WeakRef<gtk4::Label>>,
+}
+
+impl ActiveNotificationCenterHandle {
+    pub fn update_relative_times(&self, entries: &[SavedNotificationViewModel]) -> bool {
+        if entries.len() != self.entry_ids.len() {
+            return false;
+        }
+        for ((expected_id, lbl_weak), entry) in self
+            .entry_ids
+            .iter()
+            .zip(self.time_labels.iter())
+            .zip(entries.iter())
+        {
+            if expected_id != &entry.id {
+                return false;
+            }
+            let Some(lbl) = lbl_weak.upgrade() else {
+                return false;
+            };
+            let next_text = sanitize_for_gtk_label(&entry.relative_time);
+            if lbl.text().as_str() != next_text {
+                lbl.set_text(&next_text);
+            }
+        }
+        true
+    }
+}
+
+pub fn build_notification_center_page(
+    ctrl: &Rc<MainWindowController>,
+) -> (gtk4::Widget, Option<ActiveNotificationCenterHandle>) {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
     let snap = ctrl.saved_notifications.borrow().clone();
@@ -1719,6 +1847,7 @@ pub fn build_notification_center_page(ctrl: &Rc<MainWindowController>) -> gtk4::
         ));
     }
 
+    let mut handle = None;
     if !loaded && !load_failed {
         let bar = gtk4::ProgressBar::new();
         bar.add_css_class("cp-transfer-progress");
@@ -1743,6 +1872,8 @@ pub fn build_notification_center_page(ctrl: &Rc<MainWindowController>) -> gtk4::
         root.append(&lbl);
     } else {
         let list = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        let mut entry_ids = Vec::with_capacity(entries.len());
+        let mut time_labels = Vec::with_capacity(entries.len());
         for entry in entries {
             let item_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
 
@@ -1751,6 +1882,8 @@ pub fn build_notification_center_page(ctrl: &Rc<MainWindowController>) -> gtk4::
             rel.set_xalign(0.0);
             rel.set_margin_start(8);
             rel.set_margin_end(8);
+            entry_ids.push(entry.id.clone());
+            time_labels.push(rel.downgrade());
             item_box.append(&rel);
 
             let (icon, icon_argb) = match entry.message_type {
@@ -1810,9 +1943,13 @@ pub fn build_notification_center_page(ctrl: &Rc<MainWindowController>) -> gtk4::
             list.append(&item_box);
         }
         root.append(&list);
+        handle = Some(ActiveNotificationCenterHandle {
+            entry_ids,
+            time_labels,
+        });
     }
 
-    root.upcast()
+    (root.upcast(), handle)
 }
 
 /// Builds the centered in-window confirmation modal for clearing all saved notifications

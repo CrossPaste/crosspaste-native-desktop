@@ -412,14 +412,12 @@ pub struct SettingCounterHandle {
     min: i64,
     max: Option<i64>,
     step: i64,
-    enabled: bool,
+    enabled: Rc<std::cell::Cell<bool>>,
 }
 
 impl SettingCounterHandle {
-    /// Synchronizes the persisted value in place. Returns `false` if any underlying widget has
-    /// been dropped. Preserves uncommitted drafts when this counter's persisted value did not
-    /// change or when the user is actively editing this entry.
-    pub fn sync_value(&self, next: i64) -> bool {
+    /// Updates interactive sensitivity in place without rebuilding the counter widget.
+    pub fn set_enabled(&self, enabled: bool) -> bool {
         let (Some(entry), Some(dec), Some(inc)) = (
             self.entry.upgrade(),
             self.dec_btn.upgrade(),
@@ -427,21 +425,53 @@ impl SettingCounterHandle {
         ) else {
             return false;
         };
+        self.enabled.set(enabled);
+        entry.set_sensitive(enabled);
+        let base = counter_parse_value(entry.text().as_str(), self.min, self.max)
+            .unwrap_or_else(|| self.current.get());
+        dec.set_sensitive(
+            enabled && counter_stepped_value(base, -self.step, self.min, self.max).is_some(),
+        );
+        inc.set_sensitive(
+            enabled && counter_stepped_value(base, self.step, self.min, self.max).is_some(),
+        );
+        true
+    }
+
+    /// Synchronizes the persisted value in place. Returns `false` if any underlying widget has
+    /// been dropped. Preserves uncommitted drafts when this counter's persisted value did not
+    /// change or when the user is actively editing this entry.
+    pub fn sync_value(&self, next: i64) -> bool {
+        self.sync_value_inner(next, false)
+    }
+
+    /// Forces the entry text and step buttons to match `next` (used to revert a failed save).
+    pub fn force_sync_value(&self, next: i64) -> bool {
+        self.sync_value_inner(next, true)
+    }
+
+    fn sync_value_inner(&self, next: i64, force: bool) -> bool {
+        let (Some(entry), Some(dec), Some(inc)) = (
+            self.entry.upgrade(),
+            self.dec_btn.upgrade(),
+            self.inc_btn.upgrade(),
+        ) else {
+            return false;
+        };
+        let enabled = self.enabled.get();
         let prev = self.current.replace(next);
-        if prev == next {
+        if !force && prev == next {
             return true;
         }
         let current_text = entry.text();
-        if entry.has_focus() && current_text.as_str() != prev.to_string() {
+        if !force && entry.has_focus() && current_text.as_str() != prev.to_string() {
             let base =
                 counter_parse_value(current_text.as_str(), self.min, self.max).unwrap_or(next);
             dec.set_sensitive(
-                self.enabled
-                    && counter_stepped_value(base, -self.step, self.min, self.max).is_some(),
+                enabled && counter_stepped_value(base, -self.step, self.min, self.max).is_some(),
             );
             inc.set_sensitive(
-                self.enabled
-                    && counter_stepped_value(base, self.step, self.min, self.max).is_some(),
+                enabled && counter_stepped_value(base, self.step, self.min, self.max).is_some(),
             );
             return true;
         }
@@ -453,10 +483,10 @@ impl SettingCounterHandle {
             self.updating.set(false);
         }
         dec.set_sensitive(
-            self.enabled && counter_stepped_value(next, -self.step, self.min, self.max).is_some(),
+            enabled && counter_stepped_value(next, -self.step, self.min, self.max).is_some(),
         );
         inc.set_sensitive(
-            self.enabled && counter_stepped_value(next, self.step, self.min, self.max).is_some(),
+            enabled && counter_stepped_value(next, self.step, self.min, self.max).is_some(),
         );
         true
     }
@@ -508,15 +538,22 @@ pub fn setting_counter_control(
     gtk4::prelude::EditableExt::set_alignment(&entry, if unit.is_empty() { 0.5 } else { 1.0 });
     entry.set_sensitive(enabled);
 
+    let enabled_cell = Rc::new(std::cell::Cell::new(enabled));
     let update_step_buttons = {
         let dec_weak = dec_btn.downgrade();
         let inc_weak = inc_btn.downgrade();
+        let en = enabled_cell.clone();
         Rc::new(move |val: i64| {
+            let is_enabled = en.get();
             if let Some(dec) = dec_weak.upgrade() {
-                dec.set_sensitive(enabled && counter_stepped_value(val, -step, min, max).is_some());
+                dec.set_sensitive(
+                    is_enabled && counter_stepped_value(val, -step, min, max).is_some(),
+                );
             }
             if let Some(inc) = inc_weak.upgrade() {
-                inc.set_sensitive(enabled && counter_stepped_value(val, step, min, max).is_some());
+                inc.set_sensitive(
+                    is_enabled && counter_stepped_value(val, step, min, max).is_some(),
+                );
             }
         })
     };
@@ -592,9 +629,13 @@ pub fn setting_counter_control(
     let normalize_on_commit = {
         let cur = current.clone();
         let upd = updating.clone();
+        let en = enabled_cell.clone();
         let refresh_btns = update_step_buttons;
         let commit_fn = commit;
         Rc::new(move |e: &gtk4::Entry| {
+            if !en.get() {
+                return;
+            }
             if let Some(parsed) = counter_parse_value(&e.text(), min, max) {
                 commit_fn(parsed);
             } else {
@@ -648,7 +689,7 @@ pub fn setting_counter_control(
         min,
         max,
         step,
-        enabled,
+        enabled: enabled_cell,
     };
 
     container.append(&dec_btn);
