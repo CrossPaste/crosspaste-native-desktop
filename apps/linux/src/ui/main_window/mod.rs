@@ -6323,6 +6323,10 @@ pub(crate) mod tests {
                 badge_boxes.iter().all(|b| b.size_request() == (60, 60)),
                 "Share icon badges must be 60x60 matching Kotlin/macOS/Windows"
             );
+            assert!(
+                badge_boxes.iter().all(|b| !b.vexpands()),
+                "Share icon badges must not propagate vertical expansion to stretch the grid card"
+            );
             let mut share_images: Vec<gtk4::Image> = Vec::new();
             collect_widgets(ctrl.content_container.upcast_ref(), &mut share_images);
             assert_eq!(

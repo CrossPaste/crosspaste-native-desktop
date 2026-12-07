@@ -2422,6 +2422,8 @@ fn about_nav_row(
 
 pub fn build_share_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 32);
+    root.set_valign(gtk4::Align::Start);
+    root.set_vexpand(false);
     // Outer `content_container` already provides 16px horizontal and 16px bottom margins
     // (0px top). Add 16px horizontal, 32px top, and 16px bottom to reach exact 32px
     // (`xxLarge`) outer padding on all sides matching Kotlin `ShareScreen`, macOS
@@ -2442,6 +2444,8 @@ pub fn build_share_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let text_card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     text_card.add_css_class("cp-setting-card");
     text_card.set_overflow(gtk4::Overflow::Hidden);
+    text_card.set_valign(gtk4::Align::Start);
+    text_card.set_vexpand(false);
 
     let preview_overlay = gtk4::Overlay::new();
     preview_overlay.set_margin_top(16);
@@ -2452,16 +2456,8 @@ pub fn build_share_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let sanitized_share_text = sanitize_for_gtk_label(&share_text);
     let text_lbl = gtk4::Label::new(Some(&sanitized_share_text));
     text_lbl.add_css_class("cp-share-preview-text");
-    // Match Kotlin `bodyMedium` (14sp / 20sp line-height), macOS `lineSpacing(4)`, and Windows
-    // `LineHeight = 20` using Pango's `line_height` attribute (works on GTK 4.8+ / Pango 1.50+).
-    let line_height_markup = format!(
-        "<span line_height=\"1.43\">{}</span>",
-        glib::markup_escape_text(&sanitized_share_text)
-    );
-    if let Ok((attrs, _, _)) = pango::parse_markup(&line_height_markup, '\0') {
-        text_lbl.set_attributes(Some(&attrs));
-    }
     text_lbl.set_xalign(0.0);
+    text_lbl.set_yalign(0.0);
     text_lbl.set_wrap(true);
     text_lbl.set_wrap_mode(pango::WrapMode::WordChar);
     text_lbl.set_selectable(true);
@@ -2488,11 +2484,15 @@ pub fn build_share_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let grid_card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     grid_card.add_css_class("cp-setting-card");
     grid_card.set_overflow(gtk4::Overflow::Hidden);
+    grid_card.set_valign(gtk4::Align::Start);
+    grid_card.set_vexpand(false);
 
     let grid = gtk4::Grid::new();
     grid.set_row_spacing(24);
     grid.set_column_spacing(16);
     grid.set_column_homogeneous(true);
+    grid.set_valign(gtk4::Align::Start);
+    grid.set_vexpand(false);
     grid.set_margin_top(16);
     grid.set_margin_bottom(16);
     grid.set_margin_start(16);
@@ -2507,17 +2507,23 @@ pub fn build_share_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
         let btn = gtk4::Button::new();
         btn.add_css_class("cp-share-tile-btn");
         btn.set_hexpand(true);
+        btn.set_vexpand(false);
+        btn.set_valign(gtk4::Align::Start);
         btn.set_cursor_from_name(Some("pointer"));
         btn.update_property(&[gtk4::accessible::Property::Label(platform.name())]);
 
         let tile = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         tile.set_halign(gtk4::Align::Center);
+        tile.set_valign(gtk4::Align::Center);
+        tile.set_vexpand(false);
 
         let icon_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         icon_box.add_css_class("cp-share-tile-badge");
         icon_box.set_size_request(60, 60);
         icon_box.set_halign(gtk4::Align::Center);
         icon_box.set_valign(gtk4::Align::Center);
+        icon_box.set_hexpand(false);
+        icon_box.set_vexpand(false);
         let bg_css = format_css_u32(bg_argb);
         let tile_css = if let Some(fg_argb) = tint_argb {
             let fg_css = format_css_u32(fg_argb);
@@ -2539,7 +2545,7 @@ pub fn build_share_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
         img.set_halign(gtk4::Align::Center);
         img.set_valign(gtk4::Align::Center);
         img.set_hexpand(true);
-        img.set_vexpand(true);
+        img.set_vexpand(false);
         icon_box.append(&img);
         tile.append(&icon_box);
 
