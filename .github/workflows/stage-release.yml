@@ -256,7 +256,7 @@ jobs:
             "oss://${BUCKET}/${STAGING_PREFIX}/staging-complete"
 
       - name: Upload unified staging bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-staging-${{ steps.meta.outputs.channel }}-${{ steps.meta.outputs.full_version }}
           path: staged/

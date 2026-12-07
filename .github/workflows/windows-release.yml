@@ -200,7 +200,7 @@ jobs:
           if (Test-Path -LiteralPath $pfxPath) { Remove-Item -LiteralPath $pfxPath -Force }
 
       - name: Upload ${{ matrix.arch }} release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-dist-${{ matrix.arch }}
           path: |
@@ -321,7 +321,7 @@ jobs:
           printf '{\n  "version": "%s",\n  "revision": "%s"\n}\n' "${VER}" "${REV}" > dist-windows/desktop.json
 
       - name: Upload combined Windows release bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-release-bundle
           path: dist-windows/
