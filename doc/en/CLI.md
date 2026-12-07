@@ -83,26 +83,33 @@ crosspaste paste --raw > screenshot.png
 crosspaste paste --raw | magick - -resize 50% small.png
 ```
 
-On Windows, redirect through cmd — `cmd /c "crosspaste paste --raw > shot.png"` — or use PowerShell 7.4+. Windows PowerShell 5.1's `>` re-encodes native command output as UTF-16 text and corrupts binary data.
+On Windows, redirect through cmd — `cmd /c "crosspaste paste --raw > shot.png"` (Microsoft Store) or `cmd /c "crosspaste-cli paste --raw > shot.png"` (Inno Setup installer / Portable ZIP) — or use PowerShell 7.4+. Windows PowerShell 5.1's `>` re-encodes native command output as UTF-16 text and corrupts binary data.
 
 List and bulk-process history:
 
 ```sh
-# One paste ID per line — combine with xargs
-crosspaste history --format id | xargs -n1 crosspaste delete
+# One paste ID per line — combine with xargs (read-only example)
+crosspaste history --format id | xargs -n1 -I{} crosspaste paste {} --summary
 
 # Search with filters — query words need no quotes
 crosspaste history TODO --type text --sort oldest
+
+# Review filtered matches first, then delete them if intended (irreversible)
+crosspaste history "temp-token" --type text
+crosspaste history "temp-token" --type text --format id | xargs -n1 crosspaste delete
 
 # JSON output — combine with jq
 crosspaste history TODO --format json | jq '.items[].preview'
 ```
 
-React to new pastes as they arrive — `watch` streams every new entry (a copy on this machine, a `crosspaste copy`, or an entry synced from another device) and runs until interrupted. Existing history is not replayed; the stream starts at "now". The default output is one sanitized line per paste (its text content; for links, the URL). It is a live feed, not a durable queue — events that arrive while the CLI is not running are not delivered later:
+React to new pastes as they arrive — `watch` streams every new entry (a copy on this machine, a `crosspaste copy`, or an entry synced from another device) and runs until interrupted. Existing history is not replayed; the stream starts at "now". The default `line` output prints each item's single-line preview (`preview`, which uses the custom title/edited name if one is set rather than the raw stored content). When a script needs the exact stored URL or bytes, stream IDs with `--format id` and fetch each item via `paste --raw`. `watch` is a live feed, not a durable queue — events that arrive while the CLI is not running are not delivered later:
 
 ```sh
-# Download every video link copied on any of your devices
-crosspaste watch --type link | xargs -n1 yt-dlp
+# Download every video link copied on any of your devices (fetch raw URL by ID so custom titles are not passed)
+crosspaste watch --type link --format id | while IFS= read -r id; do
+  url="$(crosspaste paste "$id" --raw --no-newline)"
+  [ -n "$url" ] && yt-dlp -- "$url"
+done
 
 # Full metadata as one JSON object per line
 crosspaste watch --format json | jq '.preview'
@@ -244,7 +251,11 @@ Then `launchctl load ~/Library/LaunchAgents/com.crosspaste.daemon.plist`.
 ### Troubleshooting
 
 - `crosspaste status` shows whether the daemon is up; exit code 3 means not running.
-- Logs are written to `~/.local/share/.crosspaste/logs/` (on macOS: `~/Library/Application Support/CrossPaste/logs/`). Set `RUST_LOG=debug` to increase log verbosity in foreground runs.
+- `crosspaste --headless` writes diagnostic logs to `stderr` (controlled by `RUST_LOG`, default `info`) rather than to a `logs/` directory:
+  - Foreground runs: run `RUST_LOG=debug crosspaste --headless` to inspect logs directly in the terminal.
+  - Linux `systemd --user` service: view logs with `journalctl --user -u crosspaste`.
+  - macOS `launchd` LaunchAgent: add `StandardErrorPath` in the plist if you want stderr captured to a file.
+  - On-demand auto-launch from the CLI discards the child process's `stderr`; stop the background instance and run it in the foreground or under systemd/launchd when diagnosing startup or sync issues.
 - A second instance refuses to start with an error on stderr and a non-zero exit — that includes trying to start the daemon while the desktop app is running (the GUI and the daemon are one peer per user).
 - Device discovery needs mDNS/multicast on the local network; if `crosspaste pair` finds nothing, check the firewall and that both machines share a network segment.
 
@@ -264,8 +275,12 @@ crosspaste --generate-completion fish > ~/.config/fish/completions/crosspaste.fi
 ```
 
 ```powershell
-# PowerShell ($PROFILE)
+# PowerShell ($PROFILE) — Microsoft Store (`crosspaste`)
 crosspaste --generate-completion powershell | Out-String | Invoke-Expression
+
+# PowerShell ($PROFILE) — Inno Setup installer / Portable ZIP (`crosspaste-cli`)
+# The generated script registers completions for `crosspaste`; remap `-CommandName` for `crosspaste-cli`:
+((crosspaste-cli --generate-completion powershell | Out-String) -replace "-CommandName 'crosspaste'", "-CommandName 'crosspaste-cli'") | Invoke-Expression
 ```
 
 ## Colors

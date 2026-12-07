@@ -83,26 +83,33 @@ crosspaste paste --raw > screenshot.png
 crosspaste paste --raw | magick - -resize 50% small.png
 ```
 
-Windows 上请经 cmd 重定向——`cmd /c "crosspaste paste --raw > shot.png"`——或使用 PowerShell 7.4+。Windows PowerShell 5.1 的 `>` 会把原生命令输出按 UTF-16 文本重编码，损坏二进制数据。
+Windows 上请经 cmd 重定向——微软商店版用 `cmd /c "crosspaste paste --raw > shot.png"`，Inno Setup 安装版或便携 ZIP 版用 `cmd /c "crosspaste-cli paste --raw > shot.png"`——或使用 PowerShell 7.4+。Windows PowerShell 5.1 的 `>` 会把原生命令输出按 UTF-16 文本重编码，损坏二进制数据。
 
 列表与批量处理：
 
 ```sh
-# 一行一个粘贴 ID——配合 xargs
-crosspaste history --format id | xargs -n1 crosspaste delete
+# 一行一个粘贴 ID——配合 xargs（只读示例）
+crosspaste history --format id | xargs -n1 -I{} crosspaste paste {} --summary
 
 # 带过滤的搜索——查询词无需引号
 crosspaste history TODO --type text --sort oldest
+
+# 先查看带过滤条件的匹配结果，确认无误后再执行批量删除（不可恢复）
+crosspaste history "temp-token" --type text
+crosspaste history "temp-token" --type text --format id | xargs -n1 crosspaste delete
 
 # JSON 输出——配合 jq
 crosspaste history TODO --format json | jq '.items[].preview'
 ```
 
-实时响应新粘贴——`watch` 流式输出每一条新条目（本机复制、`crosspaste copy` 写入、或从其他设备同步来的条目），直到中断。不回放已有历史，流从"现在"开始。默认输出为每条一行的净化文本内容（链接类型即 URL 本体）。它是实时信息流而非持久队列——CLI 未运行期间到达的条目不会补发：
+实时响应新粘贴——`watch` 流式输出每一条新条目（本机复制、`crosspaste copy` 写入、或从其他设备同步来的条目），直到中断。不回放已有历史，流从"现在"开始。默认的 `line` 格式输出每条记录的单行预览文本（`preview`：如果条目设置了自定义标题/编辑名，会优先输出标题而非原始存储内容）。脚本需要获取原始 URL 或原始内容时，请使用 `--format id` 并结合 `paste --raw` 读取。`watch` 是实时信息流而非持久队列——CLI 未运行期间到达的条目不会补发：
 
 ```sh
-# 自动下载任意设备上复制的视频链接
-crosspaste watch --type link | xargs -n1 yt-dlp
+# 自动下载任意设备上复制的视频链接（按 ID 取原始 URL，避免传入自定义标题）
+crosspaste watch --type link --format id | while IFS= read -r id; do
+  url="$(crosspaste paste "$id" --raw --no-newline)"
+  [ -n "$url" ] && yt-dlp -- "$url"
+done
 
 # 每行一个 JSON 对象的完整元数据
 crosspaste watch --format json | jq '.preview'
@@ -244,7 +251,11 @@ headless 的 macOS 机器很少见，等价方式是 LaunchAgent。只在桌面�
 ### 排障
 
 - `crosspaste status` 查看守护进程是否在运行；退出码 3 表示未运行。
-- 日志写入 `~/.local/share/.crosspaste/logs/`（macOS 为 `~/Library/Application Support/CrossPaste/logs/`）。前台运行时可通过 `RUST_LOG=debug` 提升日志级别。
+- `crosspaste --headless` 将诊断日志输出到 `stderr`（通过 `RUST_LOG` 控制级别，默认 `info`），不会自动写入 `logs/` 文件目录：
+  - 前台运行：执行 `RUST_LOG=debug crosspaste --headless` 直接在终端查看详细日志。
+  - Linux `systemd --user` 服务：通过 `journalctl --user -u crosspaste` 查看日志。
+  - macOS `launchd` LaunchAgent：如需落盘保存日志，可在 plist 中添加 `StandardErrorPath`。
+  - 通过 CLI 按需自动拉起后台进程时，子进程的 `stderr` 会被丢弃；排查启动或同步问题时请先停掉后台进程，再改用前台运行或 systemd/launchd 收集日志。
 - 第二个实例会拒绝启动（stderr 报错 + 非零退出码）——包括桌面应用运行时再启动守护进程（图形应用与守护进程是同一用户下的同一个 peer）。
 - 设备发现依赖局域网 mDNS/multicast；`crosspaste pair` 找不到设备时，请检查防火墙以及两台机器是否在同一网段。
 
@@ -264,8 +275,12 @@ crosspaste --generate-completion fish > ~/.config/fish/completions/crosspaste.fi
 ```
 
 ```powershell
-# PowerShell（$PROFILE）
+# PowerShell（$PROFILE）—— 微软商店版（`crosspaste`）
 crosspaste --generate-completion powershell | Out-String | Invoke-Expression
+
+# PowerShell（$PROFILE）—— Inno Setup 安装版 / 便携 ZIP 版（`crosspaste-cli`）
+# 生成脚本默认只为 `crosspaste` 注册补全，需要将 `-CommandName` 替换为 `crosspaste-cli`：
+((crosspaste-cli --generate-completion powershell | Out-String) -replace "-CommandName 'crosspaste'", "-CommandName 'crosspaste-cli'") | Invoke-Expression
 ```
 
 ## 颜色

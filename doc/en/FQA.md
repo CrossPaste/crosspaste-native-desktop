@@ -37,6 +37,8 @@ If the command-line tools can discover the service, but CrossPaste cannot, it ma
 
 In a Wayland session CrossPaste reads the compositor's clipboard directly through the `ext-data-control-v1` / `wlr-data-control-unstable-v1` protocol, so copies made in native Wayland apps (including images, e.g. Spectacle screenshots) are captured. KDE Plasma, Sway, Hyprland, COSMIC, niri and other wlroots-based compositors support it.
 
-GNOME (Mutter) does not implement these protocols. There CrossPaste falls back to the X11 clipboard that XWayland mirrors, which Mutter keeps in sync for every content type, so copies are still captured.
+GNOME (Mutter) does not implement these data-control protocols:
+- When XWayland is present (`DISPLAY` is set), CrossPaste falls back to the X11 clipboard mirrored by XWayland (`Limited` background capture — some copies from native Wayland applications may not be captured in the background).
+- When XWayland is unavailable (`DISPLAY` is unset), background clipboard capture is `Unavailable` on GNOME Wayland.
 
-If a copy is not captured on another compositor, run `crosspaste-linux --probe-session` or check the CrossPaste logs (`~/.local/share/.crosspaste/logs/`) to verify whether the compositor exposes a data-control protocol or if CrossPaste fell back to X11, which only sees what the compositor mirrors to XWayland.
+On GNOME or any other Wayland compositor, run `crosspaste-linux --probe-session` to inspect the detected display server, background-capture status (`Available`, `Limited`, or `Unavailable`), and fallback mode. To inspect runtime clipboard diagnostics, launch `RUST_LOG=debug crosspaste-linux` from a terminal and check `stderr` output.

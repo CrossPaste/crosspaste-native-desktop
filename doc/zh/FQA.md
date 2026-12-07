@@ -37,6 +37,8 @@ avahi-browse -r _crosspasteService._tcp
 
 在 Wayland 会话中，CrossPaste 通过 `ext-data-control-v1` / `wlr-data-control-unstable-v1` 协议直接读取合成器的剪贴板，因此原生 Wayland 应用中的复制（包括图片，例如 Spectacle 截图）都能被捕获。KDE Plasma、Sway、Hyprland、COSMIC、niri 以及其他基于 wlroots 的合成器都支持该协议。
 
-GNOME（Mutter）没有实现这些协议。在 GNOME 上 CrossPaste 会退回到 XWayland 镜像的 X11 剪贴板，Mutter 会把所有类型的内容都同步到 X11，所以复制仍然可以被捕获。
+GNOME（Mutter）没有实现上述 data-control 协议：
+- 当会话存在 XWayland（已设置 `DISPLAY`）时，CrossPaste 会退回到 XWayland 镜像的 X11 剪贴板，后台捕获处于 **受限（Limited）** 状态——部分原生 Wayland 应用的复制可能无法在后台被捕获。
+- 当没有 XWayland（未设置 `DISPLAY`）时，GNOME Wayland 下的后台剪贴板捕获处于 **不可用（Unavailable）** 状态。
 
-如果在其他合成器上复制没有被捕获，可以运行 `crosspaste-linux --probe-session` 或查看日志（`~/.local/share/.crosspaste/logs/`），确认合成器是否提供 data-control 协议，还是 CrossPaste 回退到了 X11 路径（此时只能看到合成器镜像到 XWayland 的内容）。
+在 GNOME 或其他 Wayland 合成器上，请运行 `crosspaste-linux --probe-session` 查看检测到的显示服务器、后台捕获状态（`Available` / `Limited` / `Unavailable`）以及回退路径。如需查看运行时剪贴板诊断日志，请在终端前台运行 `RUST_LOG=debug crosspaste-linux` 并观察 `stderr` 输出。
