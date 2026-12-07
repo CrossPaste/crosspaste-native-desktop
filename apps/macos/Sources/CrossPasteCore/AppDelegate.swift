@@ -682,9 +682,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                     || self.settingsStore.isShowingGrantAccessibilityPrompt(
                         hasBlockingModal: hasHigherPriorityModal
                     )
+                let cliBlocked = hasBlockingModal
+                    || self.settingsStore.isAccessibilityStartupPromptPendingOrShowing(
+                        hasBlockingModal: hasHigherPriorityModal
+                    )
                 if self.mainWindowController.hasAttachedSheet
                     || hasBlockingModal
-                    || self.settingsStore.isShowingInstallCliPrompt(hasBlockingModal: hasBlockingModal)
+                    || self.settingsStore.isShowingInstallCliPrompt(hasBlockingModal: cliBlocked)
                 {
                     return event
                 }

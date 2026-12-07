@@ -449,24 +449,22 @@ impl ConfigStore for JsonConfigStore {
             .write_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut map = match self
+        let existing_result = self
             .persist
-            .read::<serde_json::Map<String, serde_json::Value>>()
-        {
-            Ok(Some(existing)) => existing,
-            Ok(None) => serde_json::Map::new(),
+            .read::<serde_json::Map<String, serde_json::Value>>();
+        let (mut map, corrupt_reason) = match existing_result {
+            Ok(Some(existing)) => {
+                match serde_json::from_value::<AppConfig>(serde_json::Value::Object(
+                    existing.clone(),
+                )) {
+                    Ok(_) => (existing, None),
+                    Err(e) => (serde_json::Map::new(), Some(e.to_string())),
+                }
+            }
+            Ok(None) => (serde_json::Map::new(), None),
             Err(crate::persist::ReadError::Io(e)) => return Err(e),
             Err(crate::persist::ReadError::Corrupt(e)) => {
-                let backup = self.persist.quarantine()?;
-                tracing::error!(
-                    "app config {} is corrupt ({e}); backed it up to {} before applying update",
-                    self.persist.path().display(),
-                    backup
-                        .as_deref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default()
-                );
-                serde_json::Map::new()
+                (serde_json::Map::new(), Some(e.to_string()))
             }
         };
         for (key, value) in updates {
@@ -482,6 +480,17 @@ impl ConfigStore for JsonConfigStore {
                     ),
                 )
             })?;
+        if let Some(reason) = corrupt_reason {
+            let backup = self.persist.quarantine()?;
+            tracing::error!(
+                "app config {} is corrupt ({reason}); backed it up to {} before applying update",
+                self.persist.path().display(),
+                backup
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            );
+        }
         self.persist.save(&map)?;
         Ok(decoded)
     }
@@ -575,6 +584,25 @@ impl ConfigManager {
     }
 }
 
+/// Reads `appConfig.json` without modifying or quarantining the file on disk.
+///
+/// Used by lock-free short-lived CLI commands (`pair`, `send-file`) so they never race with
+/// the single-instance daemon's corrupt-config recovery or overwrite its `.corrupt` backup.
+pub fn load_app_config_readonly(persist: &OneFilePersist) -> AppConfig {
+    match persist.read() {
+        Ok(config) => config.unwrap_or_default(),
+        Err(e) => {
+            tracing::error!(
+                "failed to read app config {} ({e:?}); using defaults without modifying disk",
+                persist.path().display()
+            );
+            AppConfig::default()
+        }
+    }
+}
+
+/// Reads `appConfig.json` for the single-instance owner, quarantining corrupt content to
+/// `appConfig.json.corrupt` and resetting to `{}` so subsequent setting saves succeed.
 pub fn load_app_config(persist: &OneFilePersist) -> AppConfig {
     match persist.read() {
         Ok(config) => config.unwrap_or_default(),
@@ -812,6 +840,45 @@ mod tests {
             .unwrap();
         assert_eq!(updated.port, 13132);
         assert_eq!(std::fs::read(&corrupt_path).unwrap(), b"not valid json");
+    }
+
+    #[test]
+    fn update_fields_quarantines_corrupt_known_field_type_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(CONFIG_FILE_NAME);
+        let corrupt_path = dir.path().join(format!("{CONFIG_FILE_NAME}.corrupt"));
+        std::fs::write(&config_path, br#"{"port":"not-a-number","language":"en"}"#).unwrap();
+
+        let store = JsonConfigStore::for_user_dir(dir.path());
+        // Invalid patch is still rejected without quarantining or mutating disk.
+        let err = store.update_fields(&[("port", ConfigValue::String("still-bad".into()))]);
+        assert!(err.is_err());
+        assert!(!corrupt_path.exists());
+
+        // A valid update to another field quarantines the corrupt disk file and succeeds.
+        let updated = store
+            .update_fields(&[("showGrantAccessibility", ConfigValue::Bool(false))])
+            .unwrap();
+        assert!(!updated.show_grant_accessibility);
+        assert_eq!(updated.port, AppConfig::default().port);
+        assert_eq!(
+            std::fs::read(&corrupt_path).unwrap(),
+            br#"{"port":"not-a-number","language":"en"}"#
+        );
+        assert!(!store.load().unwrap().show_grant_accessibility);
+    }
+
+    #[test]
+    fn load_app_config_readonly_leaves_corrupt_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(CONFIG_FILE_NAME);
+        let corrupt_path = dir.path().join(format!("{CONFIG_FILE_NAME}.corrupt"));
+        let persist = OneFilePersist::new(config_path.clone());
+        persist.save_bytes(b"{ broken json").unwrap();
+
+        assert_eq!(load_app_config_readonly(&persist), AppConfig::default());
+        assert_eq!(std::fs::read(&config_path).unwrap(), b"{ broken json");
+        assert!(!corrupt_path.exists());
     }
 
     #[test]
