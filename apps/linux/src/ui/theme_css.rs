@@ -3395,6 +3395,13 @@ button.cp-share-tile-btn:active {{
     background-color: alpha({on_surface}, 0.10);
 }}
 
+button.cp-share-tile-btn:focus-visible {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.06);
+    outline: 2px solid {primary};
+    outline-offset: 1px;
+}}
+
 .cp-share-tile-label {{
     font-size: 12px;
     font-weight: 500;
@@ -3960,6 +3967,7 @@ mod tests {
             assert!(css.contains(".cp-changelog-update-banner"));
             assert!(css.contains(".cp-changelog-version"));
             assert!(css.contains("button.cp-share-tile-btn"));
+            assert!(css.contains("button.cp-share-tile-btn:focus-visible"));
             assert!(css.contains(".cp-share-tile-label"));
         }
     }

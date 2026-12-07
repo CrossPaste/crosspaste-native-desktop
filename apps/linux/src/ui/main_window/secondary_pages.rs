@@ -2465,9 +2465,8 @@ pub fn build_share_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     text_lbl.set_wrap(true);
     text_lbl.set_wrap_mode(pango::WrapMode::WordChar);
     text_lbl.set_selectable(true);
-    // Prevent GTK4 from auto-focusing & selecting the entire preview text when opening the page,
-    // while keeping mouse drag-to-select and context-menu copy enabled (matching macOS/Windows).
-    text_lbl.set_focusable(false);
+    // Clear any initial selection while keeping the label focusable so dragging to select text
+    // focuses the label and allows Ctrl+C copying (initial route focus is placed on the sidebar).
     text_lbl.select_region(0, 0);
     text_lbl.set_hexpand(true);
     text_lbl.set_margin_end(32);

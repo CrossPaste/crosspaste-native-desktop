@@ -2433,15 +2433,31 @@ impl MainWindowController {
     // ========================================================================
 
     pub fn render_all(self: &Rc<Self>) {
-        self.render_sidebar();
+        let active_sidebar_btn = self.render_sidebar();
         self.render_decoration_bar();
         self.render_content();
         self.rebuild_devices_modal_for_appearance();
         self.render_token_overlay();
+        // When entering/rendering Share without an open modal, keep initial window focus on the
+        // active sidebar navigation button so GTK4 never auto-focuses and highlights the entire
+        // selectable preview label on open, while keeping the label focusable for mouse drag + Ctrl+C.
+        if self.router.borrow().current_route() == MainWindowRoute::Share
+            && !self.devices_modal_open.get()
+            && let Some(btn) = active_sidebar_btn
+        {
+            let current_focus = gtk4::prelude::GtkWindowExt::focus(&self.window);
+            let focus_is_preview = current_focus
+                .as_ref()
+                .is_some_and(|w| w.has_css_class("cp-share-preview-text"));
+            if current_focus.is_none() || focus_is_preview {
+                gtk4::prelude::GtkWindowExt::set_focus(&self.window, Some(&btn));
+            }
+        }
     }
 
-    fn render_sidebar(self: &Rc<Self>) {
+    fn render_sidebar(self: &Rc<Self>) -> Option<gtk4::Button> {
         clear_box(&self.sidebar_box);
+        let mut active_sidebar_btn: Option<gtk4::Button> = None;
 
         let active_root = self.router.borrow().highlighted_sidebar_root();
         let settings = self.settings.borrow();
@@ -2548,15 +2564,19 @@ impl MainWindowController {
 
         for (key, route, icon) in secondary_items {
             let ctrl = self.clone();
+            let is_active = active_root == route;
             let btn = build_sidebar_button(
                 &self.translate(key),
                 icon,
-                active_root == route,
+                is_active,
                 true,
                 false,
                 false,
                 Box::new(move || ctrl.navigate_and_clear_stack(route, None)),
             );
+            if is_active {
+                active_sidebar_btn = Some(btn.clone());
+            }
             bottom_group.append(&btn);
         }
 
@@ -2614,6 +2634,7 @@ impl MainWindowController {
         self.sidebar_box.append(&top_group);
         self.sidebar_box.append(&spacer);
         self.sidebar_box.append(&bottom_group);
+        active_sidebar_btn
     }
 
     fn render_decoration_bar(self: &Rc<Self>) {
@@ -3479,9 +3500,24 @@ impl MainWindowController {
     }
 
     fn spawn_open_share_target(&self, platform: SharePlatform, target_url: String) {
+        self.spawn_open_share_target_with(
+            platform,
+            target_url,
+            crate::portal_settings::open_external_target,
+        );
+    }
+
+    fn spawn_open_share_target_with<F>(
+        &self,
+        platform: SharePlatform,
+        target_url: String,
+        opener: F,
+    ) where
+        F: FnOnce(&str) -> Result<(), String> + Send + 'static,
+    {
         let events = self.events.clone();
         std::thread::spawn(move || {
-            if crate::portal_settings::open_external_target(&target_url).is_err() {
+            if opener(&target_url).is_err() {
                 events.post(MainEvent::ShareOpenFailed {
                     platform,
                     target_url,
@@ -6308,33 +6344,103 @@ pub(crate) mod tests {
                 "Share preview text must remain selectable"
             );
             assert!(
-                !preview_lbl.is_focusable(),
-                "Share preview text must not auto-focus and highlight on page open"
+                preview_lbl.is_focusable(),
+                "Share preview text must remain focusable so Ctrl+C copies selected text"
             );
-            // Share open failure events must show localized error toasts inside Main Window.
-            ctrl.events.post(MainEvent::ShareOpenFailed {
-                platform: SharePlatform::Mail,
-                target_url: "mailto:".into(),
-            });
-            ctrl.events.post(MainEvent::ShareOpenFailed {
-                platform: SharePlatform::X,
-                target_url: "https://x.com/intent/post?text=test".into(),
-            });
-            ctrl.drain_events();
-            let mut toast_labels: Vec<gtk4::Label> = Vec::new();
-            collect_widgets(ctrl.toast_stack.upcast_ref(), &mut toast_labels);
-            let toast_texts: Vec<String> =
-                toast_labels.iter().map(|l| l.text().to_string()).collect();
+            assert_eq!(
+                preview_lbl.selection_bounds(),
+                None,
+                "Share preview text must not be auto-selected when opening Share page"
+            );
             assert!(
-                toast_texts
-                    .iter()
-                    .any(|t| t == &ctrl.translate("failed_to_open_email_client")),
+                !gtk4::prelude::GtkWindowExt::focus(&ctrl.window)
+                    .is_some_and(|w| w.has_css_class("cp-share-preview-text")),
+                "Initial Share page focus must stay on sidebar navigation rather than preview text"
+            );
+            // Selecting text in preview_lbl and invoking GTK's copy-clipboard signal (Ctrl+C)
+            // must write the selected substring to the display clipboard.
+            let expected_clip: String = preview_lbl.text().chars().take(10).collect();
+            assert!(!expected_clip.is_empty());
+            if let Some(display) = gdk::Display::default() {
+                let clipboard = display.clipboard();
+                clipboard.set_text("sentinel-before-share-copy");
+                while ctx.iteration(false) {}
+                assert!(
+                    preview_lbl.grab_focus(),
+                    "Share preview label must accept focus for keyboard Ctrl+C copy"
+                );
+                preview_lbl.select_region(0, 10);
+                assert_eq!(preview_lbl.selection_bounds(), Some((0, 10)));
+                preview_lbl.emit_by_name::<()>("copy-clipboard", &[]);
+                let copied = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+                let copied_cb = copied.clone();
+                clipboard.read_text_async(None::<&gtk4::gio::Cancellable>, move |res| {
+                    if let Ok(Some(text)) = res {
+                        *copied_cb.borrow_mut() = Some(text.to_string());
+                    }
+                });
+                let copy_deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while copied.borrow().is_none() && std::time::Instant::now() < copy_deadline {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(
+                    copied.borrow().as_deref(),
+                    Some(expected_clip.as_str()),
+                    "Ctrl+C on focused Share preview selection must copy selected substring"
+                );
+            }
+            assert!(
+                tile_btns[0].grab_focus(),
+                "Share tile buttons must remain keyboard-focusable"
+            );
+            // End-to-end Share launch failure: a real non-zero exiting launcher command (exit 3,
+            // matching xdg-open missing handler) must post ShareOpenFailed and display localized
+            // error toasts inside Main Window.
+            ctrl.spawn_open_share_target_with(SharePlatform::Mail, "mailto:".into(), |_| {
+                crate::portal_settings::spawn_command_and_verify_launch(
+                    "sh",
+                    &["-c", "exit 3"],
+                    Duration::from_millis(500),
+                )
+            });
+            ctrl.spawn_open_share_target_with(
+                SharePlatform::X,
+                "https://x.com/intent/post?text=test".into(),
+                |_| {
+                    crate::portal_settings::spawn_command_and_verify_launch(
+                        "sh",
+                        &["-c", "exit 3"],
+                        Duration::from_millis(500),
+                    )
+                },
+            );
+            let toast_deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut toast_texts: Vec<String> = Vec::new();
+            let expected_mail_err = ctrl.translate("failed_to_open_email_client");
+            let expected_link_err = ctrl.translate("failed_to_open_link");
+            while std::time::Instant::now() < toast_deadline {
+                ctrl.drain_events();
+                while ctx.iteration(false) {}
+                let mut toast_labels: Vec<gtk4::Label> = Vec::new();
+                collect_widgets(ctrl.toast_stack.upcast_ref(), &mut toast_labels);
+                toast_texts = toast_labels.iter().map(|l| l.text().to_string()).collect();
+                if toast_texts.iter().any(|t| t == &expected_mail_err)
+                    && toast_texts.iter().any(|t| t == &expected_link_err)
+                    && toast_texts
+                        .iter()
+                        .any(|t| t == "https://x.com/intent/post?text=test")
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                toast_texts.iter().any(|t| t == &expected_mail_err),
                 "Mail open failure must show localized failed_to_open_email_client toast, got: {toast_texts:?}"
             );
             assert!(
-                toast_texts
-                    .iter()
-                    .any(|t| t == &ctrl.translate("failed_to_open_link")),
+                toast_texts.iter().any(|t| t == &expected_link_err),
                 "Browser share open failure must show localized failed_to_open_link toast, got: {toast_texts:?}"
             );
             assert!(
