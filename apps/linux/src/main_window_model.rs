@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use crosspaste_ui_core::{
     ChangelogEntry, CliSymlinkState, ExportRequest, ImportResult, NotificationCenterSnapshot,
     NotificationMessageType, PairedDeviceViewModel, PairingRole, PairingSessionState,
-    PairingSessionViewModel, PasteKind, PluginItemViewModel, ShortcutAction, ShortcutKeyViewModel,
-    format_storage_bytes, is_valid_ipv4, is_valid_port,
+    PairingSessionViewModel, PasteKind, PluginItemViewModel, SettingsSnapshot, ShortcutAction,
+    ShortcutKeyViewModel, format_storage_bytes, is_valid_ipv4, is_valid_port,
 };
 use qrcodegen::{QrCode, QrCodeEcc};
 
@@ -597,6 +597,21 @@ pub fn notification_relative_time_interval_ms(newest_created_at_ms: i64, now_ms:
         1_000
     } else {
         30_000
+    }
+}
+
+/// Returns `true` when `incoming` should replace `current` without regressing to an older
+/// settings snapshot revision.
+///
+/// Strictly older revisions are rejected so out-of-order async save results never overwrite newer
+/// subscribed settings snapshots.
+pub fn should_apply_settings_snapshot(
+    current: Option<&SettingsSnapshot>,
+    incoming: &SettingsSnapshot,
+) -> bool {
+    match current {
+        None => true,
+        Some(cur) => incoming.revision >= cur.revision,
     }
 }
 
@@ -2857,5 +2872,84 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn settings_snapshot_revision_guard_rejects_strictly_older_revisions() {
+        let mut rev2 = SettingsSnapshot {
+            revision: 2,
+            app_version: "3.0.0".into(),
+            language_code: Some("en".into()),
+            font: String::new(),
+            theme_mode: crosspaste_ui_core::ThemeMode::System,
+            enable_auto_start_up: false,
+            auto_download_update: false,
+            enable_debug_mode: false,
+            search_window_height: 320,
+            search_window_cover_taskbar: false,
+            show_dock_icon: true,
+            show_paste_panel_button: true,
+            paste_panel_button_size: crosspaste_ui_core::PastePanelButtonSize::Normal,
+            enable_pasteboard_listening: true,
+            paste_primary_type_only: false,
+            legacy_software_compatibility: false,
+            enable_url_preview: true,
+            enable_sound_effect: true,
+            source_exclusions: Vec::new(),
+            source_exclusion_patterns: Vec::new(),
+            max_non_file_paste_size_mib: 16,
+            max_backup_file_size_mib: 64,
+            large_file_destination_path: String::new(),
+            resolved_large_file_destination_path: "/tmp".into(),
+            port: 13135,
+            enable_discovery: true,
+            use_network_interfaces: Vec::new(),
+            unresolved_legacy_network_interfaces: Vec::new(),
+            enable_encrypt_sync: true,
+            enable_clipboard_relay: false,
+            enable_auto_paste_pull: true,
+            enable_auto_pull_write_clipboard: false,
+            enable_remote_show_pairing_code: true,
+            enable_sync_text: true,
+            enable_sync_url: true,
+            enable_sync_html: true,
+            enable_sync_rtf: true,
+            enable_sync_image: true,
+            enable_sync_file: true,
+            enable_sync_color: true,
+            enabled_sync_file_size_limit: true,
+            max_sync_file_size_mib: 128,
+            use_default_storage_path: true,
+            storage_path: String::new(),
+            effective_storage_path: "/tmp/crosspaste".into(),
+            enable_expiration_cleanup: true,
+            image_clean_time_index: 0,
+            file_clean_time_index: 0,
+            enable_threshold_cleanup: true,
+            max_storage_mib: 1024,
+            cleanup_percentage: 20,
+            show_tutorial: false,
+            last_seen_changelog_version: "3.0.0".into(),
+            show_changelog_badge: false,
+            ocr_language: "eng".into(),
+            use_manual_proxy: false,
+            proxy_type: String::new(),
+            proxy_host: String::new(),
+            proxy_port: String::new(),
+            show_install_cli_prompt: false,
+            enable_mcp_server: false,
+            mcp_server_port: 13130,
+            linux_remote_desktop_restore_token: String::new(),
+        };
+        assert!(should_apply_settings_snapshot(None, &rev2));
+        let mut rev1 = rev2.clone();
+        rev1.revision = 1;
+        assert!(
+            !should_apply_settings_snapshot(Some(&rev2), &rev1),
+            "Strictly older settings snapshot must be rejected"
+        );
+        assert!(should_apply_settings_snapshot(Some(&rev2), &rev2));
+        rev2.revision = 3;
+        assert!(should_apply_settings_snapshot(Some(&rev1), &rev2));
     }
 }

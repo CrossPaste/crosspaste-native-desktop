@@ -914,10 +914,7 @@ pub fn build_mcp_settings_page(
 
     // Keep the switch row interactive during port focus-leave saves so clicking the toggle right
     // after editing the port is never swallowed; `request_toggle_mcp_server` queues it cleanly.
-    let effective_enabled = ctrl
-        .pending_mcp_toggle
-        .get()
-        .unwrap_or(settings.enable_mcp_server);
+    let effective_enabled = ctrl.effective_mcp_server_enabled(settings.enable_mcp_server);
     let sw = gtk4::Switch::new();
     sw.add_css_class("cp-setting-switch");
     sw.set_active(effective_enabled);
@@ -1761,29 +1758,37 @@ pub fn build_enable_plugin_consent_modal(
 // `NotificationCenterView` / Windows `NotificationCenterPageView`)
 // ============================================================================
 
+#[derive(Clone)]
+struct RenderedNotificationEntry {
+    id: String,
+    title: String,
+    message: Option<String>,
+    message_type: NotificationMessageType,
+    time_label: glib::WeakRef<gtk4::Label>,
+}
+
 /// Weak handles to mounted Notification Center relative-time labels so 1s / 30s timer ticks
-/// update timestamps in place without rebuilding the page or dropping keyboard focus.
+/// update timestamps in place without rebuilding the page or dropping keyboard focus, while
+/// content/locale changes fall back to a full rebuild.
 #[derive(Clone)]
 pub struct ActiveNotificationCenterHandle {
-    entry_ids: Vec<String>,
-    time_labels: Vec<glib::WeakRef<gtk4::Label>>,
+    entries: Vec<RenderedNotificationEntry>,
 }
 
 impl ActiveNotificationCenterHandle {
     pub fn update_relative_times(&self, entries: &[SavedNotificationViewModel]) -> bool {
-        if entries.len() != self.entry_ids.len() {
+        if entries.len() != self.entries.len() {
             return false;
         }
-        for ((expected_id, lbl_weak), entry) in self
-            .entry_ids
-            .iter()
-            .zip(self.time_labels.iter())
-            .zip(entries.iter())
-        {
-            if expected_id != &entry.id {
+        for (rendered, entry) in self.entries.iter().zip(entries.iter()) {
+            if rendered.id != entry.id
+                || rendered.title != entry.title
+                || rendered.message != entry.message
+                || rendered.message_type != entry.message_type
+            {
                 return false;
             }
-            let Some(lbl) = lbl_weak.upgrade() else {
+            let Some(lbl) = rendered.time_label.upgrade() else {
                 return false;
             };
             let next_text = sanitize_for_gtk_label(&entry.relative_time);
@@ -1872,8 +1877,7 @@ pub fn build_notification_center_page(
         root.append(&lbl);
     } else {
         let list = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-        let mut entry_ids = Vec::with_capacity(entries.len());
-        let mut time_labels = Vec::with_capacity(entries.len());
+        let mut rendered_entries = Vec::with_capacity(entries.len());
         for entry in entries {
             let item_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
 
@@ -1882,8 +1886,13 @@ pub fn build_notification_center_page(
             rel.set_xalign(0.0);
             rel.set_margin_start(8);
             rel.set_margin_end(8);
-            entry_ids.push(entry.id.clone());
-            time_labels.push(rel.downgrade());
+            rendered_entries.push(RenderedNotificationEntry {
+                id: entry.id.clone(),
+                title: entry.title.clone(),
+                message: entry.message.clone(),
+                message_type: entry.message_type,
+                time_label: rel.downgrade(),
+            });
             item_box.append(&rel);
 
             let (icon, icon_argb) = match entry.message_type {
@@ -1944,8 +1953,7 @@ pub fn build_notification_center_page(
         }
         root.append(&list);
         handle = Some(ActiveNotificationCenterHandle {
-            entry_ids,
-            time_labels,
+            entries: rendered_entries,
         });
     }
 

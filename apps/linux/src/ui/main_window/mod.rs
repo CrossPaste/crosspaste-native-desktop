@@ -48,7 +48,7 @@ use crate::main_window_model::{
     OcrLanguageSaveQueue, PairingTokenCardLogic, SHARE_COPY_BEFORE_OPEN_DELAY_MS, SharePlatform,
     StorageStatsRequestToken, StorageStatsRequestTracker, TokenViewMetrics, classify_dropped_paths,
     effective_usable_logical_height, notification_relative_time_interval_ms,
-    plugin_consent_still_valid, should_apply_notification_snapshot,
+    plugin_consent_still_valid, should_apply_notification_snapshot, should_apply_settings_snapshot,
     should_wake_on_pairing_code_seq,
 };
 use crate::session::DisplayServer;
@@ -316,6 +316,7 @@ pub struct MainWindowController {
     pub plugins: RefCell<Option<PluginListSnapshot>>,
     pub plugins_reloading: Cell<bool>,
     pub mcp_updating: Cell<bool>,
+    in_flight_mcp_toggle: Cell<Option<bool>>,
     pending_mcp_toggle: Cell<Option<bool>>,
     pending_mcp_copy: Cell<bool>,
     ocr_save_queue: RefCell<OcrLanguageSaveQueue>,
@@ -616,6 +617,7 @@ impl MainWindowController {
             plugins: RefCell::new(None),
             plugins_reloading: Cell::new(false),
             mcp_updating: Cell::new(false),
+            in_flight_mcp_toggle: Cell::new(None),
             pending_mcp_toggle: Cell::new(None),
             pending_mcp_copy: Cell::new(false),
             ocr_save_queue: RefCell::new(OcrLanguageSaveQueue::default()),
@@ -1088,6 +1090,7 @@ impl MainWindowController {
         self.stop_pairing_code_session();
         self.stop_storage_stats_refresh();
         self.stop_notification_time_refresh();
+        self.pending_mcp_copy.set(false);
         self.cancel_pending_share_action();
         self.end_search_height_preview();
         if self.active_app_modal.borrow_mut().take().is_some() {
@@ -1183,12 +1186,24 @@ impl MainWindowController {
             .is_some_and(|handle| handle.update_relative_times(entries))
     }
 
+    pub fn apply_settings_snapshot(&self, snapshot: SettingsSnapshot) -> bool {
+        if !should_apply_settings_snapshot(self.settings.borrow().as_ref(), &snapshot) {
+            return false;
+        }
+        *self.settings.borrow_mut() = Some(snapshot);
+        true
+    }
+
+    pub fn effective_mcp_server_enabled(&self, persisted: bool) -> bool {
+        self.pending_mcp_toggle
+            .get()
+            .or_else(|| self.in_flight_mcp_toggle.get())
+            .unwrap_or(persisted)
+    }
+
     pub fn sync_mcp_page_in_place(&self, settings: &SettingsSnapshot, force_port: bool) -> bool {
         let updating = self.mcp_updating.get();
-        let effective_enabled = self
-            .pending_mcp_toggle
-            .get()
-            .unwrap_or(settings.enable_mcp_server);
+        let effective_enabled = self.effective_mcp_server_enabled(settings.enable_mcp_server);
         self.active_mcp_page
             .borrow()
             .as_ref()
@@ -1376,7 +1391,9 @@ impl MainWindowController {
 
     pub fn on_settings_updated(self: &Rc<Self>, snapshot: SettingsSnapshot) {
         let prev = self.settings.borrow().clone();
-        *self.settings.borrow_mut() = Some(snapshot.clone());
+        if !self.apply_settings_snapshot(snapshot.clone()) {
+            return;
+        }
         let export_limit_synced = self
             .export_state
             .borrow_mut()
@@ -1860,6 +1877,7 @@ impl MainWindowController {
                 }
                 MainEvent::McpSettingsUpdateFinished(res) => {
                     self.mcp_updating.set(false);
+                    self.in_flight_mcp_toggle.set(None);
                     let failed = res.is_err();
                     match res {
                         Err(err_msg) => {
@@ -1872,20 +1890,32 @@ impl MainWindowController {
                             );
                         }
                         Ok(updated_snapshot) => {
-                            let port =
-                                McpExtensionConfig::resolve_port(updated_snapshot.mcp_server_port);
-                            *self.settings.borrow_mut() = Some(*updated_snapshot);
+                            let _ = self.apply_settings_snapshot(*updated_snapshot);
                             if self.pending_mcp_copy.replace(false)
+                                && self.window.is_visible()
                                 && self.router.borrow().current_route()
                                     == MainWindowRoute::McpSettings
                             {
+                                let port = self
+                                    .settings
+                                    .borrow()
+                                    .as_ref()
+                                    .map(|s| McpExtensionConfig::resolve_port(s.mcp_server_port))
+                                    .unwrap_or(McpExtensionConfig::DEFAULT_PORT);
                                 let cmd = McpExtensionConfig::claude_command(port);
                                 let copied_title = self.translate("mcp_config_copied");
                                 self.copy_text_to_clipboard_with_toast(&cmd, &copied_title);
                             }
                         }
                     }
-                    if let Some(next_enabled) = self.pending_mcp_toggle.take() {
+                    let next_toggle = self.pending_mcp_toggle.take().filter(|&desired| {
+                        !self
+                            .settings
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|s| s.enable_mcp_server == desired)
+                    });
+                    if let Some(next_enabled) = next_toggle {
                         self.spawn_update_mcp_settings(SettingsPatch {
                             enable_mcp_server: Some(next_enabled),
                             ..Default::default()
@@ -1904,7 +1934,7 @@ impl MainWindowController {
                 MainEvent::OcrLanguageSaveFinished(res) => {
                     let succeeded = match res {
                         Ok(updated_snapshot) => {
-                            *self.settings.borrow_mut() = Some(*updated_snapshot);
+                            let _ = self.apply_settings_snapshot(*updated_snapshot);
                             true
                         }
                         Err(err_msg) => {
@@ -3223,6 +3253,7 @@ impl MainWindowController {
             }
             return;
         }
+        self.in_flight_mcp_toggle.set(patch.enable_mcp_server);
         // Update MCP controls in place without rebuilding the page so pointer release on a
         // sibling button (switch or Copy) after port Entry focus-leave is never swallowed.
         if let Some(ref settings) = *self.settings.borrow() {
@@ -3230,6 +3261,7 @@ impl MainWindowController {
         }
         let Some(host) = self.lifecycle.active_host() else {
             self.mcp_updating.set(false);
+            self.in_flight_mcp_toggle.set(None);
             if let Some(ref settings) = *self.settings.borrow() {
                 let _ = self.sync_mcp_page_in_place(settings, false);
             }
@@ -5822,6 +5854,7 @@ pub(crate) mod tests {
                 .cloned()
                 .expect("MCP Settings must render Copy button");
             let mut updated_mcp_settings = ctrl.settings.borrow().clone().unwrap();
+            updated_mcp_settings.revision = updated_mcp_settings.revision.saturating_add(1);
             updated_mcp_settings.mcp_server_port = 9123;
             ctrl.mcp_updating.set(true);
             assert!(
@@ -5836,7 +5869,7 @@ pub(crate) mod tests {
             );
             ctrl.events
                 .post(MainEvent::McpSettingsUpdateFinished(Ok(Box::new(
-                    updated_mcp_settings,
+                    updated_mcp_settings.clone(),
                 ))));
             ctrl.drain_events();
             assert!(
@@ -5848,6 +5881,63 @@ pub(crate) mod tests {
                 "MCP command label must update in place to the newly saved port"
             );
             assert!(!ctrl.pending_mcp_copy.get());
+
+            // Queued MCP copy must be cancelled on window hide and must not clobber clipboard.
+            ctrl.mcp_updating.set(true);
+            mcp_copy_btn.emit_clicked();
+            assert!(ctrl.pending_mcp_copy.get());
+            ctrl.on_window_hidden();
+            assert!(
+                !ctrl.pending_mcp_copy.get(),
+                "Hiding the window must cancel any queued MCP copy action"
+            );
+            ctrl.mcp_updating.set(false);
+
+            // Toggling MCP switch twice while an enable save is in flight must reverse to false.
+            let mcp_switch_row = mcp_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-setting-row"))
+                .cloned()
+                .expect("MCP Settings must render clickable switch row button");
+            ctrl.mcp_updating.set(true);
+            ctrl.in_flight_mcp_toggle.set(Some(true));
+            assert!(
+                ctrl.sync_mcp_page_in_place(&updated_mcp_settings, false),
+                "In-flight MCP toggle must reflect optimistic target state"
+            );
+            mcp_switch_row.emit_clicked();
+            while ctx.iteration(false) {}
+            assert_eq!(
+                ctrl.pending_mcp_toggle.get(),
+                Some(false),
+                "Second click while enable toggle is in flight must queue disabling (false)"
+            );
+            ctrl.mcp_updating.set(false);
+            ctrl.in_flight_mcp_toggle.set(None);
+            ctrl.pending_mcp_toggle.set(None);
+
+            // Stale older-revision MCP/OCR save completions must not overwrite newer settings.
+            let mut stale_settings = updated_mcp_settings.clone();
+            stale_settings.revision = updated_mcp_settings.revision.saturating_sub(1);
+            stale_settings.mcp_server_port = 13130;
+            stale_settings.ocr_language = "stale_lang".into();
+            ctrl.events
+                .post(MainEvent::McpSettingsUpdateFinished(Ok(Box::new(
+                    stale_settings.clone(),
+                ))));
+            ctrl.events
+                .post(MainEvent::OcrLanguageSaveFinished(Ok(Box::new(
+                    stale_settings,
+                ))));
+            ctrl.drain_events();
+            assert_eq!(
+                ctrl.settings
+                    .borrow()
+                    .as_ref()
+                    .map(|s| (s.revision, s.mcp_server_port)),
+                Some((updated_mcp_settings.revision, 9123)),
+                "Stale older-revision save results must not regress cached settings"
+            );
 
             // 2. OCR Settings + queued sequential edits
             if let Some(ref mut s) = *ctrl.settings.borrow_mut() {
@@ -6064,6 +6154,33 @@ pub(crate) mod tests {
                 "Relative-time update must not destroy/rebuild Clear all button"
             );
             assert_eq!(time_lbl.text().as_str(), "30s ago");
+            // Re-localized snapshot with same entry IDs must rebuild cards with updated title/message.
+            ctrl.events
+                .post(MainEvent::SavedNotifications(NotificationCenterSnapshot {
+                    revision: 2,
+                    loaded: true,
+                    has_saved_notifications: true,
+                    entries: vec![crosspaste_ui_core::SavedNotificationViewModel {
+                        id: "n1".into(),
+                        title_key: "sync_warning".into(),
+                        title: "同步警告".into(),
+                        message: Some("文件已跳过".into()),
+                        message_type: NotificationMessageType::Warning,
+                        created_at_ms: now_epoch_ms().saturating_sub(30_000),
+                        relative_time: "30 秒前".into(),
+                    }],
+                }));
+            ctrl.drain_events();
+            let mut relocalized_labels: Vec<gtk4::Label> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut relocalized_labels);
+            assert!(
+                relocalized_labels.iter().any(|l| l.text() == "同步警告"),
+                "Re-localized notification title with unchanged entry ID must refresh in UI"
+            );
+            assert!(
+                relocalized_labels.iter().any(|l| l.text() == "文件已跳过"),
+                "Re-localized notification message with unchanged entry ID must refresh in UI"
+            );
             // Stale older-revision clear result must not overwrite newer snapshot (rev 2).
             ctrl.events
                 .post(MainEvent::SavedNotificationsClearResult(Ok(
