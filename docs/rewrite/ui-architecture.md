@@ -14,14 +14,14 @@ Every native shell (`apps/macos`, `apps/windows`, `apps/linux`) must follow a st
   - Small native controls (buttons, text fields, checkboxes/switches, dropdowns/menus, scrollbars, popovers, focus rings, and system backdrop materials) may retain each operating system's native style (SwiftUI/AppKit, WinUI 3, GTK4).
 - **Mandatory workflow before building any UI**:
   - Always inspect the corresponding Compose Desktop source in `~/crosspaste-desktop` (`app/src/desktopMain/...` and `shared-ui/src/commonMain/...`) to extract exact window placement, dimensions, layout structure, and content before writing native UI code. Do not invent substitute layouts (such as replacing Kotlin's layout with a generic vertical list).
-  - The initial vertical-slice prototypes in `apps/macos`, `apps/windows`, and `apps/linux` exist only to validate lifecycle, FFI, focus/IME, and packaging; they must be brought into 1:1 parity with Kotlin's window placement, size, and content during Phase 7.3.
+  - All three native shells (`apps/macos`, `apps/windows`, and `apps/linux`) must maintain 1:1 parity with Kotlin's window placement, size, and content as features evolve.
 
 ## Layers
 
 | Shell | Access to `crosspaste-ui-core` | Rich-text editor |
 |---|---|---|
 | `apps/macos` (SwiftUI + AppKit) | `crosspaste-ffi` with UniFFI Swift bindings | `NSTextView` |
-| `apps/windows` (C# + WinUI 3) | `crosspaste-ffi` with a pinned C# binding generator, subject to the Windows prototype | `RichEditBox` |
+| `apps/windows` (C# + WinUI 3) | `crosspaste-ffi` with pinned `uniffi-bindgen-cs` C# bindings | `RichEditBox` |
 | `apps/linux` (GTK4 via `gtk4-rs`) | Direct Rust dependency | `GtkTextView` |
 
 ```text
