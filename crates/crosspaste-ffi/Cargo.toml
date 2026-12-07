@@ -22,4 +22,4 @@ bindgen-cli = ["uniffi/cli"]
 
 [dependencies]
 crosspaste-ui-core = { path = "../crosspaste-ui-core" }
-uniffi = "0.32"
+uniffi = "0.33"
