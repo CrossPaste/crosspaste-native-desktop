@@ -15,6 +15,7 @@ path = "src/main.rs"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 base64 = { workspace = true }
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
 crosspaste-core = { path = "../crosspaste-core" }
 crosspaste-crypto = { path = "../crosspaste-crypto" }
 crosspaste-platform = { path = "../crosspaste-platform" }

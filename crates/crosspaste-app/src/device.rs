@@ -86,20 +86,157 @@ pub fn device_name() -> String {
         .unwrap_or_else(|| "Linux Device".into())
 }
 
-/// IOPlatformUUID. Kotlin reads it through IOKit; `ioreg` returns the same value.
+/// IOPlatformUUID via IOKit (`IOPlatformExpertDevice`), matching Kotlin `MacosApi`.
 /// Like Kotlin, a failure falls back to a random id.
 #[cfg(target_os = "macos")]
 fn machine_id() -> io::Result<Option<String>> {
-    let output = std::process::Command::new("/usr/sbin/ioreg")
-        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-        .output();
-    Ok(match output {
-        Ok(output) => parse_ioreg_platform_uuid(&String::from_utf8_lossy(&output.stdout)),
-        Err(e) => {
-            tracing::warn!("failed to run ioreg: {e}");
-            None
+    Ok(macos_iokit::read_io_platform_uuid())
+}
+
+#[cfg(target_os = "macos")]
+mod macos_iokit {
+    use std::ffi::{CStr, c_char, c_void};
+
+    type MachPort = u32;
+    type IoObject = u32;
+    type IoRegistryEntry = IoObject;
+    type IoService = IoObject;
+    type CfAllocatorRef = *const c_void;
+    type CfDictionaryRef = *const c_void;
+    type CfMutableDictionaryRef = *mut c_void;
+    type CfStringRef = *const c_void;
+    type CfTypeRef = *const c_void;
+    type CfTypeId = usize;
+    type CfIndex = isize;
+    type CfStringEncoding = u32;
+
+    const K_IO_MAIN_PORT_DEFAULT: MachPort = 0;
+    const K_CF_STRING_ENCODING_UTF8: CfStringEncoding = 0x0800_0100;
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOServiceMatching(name: *const c_char) -> CfMutableDictionaryRef;
+        fn IOServiceGetMatchingService(main_port: MachPort, matching: CfDictionaryRef)
+        -> IoService;
+        fn IORegistryEntryCreateCFProperty(
+            entry: IoRegistryEntry,
+            key: CfStringRef,
+            allocator: CfAllocatorRef,
+            options: u32,
+        ) -> CfTypeRef;
+        fn IOObjectRelease(object: IoObject) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFAllocatorDefault: CfAllocatorRef;
+        fn CFStringCreateWithCString(
+            alloc: CfAllocatorRef,
+            c_str: *const c_char,
+            encoding: CfStringEncoding,
+        ) -> CfStringRef;
+        fn CFGetTypeID(cf: CfTypeRef) -> CfTypeId;
+        fn CFStringGetTypeID() -> CfTypeId;
+        fn CFStringGetLength(the_string: CfStringRef) -> CfIndex;
+        fn CFStringGetMaximumSizeForEncoding(
+            length: CfIndex,
+            encoding: CfStringEncoding,
+        ) -> CfIndex;
+        fn CFStringGetCString(
+            the_string: CfStringRef,
+            buffer: *mut c_char,
+            buffer_size: CfIndex,
+            encoding: CfStringEncoding,
+        ) -> u8;
+        fn CFRelease(cf: CfTypeRef);
+    }
+
+    struct IoObjectGuard(IoObject);
+    impl Drop for IoObjectGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: `self.0` is an owned IOObject handle returned by IOKit.
+                unsafe {
+                    IOObjectRelease(self.0);
+                }
+            }
         }
-    })
+    }
+
+    struct CfGuard(CfTypeRef);
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned CoreFoundation object.
+                unsafe {
+                    CFRelease(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn read_io_platform_uuid() -> Option<String> {
+        // SAFETY: C string literal is NUL-terminated; `IOServiceGetMatchingService` consumes
+        // the `matching` dictionary reference on both success and failure.
+        let service = unsafe {
+            let matching = IOServiceMatching(c"IOPlatformExpertDevice".as_ptr());
+            if matching.is_null() {
+                tracing::warn!("IOServiceMatching(IOPlatformExpertDevice) returned null");
+                return None;
+            }
+            IOServiceGetMatchingService(K_IO_MAIN_PORT_DEFAULT, matching as CfDictionaryRef)
+        };
+        if service == 0 {
+            tracing::warn!("IOPlatformExpertDevice service not found");
+            return None;
+        }
+        let _service_guard = IoObjectGuard(service);
+
+        // SAFETY: `kCFAllocatorDefault` and NUL-terminated C string are valid.
+        let key = unsafe {
+            CFStringCreateWithCString(
+                kCFAllocatorDefault,
+                c"IOPlatformUUID".as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if key.is_null() {
+            return None;
+        }
+        let _key_guard = CfGuard(key);
+
+        // SAFETY: `service` and `key` are valid handles; returned property is owned by us.
+        let prop = unsafe { IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0) };
+        if prop.is_null() {
+            return None;
+        }
+        let _prop_guard = CfGuard(prop);
+
+        // SAFETY: `prop` is a non-null CFTypeRef; verify it is a CFString before reading bytes.
+        unsafe {
+            if CFGetTypeID(prop) != CFStringGetTypeID() {
+                return None;
+            }
+            let len = CFStringGetLength(prop);
+            let max_size = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
+            if max_size <= 1 {
+                return None;
+            }
+            let mut buf = vec![0u8; max_size as usize];
+            let ok = CFStringGetCString(
+                prop,
+                buf.as_mut_ptr().cast::<c_char>(),
+                max_size,
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            if ok == 0 {
+                return None;
+            }
+            let cstr = CStr::from_ptr(buf.as_ptr().cast::<c_char>());
+            let s = cstr.to_string_lossy().trim().to_string();
+            (!s.is_empty()).then_some(s)
+        }
+    }
 }
 
 /// HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid. Like Kotlin, a failure falls
@@ -112,26 +249,129 @@ fn machine_id() -> io::Result<Option<String>> {
     ))
 }
 
-/// A registry string value, read with `reg query` (no console window).
+/// Reads a string value from the Windows Registry via native Win32 Registry APIs
+/// (`RegOpenKeyExW` + `RegQueryValueExW` with `KEY_WOW64_64KEY`).
 #[cfg(windows)]
 pub(crate) fn reg_query(key: &str, value: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    // No console window flashes when a GUI process runs a console program.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use std::ptr;
 
-    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    let reg = std::path::Path::new(&system_root).join(r"System32\reg.exe");
-    let output = std::process::Command::new(reg)
-        .args(["query", key, "/v", value])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    match output {
-        Ok(output) => parse_reg_value(&String::from_utf8_lossy(&output.stdout), value),
-        Err(e) => {
-            tracing::warn!("failed to query {value}: {e}");
-            None
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_EXPAND_SZ,
+        REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+
+    struct HkeyGuard(HKEY);
+    impl Drop for HkeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an open registry key handle.
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
         }
     }
+
+    let (root, subkey) = split_registry_root(key)?;
+    let root_hkey = match root {
+        RegRoot::Hklm => HKEY_LOCAL_MACHINE,
+        RegRoot::Hkcu => HKEY_CURRENT_USER,
+    };
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let value_w: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hkey: HKEY = ptr::null_mut();
+
+    // SAFETY: `subkey_w` is NUL-terminated UTF-16.
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            root_hkey,
+            subkey_w.as_ptr(),
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut hkey,
+        )
+    };
+    if open_status != ERROR_SUCCESS {
+        if open_status != ERROR_FILE_NOT_FOUND {
+            tracing::warn!("failed to open registry key {key}: win32 error {open_status}");
+        }
+        return None;
+    }
+    let _guard = HkeyGuard(hkey);
+
+    let mut value_type: u32 = 0;
+    let mut byte_len: u32 = 0;
+    // SAFETY: First query determines required byte buffer length.
+    let size_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_w.as_ptr(),
+            ptr::null(),
+            &mut value_type,
+            ptr::null_mut(),
+            &mut byte_len,
+        )
+    };
+    if size_status != ERROR_SUCCESS {
+        if size_status != ERROR_FILE_NOT_FOUND {
+            tracing::warn!(
+                "failed to query registry value {key}\\{value}: win32 error {size_status}"
+            );
+        }
+        return None;
+    }
+    if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
+        return None;
+    }
+
+    let word_len = (byte_len as usize).div_ceil(2);
+    if word_len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; word_len];
+    let mut actual_bytes = (buf.len() * 2) as u32;
+    // SAFETY: `buf` is writable for `actual_bytes` bytes.
+    let read_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_w.as_ptr(),
+            ptr::null(),
+            &mut value_type,
+            buf.as_mut_ptr().cast::<u8>(),
+            &mut actual_bytes,
+        )
+    };
+    if read_status != ERROR_SUCCESS {
+        tracing::warn!("failed to read registry value {key}\\{value}: win32 error {read_status}");
+        return None;
+    }
+    let valid_words = (actual_bytes as usize / 2).min(buf.len());
+    let trimmed = &buf[..valid_words];
+    let end = trimmed
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(trimmed.len());
+    let result = String::from_utf16_lossy(&trimmed[..end]).trim().to_string();
+    (!result.is_empty()).then_some(result)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegRoot {
+    Hklm,
+    Hkcu,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn split_registry_root(key: &str) -> Option<(RegRoot, &str)> {
+    let (prefix, rest) = key.split_once('\\')?;
+    let root = match prefix.to_ascii_uppercase().as_str() {
+        "HKLM" | "HKEY_LOCAL_MACHINE" => RegRoot::Hklm,
+        "HKCU" | "HKEY_CURRENT_USER" => RegRoot::Hkcu,
+        _ => return None,
+    };
+    (!rest.is_empty()).then_some((root, rest))
 }
 
 /// `/etc/machine-id`, trimmed. Like Kotlin, only a missing file falls back to a random
@@ -149,51 +389,40 @@ fn machine_id() -> io::Result<Option<String>> {
     }
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn parse_ioreg_platform_uuid(output: &str) -> Option<String> {
-    output
-        .lines()
-        .find(|line| line.contains("\"IOPlatformUUID\""))
-        .and_then(|line| line.split('"').nth(3))
-        .map(str::to_string)
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn parse_reg_value(output: &str, value: &str) -> Option<String> {
-    output
-        .lines()
-        .find(|line| line.split_whitespace().next() == Some(value))
-        .and_then(|line| line.split_whitespace().nth(2))
-        .map(str::to_string)
-        .filter(|id| !id.is_empty())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_ioreg_platform_uuid() {
-        let output = r#"+-o J316sAP  <class IOPlatformExpertDevice, id 0x100000201>
-    {
-      "IOPlatformSerialNumber" = "ABC123"
-      "IOPlatformUUID" = "C781ED07-50C6-566C-B346-AA02ABE076F3"
-    }"#;
+    fn splits_registry_roots() {
         assert_eq!(
-            parse_ioreg_platform_uuid(output).as_deref(),
-            Some("C781ED07-50C6-566C-B346-AA02ABE076F3")
+            split_registry_root(r"HKLM\SOFTWARE\Microsoft\Cryptography"),
+            Some((RegRoot::Hklm, r"SOFTWARE\Microsoft\Cryptography"))
         );
-        assert_eq!(parse_ioreg_platform_uuid("nothing"), None);
+        assert_eq!(
+            split_registry_root(r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+            Some((
+                RegRoot::Hklm,
+                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+            ))
+        );
+        assert_eq!(
+            split_registry_root(r"HKCU\Software\CrossPaste"),
+            Some((RegRoot::Hkcu, r"Software\CrossPaste"))
+        );
+        assert_eq!(split_registry_root("UNKNOWN\\Subkey"), None);
+        assert_eq!(split_registry_root("HKLM\\"), None);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn parses_reg_machine_guid() {
-        let output = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\n    MachineGuid    REG_SZ    3f2504e0-4f89-11d3-9a0c-0305e82c3301\r\n\r\n";
-        assert_eq!(
-            parse_reg_value(output, "MachineGuid").as_deref(),
-            Some("3f2504e0-4f89-11d3-9a0c-0305e82c3301")
+    fn macos_iokit_reads_non_empty_platform_uuid() {
+        let uuid = machine_id().expect("IOKit machine_id should not fail");
+        let uuid = uuid.expect("macOS IOPlatformUUID should be present");
+        assert!(
+            uuid.len() >= 32,
+            "unexpected IOPlatformUUID format: {uuid:?}"
         );
-        assert_eq!(parse_reg_value("", "MachineGuid"), None);
     }
 
     #[test]

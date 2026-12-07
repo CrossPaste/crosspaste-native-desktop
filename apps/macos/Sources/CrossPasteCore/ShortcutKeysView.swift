@@ -239,17 +239,26 @@ public struct ShortcutsModalOverlay: View {
     @ObservedObject public var localeStore: LocaleStore
     @ObservedObject public var shortcutsStore: ShortcutsStore
     @ObservedObject public var notificationStore: NotificationStore
+    public let isShowingStartupGrantPrompt: Bool
+    public let onDismissStartupGrantPrompt: () -> Void
+    public let onAccessibilityGrantedConfirm: () -> Void
 
     @Environment(\.crossPasteTheme) private var theme
 
     public init(
         localeStore: LocaleStore,
         shortcutsStore: ShortcutsStore,
-        notificationStore: NotificationStore
+        notificationStore: NotificationStore,
+        isShowingStartupGrantPrompt: Bool = false,
+        onDismissStartupGrantPrompt: @escaping () -> Void = {},
+        onAccessibilityGrantedConfirm: @escaping () -> Void = {}
     ) {
         self.localeStore = localeStore
         self.shortcutsStore = shortcutsStore
         self.notificationStore = notificationStore
+        self.isShowingStartupGrantPrompt = isShowingStartupGrantPrompt
+        self.onDismissStartupGrantPrompt = onDismissStartupGrantPrompt
+        self.onAccessibilityGrantedConfirm = onAccessibilityGrantedConfirm
     }
 
     public var body: some View {
@@ -267,14 +276,25 @@ public struct ShortcutsModalOverlay: View {
                 }
                 .id(action)
             }
-        } else if shortcutsStore.showGrantAccessibilityDialog {
+        } else if shortcutsStore.showGrantAccessibilityDialog || isShowingStartupGrantPrompt {
+            let dismissForStartup = isShowingStartupGrantPrompt
             modalContainer(dismissOnClickOutside: false) {
                 shortcutsStore.showGrantAccessibilityDialog = false
+                if dismissForStartup {
+                    onDismissStartupGrantPrompt()
+                }
             } content: {
                 GrantAccessibilityDialogView(
-                    localeStore: localeStore
+                    localeStore: localeStore,
+                    onGrantedConfirm: {
+                        shortcutsStore.showGrantAccessibilityDialog = false
+                        onAccessibilityGrantedConfirm()
+                    }
                 ) {
                     shortcutsStore.showGrantAccessibilityDialog = false
+                    if dismissForStartup {
+                        onDismissStartupGrantPrompt()
+                    }
                 }
             }
         }
@@ -524,6 +544,7 @@ public struct SetShortcutKeysDialogView: View {
 /// 1:1 macOS implementation of Kotlin `GrantAccessibilityDialog.kt` (`dialogWidth = 360`).
 public struct GrantAccessibilityDialogView: View {
     @ObservedObject public var localeStore: LocaleStore
+    public let onGrantedConfirm: (() -> Void)?
     public let onDismiss: () -> Void
 
     private let permissionChecker: AccessibilityPermissionChecking
@@ -534,10 +555,12 @@ public struct GrantAccessibilityDialogView: View {
     public init(
         localeStore: LocaleStore,
         permissionChecker: AccessibilityPermissionChecking = SystemAccessibilityChecker(),
+        onGrantedConfirm: (() -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self.localeStore = localeStore
         self.permissionChecker = permissionChecker
+        self.onGrantedConfirm = onGrantedConfirm
         self.onDismiss = onDismiss
     }
 
@@ -574,7 +597,11 @@ public struct GrantAccessibilityDialogView: View {
                         title: localeStore.t("confirm"),
                         type: .filled
                     ) {
-                        onDismiss()
+                        if let onGrantedConfirm {
+                            onGrantedConfirm()
+                        } else {
+                            onDismiss()
+                        }
                     }
                 } else {
                     CrossPasteDialogButton(

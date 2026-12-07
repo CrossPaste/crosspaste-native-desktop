@@ -170,6 +170,7 @@ public sealed class SettingsStore : IDisposable
         ProxyType: "HTTP",
         ProxyHost: "127.0.0.1",
         ProxyPort: "7890",
+        ShowGrantAccessibility: true,
         ShowInstallCliPrompt: true,
         EnableMcpServer: false,
         McpServerPort: 13130);
@@ -760,6 +761,7 @@ public sealed class SettingsStore : IDisposable
             ProxyType = patch.ProxyType ?? _snapshot.ProxyType,
             ProxyHost = patch.ProxyHost ?? _snapshot.ProxyHost,
             ProxyPort = patch.ProxyPort ?? _snapshot.ProxyPort,
+            ShowGrantAccessibility = patch.ShowGrantAccessibility ?? _snapshot.ShowGrantAccessibility,
             ShowInstallCliPrompt = patch.ShowInstallCliPrompt ?? _snapshot.ShowInstallCliPrompt,
             EnableMcpServer = patch.EnableMcpServer ?? _snapshot.EnableMcpServer,
             McpServerPort = patch.McpServerPort ?? _snapshot.McpServerPort,
@@ -834,6 +836,7 @@ public sealed class SettingsStore : IDisposable
             && string.Equals(a.ProxyType, b.ProxyType, StringComparison.Ordinal)
             && string.Equals(a.ProxyHost, b.ProxyHost, StringComparison.Ordinal)
             && string.Equals(a.ProxyPort, b.ProxyPort, StringComparison.Ordinal)
+            && a.ShowGrantAccessibility == b.ShowGrantAccessibility
             && a.ShowInstallCliPrompt == b.ShowInstallCliPrompt
             && a.EnableMcpServer == b.EnableMcpServer
             && a.McpServerPort == b.McpServerPort;

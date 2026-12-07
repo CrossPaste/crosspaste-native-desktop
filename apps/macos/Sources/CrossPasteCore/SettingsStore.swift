@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CrossPasteFFI
 import Foundation
 import SwiftUI
@@ -86,6 +87,9 @@ public final class SettingsStore: ObservableObject {
     @Published public private(set) var isLoadingNetworkInterfaces: Bool = true
     @Published public private(set) var isAttached: Bool = false
     @Published public private(set) var cliStartupProbeState: CliSymlinkState = .probing
+    @Published public private(set) var accessibilityStartupProbeState: Bool? = nil
+    @Published public private(set) var hasDismissedGrantAccessibilityInSession: Bool = false
+    @Published public private(set) var hasDismissedInstallCliPromptInSession: Bool = false
     @Published public var lastErrorMessage: String?
 
     /// Only unit tests and SwiftUI previews should allow in-memory mutations while detached from a
@@ -104,6 +108,7 @@ public final class SettingsStore: ObservableObject {
     private var appliedHostRevision: UInt64 = 0
     private var appliedNetworkInterfacesRevision: UInt64 = 0
     private var hasStartedCliStartupProbe: Bool = false
+    private var hasStartedAccessibilityStartupProbe: Bool = false
 
     public init(
         initialSnapshot: SettingsSnapshot = SettingsStore.defaultSnapshot(),
@@ -181,6 +186,7 @@ public final class SettingsStore: ObservableObject {
             proxyType: "HTTP",
             proxyHost: "127.0.0.1",
             proxyPort: "7890",
+            showGrantAccessibility: true,
             showInstallCliPrompt: true,
             enableMcpServer: false,
             mcpServerPort: 13130
@@ -235,6 +241,92 @@ public final class SettingsStore: ObservableObject {
         appliedNetworkInterfacesRevision = 0
         hasStartedCliStartupProbe = false
         cliStartupProbeState = .probing
+        hasStartedAccessibilityStartupProbe = false
+        accessibilityStartupProbeState = nil
+        hasDismissedGrantAccessibilityInSession = false
+        hasDismissedInstallCliPromptInSession = false
+    }
+
+    /// Probes macOS Accessibility permission once after the host attaches so the one-time
+    /// `GrantAccessibilityDialog` startup prompt can decide whether to appear without blocking
+    /// the main thread (mirroring Kotlin `MainWindow.kt` `StartupPrompts`).
+    public func probeAccessibilityPermissionIfNeeded(
+        checker: @escaping @Sendable () -> Bool = { AXIsProcessTrusted() }
+    ) {
+        guard !hasStartedAccessibilityStartupProbe,
+              isAttached || allowOfflineMutations,
+              snapshot.showGrantAccessibility
+        else {
+            return
+        }
+        hasStartedAccessibilityStartupProbe = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let trusted = checker()
+            Task { @MainActor [weak self] in
+                guard let self, self.isAttached || self.allowOfflineMutations else { return }
+                self.accessibilityStartupProbeState = trusted
+            }
+        }
+    }
+
+    public func dismissGrantAccessibilityPrompt() {
+        hasDismissedGrantAccessibilityInSession = true
+        _ = update(SettingsPatch(showGrantAccessibility: false))
+    }
+
+    /// 1:1 with Kotlin `MainWindow.kt` `StartupPrompts`: shows the one-time macOS Accessibility
+    /// permission prompt when the host is attached, `showGrantAccessibility` is enabled, the
+    /// user has not already dismissed it in this session, the startup probe reported untrusted
+    /// (`false`), and no higher-priority modal is active.
+    public static func shouldShowGrantAccessibilityPrompt(
+        isAttached: Bool,
+        showGrantAccessibility: Bool,
+        accessibilityTrusted: Bool?,
+        hasBlockingModal: Bool,
+        dismissedInSession: Bool = false
+    ) -> Bool {
+        isAttached
+            && showGrantAccessibility
+            && !dismissedInSession
+            && accessibilityTrusted == false
+            && !hasBlockingModal
+    }
+
+    /// Returns `true` while the one-time Accessibility prompt should block `InstallCliDialog`
+    /// from appearing — either because the Accessibility permission probe is still pending (`nil`)
+    /// or because the Accessibility prompt itself is due to be shown (`false`).
+    public static func shouldBlockInstallCliPromptForAccessibility(
+        isAttached: Bool,
+        showGrantAccessibility: Bool,
+        accessibilityTrusted: Bool?,
+        hasBlockingModal: Bool,
+        dismissedInSession: Bool = false
+    ) -> Bool {
+        isAttached
+            && showGrantAccessibility
+            && !dismissedInSession
+            && accessibilityTrusted != true
+            && !hasBlockingModal
+    }
+
+    public func isShowingGrantAccessibilityPrompt(hasBlockingModal: Bool) -> Bool {
+        Self.shouldShowGrantAccessibilityPrompt(
+            isAttached: isAttached || allowOfflineMutations,
+            showGrantAccessibility: snapshot.showGrantAccessibility,
+            accessibilityTrusted: accessibilityStartupProbeState,
+            hasBlockingModal: hasBlockingModal,
+            dismissedInSession: hasDismissedGrantAccessibilityInSession
+        )
+    }
+
+    public func isAccessibilityStartupPromptPendingOrShowing(hasBlockingModal: Bool) -> Bool {
+        Self.shouldBlockInstallCliPromptForAccessibility(
+            isAttached: isAttached || allowOfflineMutations,
+            showGrantAccessibility: snapshot.showGrantAccessibility,
+            accessibilityTrusted: accessibilityStartupProbeState,
+            hasBlockingModal: hasBlockingModal,
+            dismissedInSession: hasDismissedGrantAccessibilityInSession
+        )
     }
 
     /// Probes the bundled CLI symlink state once after the host attaches so the one-time
@@ -263,21 +355,24 @@ public final class SettingsStore: ObservableObject {
     }
 
     public func dismissInstallCliPrompt() {
+        hasDismissedInstallCliPromptInSession = true
         _ = update(SettingsPatch(showInstallCliPrompt: false))
     }
 
     /// 1:1 with Kotlin `MainWindow.kt` `StartupPrompts`: shows the one-time macOS CLI install
-    /// offer only when the host is attached, `showInstallCliPrompt` is enabled, the CLI symlink
-    /// probe reported `.notInstalled`, and no higher-priority modal (such as
-    /// `GrantAccessibilityDialog`) is currently displayed.
+    /// offer only when the host is attached, `showInstallCliPrompt` is enabled, the user has not
+    /// already dismissed it in this session, the CLI symlink probe reported `.notInstalled`, and
+    /// no higher-priority modal (such as `GrantAccessibilityDialog`) is pending or displayed.
     public static func shouldShowInstallCliPrompt(
         isAttached: Bool,
         showInstallCliPrompt: Bool,
         cliState: CliSymlinkState,
-        hasBlockingModal: Bool
+        hasBlockingModal: Bool,
+        dismissedInSession: Bool = false
     ) -> Bool {
         isAttached
             && showInstallCliPrompt
+            && !dismissedInSession
             && cliState == .notInstalled
             && !hasBlockingModal
     }
@@ -287,7 +382,8 @@ public final class SettingsStore: ObservableObject {
             isAttached: isAttached || allowOfflineMutations,
             showInstallCliPrompt: snapshot.showInstallCliPrompt,
             cliState: cliStartupProbeState,
-            hasBlockingModal: hasBlockingModal
+            hasBlockingModal: hasBlockingModal,
+            dismissedInSession: hasDismissedInstallCliPromptInSession
         )
     }
 
@@ -598,6 +694,7 @@ public final class SettingsStore: ObservableObject {
         if let v = patch.proxyPort {
             next.proxyPort = v.trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        if let v = patch.showGrantAccessibility { next.showGrantAccessibility = v }
         if let v = patch.showInstallCliPrompt { next.showInstallCliPrompt = v }
         if let v = patch.enableMcpServer { next.enableMcpServer = v }
         if let v = patch.mcpServerPort, v >= 1024 { next.mcpServerPort = v }

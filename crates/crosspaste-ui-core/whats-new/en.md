@@ -1,10 +1,33 @@
-# [3.0.0] - 2026-11-25
+# [3.0.0] - 2026-12-07
 
 ## ⚡ Native desktop architecture
-CrossPaste Desktop has been rebuilt on a native Rust core with SwiftUI + AppKit on macOS and WinUI 3 on Windows — delivering dramatically faster startup, lower idle memory, and crisp native keyboard, IME, drag-and-drop, and focus handling while staying 100% compatible with your existing history, settings, and paired devices.
+CrossPaste Desktop has been rebuilt on a native Rust core with SwiftUI + AppKit on macOS, WinUI 3 on Windows, and GTK4 on Linux (Wayland & X11) — delivering dramatically faster startup, lower idle memory, and crisp native keyboard, IME, drag-and-drop, and focus handling while staying 100% compatible with your existing history, settings, and paired devices.
 
 ## 🔔 Notification center, extensions & storage management
-Saved notices are now collected in the Notification Center from the main window title bar. Storage management adds live usage statistics, expiration and threshold auto-cleanup, safe storage migration, and Kotlin-compatible import/export. Extensions now provide manual HTTP/SOCKS proxy settings, native Vision OCR language priority on macOS, and one-click `crosspaste` CLI tool installation.
+Saved notices are now collected in the Notification Center from the main window title bar. Storage management adds live usage statistics, expiration and threshold auto-cleanup, safe storage migration, and Kotlin-compatible import/export. Extensions provide manual HTTP/SOCKS proxy settings, native OCR language priority, and `crosspaste` CLI tool integration with shell completions.
+
+# [2.3.2] - 2026-12-04
+
+## 🔒 Pairing security & VPN connectivity
+Retired v2 pairing, rejected tokens without an open session, rate-limited QR pairing, and enforced encrypted pulls when encryption is on. VPN/cross-subnet sync now learns peer addresses, re-entering an IP reconnects immediately, and WebSocket reconnect/retry is steadier.
+
+## 🖥️ macOS, Windows & Linux fixes
+macOS screenshots preserve full HiDPI resolution (Display P3 and EXIF), and file pastes write natively. Windows fixes multi-monitor/HiDPI detection, focus contention, and Win11 blur. Linux migrates the tray backend, fixing KDE Plasma left-click issues.
+
+## 📋 Clipboard conflict protection
+Recognizes RustDesk and macOS Xcode sync to stop loops and match RustDesk in Source Exclusions. Adds a one-time Universal Clipboard overlap hint, hides the floating button in full-screen apps, and improves Windows activation.
+
+## 🔔 Notifications & background alerts
+Added a persistent **Notifications** panel, plus macOS Notification Center and Windows tray alerts for errors and warnings while hidden.
+
+## 🤖 MCP improvements
+MCP agents can read the latest item directly, get images and file paths, and use Streamable HTTP.
+
+## 🧩 Chrome extension local-only mode
+Retired LAN sync and pairing during Cloud Clipboard work; it stays a standalone local clipboard manager.
+
+## ✨ Device icons & runtime updates
+Distinct iPhone, iPad, and iPhone Duo icons, plus UI framework and runtime updates for Windows, macOS, and Wayland.
 
 # [2.3.1] - 2026-10-28
 
