@@ -6,7 +6,8 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -81,8 +82,44 @@ pub struct RootCli {
     #[arg(long)]
     pub headless: bool,
 
+    /// Generate a shell completion script and exit (matches Kotlin Clikt `completionOption`)
+    #[arg(
+        long = "generate-completion",
+        value_name = "SHELL",
+        value_enum,
+        ignore_case = true
+    )]
+    pub generate_completion: Option<CompletionShell>,
+
     #[command(subcommand)]
     pub command: Option<CliSubcommand>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
+    Elvish,
+}
+
+impl From<CompletionShell> for Shell {
+    fn from(shell: CompletionShell) -> Self {
+        match shell {
+            CompletionShell::Bash => Self::Bash,
+            CompletionShell::Zsh => Self::Zsh,
+            CompletionShell::Fish => Self::Fish,
+            CompletionShell::Powershell => Self::PowerShell,
+            CompletionShell::Elvish => Self::Elvish,
+        }
+    }
+}
+
+/// Writes the shell completion script for `crosspaste` into `writer`.
+pub fn write_completion_script(shell: CompletionShell, writer: &mut dyn Write) {
+    let mut cmd = RootCli::command();
+    clap_complete::generate(Shell::from(shell), &mut cmd, "crosspaste", writer);
 }
 
 impl RootCli {
@@ -377,6 +414,12 @@ where
             return ExitCode::from(code);
         }
     };
+
+    if let Some(shell) = parsed.generate_completion {
+        let mut stdout = io::stdout().lock();
+        write_completion_script(shell, &mut stdout);
+        return ExitCode::from(EXIT_OK);
+    }
 
     if parsed.headless {
         return run_headless();
@@ -2058,5 +2101,56 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_completion_flag_parses_supported_shells_case_insensitively() {
+        for (arg, expected) in [
+            ("bash", CompletionShell::Bash),
+            ("ZSH", CompletionShell::Zsh),
+            ("Fish", CompletionShell::Fish),
+            ("powershell", CompletionShell::Powershell),
+            ("elvish", CompletionShell::Elvish),
+        ] {
+            let cli = RootCli::try_parse_from(["crosspaste", "--generate-completion", arg])
+                .unwrap_or_else(|e| panic!("failed to parse shell {arg}: {e}"));
+            assert_eq!(cli.generate_completion, Some(expected));
+        }
+
+        assert!(
+            RootCli::try_parse_from(["crosspaste", "--generate-completion", "unknown"]).is_err()
+        );
+    }
+
+    #[test]
+    fn write_completion_script_emits_non_empty_scripts_with_subcommands() {
+        for shell in [
+            CompletionShell::Bash,
+            CompletionShell::Zsh,
+            CompletionShell::Fish,
+            CompletionShell::Powershell,
+            CompletionShell::Elvish,
+        ] {
+            let mut buf = Vec::new();
+            write_completion_script(shell, &mut buf);
+            let script = String::from_utf8(buf).expect("completion script should be valid UTF-8");
+            assert!(
+                !script.trim().is_empty(),
+                "empty completion script for {shell:?}"
+            );
+            assert!(
+                script.contains("crosspaste"),
+                "missing command name in {shell:?} script"
+            );
+            assert!(
+                script.contains("history") && script.contains("status") && script.contains("pick"),
+                "missing core subcommands in {shell:?} script"
+            );
+        }
     }
 }

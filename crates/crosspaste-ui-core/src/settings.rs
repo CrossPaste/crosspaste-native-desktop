@@ -129,6 +129,7 @@ pub struct SettingsSnapshot {
     pub proxy_type: String,
     pub proxy_host: String,
     pub proxy_port: String,
+    pub show_grant_accessibility: bool,
     pub show_install_cli_prompt: bool,
     pub enable_mcp_server: bool,
     pub mcp_server_port: u16,
@@ -188,6 +189,7 @@ pub struct SettingsPatch {
     pub proxy_type: Option<String>,
     pub proxy_host: Option<String>,
     pub proxy_port: Option<String>,
+    pub show_grant_accessibility: Option<bool>,
     pub show_install_cli_prompt: Option<bool>,
     pub enable_mcp_server: Option<bool>,
     pub mcp_server_port: Option<u16>,
@@ -504,6 +506,9 @@ impl SettingsService {
             }
             updates.push(("proxyPort", ConfigValue::String(trimmed.to_owned())));
         }
+        if let Some(v) = patch.show_grant_accessibility {
+            updates.push(("showGrantAccessibility", ConfigValue::Bool(v)));
+        }
         if let Some(v) = patch.show_install_cli_prompt {
             updates.push(("showInstallCliPrompt", ConfigValue::Bool(v)));
         }
@@ -775,6 +780,7 @@ fn snapshot_from_config(
         proxy_type: normalize_proxy_type(&cfg.proxy_type).to_owned(),
         proxy_host: cfg.proxy_host.clone(),
         proxy_port: cfg.proxy_port.clone(),
+        show_grant_accessibility: cfg.show_grant_accessibility,
         show_install_cli_prompt: cfg.show_install_cli_prompt,
         enable_mcp_server: cfg.enable_mcp_server,
         mcp_server_port: u16::try_from(cfg.mcp_server_port)

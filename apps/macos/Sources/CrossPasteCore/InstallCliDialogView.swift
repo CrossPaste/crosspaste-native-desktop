@@ -34,13 +34,20 @@ public struct InstallCliModalOverlay: View {
         self.notificationStore = notificationStore
     }
 
-    private var hasBlockingModal: Bool {
-        shortcutsStore.showGrantAccessibilityDialog
-            || shortcutsStore.activeEditingAction != nil
+    private var hasHigherPriorityModal: Bool {
+        shortcutsStore.activeEditingAction != nil
             || devicesStore.activeDialog != nil
             || devicesStore.snapshot.unverifiedDevice != nil
             || storageStore.isMigrating
             || updateStore.showUpdateDialog
+    }
+
+    private var hasBlockingModal: Bool {
+        shortcutsStore.showGrantAccessibilityDialog
+            || hasHigherPriorityModal
+            || settingsStore.isAccessibilityStartupPromptPendingOrShowing(
+                hasBlockingModal: hasHigherPriorityModal
+            )
     }
 
     public var body: some View {
