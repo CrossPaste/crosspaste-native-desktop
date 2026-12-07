@@ -7,7 +7,7 @@ Welcome to the contribution guide for CrossPaste. We appreciate your participati
 ## Getting Started
 
 1. Install Rust `1.89+` (via [rustup](https://rustup.rs/)).
-2. Follow the build instructions in the root [README](../../README.md#building--running) and the platform guide for the shell you are working on:
+2. Follow the build instructions in the root [README](../../README.md#-getting-started-with-development) and the platform guide for the shell you are working on:
    - macOS: [apps/macos/README.md](../../apps/macos/README.md)
    - Windows: [apps/windows/README.md](../../apps/windows/README.md)
    - Linux: [apps/linux/README.md](../../apps/linux/README.md)
