@@ -31,7 +31,7 @@ jobs:
 
       - name: Install msstore-cli (pinned v0.4.4)
         if: ${{ !inputs.dry_run }}
-        uses: microsoft/microsoft-store-apppublisher@v1.1
+        uses: microsoft/microsoft-store-apppublisher@v1.4
         with:
           version: v0.4.4
 
