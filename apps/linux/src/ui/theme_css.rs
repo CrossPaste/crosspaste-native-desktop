@@ -3058,6 +3058,343 @@ button.cp-dialog-error-btn:disabled {{
     opacity: 0.42;
 }}
 
+button.cp-dialog-tonal-btn {{
+    min-height: 36px;
+    padding: 0 18px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {primary_container};
+    color: {on_primary_container};
+    border: none;
+    box-shadow: none;
+    outline: none;
+    font-size: 13px;
+    font-weight: 600;
+}}
+
+button.cp-dialog-tonal-btn:hover {{
+    background-color: alpha({primary_container}, 0.85);
+}}
+
+button.cp-dialog-tonal-btn:disabled {{
+    opacity: 0.42;
+}}
+
+.cp-dialog-title-sm {{
+    font-size: 17px;
+    font-weight: 600;
+    color: {on_surface};
+}}
+
+/* Secondary Settings Sub-Pages (MCP, OCR, CLI Tool, Plugins, Notifications, ChangeLog, Share, Shortcuts) */
+.cp-code-text {{
+    font-family: monospace;
+    font-size: 12px;
+    color: {on_surface_variant};
+}}
+
+.cp-shortcut-capture-box {{
+    min-height: 44px;
+    padding: 0 16px;
+    border-radius: 8px;
+    border: 1px solid {on_surface};
+    background-color: transparent;
+}}
+
+.cp-shortcut-capture-box:focus-visible {{
+    border-color: {primary};
+}}
+
+.cp-shortcut-waiting {{
+    font-size: 12.5px;
+    color: {on_surface_variant};
+}}
+
+.cp-shortcut-unassigned {{
+    font-size: 12px;
+    font-weight: 500;
+    color: {on_surface_variant};
+}}
+
+.cp-ocr-lang-row {{
+    min-height: 48px;
+    padding: 10px 16px;
+}}
+
+.cp-ocr-index-lbl {{
+    font-size: 13px;
+    font-weight: 500;
+    color: {on_surface_variant};
+}}
+
+.cp-ocr-lang-name-selected {{
+    font-size: 14px;
+    font-weight: 500;
+    color: {on_surface};
+}}
+
+.cp-ocr-lang-code {{
+    font-family: monospace;
+    font-size: 11px;
+    color: {on_surface_variant};
+}}
+
+button.cp-ocr-move-btn {{
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0;
+    border-radius: 6px;
+    background-image: none;
+    background-color: transparent;
+    color: {on_surface_variant};
+    border: none;
+    box-shadow: none;
+}}
+
+button.cp-ocr-move-btn:hover {{
+    background-color: alpha({on_surface}, 0.06);
+}}
+
+button.cp-ocr-move-btn:disabled {{
+    opacity: 0.30;
+}}
+
+button.cp-ocr-pill-add {{
+    min-height: 26px;
+    padding: 3px 12px;
+    border-radius: 12px;
+    background-image: none;
+    background-color: {primary_container};
+    color: {on_primary_container};
+    border: none;
+    box-shadow: none;
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+button.cp-ocr-pill-add:hover {{
+    background-color: alpha({primary_container}, 0.85);
+}}
+
+button.cp-ocr-pill-remove {{
+    min-height: 26px;
+    padding: 3px 12px;
+    border-radius: 12px;
+    background-image: none;
+    background-color: alpha({error}, 0.18);
+    color: {error};
+    border: none;
+    box-shadow: none;
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+button.cp-ocr-pill-remove:hover {{
+    background-color: alpha({error}, 0.26);
+}}
+
+.cp-row-disabled {{
+    opacity: 0.55;
+}}
+
+button.cp-cli-action-btn {{
+    min-height: 30px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    background-image: none;
+    background-color: transparent;
+    color: {primary};
+    border: none;
+    box-shadow: none;
+    font-size: 13px;
+    font-weight: 600;
+}}
+
+button.cp-cli-action-btn:hover {{
+    background-color: alpha({primary}, 0.08);
+}}
+
+button.cp-cli-action-btn:disabled {{
+    color: {on_surface_variant};
+    opacity: 0.65;
+}}
+
+.cp-cli-status-available {{
+    font-size: 12px;
+    color: {primary};
+}}
+
+.cp-cli-status-unavailable {{
+    font-size: 12px;
+    color: {error};
+}}
+
+.cp-cli-status-muted {{
+    font-size: 12px;
+    color: {on_surface_variant};
+}}
+
+.cp-cli-shell-row {{
+    min-height: 44px;
+    padding: 10px 16px;
+}}
+
+.cp-cli-shell-name {{
+    font-family: monospace;
+    font-size: 13px;
+    color: {on_surface};
+}}
+
+.cp-cli-shell-path {{
+    font-family: monospace;
+    font-size: 11px;
+    color: {on_surface_variant};
+}}
+
+.cp-plugin-row {{
+    min-height: 60px;
+}}
+
+.cp-plugin-disabled-text {{
+    opacity: 0.38;
+}}
+
+.cp-plugins-empty-lbl {{
+    font-size: 13px;
+    color: {on_surface_variant};
+}}
+
+.cp-plugin-consent-detail {{
+    font-size: 12px;
+    color: {on_surface};
+}}
+
+button.cp-notif-header-btn {{
+    min-height: 28px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background-image: none;
+    background-color: transparent;
+    color: {primary};
+    border: none;
+    box-shadow: none;
+    font-size: 13px;
+    font-weight: 500;
+}}
+
+button.cp-notif-header-btn:hover {{
+    background-color: alpha({primary}, 0.08);
+}}
+
+button.cp-notif-header-btn:disabled {{
+    color: alpha({on_surface_variant}, 0.40);
+}}
+
+.cp-notif-empty-lbl {{
+    font-size: 14px;
+    color: {on_surface_variant};
+}}
+
+.cp-notif-time-lbl {{
+    font-size: 11px;
+    color: {on_surface_variant};
+}}
+
+.cp-notif-entry-card {{
+    padding: 16px;
+}}
+
+.cp-notif-entry-title {{
+    font-size: 14px;
+    font-weight: 500;
+    color: {on_surface};
+}}
+
+.cp-notif-entry-msg {{
+    font-size: 12px;
+    color: {on_surface_variant};
+}}
+
+.cp-changelog-update-banner {{
+    background-color: {primary_container};
+    border-radius: 12px;
+    padding: 16px;
+}}
+
+.cp-changelog-update-title {{
+    font-size: 14px;
+    font-weight: 600;
+    color: {on_primary_container};
+}}
+
+.cp-changelog-version {{
+    font-size: 20px;
+    font-weight: 700;
+    color: {on_surface};
+}}
+
+.cp-changelog-date {{
+    font-size: 12px;
+    color: {on_surface_variant};
+}}
+
+.cp-changelog-heading {{
+    font-size: 14px;
+    font-weight: 600;
+    color: {on_surface};
+}}
+
+.cp-changelog-body {{
+    font-size: 13px;
+    color: {on_surface_variant};
+}}
+
+button.cp-changelog-toggle-btn {{
+    min-height: 28px;
+    padding: 4px 8px 4px 4px;
+    border-radius: 6px;
+    background-image: none;
+    background-color: transparent;
+    color: {primary};
+    border: none;
+    box-shadow: none;
+    font-size: 13px;
+    font-weight: 600;
+}}
+
+button.cp-changelog-toggle-btn:hover {{
+    background-color: alpha({primary}, 0.08);
+}}
+
+.cp-share-preview-text {{
+    font-size: 14px;
+    color: {on_surface_variant};
+}}
+
+button.cp-share-tile-btn {{
+    padding: 8px 4px;
+    border-radius: 12px;
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    transition: background-color 120ms ease;
+}}
+
+button.cp-share-tile-btn:hover {{
+    background-color: alpha({on_surface}, 0.06);
+}}
+
+button.cp-share-tile-btn:active {{
+    background-color: alpha({on_surface}, 0.10);
+}}
+
+.cp-share-tile-label {{
+    font-size: 12px;
+    font-weight: 500;
+    color: {section_title};
+}}
+
 /* Pairing v3 Peer Card & 6-Digit PIN Boxes (`TokenInputRow.kt`, `TokenView.kt`) */
 .cp-pairing-peer-card {{
     background-color: {surface_container_high};
@@ -3603,6 +3940,21 @@ mod tests {
             assert!(css.contains(".cp-transfer-bottom-bar"));
             assert!(css.contains("progressbar.cp-transfer-progress"));
             assert!(css.contains("button.cp-transfer-action-btn"));
+            assert!(css.contains("button.cp-dialog-tonal-btn"));
+            assert!(css.contains(".cp-dialog-title-sm"));
+            assert!(css.contains(".cp-code-text"));
+            assert!(css.contains(".cp-shortcut-capture-box"));
+            assert!(css.contains(".cp-ocr-lang-row"));
+            assert!(css.contains("button.cp-ocr-pill-add"));
+            assert!(css.contains("button.cp-ocr-pill-remove"));
+            assert!(css.contains("button.cp-cli-action-btn"));
+            assert!(css.contains(".cp-cli-shell-row"));
+            assert!(css.contains(".cp-plugin-row"));
+            assert!(css.contains(".cp-notif-entry-card"));
+            assert!(css.contains(".cp-changelog-update-banner"));
+            assert!(css.contains(".cp-changelog-version"));
+            assert!(css.contains("button.cp-share-tile-btn"));
+            assert!(css.contains(".cp-share-tile-label"));
         }
     }
 }
