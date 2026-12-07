@@ -127,6 +127,8 @@ class IconGeneratorTests(unittest.TestCase):
         self.assertIn('fill-rule="nonzero"', harmony_linux)
         power_linux = (gen.LINUX_ICONS_DIR / "cp-power-symbolic.svg").read_text(encoding="utf-8")
         self.assertIn('fill-rule="nonzero"', power_linux)
+        mail_linux = (gen.LINUX_ICONS_DIR / "cp-custom-mail-symbolic.svg").read_text(encoding="utf-8")
+        self.assertIn('fill="none" style="fill:none !important" stroke="#000000"', mail_linux)
 
     def test_manifest_and_generated_outputs_are_in_sync(self) -> None:
         self.assertEqual(sync.main(["--verify"]), 0)

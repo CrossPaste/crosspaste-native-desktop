@@ -3,11 +3,11 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use tracing::{debug, info, warn};
@@ -24,6 +24,10 @@ const COLOR_SCHEME_KEY: &str = "color-scheme";
 
 /// Allow interactive portal app-chooser dialogs enough time for the user to respond.
 const OPEN_PORTAL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Short window to observe immediate `xdg-open` launch failures (e.g. exit code 3/4 when no
+/// browser or email client is configured) without hanging if `xdg-open` waits for the launched app.
+const XDG_OPEN_VERIFY_WINDOW: Duration = Duration::from_millis(1_500);
+const XDG_OPEN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 static NEXT_OPEN_TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -301,11 +305,48 @@ fn resolve_reveal_strategy(path: &Path) -> RevealStrategy {
 
 fn spawn_xdg_open(target: &str) -> Result<(), String> {
     let xdg_target = normalize_xdg_open_arg(target);
-    Command::new("xdg-open")
-        .arg(&xdg_target)
+    spawn_command_and_verify_launch("xdg-open", &[&xdg_target], XDG_OPEN_VERIFY_WINDOW)
+}
+
+/// Spawns `program` with `args` and polls its exit status for up to `verify_window`.
+///
+/// - Exit status `0` -> `Ok(())`.
+/// - Non-zero exit status within `verify_window` -> `Err(...)` (catches `xdg-open` exit codes 2/3/4
+///   when no browser or email handler is available).
+/// - Still running past `verify_window` -> `Ok(())` (some desktop environments keep `xdg-open`
+///   alive while the launched application is open; we must not block indefinitely or kill the app).
+pub(crate) fn spawn_command_and_verify_launch(
+    program: &str,
+    args: &[&str],
+    verify_window: Duration,
+) -> Result<(), String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+
+    let deadline = Instant::now() + verify_window;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format!("{program} exited with status {status}"));
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Ok(());
+                }
+                thread::sleep(XDG_OPEN_POLL_INTERVAL.min(deadline - now));
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
 }
 
 /// Ensures non-URI paths starting with `-` are prefixed with `./` so `xdg-open` shell scripts
@@ -497,5 +538,28 @@ mod tests {
         assert!(batch_dir.to_string_lossy().ends_with("batch "));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn spawn_command_and_verify_launch_reports_nonzero_exit_and_accepts_success_or_running() {
+        assert!(
+            spawn_command_and_verify_launch("sh", &["-c", "exit 0"], Duration::from_millis(500),)
+                .is_ok()
+        );
+
+        let err =
+            spawn_command_and_verify_launch("sh", &["-c", "exit 3"], Duration::from_millis(500))
+                .expect_err("exit code 3 (xdg-open missing handler) must return Err");
+        assert!(err.contains("3"), "unexpected error message: {err}");
+
+        let started = Instant::now();
+        assert!(
+            spawn_command_and_verify_launch("sh", &["-c", "sleep 2"], Duration::from_millis(80),)
+                .is_ok()
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "long-running launched app must not block past verify_window"
+        );
     }
 }
