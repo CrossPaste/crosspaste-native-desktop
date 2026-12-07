@@ -296,7 +296,7 @@ jobs:
           fi
 
       - name: Upload ${{ matrix.arch }} release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-dist-${{ matrix.arch }}
           path: |
@@ -412,7 +412,7 @@ jobs:
         run: rm -f "${RUNNER_TEMP}/legacy-sparkle.key"
 
       - name: Upload unified macOS release bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-release-${{ needs.prepare.outputs.full_version }}
           path: dist/
