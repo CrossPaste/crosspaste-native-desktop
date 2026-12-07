@@ -2960,6 +2960,7 @@ mod tests {
             proxy_type: String::new(),
             proxy_host: String::new(),
             proxy_port: String::new(),
+            show_grant_accessibility: false,
             show_install_cli_prompt: false,
             enable_mcp_server: false,
             mcp_server_port: 13130,

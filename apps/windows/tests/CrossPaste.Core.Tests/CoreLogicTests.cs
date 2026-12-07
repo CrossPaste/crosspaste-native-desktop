@@ -517,6 +517,7 @@ internal sealed class FakeHost : ICrossPasteHost
             ProxyType = patch.ProxyType ?? current.ProxyType,
             ProxyHost = patch.ProxyHost ?? current.ProxyHost,
             ProxyPort = patch.ProxyPort ?? current.ProxyPort,
+            ShowGrantAccessibility = patch.ShowGrantAccessibility ?? current.ShowGrantAccessibility,
             ShowInstallCliPrompt = patch.ShowInstallCliPrompt ?? current.ShowInstallCliPrompt,
             EnableMcpServer = patch.EnableMcpServer ?? current.EnableMcpServer,
             McpServerPort = patch.McpServerPort ?? current.McpServerPort,

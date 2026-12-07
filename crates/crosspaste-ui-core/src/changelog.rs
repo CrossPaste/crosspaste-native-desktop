@@ -206,6 +206,8 @@ mod tests {
         assert_eq!(zh, zh_hant);
         assert_eq!(en[0].version, "3.0.0");
         assert_eq!(zh[0].version, "3.0.0");
+        assert_eq!(en[1].version, "2.3.2");
+        assert_eq!(zh[1].version, "2.3.2");
         assert!(!en[0].body.is_empty());
     }
 

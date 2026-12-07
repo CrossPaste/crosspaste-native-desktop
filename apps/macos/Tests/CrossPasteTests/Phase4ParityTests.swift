@@ -194,6 +194,102 @@ final class Phase4ParityTests: XCTestCase {
         XCTAssertFalse(store.snapshot.showInstallCliPrompt)
         XCTAssertFalse(store.isShowingInstallCliPrompt(hasBlockingModal: false))
     }
+
+    func testGrantAccessibilityStartupPromptGatingAndPriorityOverInstallCli() async {
+        XCTAssertTrue(
+            SettingsStore.shouldShowGrantAccessibilityPrompt(
+                isAttached: true,
+                showGrantAccessibility: true,
+                accessibilityTrusted: false,
+                hasBlockingModal: false
+            )
+        )
+        XCTAssertFalse(
+            SettingsStore.shouldShowGrantAccessibilityPrompt(
+                isAttached: false,
+                showGrantAccessibility: true,
+                accessibilityTrusted: false,
+                hasBlockingModal: false
+            )
+        )
+        XCTAssertFalse(
+            SettingsStore.shouldShowGrantAccessibilityPrompt(
+                isAttached: true,
+                showGrantAccessibility: false,
+                accessibilityTrusted: false,
+                hasBlockingModal: false
+            )
+        )
+        XCTAssertFalse(
+            SettingsStore.shouldShowGrantAccessibilityPrompt(
+                isAttached: true,
+                showGrantAccessibility: true,
+                accessibilityTrusted: nil,
+                hasBlockingModal: false
+            )
+        )
+        XCTAssertFalse(
+            SettingsStore.shouldShowGrantAccessibilityPrompt(
+                isAttached: true,
+                showGrantAccessibility: true,
+                accessibilityTrusted: true,
+                hasBlockingModal: false
+            )
+        )
+        XCTAssertFalse(
+            SettingsStore.shouldShowGrantAccessibilityPrompt(
+                isAttached: true,
+                showGrantAccessibility: true,
+                accessibilityTrusted: false,
+                hasBlockingModal: true
+            )
+        )
+
+        let store = SettingsStore(allowOfflineMutations: true)
+        XCTAssertTrue(store.snapshot.showGrantAccessibility)
+        XCTAssertNil(store.accessibilityStartupProbeState)
+
+        let accessibilityExp = XCTestExpectation(description: "Accessibility probe completes")
+        let cliExp = XCTestExpectation(description: "CLI probe completes")
+        let probeCount = LockedCounter()
+        store.probeAccessibilityPermissionIfNeeded {
+            probeCount.increment()
+            accessibilityExp.fulfill()
+            return false
+        }
+        // Second call is a no-op once the one-time startup probe has started.
+        store.probeAccessibilityPermissionIfNeeded {
+            probeCount.increment()
+            return true
+        }
+        store.probeCliToolStatusIfNeeded {
+            cliExp.fulfill()
+            return CliToolStatus(
+                state: .notInstalled,
+                commandName: "crosspaste",
+                binaryPath: "/Applications/CrossPaste.app/Contents/MacOS/crosspaste-cli",
+                linkPath: "/usr/local/bin/crosspaste",
+                shells: []
+            )
+        }
+
+        await fulfillment(of: [accessibilityExp, cliExp], timeout: 2.0)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertEqual(probeCount.value, 1)
+        XCTAssertEqual(store.accessibilityStartupProbeState, false)
+        // Accessibility prompt shows first and blocks InstallCliDialog.
+        let showingGrant = store.isShowingGrantAccessibilityPrompt(hasBlockingModal: false)
+        XCTAssertTrue(showingGrant)
+        XCTAssertFalse(store.isShowingInstallCliPrompt(hasBlockingModal: showingGrant))
+
+        // Dismissing GrantAccessibilityDialog persists showGrantAccessibility = false and lets InstallCliDialog appear next.
+        store.dismissGrantAccessibilityPrompt()
+        XCTAssertFalse(store.snapshot.showGrantAccessibility)
+        let showingGrantAfterDismiss = store.isShowingGrantAccessibilityPrompt(hasBlockingModal: false)
+        XCTAssertFalse(showingGrantAfterDismiss)
+        XCTAssertTrue(store.isShowingInstallCliPrompt(hasBlockingModal: showingGrantAfterDismiss))
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {

@@ -171,6 +171,10 @@ pub struct AppConfig {
     /// Manual proxy port string (Kotlin `proxyPort`, default `"7890"`).
     #[serde(default = "default_proxy_port")]
     pub proxy_port: String,
+    /// One-time macOS prompt asking the user to grant Accessibility permission
+    /// (Kotlin `DesktopAppConfig.showGrantAccessibility`, default `true`).
+    #[serde(default = "default_true")]
+    pub show_grant_accessibility: bool,
     /// One-time macOS prompt offering to install the `/usr/local/bin/crosspaste` CLI symlink.
     #[serde(default = "default_true")]
     pub show_install_cli_prompt: bool,
@@ -300,6 +304,7 @@ impl Default for AppConfig {
             proxy_type: default_proxy_type(),
             proxy_host: default_proxy_host(),
             proxy_port: default_proxy_port(),
+            show_grant_accessibility: true,
             show_install_cli_prompt: true,
             enable_mcp_server: false,
             mcp_server_port: 0,
@@ -452,10 +457,16 @@ impl ConfigStore for JsonConfigStore {
             Ok(None) => serde_json::Map::new(),
             Err(crate::persist::ReadError::Io(e)) => return Err(e),
             Err(crate::persist::ReadError::Corrupt(e)) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("corrupt app config {}: {e}", self.persist.path().display()),
-                ));
+                let backup = self.persist.quarantine()?;
+                tracing::error!(
+                    "app config {} is corrupt ({e}); backed it up to {} before applying update",
+                    self.persist.path().display(),
+                    backup
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default()
+                );
+                serde_json::Map::new()
             }
         };
         for (key, value) in updates {
@@ -567,11 +578,39 @@ impl ConfigManager {
 pub fn load_app_config(persist: &OneFilePersist) -> AppConfig {
     match persist.read() {
         Ok(config) => config.unwrap_or_default(),
-        Err(e) => {
+        Err(crate::persist::ReadError::Io(e)) => {
             tracing::error!(
-                "failed to read app config {} ({e:?}); using defaults",
+                "failed to read app config {} ({e}); using defaults",
                 persist.path().display()
             );
+            AppConfig::default()
+        }
+        Err(crate::persist::ReadError::Corrupt(e)) => {
+            match persist.quarantine() {
+                Ok(backup) => {
+                    tracing::error!(
+                        "app config {} is corrupt ({e}); backed it up to {} and reset to defaults",
+                        persist.path().display(),
+                        backup
+                            .as_deref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
+                    );
+                    if let Err(save_err) =
+                        persist.save(&serde_json::Map::<String, serde_json::Value>::new())
+                    {
+                        tracing::error!(
+                            "failed to write clean app config after quarantine ({save_err})"
+                        );
+                    }
+                }
+                Err(quarantine_err) => {
+                    tracing::error!(
+                        "app config {} is corrupt ({e}) and could not be quarantined ({quarantine_err}); using defaults",
+                        persist.path().display()
+                    );
+                }
+            }
             AppConfig::default()
         }
     }
@@ -717,6 +756,62 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let persist = OneFilePersist::new(dir.path().join(CONFIG_FILE_NAME));
         assert_eq!(load_app_config(&persist), AppConfig::default());
+    }
+
+    #[test]
+    fn corrupt_file_is_quarantined_and_subsequent_updates_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(CONFIG_FILE_NAME);
+        let corrupt_path = dir.path().join(format!("{CONFIG_FILE_NAME}.corrupt"));
+        let persist = OneFilePersist::new(config_path.clone());
+        persist.save_bytes(b"{ broken json").unwrap();
+
+        assert_eq!(load_app_config(&persist), AppConfig::default());
+        assert_eq!(std::fs::read(&corrupt_path).unwrap(), b"{ broken json");
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), "{}");
+
+        let store = JsonConfigStore::for_user_dir(dir.path());
+        let updated = store
+            .update_fields(&[("showGrantAccessibility", ConfigValue::Bool(false))])
+            .unwrap();
+        assert!(!updated.show_grant_accessibility);
+        assert!(!store.load().unwrap().show_grant_accessibility);
+    }
+
+    #[test]
+    fn corrupt_field_type_is_quarantined_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(CONFIG_FILE_NAME);
+        let corrupt_path = dir.path().join(format!("{CONFIG_FILE_NAME}.corrupt"));
+        let persist = OneFilePersist::new(config_path.clone());
+        persist.save_bytes(br#"{"port":"not-a-number"}"#).unwrap();
+
+        assert_eq!(load_app_config(&persist), AppConfig::default());
+        assert_eq!(
+            std::fs::read(&corrupt_path).unwrap(),
+            br#"{"port":"not-a-number"}"#
+        );
+
+        let store = JsonConfigStore::for_user_dir(dir.path());
+        let updated = store
+            .update_fields(&[("port", ConfigValue::Int(13131))])
+            .unwrap();
+        assert_eq!(updated.port, 13131);
+    }
+
+    #[test]
+    fn update_fields_quarantines_corrupt_disk_file_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(CONFIG_FILE_NAME);
+        let corrupt_path = dir.path().join(format!("{CONFIG_FILE_NAME}.corrupt"));
+        std::fs::write(&config_path, b"not valid json").unwrap();
+
+        let store = JsonConfigStore::for_user_dir(dir.path());
+        let updated = store
+            .update_fields(&[("port", ConfigValue::Int(13132))])
+            .unwrap();
+        assert_eq!(updated.port, 13132);
+        assert_eq!(std::fs::read(&corrupt_path).unwrap(), b"not valid json");
     }
 
     #[test]
