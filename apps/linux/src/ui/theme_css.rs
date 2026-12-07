@@ -1244,10 +1244,18 @@ button.cp-setting-row {{
     transition: background-color 110ms ease;
 }}
 
+/* Total min-height 48px = 36px content + 6px*2 padding (matches Kotlin xxxxLarge 48dp & macOS 48pt, and aligns 32px badges with 36px counters) */
 .cp-setting-row.cp-setting-row-small,
 button.cp-setting-row.cp-setting-row-small {{
-    min-height: 32px;
+    min-height: 36px;
     padding: 6px 16px;
+}}
+
+/* Total min-height 44px = 28px content + 8px*2 padding (matches macOS/Windows 44px Source Control exclusion & candidate rows) */
+.cp-setting-row.cp-source-exclusion-row,
+button.cp-setting-row.cp-source-exclusion-row {{
+    min-height: 28px;
+    padding: 8px 16px;
 }}
 
 .cp-setting-row.cp-about-row,
@@ -1371,12 +1379,12 @@ switch.cp-setting-switch:disabled {{
     opacity: 0.42;
 }}
 
-/* 3-position icon capsule ThemeModeSlider (142 x 32 px) */
+/* 3-position icon capsule ThemeModeSlider (142 x 32 px = 28px content + 2px*2 padding) */
 .cp-theme-slider {{
     background-color: {surface_highest};
     border-radius: 999px;
     padding: 2px;
-    min-height: 32px;
+    min-height: 28px;
 }}
 
 button.cp-theme-slider-btn {{
@@ -1846,8 +1854,9 @@ image.cp-proxy-chevron.cp-expanded {{
     transform: rotate(180deg);
 }}
 
+/* Total min-height 36px = 20px content + 8px*2 padding (matches macOS/Windows 36px radio row) */
 button.cp-proxy-radio-row {{
-    min-height: 36px;
+    min-height: 20px;
     padding: 8px;
     border-radius: 10px;
     background-image: none;
@@ -3116,8 +3125,9 @@ button.cp-dialog-tonal-btn:disabled {{
     color: {on_surface_variant};
 }}
 
+/* Total min-height 48px = 28px content + 10px*2 padding (matches Kotlin xxxxLarge 48dp & macOS/Windows 48px) */
 .cp-ocr-lang-row {{
-    min-height: 48px;
+    min-height: 28px;
     padding: 10px 16px;
 }}
 
@@ -3234,8 +3244,9 @@ button.cp-cli-action-btn:disabled {{
     color: {on_surface_variant};
 }}
 
+/* Total min-height 44px = 24px content + 10px*2 padding (matches macOS/Windows 44px shell row) */
 .cp-cli-shell-row {{
-    min-height: 44px;
+    min-height: 24px;
     padding: 10px 16px;
 }}
 
@@ -3251,8 +3262,9 @@ button.cp-cli-action-btn:disabled {{
     color: {on_surface_variant};
 }}
 
+/* Total min-height 60px = 40px content + 10px*2 padding inherited from .cp-setting-row (matches Kotlin/macOS/Windows 60px) */
 .cp-plugin-row {{
-    min-height: 60px;
+    min-height: 40px;
 }}
 
 .cp-plugin-disabled-text {{
@@ -3970,5 +3982,67 @@ mod tests {
             assert!(css.contains("button.cp-share-tile-btn:focus-visible"));
             assert!(css.contains(".cp-share-tile-label"));
         }
+    }
+
+    #[test]
+    fn settings_subpage_row_heights_account_for_gtk_content_box_padding() {
+        let css = build_search_window_css(
+            &theme_palette(false),
+            SearchWindowMetrics::default(),
+            "Inter",
+        );
+
+        let block_for = |selector: &str| -> &str {
+            let start = css
+                .find(selector)
+                .unwrap_or_else(|| panic!("missing selector `{selector}`"));
+            let open = css[start..]
+                .find('{')
+                .map(|i| start + i + 1)
+                .expect("selector must open a CSS block");
+            let close = css[open..]
+                .find('}')
+                .map(|i| open + i)
+                .expect("CSS block must close");
+            &css[open..close]
+        };
+
+        // GTK4 CSS min-height applies to the content box (excluding padding), so each rule's
+        // min-height + 2 * vertical_padding must match Kotlin / macOS / Windows total min-height.
+        let normal = block_for(".cp-setting-row,\nbutton.cp-setting-row {");
+        assert!(normal.contains("min-height: 40px;"));
+        assert!(normal.contains("padding: 10px 16px;"));
+
+        let small = block_for(
+            ".cp-setting-row.cp-setting-row-small,\nbutton.cp-setting-row.cp-setting-row-small {",
+        );
+        assert!(small.contains("min-height: 36px;"));
+        assert!(small.contains("padding: 6px 16px;"));
+
+        let source_exclusion = block_for(
+            ".cp-setting-row.cp-source-exclusion-row,\nbutton.cp-setting-row.cp-source-exclusion-row {",
+        );
+        assert!(source_exclusion.contains("min-height: 28px;"));
+        assert!(source_exclusion.contains("padding: 8px 16px;"));
+
+        let theme_slider = block_for(".cp-theme-slider {");
+        assert!(theme_slider.contains("min-height: 28px;"));
+        assert!(theme_slider.contains("padding: 2px;"));
+
+        let proxy_radio = block_for("button.cp-proxy-radio-row {");
+        assert!(proxy_radio.contains("min-height: 20px;"));
+        assert!(proxy_radio.contains("padding: 8px;"));
+
+        let ocr_row = block_for(".cp-ocr-lang-row {");
+        assert!(ocr_row.contains("min-height: 28px;"));
+        assert!(ocr_row.contains("padding: 10px 16px;"));
+
+        let cli_shell_row = block_for(".cp-cli-shell-row {");
+        assert!(cli_shell_row.contains("min-height: 24px;"));
+        assert!(cli_shell_row.contains("padding: 10px 16px;"));
+
+        // .cp-plugin-row inherits padding: 10px 16px from .cp-setting-row -> 40 + 20 = 60px total.
+        let plugin_row = block_for(".cp-plugin-row {");
+        assert!(plugin_row.contains("min-height: 40px;"));
     }
 }
