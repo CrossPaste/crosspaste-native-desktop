@@ -449,37 +449,58 @@ impl ConfigStore for JsonConfigStore {
             .write_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let apply_updates = |mut map: serde_json::Map<String, serde_json::Value>| {
+            for (key, value) in updates {
+                map.insert((*key).to_owned(), value.to_json_value());
+            }
+            let decoded: Result<AppConfig, _> =
+                serde_json::from_value(serde_json::Value::Object(map.clone()));
+            decoded.map(|cfg| (map, cfg))
+        };
+
+        let decode_err = |e: serde_json::Error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "failed to decode updated app config {}: {e}",
+                    self.persist.path().display()
+                ),
+            )
+        };
+
         let existing_result = self
             .persist
             .read::<serde_json::Map<String, serde_json::Value>>();
-        let (mut map, corrupt_reason) = match existing_result {
+        let (map, decoded, corrupt_reason) = match existing_result {
             Ok(Some(existing)) => {
-                match serde_json::from_value::<AppConfig>(serde_json::Value::Object(
-                    existing.clone(),
-                )) {
-                    Ok(_) => (existing, None),
-                    Err(e) => (serde_json::Map::new(), Some(e.to_string())),
+                let existing_corrupt = serde_json::from_value::<AppConfig>(
+                    serde_json::Value::Object(existing.clone()),
+                )
+                .err()
+                .map(|e| e.to_string());
+                match apply_updates(existing) {
+                    Ok((merged, cfg)) => (merged, cfg, existing_corrupt),
+                    Err(merged_err) => {
+                        if let Some(reason) = existing_corrupt {
+                            let (fresh, cfg) =
+                                apply_updates(serde_json::Map::new()).map_err(decode_err)?;
+                            (fresh, cfg, Some(reason))
+                        } else {
+                            return Err(decode_err(merged_err));
+                        }
+                    }
                 }
             }
-            Ok(None) => (serde_json::Map::new(), None),
+            Ok(None) => {
+                let (fresh, cfg) = apply_updates(serde_json::Map::new()).map_err(decode_err)?;
+                (fresh, cfg, None)
+            }
             Err(crate::persist::ReadError::Io(e)) => return Err(e),
             Err(crate::persist::ReadError::Corrupt(e)) => {
-                (serde_json::Map::new(), Some(e.to_string()))
+                let (fresh, cfg) = apply_updates(serde_json::Map::new()).map_err(decode_err)?;
+                (fresh, cfg, Some(e.to_string()))
             }
         };
-        for (key, value) in updates {
-            map.insert((*key).to_owned(), value.to_json_value());
-        }
-        let decoded: AppConfig = serde_json::from_value(serde_json::Value::Object(map.clone()))
-            .map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "failed to decode updated app config {}: {e}",
-                        self.persist.path().display()
-                    ),
-                )
-            })?;
         if let Some(reason) = corrupt_reason {
             let backup = self.persist.quarantine()?;
             tracing::error!(
@@ -866,6 +887,32 @@ mod tests {
             br#"{"port":"not-a-number","language":"en"}"#
         );
         assert!(!store.load().unwrap().show_grant_accessibility);
+    }
+
+    #[test]
+    fn update_fields_repairing_corrupt_field_preserves_other_valid_and_unknown_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(CONFIG_FILE_NAME);
+        let corrupt_path = dir.path().join(format!("{CONFIG_FILE_NAME}.corrupt"));
+        let original = br#"{"proxyHost":123,"language":"en","useDefaultStoragePath":false,"storagePath":"/custom/cp","customKotlinKey":42}"#;
+        std::fs::write(&config_path, original).unwrap();
+
+        let store = JsonConfigStore::for_user_dir(dir.path());
+        let updated = store
+            .update_fields(&[("proxyHost", ConfigValue::String("127.0.0.1".into()))])
+            .unwrap();
+        assert_eq!(updated.proxy_host, "127.0.0.1");
+        assert_eq!(updated.language.as_deref(), Some("en"));
+        assert!(!updated.use_default_storage_path);
+        assert_eq!(updated.storage_path, "/custom/cp");
+        assert_eq!(std::fs::read(&corrupt_path).unwrap(), original);
+
+        let raw: serde_json::Value = OneFilePersist::new(config_path).read().unwrap().unwrap();
+        assert_eq!(raw["proxyHost"], "127.0.0.1");
+        assert_eq!(raw["language"], "en");
+        assert_eq!(raw["useDefaultStoragePath"], false);
+        assert_eq!(raw["storagePath"], "/custom/cp");
+        assert_eq!(raw["customKotlinKey"], 42);
     }
 
     #[test]
