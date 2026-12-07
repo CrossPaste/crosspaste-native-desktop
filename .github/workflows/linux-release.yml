@@ -35,7 +35,7 @@ jobs:
       full_version: ${{ steps.meta.outputs.full_version }}
       matrix: ${{ steps.meta.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve version and Linux build matrix
         id: meta
@@ -93,7 +93,7 @@ jobs:
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check apps/linux dependency boundary and packaging unit tests
         run: |
@@ -238,7 +238,7 @@ jobs:
     needs: [prepare, build-linux]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download Linux artifacts
         uses: actions/download-artifact@v4
