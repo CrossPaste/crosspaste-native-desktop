@@ -1,0 +1,128 @@
+<div align="center">
+   <img src="doc/en/marketing.webp" width="986px" height="518px" alt="ポスター" />
+   <h1>CrossPaste：デバイス間ユニバーサルクリップボード</h1>
+   <p>
+      <b>あらゆる内容をコピーし、どのデバイスにもシームレスにペースト</b>
+      <br />
+      <br />
+      <a href="README.md">English</a>
+       ·
+      <a href="README.zh-CN.md">简体中文</a>
+       ·
+      <a href="README.zh-Hant.md">繁體中文</a>
+       ·
+      <b>日本語</b>
+       ·
+      <a href="README.ko.md">한국어</a>
+       ·
+      <a href="README.de.md">Deutsch</a>
+       ·
+      <a href="README.es.md">Español</a>
+       ·
+      <a href="README.fr.md">Français</a>
+       ·
+      <a href="README.pt.md">Português</a>
+       ·
+      <a href="README.tr.md">Türkçe</a>
+       ·
+      <a href="README.fa.md">فارسی</a>
+      <br />
+      <a href="https://crosspaste.com/ja/" target="_blank">公式サイト</a>
+       ·
+      <a href="https://deepwiki.com/CrossPaste/crosspaste-desktop" target="_blank">Wiki</a>
+       ·
+      <a href="https://crosspaste.com/ja/download" target="_blank">ダウンロード</a>
+       ·
+      <a href="https://crosspaste.com/en/video?from=github" target="_blank">動画</a>
+      <br />
+   </p>
+
+   <a href="https://trendshift.io/repositories/15491?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-15491" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/15491" alt="CrossPaste%2Fcrosspaste-desktop | Trendshift" width="250" height="55"/></a>
+
+   [![CI](https://github.com/CrossPaste/crosspaste-native-desktop/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CrossPaste/crosspaste-native-desktop/actions/workflows/ci.yml)
+   ![Dependabot](https://img.shields.io/badge/Dependabot-enabled-2cbe4e.svg?logo=dependabot&logoColor=white)
+   ![Rust](https://img.shields.io/badge/Core-Rust-dea584.svg?logo=rust&logoColor=white)
+   ![Native UI](https://img.shields.io/badge/UI-SwiftUI%20%7C%20WinUI%203%20%7C%20GTK4-3a7af2)
+   [![SQLite](https://img.shields.io/badge/Database-SQLite-39477F?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
+   ![OS](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-2cbe4e)
+   [![Download](https://img.shields.io/badge/Download-CrossPaste-2cbe4e?logo=download&link=https://crosspaste.com/ja/download)](https://crosspaste.com/ja/download)
+   [![AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-2cbe4e.svg)](LICENSE)
+   [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/crosspaste/crosspaste-desktop)
+   [![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-2cbe4e)](https://deepwiki.com/CrossPaste/crosspaste-desktop)
+
+   <a href="https://github.com/sponsors/CrossPaste"><img src="https://img.shields.io/badge/sponsor-30363D?style=social&logo=GitHub-Sponsors&logoColor=#white" height="30px"></a>
+   <img src="https://img.shields.io/github/stars/CrossPaste/crosspaste-desktop?style=social" height="30px">
+</div>
+
+## ✨ 主な機能
+
+- **⚡ ネイティブアーキテクチャ（v3.0）**：共通の Rust コアと macOS（SwiftUI + AppKit）、Windows（WinUI 3）、Linux（GTK4 / Wayland・X11）のネイティブ UI により、高速起動と低メモリを実現。既存の Kotlin 2.x データやペアリング済みデバイスと完全互換です。
+- **🔄 リアルタイム共有**：デバイス間でクリップボードの内容を瞬時にシームレス共有。
+- **🖥️ 統一されたクロスプラットフォーム体験**：macOS、Windows、Linux で一貫した UI を提供。操作習慣を変える必要はありません。
+- **📋 豊富なデータ形式に対応**：テキスト、カラー、URL、HTML、RTF、画像、ファイルなど幅広いクリップボード形式を処理します。
+- **🔒 エンドツーエンド暗号化**：非対称暗号化と PAKE ペアリング（v3）により、データセキュリティを万全に保護します。
+- **🌐 LAN 専用・サーバーレス**：ローカル保存かつサーバーレス構成。プライバシー保護は完全に自分の手の中に。
+- **🧹 スマート容量管理**：使用状況の統計、自動クリーンアップ、安全な保存先移行、インポート／エクスポートに対応。
+- **🔍 内蔵 OCR**：画像からローカルでテキストを抽出 — ネットワーク通信なし、スクリーンショットが端末外に出ることはありません。
+- **🤖 MCP サーバー**：Model Context Protocol（Streamable HTTP および従来の SSE 対応）を通じて、クリップボード履歴を AI アシスタント（Claude など）に公開します。
+- **🧩 プラグインシステム**：カスタムスクリプトや外部プロセスプラグインで右クリックメニューを拡張可能。詳細は[プラグインガイド](doc/plugins/README.md)をご覧ください。
+- **⌨️ コマンドライン**：ターミナルやスクリプトから履歴のコピー・ペースト・検索・監視・ペアリングや headless デーモン起動が可能。詳細は [CLI ガイド](doc/en/CLI.md)をご覧ください。
+
+## 🏗 開発を始める
+
+Rust `1.89+` が必要です（[rustup](https://rustup.rs/) 推奨）。
+
+1. リポジトリをクローンする
+
+   ```bash
+   git clone https://github.com/CrossPaste/crosspaste-native-desktop.git
+   cd crosspaste-native-desktop
+   ```
+
+2. 共通 Rust コアと CLI をビルド・テスト・リントする
+
+   ```bash
+   cargo build
+   cargo test
+   cargo clippy --all-targets
+   ```
+
+3. 各プラットフォームのネイティブシェル（または headless デーモン）を起動する
+
+   - **macOS**（SwiftUI + AppKit）：`./apps/macos/scripts/build.sh debug` — [apps/macos/README.md](apps/macos/README.md)
+   - **Windows**（C# + WinUI 3）：`pwsh apps/windows/scripts/build.ps1` — [apps/windows/README.md](apps/windows/README.md)
+   - **Linux**（GTK4）：`./apps/linux/scripts/build.sh debug` — [apps/linux/README.md](apps/linux/README.md)
+   - **Headless デーモン & CLI**（debug ビルドは隔離された `.dev-data/` を使用）：
+     ```bash
+     cargo run -p crosspaste-app -- --headless
+     cargo run -p crosspaste-app -- status
+     ```
+
+アーキテクチャ、リリース手順、変更履歴については [docs/REWRITE.md](docs/REWRITE.md)、[docs/release.md](docs/release.md)、[docs/LICENSING.md](docs/LICENSING.md)、[CHANGELOG.md](CHANGELOG.md) をご覧ください。CrossPaste に関する技術[ブログ記事](https://crosspaste.com/en/blog/introduction)も公開しています。
+
+## 🗺️ ロードマップ
+
+CrossPaste **v3.0** では、OCR・MCP サーバー・CLI・プラグインシステムに加え、ネイティブ Rust デスクトップ再構築を実現しました。今後の計画：
+
+- [ ] **クラウドクリップボードとブラウザ拡張機能の同期** — ネットワークを跨いだ暗号化同期とデスクトップ／拡張機能の新しい連携
+- [ ] **移行後のストレージ・設定形式の改善** — アトミック設定保存や Web 画像形式（HEIC/SVG）保持
+
+詳細は[完全なロードマップ](doc/en/Roadmap.md)をご覧ください。
+
+## 🙋 よくある質問（FAQ）
+
+よく寄せられる質問は [FAQ](doc/en/FQA.md) にまとめています。その他のご質問がある場合は、[Issue](https://github.com/CrossPaste/crosspaste-desktop/issues/new/choose) を作成してお知らせください。
+
+## 🤝 プロジェクトを支援する
+
+- **🌟 リポジトリにスターを付ける**：CrossPaste を応援する最も簡単で無料の方法です。
+- **🪲 バグを報告する**：見つけた不具合は [Issue トラッカー](https://github.com/CrossPaste/crosspaste-desktop/issues/new/choose)で報告してください。
+- **📖 翻訳する**：CrossPaste をあなたの[言語](crates/crosspaste-ui-core/i18n)に翻訳・改善する手助けをお願いします（[i18n スタイルガイド](doc/en/I18nStyleGuide.md)参照）。
+- **📝 コントリビュートする**：[コード貢献](doc/en/Contributing.md)、Issue へのコメントなど、プロジェクトに役立つあらゆる貢献を歓迎します。
+- **💖 スポンサーになる**：継続的な開発とメンテナンスを支援するため、[GitHub Sponsors](https://github.com/sponsors/CrossPaste) を通じてご支援いただけます。
+
+## 📝 コントリビューター
+<!-- contributors --><a href="https://github.com/guiyanakuang"><img src="https://wsrv.nl/?url=github.com/guiyanakuang.png&w=120&h=120&fit=cover&mask=circle&output=png" width="60" height="60" alt="guiyanakuang" /></a>&nbsp;<a href="https://github.com/BiFangKNT"><img src="https://wsrv.nl/?url=github.com/BiFangKNT.png&w=120&h=120&fit=cover&mask=circle&output=png" width="60" height="60" alt="BiFangKNT" /></a>&nbsp;<a href="https://github.com/amir1376"><img src="https://wsrv.nl/?url=github.com/amir1376.png&w=120&h=120&fit=cover&mask=circle&output=png" width="60" height="60" alt="amir1376" /></a>&nbsp;<a href="https://github.com/Blushyes"><img src="https://wsrv.nl/?url=github.com/Blushyes.png&w=120&h=120&fit=cover&mask=circle&output=png" width="60" height="60" alt="Blushyes" /></a>&nbsp;<a href="https://github.com/emmanuel-ferdman"><img src="https://wsrv.nl/?url=github.com/emmanuel-ferdman.png&w=120&h=120&fit=cover&mask=circle&output=png" width="60" height="60" alt="emmanuel-ferdman" /></a>&nbsp;<a href="https://github.com/Fldicoahkiin"><img src="https://wsrv.nl/?url=github.com/Fldicoahkiin.png&w=120&h=120&fit=cover&mask=circle&output=png" width="60" height="60" alt="Fldicoahkiin" /></a>&nbsp;<a href="https://github.com/mvanhorn"><img src="https://wsrv.nl/?url=github.com/mvanhorn.png&w=120&h=120&fit=cover&mask=circle&output=png" width="60" height="60" alt="mvanhorn" /></a>&nbsp;<a href="https://github.com/swording-k"><img src="https://wsrv.nl/?url=github.com/swording-k.png&w=120&h=120&fit=cover&mask=circle&output=png" width="60" height="60" alt="swording-k" /></a>&nbsp;<a href="https://github.com/YuShenLiu06"><img src="https://wsrv.nl/?url=github.com/YuShenLiu06.png&w=120&h=120&fit=cover&mask=circle&output=png" width="60" height="60" alt="YuShenLiu06" /></a>&nbsp;<a href="https://github.com/sunxiang0918"><img src="https://wsrv.nl/?url=github.com/sunxiang0918.png&w=120&h=120&fit=cover&mask=circle&output=png" width="60" height="60" alt="sunxiang0918" /></a>&nbsp;<a href="https://github.com/Burakceliks"><img src="https://wsrv.nl/?url=github.com/Burakceliks.png&w=120&h=120&fit=cover&mask=circle&output=png" width="60" height="60" alt="Burakceliks" /></a>&nbsp;<!-- contributors -->
+
+## 💖 スポンサー
+<!-- sponsors --><a href="https://github.com/liaokaime"><img src="https://wsrv.nl/?url=github.com/liaokaime.png&w=120&h=120&fit=cover&mask=circle&output=png" width="60" height="60" alt="liaokai" /></a>&nbsp;<a href="https://github.com/jaepil-choi"><img src="https://wsrv.nl/?url=github.com/jaepil-choi.png&w=120&h=120&fit=cover&mask=circle&output=png" width="60" height="60" alt="Jaepil.Choi" /></a>&nbsp;<!-- sponsors -->

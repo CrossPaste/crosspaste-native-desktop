@@ -7,7 +7,7 @@
 ## 入门
 
 1. 安装 Rust `1.89+`（推荐使用 [rustup](https://rustup.rs/)）。
-2. 参考根目录 [README](../../README.md#building--running) 以及对应平台的开发文档配置环境：
+2. 参考根目录 [README](../../README.zh-CN.md#-开发起步) 以及对应平台的开发文档配置环境：
    - macOS：[apps/macos/README.md](../../apps/macos/README.md)
    - Windows：[apps/windows/README.md](../../apps/windows/README.md)
    - Linux：[apps/linux/README.md](../../apps/linux/README.md)

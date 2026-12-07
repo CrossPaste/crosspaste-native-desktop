@@ -1,0 +1,31 @@
+name: Update Contributors
+
+on:
+  workflow_dispatch:
+    inputs:
+      ensure_login:
+        description: "Optional GitHub login to include if the contributors API cache lags a fresh merge"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  contributors:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update contributors in README
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ENSURE_LOGIN: ${{ inputs.ensure_login }}
+        run: bash .github/scripts/update-contributors.sh ${{ github.repository }}
+
+      - name: Commit and push changes
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: ":construction_worker: update contributors in README"
+          file_pattern: 'README.md README.*.md'
