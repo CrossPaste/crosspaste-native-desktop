@@ -1,43 +1,61 @@
 # CrossPaste Native Desktop
 
-A native rewrite of [CrossPaste Desktop](https://github.com/CrossPaste/crosspaste-desktop), aiming for native-level install size and memory footprint on macOS, Windows, and Linux.
+A native Rust rewrite of [CrossPaste Desktop](https://github.com/CrossPaste/crosspaste-desktop) (`v3.0.0`), delivering native install size, fast startup, and low idle memory on macOS, Windows, and Linux while remaining 100% wire- and data-compatible with existing CrossPaste clients.
 
-## Status
+## Architecture
 
-Early exploration. Not usable yet.
+- **Shared Rust core**: `crosspaste-core` (protocol & paste model), `crosspaste-crypto` (identity, encryption & pairing v3), `crosspaste-storage` (SQLite + FTS5, compatible with legacy Kotlin schemas), `crosspaste-platform` (native macOS/Windows/Linux clipboard, image codecs, icons & key stores), `crosspaste-app` (lifecycle, sync engine, MCP server, plugins & `crosspaste` CLI), and `crosspaste-ui-core` (presentation snapshots, commands & 10-locale Fluent i18n).
+- **Native desktop shells**:
+  - **macOS** ([`apps/macos`](apps/macos/README.md)): SwiftUI + AppKit over `crosspaste-ffi` (UniFFI Swift bindings), Developer ID signing/notarization, DMG & Sparkle 2 updates.
+  - **Windows** ([`apps/windows`](apps/windows/README.md)): C# + WinUI 3 (NativeAOT) over `crosspaste-ffi` (pinned `uniffi-bindgen-cs`), Inno Setup installer, Portable ZIP, Microsoft Store MSIX & NetSparkle 3 updates.
+  - **Linux** ([`apps/linux`](apps/linux/README.md)): GTK4 (`gtk4-rs`) calling `crosspaste-ui-core` directly, Wayland & X11 support, `.deb`/`.rpm`/`.AppImage`/tarball packaging & signed APT/DNF repositories.
+- **Wire & data compatibility**: Reads existing Kotlin `2.3.x` databases, `appConfig.json`, and trusted peer keys without re-pairing.
 
 ## First release scope
 
-The first release targets desktop and mobile clients on pairing protocol v3. The browser extension's production build still advertises pairing v2, so it is out of scope until it ships v3.
+The first native release (`3.0.0`) supports **pairing protocol v3** for desktop and mobile clients. Existing peers already paired with Kotlin Desktop keep their trust automatically on upgrade. Browser extension LAN sync is deferred until Cloud Clipboard ships (see [docs/REWRITE.md](docs/REWRITE.md#first-release-scope)).
 
-Peers already paired with the Kotlin desktop keep their trust after migration. The extension's whole-file receive path stays implemented for already-trusted extensions and future v3 builds.
+## Building & Running
 
-## Run
+### Rust Core & CLI
 
-There is no UI yet. Start the headless service (logs go to stderr; set `RUST_LOG` to change the level):
+Requires Rust `1.89+` (see root [Cargo.toml](Cargo.toml)).
 
-```
+```bash
+# Build, test, and lint shared crates
+cargo build
+cargo test
+cargo clippy --all-targets
+
+# Start the headless sync daemon (debug builds use isolated .dev-data/)
 cargo run -p crosspaste-app -- --headless
+
+# Query the running daemon or desktop app via CLI
+cargo run -p crosspaste-app -- status
 ```
 
-With `enableDiscovery` enabled, headless mode advertises its bound port over Bonjour and logs nearby CrossPaste devices with their advertised addresses and ports. `useNetworkInterfaces` controls which IPv4 interfaces it uses.
+### Desktop Shells
 
-Keep the headless service running until the target peer shows as connected in the local database. In a second terminal, send an existing local file or image paste by its history ID and the peer's app instance ID.
+- **macOS**: `./apps/macos/scripts/build.sh debug` — see [apps/macos/README.md](apps/macos/README.md).
+- **Windows**: `pwsh apps/windows/scripts/build.ps1` — see [apps/windows/README.md](apps/windows/README.md).
+- **Linux**: `./apps/linux/scripts/build.sh debug` — see [apps/linux/README.md](apps/linux/README.md).
 
-```sh
-cargo run -p crosspaste-app -- send-file <paste-id> <peer-id>
-```
+## Documentation
 
-The command prefers push. If the peer reports that push preparation is unavailable, the command sends a pull notification. Keep the headless service running while the peer downloads the paste.
-
-See [docs/REWRITE.md](docs/REWRITE.md) for the plan and progress, and `docs/rewrite/` for the details it links to.
-
-## Direction
-
-- Shared Rust services and a presentation API for queries, commands, and desktop localization
-- Native UI shells over `crosspaste-ui-core`. SwiftUI + AppKit on macOS and C# + WinUI 3 on Windows use a thin FFI bridge. GTK4 on Linux uses the Rust API directly.
-- Thin per-platform layers calling system APIs directly (objc2 / windows-rs / x11rb + Wayland)
-- Wire-compatible with the existing desktop, mobile, and browser extension clients — the network protocol does not change
+- **User & Contributor Docs**
+  - [Command-Line Interface](doc/en/CLI.md) ([中文](doc/zh/CLI.md))
+  - [Plugins Guide](doc/plugins/README.md)
+  - [Concepts](doc/en/Concepts.md) ([中文](doc/zh/Concepts.md))
+  - [FAQ](doc/en/FQA.md) ([中文](doc/zh/FQA.md))
+  - [Contributing](doc/en/Contributing.md) ([中文](doc/zh/Contributing.md))
+  - [Commit Message Guide](doc/en/CommitMessage.md) ([中文](doc/zh/CommitMessage.md))
+  - [i18n Style Guide](doc/en/I18nStyleGuide.md)
+  - [Roadmap](doc/en/Roadmap.md) ([中文](doc/zh/Roadmap.md))
+  - [Changelog](CHANGELOG.md)
+- **Engineering & Release Docs**
+  - [Rewrite Architecture & Progress](docs/REWRITE.md) (and [`docs/rewrite/`](docs/rewrite/plan.md))
+  - [Release & OSS Publishing Runbook](docs/release.md)
+  - [Third-Party Licensing](docs/LICENSING.md)
 
 ## License
 
