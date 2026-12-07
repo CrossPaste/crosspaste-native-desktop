@@ -45,7 +45,7 @@ jobs:
       full_version: ${{ steps.meta.outputs.full_version }}
       matrix: ${{ steps.meta.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve version and build matrix
         id: meta
@@ -99,7 +99,7 @@ jobs:
         shell: pwsh
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -213,7 +213,7 @@ jobs:
     needs: [prepare, build-windows]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-python@v7
         with:
