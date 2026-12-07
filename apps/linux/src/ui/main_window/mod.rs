@@ -156,6 +156,10 @@ pub enum MainEvent {
         result: Result<ShortcutUpdateResult, UiError>,
     },
     ActionError(String),
+    ShareOpenFailed {
+        platform: SharePlatform,
+        target_url: String,
+    },
     Toast {
         title: String,
         message: Option<String>,
@@ -2296,6 +2300,18 @@ impl MainWindowController {
                 MainEvent::ActionError(msg) => {
                     self.show_toast(&msg, None, NotificationMessageType::Error, 4_000);
                 }
+                MainEvent::ShareOpenFailed {
+                    platform,
+                    target_url,
+                } => {
+                    let (title_key, message) = platform.open_failure_notification(&target_url);
+                    self.show_toast(
+                        &self.translate(title_key),
+                        message.as_deref(),
+                        NotificationMessageType::Error,
+                        4_000,
+                    );
+                }
                 MainEvent::Toast {
                     title,
                     message,
@@ -3453,13 +3469,25 @@ impl MainWindowController {
                         return;
                     };
                     ctrl.share_pending_source.borrow_mut().take();
-                    (ctrl.callbacks.on_open_external)(&target_url);
+                    ctrl.spawn_open_share_target(platform, target_url);
                 },
             );
             *self.share_pending_source.borrow_mut() = Some(src);
         } else {
-            (self.callbacks.on_open_external)(&target_url);
+            self.spawn_open_share_target(platform, target_url);
         }
+    }
+
+    fn spawn_open_share_target(&self, platform: SharePlatform, target_url: String) {
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            if crate::portal_settings::open_external_target(&target_url).is_err() {
+                events.post(MainEvent::ShareOpenFailed {
+                    platform,
+                    target_url,
+                });
+            }
+        });
     }
 
     fn mark_changelog_seen(&self) {
@@ -6235,11 +6263,86 @@ pub(crate) mod tests {
             while ctx.iteration(false) {}
             let mut share_btns: Vec<gtk4::Button> = Vec::new();
             collect_widgets(ctrl.content_container.upcast_ref(), &mut share_btns);
-            let tile_count = share_btns
+            let tile_btns: Vec<&gtk4::Button> = share_btns
                 .iter()
                 .filter(|b| b.has_css_class("cp-share-tile-btn"))
-                .count();
-            assert_eq!(tile_count, 8, "Share page must render 8 platform tiles");
+                .collect();
+            assert_eq!(
+                tile_btns.len(),
+                8,
+                "Share page must render 8 platform tiles"
+            );
+            assert!(
+                tile_btns.iter().all(|b| b.tooltip_text().is_none()),
+                "Share tiles must not duplicate visible platform names as tooltips"
+            );
+            let mut share_boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut share_boxes);
+            let badge_boxes: Vec<&gtk4::Box> = share_boxes
+                .iter()
+                .filter(|b| b.has_css_class("cp-share-tile-badge"))
+                .collect();
+            assert_eq!(badge_boxes.len(), 8, "Share page must render 8 icon badges");
+            assert!(
+                badge_boxes.iter().all(|b| b.size_request() == (60, 60)),
+                "Share icon badges must be 60x60 matching Kotlin/macOS/Windows"
+            );
+            let mut share_images: Vec<gtk4::Image> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut share_images);
+            assert_eq!(
+                share_images
+                    .iter()
+                    .filter(|img| img.pixel_size() == 32)
+                    .count(),
+                8,
+                "Share platform icons must render at 32px matching Kotlin/macOS/Windows"
+            );
+            let mut share_labels: Vec<gtk4::Label> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut share_labels);
+            let preview_lbl = share_labels
+                .iter()
+                .find(|l| l.has_css_class("cp-share-preview-text"))
+                .expect("Share page must render preview text label");
+            assert!(
+                preview_lbl.is_selectable(),
+                "Share preview text must remain selectable"
+            );
+            assert!(
+                !preview_lbl.is_focusable(),
+                "Share preview text must not auto-focus and highlight on page open"
+            );
+            // Share open failure events must show localized error toasts inside Main Window.
+            ctrl.events.post(MainEvent::ShareOpenFailed {
+                platform: SharePlatform::Mail,
+                target_url: "mailto:".into(),
+            });
+            ctrl.events.post(MainEvent::ShareOpenFailed {
+                platform: SharePlatform::X,
+                target_url: "https://x.com/intent/post?text=test".into(),
+            });
+            ctrl.drain_events();
+            let mut toast_labels: Vec<gtk4::Label> = Vec::new();
+            collect_widgets(ctrl.toast_stack.upcast_ref(), &mut toast_labels);
+            let toast_texts: Vec<String> =
+                toast_labels.iter().map(|l| l.text().to_string()).collect();
+            assert!(
+                toast_texts
+                    .iter()
+                    .any(|t| t == &ctrl.translate("failed_to_open_email_client")),
+                "Mail open failure must show localized failed_to_open_email_client toast, got: {toast_texts:?}"
+            );
+            assert!(
+                toast_texts
+                    .iter()
+                    .any(|t| t == &ctrl.translate("failed_to_open_link")),
+                "Browser share open failure must show localized failed_to_open_link toast, got: {toast_texts:?}"
+            );
+            assert!(
+                toast_texts
+                    .iter()
+                    .any(|t| t == "https://x.com/intent/post?text=test"),
+                "Browser share open failure toast must include target URL body, got: {toast_texts:?}"
+            );
 
             // 8. Shortcuts + SetShortcut in-window modal + modal_seq guard
             ctrl.navigate_and_clear_stack(MainWindowRoute::ShortcutKeys, None);

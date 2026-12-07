@@ -806,9 +806,15 @@ def render_linux_svg(icon: NormalizedIcon) -> str:
             f"</svg>\n"
         )
     if icon.mode == "monochrome_stroke":
+        # GTK4 symbolic SVG loading injects a stylesheet with `fill: ... !important`,
+        # which overrides the presentation attribute `fill="none"` and turns closed
+        # stroked shapes (e.g. `cp-custom-mail-symbolic.svg`) into solid rectangles.
+        # Inline `style="fill:none !important"` wins the CSS cascade while keeping
+        # `stroke="#000000"` dynamically recolored by GTK4 symbolic icon tinting.
         return (
             f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
-            f'<path fill="none" stroke="#000000" stroke-width="{fmt_num(icon.stroke_width)}" '
+            f'<path fill="none" style="fill:none !important" stroke="#000000" '
+            f'stroke-width="{fmt_num(icon.stroke_width)}" '
             f'stroke-linecap="round" stroke-linejoin="round" d="{icon.stroke_path}"/>'
             f"</svg>\n"
         )

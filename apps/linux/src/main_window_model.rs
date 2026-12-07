@@ -785,6 +785,16 @@ impl SharePlatform {
         )
     }
 
+    /// Localized error toast key and optional message body when opening the external share target
+    /// fails, matching Kotlin `DesktopUISupport`, macOS `ShareService`, and Windows `ShareService`.
+    pub fn open_failure_notification(self, target_url: &str) -> (&'static str, Option<String>) {
+        if self == Self::Mail {
+            ("failed_to_open_email_client", None)
+        } else {
+            ("failed_to_open_link", Some(target_url.to_owned()))
+        }
+    }
+
     /// Builds the external share URL for browser/email platforms (`None` for Clipboard),
     /// matching Kotlin `DesktopAppShareService.kt` and macOS `ShareService.shareURL`.
     pub fn build_url(self, title: &str, content: &str, download_url: &str) -> Option<String> {
@@ -2131,6 +2141,20 @@ mod tests {
         assert_eq!(SharePlatform::X.icon_tint_argb(), Some(0xFF00_0000));
         assert_eq!(SharePlatform::Mail.icon_tint_argb(), Some(0xFF42_85F4));
         assert_eq!(SharePlatform::Clipboard.icon_tint_argb(), Some(0xFF5F_6368));
+
+        // Open-failure toast parity: Mail uses `failed_to_open_email_client` without URL body;
+        // browser targets use `failed_to_open_link` with the target URL as body.
+        assert_eq!(
+            SharePlatform::Mail.open_failure_notification("mailto:"),
+            ("failed_to_open_email_client", None)
+        );
+        assert_eq!(
+            SharePlatform::X.open_failure_notification("https://x.com/intent/post?text=hi"),
+            (
+                "failed_to_open_link",
+                Some("https://x.com/intent/post?text=hi".to_owned())
+            )
+        );
     }
 
     #[test]
