@@ -94,10 +94,6 @@ crosspaste history --format id | xargs -n1 -I{} crosspaste paste {} --summary
 # 带过滤的搜索——查询词无需引号
 crosspaste history TODO --type text --sort oldest
 
-# 先查看带过滤条件的匹配结果，确认无误后再执行批量删除（不可恢复）
-crosspaste history "temp-token" --type text
-crosspaste history "temp-token" --type text --format id | xargs -n1 crosspaste delete
-
 # JSON 输出——配合 jq
 crosspaste history TODO --format json | jq '.items[].preview'
 ```

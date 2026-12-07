@@ -94,10 +94,6 @@ crosspaste history --format id | xargs -n1 -I{} crosspaste paste {} --summary
 # Search with filters — query words need no quotes
 crosspaste history TODO --type text --sort oldest
 
-# Review filtered matches first, then delete them if intended (irreversible)
-crosspaste history "temp-token" --type text
-crosspaste history "temp-token" --type text --format id | xargs -n1 crosspaste delete
-
 # JSON output — combine with jq
 crosspaste history TODO --format json | jq '.items[].preview'
 ```
