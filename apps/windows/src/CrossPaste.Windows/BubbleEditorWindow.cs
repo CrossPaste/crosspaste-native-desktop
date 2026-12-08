@@ -1488,7 +1488,7 @@ internal sealed class BubbleEditorWindow : Window
             return false;
         }
 
-        selection.GetText(TextGetOptions.None, out var plainText);
+        selection.GetText(TextGetOptions.UseCrlf, out var plainText);
         selection.GetText(TextGetOptions.FormatRtf, out var rawRtf);
         var sanitizedRtf = RichTextRtfCodec.StripAutoForegroundFromRtf(rawRtf, autoRgb);
 
