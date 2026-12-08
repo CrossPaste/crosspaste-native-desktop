@@ -1378,10 +1378,12 @@ WHERE id = :id",
         clear_paste_data_except(&paste_data, &self.user_data_path_provider, &protected_paths);
 
         // If this row was a reference copy pointing into managed storage and its original owner
-        // row is already gone with no other active references left, reclaim those orphaned files.
+        // row is already gone (and not held by an unexpired Cut) with no other active references
+        // left, reclaim those orphaned files.
         let managed_refs = managed_reference_file_paths(&paste_data, &self.user_data_path_provider);
         if !managed_refs.is_empty() {
             let conn = self.database.connection();
+            let now = now_epoch_millis();
             for (root_type, ref_path) in managed_refs {
                 let root = self.user_data_path_provider.resolve(root_type);
                 let Some((owner_id, owner_dir)) = extract_managed_owner_paste_dir(&ref_path, &root)
@@ -1391,12 +1393,21 @@ WHERE id = :id",
                 if owner_id == id {
                     continue;
                 }
-                let owner_active: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState != -1)",
-                    [owner_id],
-                    |row| row.get(0),
-                )?;
-                if owner_active {
+                let owner_state: Option<i32> = conn
+                    .query_row(
+                        "SELECT pasteState FROM PasteDataEntity WHERE id = ?1",
+                        [owner_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let owner_still_holds_files = match owner_state {
+                    Some(state) if state != paste_state::DELETED => true,
+                    Some(_) => pending_delayed_delete_deadlines(&conn, &[owner_id])?
+                        .get(&owner_id)
+                        .is_some_and(|&deadline| deadline > now),
+                    None => false,
+                };
+                if owner_still_holds_files {
                     continue;
                 }
                 delete_path_under_except(&ref_path, &root, &protected_paths);
@@ -1738,88 +1749,109 @@ fn pending_delayed_delete_deadlines(
     if paste_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut unique_ids = Vec::new();
-    let mut dedup = HashSet::new();
-    for &id in paste_ids {
-        if dedup.insert(id) {
-            unique_ids.push(id);
-        }
-    }
-
+    let target_ids: HashSet<i64> = paste_ids.iter().copied().collect();
     let mut deadlines = HashMap::new();
     let mut seen_paste_ids = HashSet::new();
-    for chunk in unique_ids.chunks(500) {
-        let sql = format!(
-            "SELECT pasteDataId, taskType, extraInfo
+
+    // `PasteTaskEntity` has no index on `pasteDataId` (matching Kotlin's schema), so a single
+    // reverse primary-key scan avoids repeated full-table scans when `paste_ids` is large.
+    let sql = format!(
+        "SELECT pasteDataId, taskType, extraInfo
 FROM PasteTaskEntity
-WHERE pasteDataId IN {}
-  AND taskType IN ({}, {})
+WHERE taskType IN ({}, {})
 ORDER BY taskId DESC",
-            in_list(1, chunk.len()),
-            task_type::DELETE_PASTE_TASK,
-            task_type::DELAYED_DELETE_PASTE_TASK,
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(chunk), |row| {
-            Ok((
-                row.get::<_, Option<i64>>(0)?,
-                row.get::<_, i32>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (Some(paste_data_id), task_kind, extra_info) = row? else {
-                continue;
-            };
-            if !seen_paste_ids.insert(paste_data_id) {
-                continue;
-            }
-            if task_kind == task_type::DELAYED_DELETE_PASTE_TASK
-                && let Ok(PasteTaskExtraInfo::DelayedDelete(info)) =
-                    PasteTaskExtraInfo::from_json(&extra_info)
-            {
-                deadlines.insert(paste_data_id, info.execute_after);
-            }
+        task_type::DELETE_PASTE_TASK,
+        task_type::DELAYED_DELETE_PASTE_TASK,
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, Option<i64>>(0)?,
+            row.get::<_, i32>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (Some(paste_data_id), task_kind, extra_info) = row? else {
+            continue;
+        };
+        if !target_ids.contains(&paste_data_id) || !seen_paste_ids.insert(paste_data_id) {
+            continue;
+        }
+        if task_kind == task_type::DELAYED_DELETE_PASTE_TASK
+            && let Ok(PasteTaskExtraInfo::DelayedDelete(info)) =
+                PasteTaskExtraInfo::from_json(&extra_info)
+        {
+            deadlines.insert(paste_data_id, info.execute_after);
+        }
+        if seen_paste_ids.len() == target_ids.len() {
+            break;
         }
     }
     Ok(deadlines)
 }
 
-fn active_delete_task_paste_ids(
-    conn: &Connection,
-    paste_ids: &[i64],
-) -> Result<(HashSet<i64>, HashSet<i64>)> {
+struct OrphanedDeleteTaskSummary {
+    delayed_deadlines: HashMap<i64, i64>,
+    active_immediate: HashSet<i64>,
+    active_delayed_task_ids: HashMap<i64, Vec<i64>>,
+}
+
+/// Inspects delete tasks for all `PasteState::DELETED` rows in a single reverse primary-key scan
+/// of `PasteTaskEntity` joined against `PasteDataEntity` by `INTEGER PRIMARY KEY`.
+fn scan_deleted_paste_tasks(conn: &Connection) -> Result<OrphanedDeleteTaskSummary> {
+    let mut delayed_deadlines = HashMap::new();
+    let mut seen_latest = HashSet::new();
     let mut active_immediate = HashSet::new();
-    let mut active_delayed = HashSet::new();
-    for chunk in paste_ids.chunks(500) {
-        let sql = format!(
-            "SELECT DISTINCT pasteDataId, taskType
-FROM PasteTaskEntity
-WHERE pasteDataId IN {}
-  AND taskType IN ({}, {})
-  AND status IN ({}, {})",
-            in_list(1, chunk.len()),
-            task_type::DELETE_PASTE_TASK,
-            task_type::DELAYED_DELETE_PASTE_TASK,
-            task_status::PREPARING,
-            task_status::EXECUTING,
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(chunk), |row| {
-            Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i32>(1)?))
-        })?;
-        for row in rows {
-            let (Some(paste_data_id), task_kind) = row? else {
-                continue;
-            };
+    let mut active_delayed_task_ids: HashMap<i64, Vec<i64>> = HashMap::new();
+
+    let sql = format!(
+        "SELECT t.taskId, t.pasteDataId, t.taskType, t.status, t.extraInfo
+FROM PasteTaskEntity t
+CROSS JOIN PasteDataEntity p ON p.id = t.pasteDataId
+WHERE p.pasteState = {}
+  AND t.taskType IN ({}, {})
+ORDER BY t.taskId DESC",
+        paste_state::DELETED,
+        task_type::DELETE_PASTE_TASK,
+        task_type::DELAYED_DELETE_PASTE_TASK,
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i32>(2)?,
+            row.get::<_, i32>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+    for row in rows {
+        let (task_id, paste_data_id, task_kind, status, extra_info) = row?;
+        if seen_latest.insert(paste_data_id)
+            && task_kind == task_type::DELAYED_DELETE_PASTE_TASK
+            && let Ok(PasteTaskExtraInfo::DelayedDelete(info)) =
+                PasteTaskExtraInfo::from_json(&extra_info)
+        {
+            delayed_deadlines.insert(paste_data_id, info.execute_after);
+        }
+        if status == task_status::PREPARING || status == task_status::EXECUTING {
             if task_kind == task_type::DELETE_PASTE_TASK {
                 active_immediate.insert(paste_data_id);
             } else if task_kind == task_type::DELAYED_DELETE_PASTE_TASK {
-                active_delayed.insert(paste_data_id);
+                active_delayed_task_ids
+                    .entry(paste_data_id)
+                    .or_default()
+                    .push(task_id);
             }
         }
     }
-    Ok((active_immediate, active_delayed))
+
+    Ok(OrphanedDeleteTaskSummary {
+        delayed_deadlines,
+        active_immediate,
+        active_delayed_task_ids,
+    })
 }
 
 fn schedule_orphaned_deleted_reclamation(tx: &Connection) -> Result<()> {
@@ -1831,32 +1863,31 @@ fn schedule_orphaned_deleted_reclamation(tx: &Connection) -> Result<()> {
         return Ok(());
     }
     let now = now_epoch_millis();
-    let delayed_deadlines = pending_delayed_delete_deadlines(tx, &orphaned_deleted_ids)?;
-    let (active_immediate, active_delayed) =
-        active_delete_task_paste_ids(tx, &orphaned_deleted_ids)?;
+    let summary = scan_deleted_paste_tasks(tx)?;
 
     let mut immediate_delete_ids = Vec::new();
-    let mut superseded_delayed_ids = Vec::new();
+    let mut superseded_delayed_task_ids = Vec::new();
     let mut deferred_deletes = Vec::new();
     let mut existing_immediate_count = 0usize;
     let mut existing_delayed_count = 0usize;
 
     for id in &orphaned_deleted_ids {
-        let remaining = delayed_deadlines
+        let remaining = summary
+            .delayed_deadlines
             .get(id)
             .map(|deadline| deadline - now)
             .unwrap_or(0);
         if remaining > 0 {
-            if active_delayed.contains(id) {
+            if summary.active_delayed_task_ids.contains_key(id) {
                 existing_delayed_count += 1;
             } else {
                 deferred_deletes.push((*id, remaining));
             }
         } else {
-            if active_delayed.contains(id) {
-                superseded_delayed_ids.push(*id);
+            if let Some(task_ids) = summary.active_delayed_task_ids.get(id) {
+                superseded_delayed_task_ids.extend_from_slice(task_ids);
             }
-            if active_immediate.contains(id) {
+            if summary.active_immediate.contains(id) {
                 existing_immediate_count += 1;
             } else {
                 immediate_delete_ids.push(*id);
@@ -1873,19 +1904,14 @@ fn schedule_orphaned_deleted_reclamation(tx: &Connection) -> Result<()> {
         "Scheduling reclamation for orphaned deleted paste(s)"
     );
 
-    if !superseded_delayed_ids.is_empty() {
-        for chunk in superseded_delayed_ids.chunks(500) {
+    if !superseded_delayed_task_ids.is_empty() {
+        for chunk in superseded_delayed_task_ids.chunks(500) {
             let sql = format!(
                 "UPDATE PasteTaskEntity
 SET status = {}, modifyTime = ?1
-WHERE pasteDataId IN {}
-  AND taskType = {}
-  AND status IN ({}, {})",
+WHERE taskId IN {}",
                 task_status::SUCCESS,
                 in_list(2, chunk.len()),
-                task_type::DELAYED_DELETE_PASTE_TASK,
-                task_status::PREPARING,
-                task_status::EXECUTING,
             );
             let mut bound = Vec::with_capacity(chunk.len() + 1);
             bound.push(now);
@@ -2097,41 +2123,83 @@ const BASE_PATH_JSON_FILTER: &str =
     "(pasteAppearItem LIKE '%basePath%' OR pasteCollection LIKE '%basePath%')";
 
 /// Collects every resolved managed-storage file path referenced via explicit `basePath` by any
-/// active (`pasteState != -1`) row other than `excluding_paste_id`.
+/// other row that still holds its files: either active (`pasteState != -1`), or `DELETED` with an
+/// unexpired delayed-delete deadline (such as a Cut whose undo/clipboard window has not elapsed).
 fn active_managed_reference_paths(
     conn: &Connection,
     excluding_paste_id: i64,
     provider: &UserDataPathProvider,
 ) -> Result<Vec<PathBuf>> {
     let sql = format!(
-        "SELECT pasteAppearItem, pasteCollection
+        "SELECT id, pasteState, pasteAppearItem, pasteCollection
 FROM PasteDataEntity
 WHERE id != ?1
-  AND pasteState != -1
   AND {BASE_PATH_JSON_FILTER}"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([excluding_paste_id], |row| {
-        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i32>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, String>(3)?,
+        ))
     })?;
     let mut protected = Vec::new();
+    let mut deleted_candidates: Vec<(i64, Option<String>, String)> = Vec::new();
     for row in rows {
-        let (appear_json, collection_json) = row?;
-        let appear_item = appear_json.as_deref().and_then(PasteItem::from_stored_json);
-        let collection = PasteCollection::from_stored_json_tolerant(&collection_json);
-        for item in appear_item.iter().chain(&collection.paste_items) {
-            if let PasteItem::Files(files) | PasteItem::Images(files) = item
-                && files.base_path.is_some()
+        let (row_id, state, appear_json, collection_json) = row?;
+        if state == paste_state::DELETED {
+            deleted_candidates.push((row_id, appear_json, collection_json));
+            continue;
+        }
+        collect_managed_reference_paths(
+            appear_json.as_deref(),
+            &collection_json,
+            provider,
+            &mut protected,
+        );
+    }
+    if !deleted_candidates.is_empty() {
+        let now = now_epoch_millis();
+        let candidate_ids: Vec<i64> = deleted_candidates.iter().map(|(id, _, _)| *id).collect();
+        let deadlines = pending_delayed_delete_deadlines(conn, &candidate_ids)?;
+        for (row_id, appear_json, collection_json) in deleted_candidates {
+            if deadlines
+                .get(&row_id)
+                .is_some_and(|&deadline| deadline > now)
             {
-                for path in get_file_paths(item, provider) {
-                    if provider.contains(&path) {
-                        protected.push(path);
-                    }
-                }
+                collect_managed_reference_paths(
+                    appear_json.as_deref(),
+                    &collection_json,
+                    provider,
+                    &mut protected,
+                );
             }
         }
     }
     Ok(protected)
+}
+
+fn collect_managed_reference_paths(
+    appear_json: Option<&str>,
+    collection_json: &str,
+    provider: &UserDataPathProvider,
+    out: &mut Vec<PathBuf>,
+) {
+    let appear_item = appear_json.and_then(PasteItem::from_stored_json);
+    let collection = PasteCollection::from_stored_json_tolerant(collection_json);
+    for item in appear_item.iter().chain(&collection.paste_items) {
+        if let PasteItem::Files(files) | PasteItem::Images(files) = item
+            && files.base_path.is_some()
+        {
+            for path in get_file_paths(item, provider) {
+                if provider.contains(&path) {
+                    out.push(path);
+                }
+            }
+        }
+    }
 }
 
 /// Removes empty directories walking upward from `start` up to and including `stop_at`.
@@ -4125,5 +4193,296 @@ mod tests {
         };
         assert_eq!(bound_files.relative_path_list.len(), 1);
         assert!(bound_files.relative_path_list[0].contains(".crosspaste-push"));
+    }
+
+    #[test]
+    fn reclaiming_owner_preserves_managed_file_referenced_by_unexpired_cut_and_reclaims_when_cut_expires()
+     {
+        let f = fixture();
+        let task_dao = SqlTaskDao::new(f.database.clone());
+        let day = 1_700_000_000_000_i64;
+
+        // 1. Create file owner row (`id = 1`) with a managed file on disk.
+        let mut owner = PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::FILE.code,
+            size: 7,
+            hash: "h-owner".into(),
+            create_time: day,
+            ..PasteData::default()
+        };
+        let owner_id = f
+            .dao
+            .create_paste_data(&owner, Some(paste_state::DELETED))
+            .unwrap();
+        owner.id = owner_id;
+        let owner_rel =
+            crate::path::create_paste_relative_path(&owner.paste_coordinate(), "shared.pdf");
+        let owner_file = f
+            .dao
+            .user_data_path_provider
+            .resolve(crate::path::AppFileType::File)
+            .join(&owner_rel);
+        let owner_dir = owner_file.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&owner_dir).unwrap();
+        std::fs::write(&owner_file, b"payload").unwrap();
+        let tree = [(
+            "shared.pdf".into(),
+            crosspaste_core::paste::FileInfoTree::File {
+                size: 7,
+                hash: "h-owner".into(),
+            },
+        )]
+        .into_iter()
+        .collect();
+        owner.paste_appear_item = Some(PasteItem::Files(crosspaste_core::paste::create::files(
+            Vec::new(),
+            None,
+            vec![owner_rel],
+            tree,
+            None,
+        )));
+        f.dao.update_file_path(&owner).unwrap();
+
+        // 2. Create a reference copy (`id = 2`) pointing into owner's managed directory via `basePath`,
+        //    then Cut it with a 60s deadline so it is in `DELETED` state with an unexpired Cut task.
+        let ref_tree = [(
+            "shared.pdf".into(),
+            crosspaste_core::paste::FileInfoTree::File {
+                size: 7,
+                hash: "h-owner".into(),
+            },
+        )]
+        .into_iter()
+        .collect();
+        let ref_paste = PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::FILE.code,
+            size: 7,
+            hash: "h-ref".into(),
+            create_time: day + 1_000,
+            paste_appear_item: Some(PasteItem::Files(crosspaste_core::paste::create::files(
+                Vec::new(),
+                Some(owner_dir.to_string_lossy().into_owned()),
+                vec!["shared.pdf".into()],
+                ref_tree,
+                None,
+            ))),
+            ..PasteData::default()
+        };
+        let ref_id = f
+            .dao
+            .create_paste_data(&ref_paste, Some(paste_state::LOADED))
+            .unwrap();
+        f.dao.cut_paste_data(ref_id, 60_000).unwrap();
+
+        // 3. Startup reconciliation queues orphaned owner_id for immediate deletion while keeping ref_id deferred.
+        f.dao.discard_interrupted_receives().unwrap();
+        let pending = task_dao.get_pending_delete_paste_tasks(10).unwrap();
+        assert_eq!(
+            pending
+                .iter()
+                .filter_map(|t| t.paste_data_id)
+                .collect::<Vec<_>>(),
+            vec![owner_id]
+        );
+
+        // 4. Reclaim owner_id: owner row disappears, but shared managed file MUST survive for the unexpired Cut.
+        f.dao.delete_paste_data(owner_id).unwrap();
+        assert!(f.dao.get_delete_paste_data(owner_id).unwrap().is_none());
+        assert!(
+            owner_file.exists(),
+            "managed file referenced by unexpired Cut must survive owner reclamation"
+        );
+        assert_eq!(std::fs::read(&owner_file).unwrap(), b"payload");
+
+        // 5. Cancelling Cut restores ref_id with the file intact.
+        assert!(
+            task_dao
+                .cancel_delayed_delete_and_restore_paste(ref_id)
+                .unwrap()
+        );
+        assert!(f.dao.get_loaded_paste_data(ref_id).unwrap().is_some());
+        assert!(owner_file.exists());
+
+        // 6. Once ref_id itself is finally deleted (and owner is already gone), the shared file is reclaimed.
+        f.dao.mark_delete_paste_data(ref_id).unwrap();
+        f.dao.delete_paste_data(ref_id).unwrap();
+        assert!(!owner_file.exists());
+        assert!(!owner_dir.exists());
+    }
+
+    #[test]
+    fn deleting_reference_copy_preserves_file_owned_by_unexpired_cut_owner() {
+        let f = fixture();
+        let day = 1_700_000_000_000_i64;
+
+        let mut owner = PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::FILE.code,
+            size: 5,
+            hash: "h-cut-owner".into(),
+            create_time: day,
+            ..PasteData::default()
+        };
+        let owner_id = f
+            .dao
+            .create_paste_data(&owner, Some(paste_state::LOADED))
+            .unwrap();
+        owner.id = owner_id;
+        let owner_rel =
+            crate::path::create_paste_relative_path(&owner.paste_coordinate(), "owner.bin");
+        let owner_file = f
+            .dao
+            .user_data_path_provider
+            .resolve(crate::path::AppFileType::File)
+            .join(&owner_rel);
+        let owner_dir = owner_file.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&owner_dir).unwrap();
+        std::fs::write(&owner_file, b"hello").unwrap();
+        owner.paste_appear_item = Some(PasteItem::Files(crosspaste_core::paste::create::files(
+            Vec::new(),
+            None,
+            vec![owner_rel],
+            Default::default(),
+            None,
+        )));
+        f.dao.update_file_path(&owner).unwrap();
+
+        let ref_paste = PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::FILE.code,
+            size: 5,
+            hash: "h-ref-copy".into(),
+            create_time: day + 1_000,
+            paste_appear_item: Some(PasteItem::Files(crosspaste_core::paste::create::files(
+                Vec::new(),
+                Some(owner_dir.to_string_lossy().into_owned()),
+                vec!["owner.bin".into()],
+                Default::default(),
+                None,
+            ))),
+            ..PasteData::default()
+        };
+        let ref_id = f
+            .dao
+            .create_paste_data(&ref_paste, Some(paste_state::LOADED))
+            .unwrap();
+
+        // Cut the owner (unexpired), then immediately delete the reference copy.
+        f.dao.cut_paste_data(owner_id, 60_000).unwrap();
+        f.dao.mark_delete_paste_data(ref_id).unwrap();
+        f.dao.delete_paste_data(ref_id).unwrap();
+
+        assert!(
+            owner_file.exists(),
+            "file owned by an unexpired Cut row must not be deleted when a reference copy is deleted"
+        );
+    }
+
+    #[test]
+    fn startup_reconciliation_uses_single_pass_plan_and_handles_over_one_thousand_deleted_rows() {
+        let f = fixture();
+        let task_dao = SqlTaskDao::new(f.database.clone());
+        let now = now_epoch_millis();
+
+        // Verify EXPLAIN QUERY PLAN performs a single reverse-PK scan of PasteTaskEntity with
+        // primary-key lookup into PasteDataEntity and no temp B-tree sort.
+        let plan_sql = format!(
+            "EXPLAIN QUERY PLAN
+             SELECT t.taskId, t.pasteDataId, t.taskType, t.status, t.extraInfo
+             FROM PasteTaskEntity t
+             CROSS JOIN PasteDataEntity p ON p.id = t.pasteDataId
+             WHERE p.pasteState = {}
+               AND t.taskType IN ({}, {})
+             ORDER BY t.taskId DESC",
+            paste_state::DELETED,
+            task_type::DELETE_PASTE_TASK,
+            task_type::DELAYED_DELETE_PASTE_TASK,
+        );
+        let plan_lines: Vec<String> = {
+            let conn = f.database.connection();
+            let mut stmt = conn.prepare(&plan_sql).unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_>>()
+                .unwrap()
+        };
+        let plan = plan_lines.join(" | ");
+        assert!(
+            plan.contains("SCAN t"),
+            "expected outer scan on PasteTaskEntity t: {plan}"
+        );
+        assert!(
+            plan.contains("SEARCH p USING INTEGER PRIMARY KEY"),
+            "expected PK lookup on PasteDataEntity p: {plan}"
+        );
+        assert!(
+            !plan.contains("TEMP B-TREE"),
+            "startup reconciliation query should not require a temp B-tree sort: {plan}"
+        );
+
+        // Seed 1,200 DELETED rows (> 2x old 500-item chunk size):
+        // - 600 already have PREPARING DELETE_PASTE_TASK (must not duplicate)
+        // - 599 have no tasks (must each get 1 DELETE_PASTE_TASK)
+        // - 1 has an expired PREPARING DELAYED_DELETE_PASTE_TASK (must be superseded by taskId PK)
+        {
+            let mut conn = f.database.connection();
+            let tx = immediate(&mut conn).unwrap();
+            let base_json = PasteTaskExtraInfo::Base(Default::default()).to_json();
+            let expired_json = PasteTaskExtraInfo::DelayedDelete(
+                crate::task::DelayedDeleteExtraInfo::new(now - 5_000),
+            )
+            .to_json();
+            for i in 0..1_200_i64 {
+                tx.execute(
+                    "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteAppearItem, pasteCollection, pasteType, source, size, hash, createTime, pasteSearchContent, pasteState, remote)
+                     VALUES ('local', 0, NULL, '[]', 0, NULL, 1, ?1, ?2, '', -1, 0)",
+                    params![format!("h-{i}"), now - i],
+                )
+                .unwrap();
+                let paste_id = tx.last_insert_rowid();
+                if i < 600 {
+                    tx.execute(
+                        "INSERT INTO PasteTaskEntity(pasteDataId, taskType, status, createTime, modifyTime, extraInfo)
+                         VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+                        params![
+                            paste_id,
+                            task_type::DELETE_PASTE_TASK,
+                            task_status::PREPARING,
+                            now,
+                            base_json,
+                        ],
+                    )
+                    .unwrap();
+                } else if i == 1_199 {
+                    tx.execute(
+                        "INSERT INTO PasteTaskEntity(pasteDataId, taskType, status, createTime, modifyTime, extraInfo)
+                         VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+                        params![
+                            paste_id,
+                            task_type::DELAYED_DELETE_PASTE_TASK,
+                            task_status::PREPARING,
+                            now,
+                            expired_json,
+                        ],
+                    )
+                    .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+
+        f.dao.discard_interrupted_receives().unwrap();
+
+        let pending_deletes = task_dao.get_pending_delete_paste_tasks(2_000).unwrap();
+        assert_eq!(pending_deletes.len(), 1_200);
+        assert!(
+            task_dao
+                .get_preparing_delayed_delete_tasks()
+                .unwrap()
+                .is_empty(),
+            "expired delayed delete task must be marked SUCCESS"
+        );
     }
 }
