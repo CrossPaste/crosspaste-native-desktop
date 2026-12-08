@@ -71,9 +71,10 @@ pub struct SyncResolver {
 }
 
 /// Grace window after accepting a Pairing v3 commit during which a premature heartbeat
-/// `DECRYPT_FAIL` from the initiator (still persisting our key) must retry instead of wiping
-/// the freshly paired key.
-const POST_PAIRING_COMMIT_GRACE_MILLIS: i64 = 5_000;
+/// `DECRYPT_FAIL` from the initiator (still retrying commit or persisting our key) must retry
+/// instead of wiping the freshly paired key. Covers the full automatic `send_commit` retry
+/// budget (3 attempts × 3s timeout + retry delays + `COMMIT_ADVERTISE_TIMEOUT` slack).
+const POST_PAIRING_COMMIT_GRACE_MILLIS: i64 = 15_000;
 const POST_PAIRING_HEARTBEAT_RETRY_DELAY: Duration = Duration::from_millis(250);
 const POST_PAIRING_HEARTBEAT_MAX_RETRIES: usize = 3;
 
@@ -2150,9 +2151,31 @@ mod tests {
         );
         assert!(desktop.trusts("phone"));
 
-        // 2. Past the initial 5s window, an authenticated commit retry (`Lookup::Hit`) re-arms
-        //    the grace window so the triggered heartbeat retry still succeeds without wiping key.
-        clock.advance(POST_PAIRING_COMMIT_GRACE_MILLIS + 1_000);
+        // 2. Past 5s (before a 3rd automatic commit retry arrives at ~6.6s), persistent
+        //    DECRYPT_FAIL is still within the initial grace window and defers key deletion.
+        clock.advance(6_000);
+        assert!(pairing_v3.is_within_commit_grace("phone", POST_PAIRING_COMMIT_GRACE_MILLIS));
+        *remaining_failures.lock().unwrap() = 10;
+        desktop.know(
+            &phone,
+            peer.port,
+            Vec::new(),
+            sync_state::CONNECTING,
+            Some(LOOPBACK),
+        );
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::DISCONNECTED
+        );
+        assert!(desktop.trusts("phone"));
+
+        // 3. Past the full initial grace window, an authenticated commit retry (`Lookup::Hit`)
+        //    re-arms grace so the triggered heartbeat retry still succeeds without wiping key.
+        clock.advance(POST_PAIRING_COMMIT_GRACE_MILLIS);
         assert!(!pairing_v3.is_within_commit_grace("phone", POST_PAIRING_COMMIT_GRACE_MILLIS));
         assert_eq!(
             receipt_cache.lookup("s1", "phone", "mac-1"),
@@ -2178,27 +2201,9 @@ mod tests {
         );
         assert!(desktop.trusts("phone"));
 
-        // 3. Persistent DECRYPT_FAIL while still inside grace defers key deletion (DISCONNECTED).
-        *remaining_failures.lock().unwrap() = 10;
-        desktop.know(
-            &phone,
-            peer.port,
-            Vec::new(),
-            sync_state::CONNECTING,
-            Some(LOOPBACK),
-        );
-        let info = desktop.stored("phone");
-        assert_eq!(
-            resolver
-                .resolve(&info, &Callback::new().manual())
-                .await
-                .unwrap(),
-            sync_state::DISCONNECTED
-        );
-        assert!(desktop.trusts("phone"));
-
         // 4. Once grace expires, DECRYPT_FAIL resumes normal stale-key cleanup (UNVERIFIED).
         clock.advance(POST_PAIRING_COMMIT_GRACE_MILLIS + 1);
+        *remaining_failures.lock().unwrap() = 1;
         desktop.know(
             &phone,
             peer.port,
