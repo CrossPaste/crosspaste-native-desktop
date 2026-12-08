@@ -24,6 +24,7 @@ use crate::net::sync_api::VersionRelation;
 use crate::net::sync_info_factory::SyncInfoFactory;
 use crate::net::telnet_helper::{FAST_TIMEOUT, SLOW_TIMEOUT, TelnetHelper};
 use crate::net::ws::{WsClientConnector, WsSessionManager};
+use crate::pairing::protocol_service::PairingProtocolV3Service;
 use crate::secure::SecureStore;
 use crate::striped_mutex::StripedMutex;
 use crate::sync::sync_device_manager::SyncDeviceManager;
@@ -66,11 +67,33 @@ pub struct SyncResolver {
     pending_heartbeat_advertise: Mutex<HashSet<String>>,
     discovery_attempts: Mutex<HashMap<(String, HostAndPort), tokio::time::Instant>>,
     mdns: OnceLock<Weak<MdnsDiscovery>>,
+    pairing_v3: OnceLock<Weak<PairingProtocolV3Service>>,
 }
+
+/// Grace window after accepting a Pairing v3 commit during which a premature heartbeat
+/// `DECRYPT_FAIL` from the initiator (still retrying commit or persisting our key) must retry
+/// instead of wiping the freshly paired key. Covers the full automatic `send_commit` retry
+/// budget (3 attempts × 3s timeout + retry delays + `COMMIT_ADVERTISE_TIMEOUT` slack).
+const POST_PAIRING_COMMIT_GRACE_MILLIS: i64 = 15_000;
+const POST_PAIRING_HEARTBEAT_RETRY_DELAY: Duration = Duration::from_millis(250);
+const POST_PAIRING_HEARTBEAT_MAX_RETRIES: usize = 3;
 
 impl SyncResolver {
     pub fn attach_mdns(&self, mdns: &Arc<MdnsDiscovery>) {
         let _ = self.mdns.set(Arc::downgrade(mdns));
+    }
+
+    pub fn attach_pairing_v3(&self, service: &Arc<PairingProtocolV3Service>) {
+        let _ = self.pairing_v3.set(Arc::downgrade(service));
+    }
+
+    fn is_within_pairing_commit_grace(&self, app_instance_id: &str) -> bool {
+        self.pairing_v3
+            .get()
+            .and_then(Weak::upgrade)
+            .is_some_and(|svc| {
+                svc.is_within_commit_grace(app_instance_id, POST_PAIRING_COMMIT_GRACE_MILLIS)
+            })
     }
 
     pub fn ws_sessions(&self) -> &Arc<WsSessionManager> {
@@ -115,6 +138,7 @@ impl SyncResolver {
             pending_heartbeat_advertise: Mutex::default(),
             discovery_attempts: Mutex::default(),
             mdns: OnceLock::new(),
+            pairing_v3: OnceLock::new(),
         }
     }
 
@@ -474,7 +498,7 @@ impl SyncResolver {
             return self.to_unverified(info, host, prefix).await;
         }
         match self
-            .heartbeat(host, port(info), app_instance_id, callback)
+            .heartbeat_with_pairing_grace(host, port(info), app_instance_id, callback)
             .await
         {
             sync_state::CONNECTED => {
@@ -590,7 +614,7 @@ impl SyncResolver {
         // The address itself, whether or not it is still in the host list: with the list
         // capped, a live connect address can be evicted by newer ones.
         match self
-            .heartbeat(host, port(info), app_instance_id, callback)
+            .heartbeat_with_pairing_grace(host, port(info), app_instance_id, callback)
             .await
         {
             sync_state::CONNECTED => {
@@ -614,6 +638,43 @@ impl SyncResolver {
                 );
                 self.discover_and_connect(info, callback).await
             }
+        }
+    }
+
+    /// Runs [`Self::heartbeat`], retrying briefly without reporting `UNMATCHED` if the peer
+    /// just completed a Pairing v3 commit and may still be persisting our public key.
+    async fn heartbeat_with_pairing_grace(
+        &self,
+        host: &str,
+        port: u16,
+        app_instance_id: &str,
+        callback: &ResolveCallback,
+    ) -> i32 {
+        let mut state = self.heartbeat(host, port, app_instance_id, callback).await;
+        if !matches!(state, sync_state::UNMATCHED | sync_state::DISCONNECTED)
+            || !self.is_within_pairing_commit_grace(app_instance_id)
+        {
+            return state;
+        }
+        for attempt in 1..=POST_PAIRING_HEARTBEAT_MAX_RETRIES {
+            tracing::info!(
+                "heartbeat returned state={state} for {app_instance_id} during post-pairing commit grace; retrying ({attempt}/{POST_PAIRING_HEARTBEAT_MAX_RETRIES})"
+            );
+            tokio::time::sleep(POST_PAIRING_HEARTBEAT_RETRY_DELAY).await;
+            state = self.heartbeat(host, port, app_instance_id, callback).await;
+            if !matches!(state, sync_state::UNMATCHED | sync_state::DISCONNECTED)
+                || !self.is_within_pairing_commit_grace(app_instance_id)
+            {
+                break;
+            }
+        }
+        if state == sync_state::UNMATCHED && self.is_within_pairing_commit_grace(app_instance_id) {
+            tracing::info!(
+                "deferring key clear for {app_instance_id} while still within post-pairing commit grace"
+            );
+            sync_state::DISCONNECTED
+        } else {
+            state
         }
     }
 
@@ -1980,5 +2041,184 @@ mod tests {
 
         resolver.ws_sessions().stop().await;
         phone_ws.sessions().stop().await;
+    }
+
+    #[tokio::test]
+    async fn post_pairing_commit_grace_retries_decrypt_fail_and_preserves_key() {
+        use crosspaste_core::dto::pairing_v3::PairingCommitAckV3;
+        use crosspaste_crypto::pairing::Spake2PakeProvider;
+
+        use crate::net::client_api::pairing_v3::PairingV3ClientApi;
+        use crate::net::paste_client::PasteClient;
+        use crate::pairing::acceptance_window::PairingAcceptanceWindow;
+        use crate::pairing::protocol_service::PairingV3Timings;
+        use crate::pairing::rate_limiter::PairingRateLimiter;
+        use crate::pairing::receipt_cache::{Lookup, PairingReceiptCache};
+        use crate::pairing::session_store::PairingSessionStore;
+        use crate::pairing::test_clock::ManualClock;
+
+        let desktop = Device::new("desktop");
+        desktop.interfaces.lock().unwrap().clear();
+        let phone = Device::new("phone");
+        desktop.trust("phone", &phone);
+
+        let clock = ManualClock::default();
+        let receipt_cache = Arc::new(PairingReceiptCache::new(60_000, 8, clock.clock()));
+        let paste_client = Arc::new(PasteClient::new(
+            desktop.app_info.app_instance_id.clone(),
+            desktop.secure_store.clone(),
+        ));
+        let pairing_v3 = Arc::new(PairingProtocolV3Service::new(
+            desktop.app_info.clone(),
+            Arc::new(PairingV3ClientApi::new(paste_client)),
+            Arc::new(Spake2PakeProvider::new()),
+            receipt_cache.clone(),
+            Arc::new(PairingRateLimiter::with_defaults(clock.clock())),
+            desktop.secure_store.clone(),
+            Arc::new(PairingSessionStore::with_defaults(clock.clock())),
+            Arc::new(PairingAcceptanceWindow::with_defaults(clock.clock())),
+            Arc::new(|| true),
+            PairingV3Timings::default(),
+            clock.clock(),
+        ));
+
+        let ack = PairingCommitAckV3 {
+            session_id: b"s1".to_vec(),
+            transcript_hash: vec![1; 32],
+            receipt_mac: vec![2; 32],
+        };
+        receipt_cache.record_or_lookup("s1", "phone", "mac-1", &ack);
+
+        // Configurable peer that returns `DECRYPT_FAIL` for the next `remaining_failures`
+        // heartbeats and `200 OK` afterwards.
+        let remaining_failures = Arc::new(Mutex::new(1usize));
+        let failures_for_route = remaining_failures.clone();
+        let peer = serve(
+            Router::new()
+                .route(
+                    "/sync/telnet",
+                    get(|| async {
+                        let mut response = success_json(VERSION_FOR_TESTS);
+                        response
+                            .headers_mut()
+                            .insert(HEADER_APP_INSTANCE_ID, HeaderValue::from_static("phone"));
+                        response
+                    }),
+                )
+                .route(
+                    "/sync/heartbeat",
+                    get(move || {
+                        let failures = failures_for_route.clone();
+                        async move {
+                            let should_fail = {
+                                let mut remaining = failures.lock().unwrap();
+                                if *remaining > 0 {
+                                    *remaining -= 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if should_fail {
+                                fail_response(StandardErrorCode::DECRYPT_FAIL)
+                            } else {
+                                success_json(VERSION_FOR_TESTS).into_response()
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let resolver = desktop.resolver();
+        resolver.attach_pairing_v3(&pairing_v3);
+        desktop.know(
+            &phone,
+            peer.port,
+            Vec::new(),
+            sync_state::CONNECTING,
+            Some(LOOPBACK),
+        );
+
+        // 1. First heartbeat fails with DECRYPT_FAIL during grace; retry succeeds and keeps key.
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::CONNECTED
+        );
+        assert!(desktop.trusts("phone"));
+
+        // 2. Past 5s (before a 3rd automatic commit retry arrives at ~6.6s), persistent
+        //    DECRYPT_FAIL is still within the initial grace window and defers key deletion.
+        clock.advance(6_000);
+        assert!(pairing_v3.is_within_commit_grace("phone", POST_PAIRING_COMMIT_GRACE_MILLIS));
+        *remaining_failures.lock().unwrap() = 10;
+        desktop.know(
+            &phone,
+            peer.port,
+            Vec::new(),
+            sync_state::CONNECTING,
+            Some(LOOPBACK),
+        );
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::DISCONNECTED
+        );
+        assert!(desktop.trusts("phone"));
+
+        // 3. Past the full initial grace window, an authenticated commit retry (`Lookup::Hit`)
+        //    re-arms grace so the triggered heartbeat retry still succeeds without wiping key.
+        clock.advance(POST_PAIRING_COMMIT_GRACE_MILLIS);
+        assert!(!pairing_v3.is_within_commit_grace("phone", POST_PAIRING_COMMIT_GRACE_MILLIS));
+        assert_eq!(
+            receipt_cache.lookup("s1", "phone", "mac-1"),
+            Lookup::Hit(ack)
+        );
+        assert!(pairing_v3.is_within_commit_grace("phone", POST_PAIRING_COMMIT_GRACE_MILLIS));
+
+        *remaining_failures.lock().unwrap() = 1;
+        desktop.know(
+            &phone,
+            peer.port,
+            Vec::new(),
+            sync_state::CONNECTING,
+            Some(LOOPBACK),
+        );
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::CONNECTED
+        );
+        assert!(desktop.trusts("phone"));
+
+        // 4. Once grace expires, DECRYPT_FAIL resumes normal stale-key cleanup (UNVERIFIED).
+        clock.advance(POST_PAIRING_COMMIT_GRACE_MILLIS + 1);
+        *remaining_failures.lock().unwrap() = 1;
+        desktop.know(
+            &phone,
+            peer.port,
+            Vec::new(),
+            sync_state::CONNECTING,
+            Some(LOOPBACK),
+        );
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::UNVERIFIED
+        );
+        assert!(!desktop.trusts("phone"));
     }
 }

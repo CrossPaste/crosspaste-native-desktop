@@ -170,6 +170,16 @@ impl SyncRouting {
         match self.secure_store.exist_crypt_public_key(app_instance_id) {
             Ok(true) => Ok(()),
             Ok(false) => {
+                if self
+                    .pairing_v3_service
+                    .as_ref()
+                    .is_some_and(|svc| svc.has_active_session(app_instance_id))
+                {
+                    tracing::info!(
+                        "heartbeat appInstanceId {app_instance_id} arrived during active pairing v3 session; deferring key mismatch"
+                    );
+                    return Err(StandardErrorCode::UNKNOWN_ERROR);
+                }
                 tracing::error!(
                     "heartbeat appInstanceId {app_instance_id} not exist crypt public key"
                 );
@@ -1580,6 +1590,7 @@ mod tests {
         // `has_active_session`, so QR trust is refused and never writes a key while v3 is open.
         let held = coordinator.lock_peer(PEER_ID).await;
         let router_v3 = router.clone();
+        let router_hb = router.clone();
         let v3_task = tokio::spawn(async move { router_v3.oneshot(intent_req).await.unwrap() });
         tokio::task::yield_now().await;
         let qr_task = tokio::spawn(async move { router.oneshot(trust_req).await.unwrap() });
@@ -1595,6 +1606,20 @@ mod tests {
         );
         assert!(pairing_v3.has_active_session(PEER_ID));
         assert!(!secure_store.exist_crypt_public_key(PEER_ID).unwrap());
+
+        // A premature heartbeat arriving from the peer while the Pairing v3 session is still
+        // active (before commit persists the peer's key) must NOT return DECRYPT_FAIL, which
+        // would cause the peer to delete our newly paired key.
+        let hb_req = axum::http::Request::get("/sync/heartbeat")
+            .header(HEADER_APP_INSTANCE_ID, PEER_ID)
+            .header(HEADER_TARGET_APP_INSTANCE_ID, LOCAL_ID)
+            .body(Body::empty())
+            .unwrap();
+        let hb_resp = router_hb.oneshot(hb_req).await.unwrap();
+        assert_eq!(
+            error_code(hb_resp).await,
+            StandardErrorCode::UNKNOWN_ERROR.code()
+        );
 
         qr_service.stop();
     }

@@ -416,8 +416,15 @@ where
     };
 
     if let Some(shell) = parsed.generate_completion {
+        let mut buf = Vec::new();
+        write_completion_script(shell, &mut buf);
         let mut stdout = io::stdout().lock();
-        write_completion_script(shell, &mut stdout);
+        if let Err(err) = stdout.write_all(&buf)
+            && err.kind() != io::ErrorKind::BrokenPipe
+        {
+            eprintln!("Error: failed to write shell completion script: {err}");
+            return ExitCode::from(EXIT_ERROR);
+        }
         return ExitCode::from(EXIT_OK);
     }
 

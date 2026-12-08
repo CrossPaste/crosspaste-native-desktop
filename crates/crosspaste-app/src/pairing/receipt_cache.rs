@@ -36,6 +36,7 @@ struct Entry {
     commit_mac_hex: String,
     ack: PairingCommitAckV3,
     stored_at: i64,
+    last_ack_sent_at: i64,
 }
 
 pub struct PairingReceiptCache {
@@ -73,7 +74,8 @@ impl PairingReceiptCache {
         ack: &PairingCommitAckV3,
     ) -> Record {
         let mut entries = self.lock_and_evict();
-        match entries.get(session_id) {
+        let now = (self.now_epoch_millis)();
+        match entries.get_mut(session_id) {
             None => {
                 if entries.len() >= self.max_entries
                     && let Some(oldest) = entries
@@ -89,7 +91,8 @@ impl PairingReceiptCache {
                         peer_app_instance_id: peer_app_instance_id.to_owned(),
                         commit_mac_hex: commit_mac_hex.to_owned(),
                         ack: ack.clone(),
-                        stored_at: (self.now_epoch_millis)(),
+                        stored_at: now,
+                        last_ack_sent_at: now,
                     },
                 );
                 Record::Inserted(ack.clone())
@@ -98,24 +101,27 @@ impl PairingReceiptCache {
                 if existing.peer_app_instance_id == peer_app_instance_id
                     && existing.commit_mac_hex == commit_mac_hex =>
             {
+                existing.last_ack_sent_at = now;
                 Record::Hit(existing.ack.clone())
             }
             Some(_) => Record::Conflict,
         }
     }
 
-    /// Read-only resolution for retries after the session keys were cleared. A caller other
-    /// than the recorded peer sees a plain miss: the receipt's existence is not disclosed.
+    /// Resolves retries after the session keys were cleared, refreshing the post-commit grace
+    /// timestamp on an authenticated hit without extending receipt TTL. A caller other than
+    /// the recorded peer sees a plain miss: the receipt's existence is not disclosed.
     pub fn lookup(
         &self,
         session_id: &str,
         caller_app_instance_id: &str,
         commit_mac_hex: &str,
     ) -> Lookup {
-        let entries = self.lock_and_evict();
-        match entries.get(session_id) {
+        let mut entries = self.lock_and_evict();
+        match entries.get_mut(session_id) {
             Some(entry) if entry.peer_app_instance_id == caller_app_instance_id => {
                 if entry.commit_mac_hex == commit_mac_hex {
+                    entry.last_ack_sent_at = (self.now_epoch_millis)();
                     Lookup::Hit(entry.ack.clone())
                 } else {
                     Lookup::Conflict
@@ -123,6 +129,27 @@ impl PairingReceiptCache {
             }
             _ => Lookup::Miss,
         }
+    }
+
+    /// True when an unexpired commit receipt for `peer_app_instance_id` was recorded or
+    /// re-served on an authenticated retry within `max_age_millis` of the current clock.
+    ///
+    /// Used by `SyncResolver` to avoid deleting a newly paired peer's key when our first
+    /// post-commit heartbeat reaches the initiator before it finishes persisting our key.
+    pub fn has_recent_commit_for_peer(
+        &self,
+        peer_app_instance_id: &str,
+        max_age_millis: i64,
+    ) -> bool {
+        if max_age_millis <= 0 {
+            return false;
+        }
+        let entries = self.lock_and_evict();
+        let now = (self.now_epoch_millis)();
+        entries.values().any(|entry| {
+            entry.peer_app_instance_id == peer_app_instance_id
+                && now.saturating_sub(entry.last_ack_sent_at) <= max_age_millis
+        })
     }
 
     fn lock_and_evict(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
@@ -261,5 +288,62 @@ mod tests {
             cache.lookup("s3", "peer", "mac-3"),
             Lookup::Hit(_)
         ));
+    }
+
+    #[test]
+    fn recent_commit_for_peer_honors_grace_window_and_peer_scope() {
+        let clock = ManualClock::default();
+        let cache = cache(&clock, 60_000);
+        assert!(!cache.has_recent_commit_for_peer("peer", 5_000));
+
+        cache.record_or_lookup("s1", "peer", "mac-1", &ack("s1", 2));
+        assert!(cache.has_recent_commit_for_peer("peer", 5_000));
+        assert!(!cache.has_recent_commit_for_peer("other-peer", 5_000));
+        assert!(!cache.has_recent_commit_for_peer("peer", 0));
+
+        clock.advance(5_000);
+        assert!(cache.has_recent_commit_for_peer("peer", 5_000));
+
+        clock.advance(1);
+        assert!(!cache.has_recent_commit_for_peer("peer", 5_000));
+    }
+
+    #[test]
+    fn commit_retry_refreshes_grace_without_extending_ttl() {
+        let clock = ManualClock::default();
+        let cache = cache(&clock, 10_000);
+        let original = ack("s1", 2);
+        assert_eq!(
+            cache.record_or_lookup("s1", "peer", "mac-1", &original),
+            Record::Inserted(original.clone())
+        );
+
+        // Once the initial grace elapses, wrong-peer and conflicting lookups must not refresh it.
+        clock.advance(6_000);
+        assert!(!cache.has_recent_commit_for_peer("peer", 5_000));
+        assert_eq!(cache.lookup("s1", "attacker", "mac-1"), Lookup::Miss);
+        assert_eq!(cache.lookup("s1", "peer", "mac-other"), Lookup::Conflict);
+        assert!(!cache.has_recent_commit_for_peer("peer", 5_000));
+
+        // An authenticated commit retry re-arms the grace window.
+        assert_eq!(
+            cache.lookup("s1", "peer", "mac-1"),
+            Lookup::Hit(original.clone())
+        );
+        assert!(cache.has_recent_commit_for_peer("peer", 5_000));
+
+        // `record_or_lookup` hit also refreshes grace, but receipt TTL remains anchored to stored_at.
+        clock.advance(3_000);
+        assert!(cache.has_recent_commit_for_peer("peer", 5_000));
+        assert_eq!(
+            cache.record_or_lookup("s1", "peer", "mac-1", &ack("s1", 9)),
+            Record::Hit(original)
+        );
+        assert!(cache.has_recent_commit_for_peer("peer", 5_000));
+
+        // Total elapsed time is now 10_001ms (> 10_000ms TTL): entry evicts despite recent hit.
+        clock.advance(1_001);
+        assert!(!cache.has_recent_commit_for_peer("peer", 5_000));
+        assert_eq!(cache.lookup("s1", "peer", "mac-1"), Lookup::Miss);
     }
 }
