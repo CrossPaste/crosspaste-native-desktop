@@ -507,7 +507,22 @@ fn import_single_paste(
         return false;
     }
 
-    let id = match paste_dao.create_paste_data(&paste_data, Some(paste_state::LOADING)) {
+    let has_files = paste_data
+        .appear_items()
+        .any(|item| matches!(item, PasteItem::Files(_) | PasteItem::Images(_)));
+    let initial_row = if has_files {
+        PasteData {
+            paste_appear_item: None,
+            paste_collection: crosspaste_core::paste::PasteCollection {
+                paste_items: Vec::new(),
+            },
+            ..paste_data.clone()
+        }
+    } else {
+        paste_data.clone()
+    };
+
+    let id = match paste_dao.create_paste_data(&initial_row, Some(paste_state::LOADING)) {
         Ok(id) => id,
         Err(err) => {
             error!(index, %err, "Failed to insert imported paste row");
@@ -527,9 +542,6 @@ fn import_single_paste(
             item_search.as_deref(),
         ));
 
-        let has_files = paste_data
-            .appear_items()
-            .any(|item| matches!(item, PasteItem::Files(_) | PasteItem::Images(_)));
         if has_files {
             paste_dao
                 .update_file_path(&paste_data)

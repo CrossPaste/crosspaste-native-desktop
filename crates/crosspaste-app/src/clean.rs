@@ -903,4 +903,112 @@ mod tests {
         assert!(!bundle_dir.exists());
         assert!(!dir_owner_root.exists());
     }
+
+    #[test]
+    fn startup_sweep_reclaims_orphaned_deleted_rows_via_background_drain_while_preserving_unexpired_cut()
+     {
+        let f = Fixture::new(AppConfig::default());
+        let now = now_epoch_millis();
+
+        // 1. Orphaned DELETED row with managed file and no pending delete task.
+        let orphan_id = f
+            .paste_dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "local".into(),
+                    paste_type: PasteType::FILE.code,
+                    size: 5,
+                    hash: "h-orphan".into(),
+                    create_time: now - 10_000,
+                    paste_state: paste_state::DELETED,
+                    ..PasteData::default()
+                },
+                Some(paste_state::DELETED),
+            )
+            .unwrap();
+        let orphan_coord = crosspaste_core::paste::PasteCoordinate {
+            id: orphan_id,
+            app_instance_id: "local".into(),
+            create_time: now - 10_000,
+        };
+        let orphan_rel =
+            crosspaste_storage::path::create_paste_relative_path(&orphan_coord, "a.bin");
+        let orphan_file = f.provider.resolve(AppFileType::File).join(&orphan_rel);
+        fs::create_dir_all(orphan_file.parent().unwrap()).unwrap();
+        fs::write(&orphan_file, b"stale").unwrap();
+        let mut orphan_row = f
+            .paste_dao
+            .get_delete_paste_data(orphan_id)
+            .unwrap()
+            .unwrap();
+        orphan_row.paste_appear_item = Some(PasteItem::Files(create::files(
+            Vec::new(),
+            None,
+            vec![orphan_rel],
+            IndexMap::new(),
+            None,
+        )));
+        f.paste_dao.update_file_path(&orphan_row).unwrap();
+
+        // 2. Unexpired Cut row whose file must remain readable until its deadline passes.
+        let cut_id = f
+            .paste_dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "local".into(),
+                    paste_type: PasteType::FILE.code,
+                    size: 4,
+                    hash: "h-cut".into(),
+                    create_time: now - 1_000,
+                    paste_state: paste_state::LOADED,
+                    ..PasteData::default()
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+        let cut_coord = crosspaste_core::paste::PasteCoordinate {
+            id: cut_id,
+            app_instance_id: "local".into(),
+            create_time: now - 1_000,
+        };
+        let cut_rel = crosspaste_storage::path::create_paste_relative_path(&cut_coord, "cut.bin");
+        let cut_file = f.provider.resolve(AppFileType::File).join(&cut_rel);
+        fs::create_dir_all(cut_file.parent().unwrap()).unwrap();
+        fs::write(&cut_file, b"live").unwrap();
+        let mut cut_row = f.paste_dao.get_loaded_paste_data(cut_id).unwrap().unwrap();
+        cut_row.paste_appear_item = Some(PasteItem::Files(create::files(
+            Vec::new(),
+            None,
+            vec![cut_rel],
+            IndexMap::new(),
+            None,
+        )));
+        f.paste_dao.update_file_path(&cut_row).unwrap();
+        f.paste_dao.cut_paste_data(cut_id, 60_000).unwrap();
+
+        // Startup sweep queues orphan_id without deleting synchronously and leaves cut_id deferred.
+        f.paste_dao.discard_interrupted_receives().unwrap();
+        assert!(orphan_file.exists());
+        assert!(cut_file.exists());
+
+        // Background CleanScheduler drain reclaims orphan_id and preserves unexpired cut_id.
+        let reclaimed = drain_delete_paste_tasks(&f.paste_dao, &f.task_dao).unwrap();
+        assert_eq!(reclaimed, 1);
+        assert!(!orphan_file.exists());
+        assert!(
+            f.paste_dao
+                .get_delete_paste_data(orphan_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(cut_file.exists(), "unexpired Cut file must stay readable");
+        assert!(f.paste_dao.get_delete_paste_data(cut_id).unwrap().is_some());
+        assert_eq!(
+            f.task_dao
+                .get_preparing_delayed_delete_tasks()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 }

@@ -106,13 +106,11 @@ impl UserDataPathProvider {
         if paste_data.id <= 0 {
             return;
         }
+        let paste_coordinate = paste_data.paste_coordinate();
         let id = paste_data.id.to_string();
-        let coordinate_dir = Path::new(&create_paste_relative_path(
-            &paste_data.paste_coordinate(),
-            "_",
-        ))
-        .parent()
-        .map(Path::to_path_buf);
+        let coordinate_dir = Path::new(&create_paste_relative_path(&paste_coordinate, "_"))
+            .parent()
+            .map(Path::to_path_buf);
         // The date in stored paths can differ from the coordinate's (updateCreateTime)
         let stored_dirs = paste_data
             .appear_items()
@@ -123,8 +121,7 @@ impl UserDataPathProvider {
                 _ => None,
             })
             .flatten()
-            .map(|path| stored_path_segments(path))
-            .filter(|segments| segments.len() > 3 && segments[2] == id)
+            .filter_map(|path| owned_managed_relative_segments(path, &paste_coordinate))
             .map(|segments| segments[..3].iter().collect::<PathBuf>());
         let mut paste_dirs: Vec<PathBuf> = Vec::new();
         for dir in coordinate_dir.into_iter().chain(stored_dirs) {
@@ -191,6 +188,53 @@ pub(crate) fn stored_path_segments(path: &str) -> Vec<&str> {
     path.split(['/', '\\'])
         .filter(|segment| !segment.is_empty())
         .collect()
+}
+
+fn is_absolute_stored_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with(['/', '\\'])
+        || Path::new(path).is_absolute()
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+/// Returns the segments of `relative_path` when it is non-empty, not absolute, and contains no
+/// `.` or `..` traversal components.
+pub(crate) fn safe_relative_segments(relative_path: &str) -> Option<Vec<&str>> {
+    if is_absolute_stored_path(relative_path) {
+        return None;
+    }
+    let segments = stored_path_segments(relative_path);
+    if segments.is_empty()
+        || segments
+            .iter()
+            .any(|segment| *segment == ".." || *segment == ".")
+    {
+        return None;
+    }
+    Some(segments)
+}
+
+/// Kotlin `ownedManagedRelativeSegments`: returns the path segments of `relative_path` when it is
+/// a safe relative managed-storage path owned by `owner_coordinate`
+/// (`<appInstanceId>/<date>/<id>/<file...>`), or `None` if the path is absolute, traverses with
+/// `.`/`..`, or belongs to another paste or device.
+pub(crate) fn owned_managed_relative_segments<'a>(
+    relative_path: &'a str,
+    owner_coordinate: &PasteCoordinate,
+) -> Option<Vec<&'a str>> {
+    if owner_coordinate.id <= 0 {
+        return None;
+    }
+    let segments = safe_relative_segments(relative_path)?;
+    if segments.len() <= 3 {
+        return None;
+    }
+    if segments[0] != owner_coordinate.app_instance_id
+        || segments[2] != owner_coordinate.id.to_string()
+    {
+        return None;
+    }
+    Some(segments)
 }
 
 /// Deletes `path` (a directory with its contents) only when it lies strictly under `root`,

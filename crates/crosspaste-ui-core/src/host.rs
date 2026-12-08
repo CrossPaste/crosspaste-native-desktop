@@ -2679,12 +2679,6 @@ mod tests {
             let guard = host.service_host.read().unwrap();
             let dao = guard.as_ref().unwrap().app().unwrap().paste_dao();
             let paths = dao.user_data_path_provider();
-            let rel_path = "cut-test/sample.txt";
-            let full_path = paths
-                .resolve(crosspaste_storage::path::AppFileType::File)
-                .join(rel_path);
-            std::fs::create_dir_all(full_path.parent().unwrap()).unwrap();
-            std::fs::write(&full_path, b"hello").unwrap();
 
             let mut tree = indexmap::IndexMap::new();
             tree.insert(
@@ -2694,22 +2688,33 @@ mod tests {
                     hash: "h".into(),
                 },
             );
-            let paste = PasteData {
+            let mut paste = PasteData {
                 app_instance_id: "ui-core-test".into(),
                 paste_type: PasteType::FILE.code,
                 create_time: 6000,
-                paste_appear_item: Some(PasteItem::Files(create::files(
-                    Vec::new(),
-                    None,
-                    vec![rel_path.into()],
-                    tree,
-                    None,
-                ))),
                 ..Default::default()
             };
             let id = dao
                 .create_paste_data(&paste, Some(paste_state::LOADED))
                 .unwrap();
+            paste.id = id;
+            let rel_path = crosspaste_storage::path::create_paste_relative_path(
+                &paste.paste_coordinate(),
+                "sample.txt",
+            );
+            let full_path = paths
+                .resolve(crosspaste_storage::path::AppFileType::File)
+                .join(&rel_path);
+            std::fs::create_dir_all(full_path.parent().unwrap()).unwrap();
+            std::fs::write(&full_path, b"hello").unwrap();
+            paste.paste_appear_item = Some(PasteItem::Files(create::files(
+                Vec::new(),
+                None,
+                vec![rel_path],
+                tree,
+                None,
+            )));
+            dao.update_file_path(&paste).unwrap();
             (id, full_path)
         };
         assert!(managed_file_path.exists());

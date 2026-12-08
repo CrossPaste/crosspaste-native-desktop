@@ -12,7 +12,7 @@
 //! The `Flow` variants (`getPasteDataFlow`, `searchPasteDataFlow`,
 //! `getNoDeletePasteDataFlow`) are plain queries until the UI needs change notifications.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -34,7 +34,7 @@ use super::{in_list, paste_search_fts_query};
 use crate::Database;
 use crate::database::immediate;
 use crate::path::{UserDataPathProvider, delete_path_under_except};
-use crate::task::TaskBuilder;
+use crate::task::{PasteTaskExtraInfo, TaskBuilder, task_status, task_type};
 
 const DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
 
@@ -446,7 +446,17 @@ VALUES (?, ?)",
         {
             return Ok(FileReceivePrepare::NoPendingReceipt);
         }
-        paste.id = insert_paste_data(&tx, paste, paste_state::LOADING)?;
+        // Persist a placeholder without sender file paths first: if an earlier step or future
+        // refactor fails before `update_file_path` writes the locally bound paths, startup
+        // cleanup must never interpret the sender's `relative_path_list` as locally owned.
+        let placeholder = PasteData {
+            paste_appear_item: None,
+            paste_collection: PasteCollection {
+                paste_items: Vec::new(),
+            },
+            ..paste.clone()
+        };
+        paste.id = insert_paste_data(&tx, &placeholder, paste_state::LOADING)?;
         paste.paste_state = paste_state::LOADING;
         bind_file_receive_paths(paste, mode);
         update_file_path(&tx, paste, false)?;
@@ -543,12 +553,16 @@ AND EXISTS (SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState = 0)",
         tx.commit()
     }
 
-    /// Kotlin `discardInterruptedReceives` marks interrupted legacy rows deleted and
-    /// schedules file cleanup while leaving their pending receipts available for retry.
-    /// Return the rows whose receive paths were bound by Rust's file receivers.
+    /// Kotlin `discardInterruptedReceives`: schedules background reclamation for any rows left
+    /// in `PasteState::DELETED` whose delete task did not finish before exit (preserving
+    /// unexpired Cut delayed-delete deadlines across restarts), marks interrupted legacy remote
+    /// `LOADING` rows deleted and queues file cleanup while leaving their pending receipts
+    /// available for retry, and returns the rows whose receive paths were bound by Rust's file
+    /// receivers.
     pub fn discard_interrupted_receives(&self) -> Result<Vec<PasteData>> {
         let mut conn = self.database.connection();
         let tx = immediate(&mut conn)?;
+        schedule_orphaned_deleted_reclamation(&tx)?;
         let candidates = tx
             .prepare("SELECT * FROM PasteDataEntity WHERE remote = 1 AND pasteState = ?")?
             .query_map([paste_state::LOADING], paste_data_from_row)?
@@ -806,6 +820,21 @@ WHERE id = :id AND
             "SELECT id FROM PasteDataEntity\nWHERE remote = 1 AND pasteState = 0",
             [],
         )
+    }
+
+    /// Kotlin `getDeletedPasteIds`: returns all paste row ids currently in `PasteState::DELETED`.
+    pub fn get_deleted_paste_ids(&self) -> Result<Vec<i64>> {
+        self.query_ids("SELECT id FROM PasteDataEntity\nWHERE pasteState = -1", [])
+    }
+
+    /// Kotlin `getPendingDelayedDeleteDeadlines`: for each paste id in `paste_ids`, inspects its
+    /// latest delete task (`DELETE_PASTE_TASK` or `DELAYED_DELETE_PASTE_TASK`, ordered by
+    /// `taskId DESC`) and returns `execute_after` when that latest task is a delayed delete.
+    pub fn get_pending_delayed_delete_deadlines(
+        &self,
+        paste_ids: &[i64],
+    ) -> Result<HashMap<i64, i64>> {
+        pending_delayed_delete_deadlines(&self.database.connection(), paste_ids)
     }
 
     pub fn get_latest_loaded_paste_data(&self) -> Result<Option<PasteData>> {
@@ -1700,6 +1729,184 @@ fn mark_deleted_and_queue_tasks(
     let mut builder = TaskBuilder::new(conn);
     builder.add_delete_paste_tasks(ids)?;
     Ok(builder.into_tasks())
+}
+
+fn pending_delayed_delete_deadlines(
+    conn: &Connection,
+    paste_ids: &[i64],
+) -> Result<HashMap<i64, i64>> {
+    if paste_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut unique_ids = Vec::new();
+    let mut dedup = HashSet::new();
+    for &id in paste_ids {
+        if dedup.insert(id) {
+            unique_ids.push(id);
+        }
+    }
+
+    let mut deadlines = HashMap::new();
+    let mut seen_paste_ids = HashSet::new();
+    for chunk in unique_ids.chunks(500) {
+        let sql = format!(
+            "SELECT pasteDataId, taskType, extraInfo
+FROM PasteTaskEntity
+WHERE pasteDataId IN {}
+  AND taskType IN ({}, {})
+ORDER BY taskId DESC",
+            in_list(1, chunk.len()),
+            task_type::DELETE_PASTE_TASK,
+            task_type::DELAYED_DELETE_PASTE_TASK,
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk), |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, i32>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (Some(paste_data_id), task_kind, extra_info) = row? else {
+                continue;
+            };
+            if !seen_paste_ids.insert(paste_data_id) {
+                continue;
+            }
+            if task_kind == task_type::DELAYED_DELETE_PASTE_TASK
+                && let Ok(PasteTaskExtraInfo::DelayedDelete(info)) =
+                    PasteTaskExtraInfo::from_json(&extra_info)
+            {
+                deadlines.insert(paste_data_id, info.execute_after);
+            }
+        }
+    }
+    Ok(deadlines)
+}
+
+fn active_delete_task_paste_ids(
+    conn: &Connection,
+    paste_ids: &[i64],
+) -> Result<(HashSet<i64>, HashSet<i64>)> {
+    let mut active_immediate = HashSet::new();
+    let mut active_delayed = HashSet::new();
+    for chunk in paste_ids.chunks(500) {
+        let sql = format!(
+            "SELECT DISTINCT pasteDataId, taskType
+FROM PasteTaskEntity
+WHERE pasteDataId IN {}
+  AND taskType IN ({}, {})
+  AND status IN ({}, {})",
+            in_list(1, chunk.len()),
+            task_type::DELETE_PASTE_TASK,
+            task_type::DELAYED_DELETE_PASTE_TASK,
+            task_status::PREPARING,
+            task_status::EXECUTING,
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk), |row| {
+            Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i32>(1)?))
+        })?;
+        for row in rows {
+            let (Some(paste_data_id), task_kind) = row? else {
+                continue;
+            };
+            if task_kind == task_type::DELETE_PASTE_TASK {
+                active_immediate.insert(paste_data_id);
+            } else if task_kind == task_type::DELAYED_DELETE_PASTE_TASK {
+                active_delayed.insert(paste_data_id);
+            }
+        }
+    }
+    Ok((active_immediate, active_delayed))
+}
+
+fn schedule_orphaned_deleted_reclamation(tx: &Connection) -> Result<()> {
+    let orphaned_deleted_ids = tx
+        .prepare("SELECT id FROM PasteDataEntity WHERE pasteState = ?")?
+        .query_map([paste_state::DELETED], |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>>>()?;
+    if orphaned_deleted_ids.is_empty() {
+        return Ok(());
+    }
+    let now = now_epoch_millis();
+    let delayed_deadlines = pending_delayed_delete_deadlines(tx, &orphaned_deleted_ids)?;
+    let (active_immediate, active_delayed) =
+        active_delete_task_paste_ids(tx, &orphaned_deleted_ids)?;
+
+    let mut immediate_delete_ids = Vec::new();
+    let mut superseded_delayed_ids = Vec::new();
+    let mut deferred_deletes = Vec::new();
+    let mut existing_immediate_count = 0usize;
+    let mut existing_delayed_count = 0usize;
+
+    for id in &orphaned_deleted_ids {
+        let remaining = delayed_deadlines
+            .get(id)
+            .map(|deadline| deadline - now)
+            .unwrap_or(0);
+        if remaining > 0 {
+            if active_delayed.contains(id) {
+                existing_delayed_count += 1;
+            } else {
+                deferred_deletes.push((*id, remaining));
+            }
+        } else {
+            if active_delayed.contains(id) {
+                superseded_delayed_ids.push(*id);
+            }
+            if active_immediate.contains(id) {
+                existing_immediate_count += 1;
+            } else {
+                immediate_delete_ids.push(*id);
+            }
+        }
+    }
+
+    tracing::info!(
+        total = orphaned_deleted_ids.len(),
+        queued_immediate = immediate_delete_ids.len(),
+        existing_immediate = existing_immediate_count,
+        rescheduled_delayed = deferred_deletes.len(),
+        existing_delayed = existing_delayed_count,
+        "Scheduling reclamation for orphaned deleted paste(s)"
+    );
+
+    if !superseded_delayed_ids.is_empty() {
+        for chunk in superseded_delayed_ids.chunks(500) {
+            let sql = format!(
+                "UPDATE PasteTaskEntity
+SET status = {}, modifyTime = ?1
+WHERE pasteDataId IN {}
+  AND taskType = {}
+  AND status IN ({}, {})",
+                task_status::SUCCESS,
+                in_list(2, chunk.len()),
+                task_type::DELAYED_DELETE_PASTE_TASK,
+                task_status::PREPARING,
+                task_status::EXECUTING,
+            );
+            let mut bound = Vec::with_capacity(chunk.len() + 1);
+            bound.push(now);
+            bound.extend_from_slice(chunk);
+            tx.execute(&sql, params_from_iter(bound))?;
+        }
+    }
+
+    for chunk in immediate_delete_ids.chunks(MARK_DELETE_BATCH_NUM as usize) {
+        let mut builder = TaskBuilder::new(tx);
+        builder.add_delete_paste_tasks(chunk)?;
+    }
+
+    if !deferred_deletes.is_empty() {
+        let mut builder = TaskBuilder::new(tx);
+        for (id, remaining) in deferred_deletes {
+            builder.add_delayed_delete_paste_task(id, remaining)?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Kotlin `markDeletePasteData` (the query).
@@ -3545,5 +3752,378 @@ mod tests {
             !plan.contains("TEMP B-TREE"),
             "cursor list query should not require a temp B-tree sort: {plan}"
         );
+    }
+
+    #[test]
+    fn deleted_paste_ids_return_only_rows_in_deleted_state() {
+        let f = fixture();
+        let deleted = f.insert_text("gone");
+        f.dao.mark_delete_paste_data(deleted).unwrap();
+        f.insert_with_state("loaded", paste_state::LOADED);
+        f.insert_with_state("loading", paste_state::LOADING);
+
+        assert_eq!(f.dao.get_deleted_paste_ids().unwrap(), vec![deleted]);
+    }
+
+    #[test]
+    fn pending_delayed_delete_deadlines_return_execute_after_only_when_latest_delete_task_is_delayed()
+     {
+        let f = fixture();
+        let task_dao = SqlTaskDao::new(f.database.clone());
+        let cut_id = f.insert_with_state("cut", paste_state::DELETED);
+        let cancelled_then_deleted_id =
+            f.insert_with_state("cancel-then-delete", paste_state::DELETED);
+        let plain_deleted_id = f.insert_with_state("deleted", paste_state::DELETED);
+
+        let deadline = now_epoch_millis() + 60_000;
+        let delayed_extra =
+            PasteTaskExtraInfo::DelayedDelete(crate::task::DelayedDeleteExtraInfo::new(deadline));
+        let base_extra = PasteTaskExtraInfo::Base(Default::default());
+
+        task_dao
+            .create_task(
+                Some(cut_id),
+                task_type::DELAYED_DELETE_PASTE_TASK,
+                &delayed_extra,
+            )
+            .unwrap();
+
+        task_dao
+            .create_task(
+                Some(cancelled_then_deleted_id),
+                task_type::DELAYED_DELETE_PASTE_TASK,
+                &delayed_extra,
+            )
+            .unwrap();
+        task_dao
+            .create_task(
+                Some(cancelled_then_deleted_id),
+                task_type::DELETE_PASTE_TASK,
+                &base_extra,
+            )
+            .unwrap();
+
+        task_dao
+            .create_task(
+                Some(plain_deleted_id),
+                task_type::DELETE_PASTE_TASK,
+                &base_extra,
+            )
+            .unwrap();
+
+        let deadlines = f
+            .dao
+            .get_pending_delayed_delete_deadlines(&[
+                cut_id,
+                cancelled_then_deleted_id,
+                plain_deleted_id,
+            ])
+            .unwrap();
+
+        assert_eq!(deadlines.len(), 1);
+        assert_eq!(deadlines.get(&cut_id), Some(&deadline));
+    }
+
+    #[test]
+    fn discard_interrupted_receives_queues_orphaned_deleted_and_preserves_unexpired_cut_deadlines()
+    {
+        let f = fixture();
+        let task_dao = SqlTaskDao::new(f.database.clone());
+        let now = now_epoch_millis();
+
+        // 1. Unexpired Cut whose DELAYED_DELETE_PASTE_TASK is still PREPARING -> kept, not duplicated.
+        let active_cut_id = f.insert_with_state("active-cut", paste_state::DELETED);
+        let active_cut_task = task_dao
+            .create_task(
+                Some(active_cut_id),
+                task_type::DELAYED_DELETE_PASTE_TASK,
+                &PasteTaskExtraInfo::DelayedDelete(crate::task::DelayedDeleteExtraInfo::new(
+                    now + 30_000,
+                )),
+            )
+            .unwrap();
+
+        // 2. Unexpired Cut whose DELAYED_DELETE_PASTE_TASK is FAILED (e.g., from legacy Kotlin) -> rescheduled.
+        let failed_cut_id = f.insert_with_state("failed-cut", paste_state::DELETED);
+        let failed_cut_task = task_dao
+            .create_task(
+                Some(failed_cut_id),
+                task_type::DELAYED_DELETE_PASTE_TASK,
+                &PasteTaskExtraInfo::DelayedDelete(crate::task::DelayedDeleteExtraInfo::new(
+                    now + 30_000,
+                )),
+            )
+            .unwrap();
+        task_dao.failure_task(failed_cut_task, false, None).unwrap();
+
+        // 3. Expired Cut still in PREPARING -> superseded to SUCCESS and queued as DELETE_PASTE_TASK.
+        let expired_cut_id = f.insert_with_state("expired-cut", paste_state::DELETED);
+        let expired_cut_task = task_dao
+            .create_task(
+                Some(expired_cut_id),
+                task_type::DELAYED_DELETE_PASTE_TASK,
+                &PasteTaskExtraInfo::DelayedDelete(crate::task::DelayedDeleteExtraInfo::new(
+                    now - 1_000,
+                )),
+            )
+            .unwrap();
+
+        // 4. Orphaned DELETED row with no tasks at all -> queued as DELETE_PASTE_TASK (not deleted sync).
+        let orphan_id = f.insert_with_state("orphan", paste_state::DELETED);
+
+        // 5. Already-pending DELETE_PASTE_TASK -> kept without duplicating.
+        let pending_delete_id = f.insert_text("pending-delete");
+        f.dao.mark_delete_paste_data(pending_delete_id).unwrap();
+
+        let rust_receives = f.dao.discard_interrupted_receives().unwrap();
+        assert!(rust_receives.is_empty());
+
+        // None of the DELETED rows were deleted synchronously during startup.
+        for id in [
+            active_cut_id,
+            failed_cut_id,
+            expired_cut_id,
+            orphan_id,
+            pending_delete_id,
+        ] {
+            assert!(
+                f.dao.get_delete_paste_data(id).unwrap().is_some(),
+                "startup sweep must not synchronously delete row {id}"
+            );
+        }
+
+        // Pending DELETE_PASTE_TASKs: expired_cut_id, orphan_id, and pending_delete_id (1 each).
+        let pending_deletes = task_dao.get_pending_delete_paste_tasks(50).unwrap();
+        let mut pending_delete_ids: Vec<i64> = pending_deletes
+            .iter()
+            .filter_map(|t| t.paste_data_id)
+            .collect();
+        pending_delete_ids.sort();
+        let mut expected_immediate = vec![expired_cut_id, orphan_id, pending_delete_id];
+        expected_immediate.sort();
+        assert_eq!(pending_delete_ids, expected_immediate);
+
+        // Pending DELAYED_DELETE_PASTE_TASKs: active_cut_id (unchanged) + failed_cut_id (rescheduled).
+        let pending_delayed = task_dao.get_preparing_delayed_delete_tasks().unwrap();
+        assert_eq!(pending_delayed.len(), 2);
+        assert_eq!(pending_delayed[0].task_id, active_cut_task);
+        assert_eq!(pending_delayed[0].paste_data_id, Some(active_cut_id));
+        assert_eq!(pending_delayed[1].paste_data_id, Some(failed_cut_id));
+        assert_ne!(pending_delayed[1].task_id, failed_cut_task);
+        let PasteTaskExtraInfo::DelayedDelete(rescheduled_info) =
+            PasteTaskExtraInfo::from_json(&pending_delayed[1].extra_info).unwrap()
+        else {
+            panic!("expected DelayedDelete extra info");
+        };
+        let rescheduled_remaining = rescheduled_info.execute_after - now_epoch_millis();
+        assert!(
+            rescheduled_remaining > 0 && rescheduled_remaining <= 30_000,
+            "expected rescheduled delay in (0, 30_000], got {rescheduled_remaining}"
+        );
+
+        // Expired delayed-delete task was marked SUCCESS so AppHost will not duplicate work.
+        assert_eq!(
+            task_dao.get_task(expired_cut_task).unwrap().unwrap().status,
+            task_status::SUCCESS
+        );
+    }
+
+    #[test]
+    fn reclaiming_legacy_deleted_receive_row_preserves_active_history_file_with_colliding_sender_path()
+     {
+        let f = fixture();
+        let task_dao = SqlTaskDao::new(f.database.clone());
+        let day = 1_700_000_000_000_i64;
+        let active_rel_path = crate::path::create_paste_relative_path(
+            &crosspaste_core::paste::PasteCoordinate {
+                id: 1,
+                app_instance_id: "remote-device".into(),
+                create_time: day,
+            },
+            "doc.pdf",
+        );
+        let active_file = f
+            .dao
+            .user_data_path_provider
+            .resolve(crate::path::AppFileType::File)
+            .join(&active_rel_path);
+        std::fs::create_dir_all(active_file.parent().unwrap()).unwrap();
+        std::fs::write(&active_file, b"keep-me").unwrap();
+
+        let tree = [(
+            "doc.pdf".into(),
+            crosspaste_core::paste::FileInfoTree::File {
+                size: 7,
+                hash: "h-doc".into(),
+            },
+        )]
+        .into_iter()
+        .collect();
+        let active_item = PasteItem::Files(crosspaste_core::paste::create::files(
+            Vec::new(),
+            None,
+            vec![active_rel_path],
+            tree,
+            None,
+        ));
+        let active_id = f
+            .dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "remote-device".into(),
+                    paste_appear_item: Some(active_item.clone()),
+                    paste_collection: PasteCollection::default(),
+                    paste_type: PasteType::FILE.code,
+                    size: 7,
+                    hash: active_item.hash().to_owned(),
+                    create_time: day,
+                    remote: true,
+                    ..PasteData::default()
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+        assert_eq!(active_id, 1);
+
+        // Simulate a pre-upgrade remote receive whose bind failed before updateFilePath and
+        // exited while still in DELETED state, leaving the sender's colliding path persisted.
+        let legacy_deleted_id = f
+            .dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "remote-device".into(),
+                    paste_appear_item: Some(active_item.clone()),
+                    paste_collection: PasteCollection::default(),
+                    paste_type: PasteType::FILE.code,
+                    size: 7,
+                    hash: active_item.hash().to_owned(),
+                    create_time: day,
+                    remote: true,
+                    ..PasteData::default()
+                },
+                Some(paste_state::DELETED),
+            )
+            .unwrap();
+        assert_eq!(legacy_deleted_id, 2);
+
+        f.dao.discard_interrupted_receives().unwrap();
+
+        let pending = task_dao.get_pending_delete_paste_tasks(10).unwrap();
+        let queued_ids: Vec<i64> = pending.iter().filter_map(|t| t.paste_data_id).collect();
+        assert_eq!(queued_ids, vec![legacy_deleted_id]);
+
+        for id in queued_ids {
+            f.dao.delete_paste_data(id).unwrap();
+        }
+
+        assert!(f.dao.get_deleted_paste_ids().unwrap().is_empty());
+        assert!(
+            f.dao
+                .get_delete_paste_data(legacy_deleted_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(f.dao.get_loaded_paste_data(active_id).unwrap().is_some());
+        assert!(
+            active_file.exists(),
+            "Active history file must not be deleted by legacy DELETED row sweep"
+        );
+        assert_eq!(std::fs::read(&active_file).unwrap(), b"keep-me");
+    }
+
+    #[test]
+    fn prepare_file_receive_inserts_placeholder_without_sender_paths_before_binding() {
+        let f = fixture();
+        // Register a trusted peer that is allowed to receive.
+        f.database
+            .connection()
+            .execute(
+                "INSERT INTO SyncRuntimeInfoEntity(
+                     appInstanceId, appVersion, userName, deviceId, deviceName,
+                     platformName, platformArch, platformBitMode, platformVersion,
+                     hostInfo, port, connectState, allowSend, allowReceive, createTime, modifyTime
+                 ) VALUES (
+                     'remote-device', '3.0.0', 'user', 'dev-1', 'Phone',
+                     'Android', 'aarch64', 64, '15',
+                     '[]', 13129, 1, 1, 1, 1, 1
+                 )",
+                [],
+            )
+            .unwrap();
+        // Capture the initial INSERT payload before update_file_path runs.
+        f.database
+            .connection()
+            .execute_batch(
+                "CREATE TABLE InsertCapture(appear TEXT, collection TEXT);
+                 CREATE TRIGGER capture_loading_insert AFTER INSERT ON PasteDataEntity
+                 WHEN NEW.pasteState = 0
+                 BEGIN
+                     INSERT INTO InsertCapture(appear, collection)
+                     VALUES (NEW.pasteAppearItem, NEW.pasteCollection);
+                 END;",
+            )
+            .unwrap();
+
+        let tree = [(
+            "doc.pdf".into(),
+            crosspaste_core::paste::FileInfoTree::File {
+                size: 128,
+                hash: "h-doc".into(),
+            },
+        )]
+        .into_iter()
+        .collect();
+        let sender_files = PasteItem::Files(crosspaste_core::paste::create::files(
+            Vec::new(),
+            None,
+            vec!["remote-device/2026-12-08/1/doc.pdf".into()],
+            tree,
+            None,
+        ));
+        let mut remote_paste = PasteData {
+            id: 1,
+            app_instance_id: "remote-device".into(),
+            paste_appear_item: Some(sender_files.clone()),
+            paste_collection: PasteCollection::default(),
+            paste_type: PasteType::FILE.code,
+            size: 128,
+            hash: sender_files.hash().to_owned(),
+            create_time: 1_700_000_000_000,
+            remote: true,
+            ..PasteData::default()
+        };
+
+        let prepared = f.dao.prepare_file_push(&mut remote_paste).unwrap();
+        assert!(matches!(prepared, FileReceivePrepare::Prepared { .. }));
+
+        let (captured_appear, captured_collection): (Option<String>, String) = f
+            .database
+            .connection()
+            .query_row("SELECT appear, collection FROM InsertCapture", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert!(
+            captured_appear.is_none(),
+            "Initial LOADING insert must not persist sender file paths"
+        );
+        assert!(
+            PasteCollection::from_stored_json_tolerant(&captured_collection)
+                .paste_items
+                .is_empty(),
+            "Initial LOADING insert must not persist collection items: {captured_collection}"
+        );
+
+        // Final committed row has the locally bound receive path.
+        let stored = f
+            .dao
+            .get_loading_paste_data(remote_paste.id)
+            .unwrap()
+            .unwrap();
+        let Some(PasteItem::Files(bound_files)) = stored.paste_appear_item else {
+            panic!("expected bound FilesPasteItem");
+        };
+        assert_eq!(bound_files.relative_path_list.len(), 1);
+        assert!(bound_files.relative_path_list[0].contains(".crosspaste-push"));
     }
 }
