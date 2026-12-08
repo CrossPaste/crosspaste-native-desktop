@@ -11,7 +11,8 @@ use crosspaste_core::paste::{PasteCoordinate, PasteData, PasteItem};
 
 use crate::path::{
     AppFileType, UserDataPathProvider, create_paste_relative_path, delete_file_under,
-    delete_path_under_except, is_inside, stored_path_segments,
+    delete_path_under_except, is_inside, owned_managed_relative_segments, safe_relative_segments,
+    stored_path_segments,
 };
 
 /// Kotlin `UrlPasteItem.OPEN_GRAPH_IMAGE`: the preview image name older versions wrote.
@@ -355,14 +356,27 @@ pub fn clear_paste_data_except(
     provider: &UserDataPathProvider,
     protected_paths: &[PathBuf],
 ) {
+    let paste_coordinate = paste_data.paste_coordinate();
     if let Some(item @ PasteItem::Url(_)) = &paste_data.paste_appear_item {
-        clear_rendering_files(item, &paste_data.paste_coordinate(), provider);
+        clear_rendering_files(item, &paste_coordinate, provider);
     }
     if let Some(item) = &paste_data.paste_appear_item {
-        clear_paste_item_except(item, true, provider, protected_paths);
+        clear_paste_item_except(
+            item,
+            true,
+            provider,
+            Some(&paste_coordinate),
+            protected_paths,
+        );
     }
     for item in &paste_data.paste_collection.paste_items {
-        clear_paste_item_except(item, true, provider, protected_paths);
+        clear_paste_item_except(
+            item,
+            true,
+            provider,
+            Some(&paste_coordinate),
+            protected_paths,
+        );
     }
     provider.delete_paste_directories_except(paste_data, protected_paths);
 }
@@ -370,13 +384,14 @@ pub fn clear_paste_data_except(
 /// Kotlin `PasteItem.clear`: deletes the files of a files or images item kept in managed
 /// storage. Leaves the directory they sit in, which sibling items may share.
 pub fn clear_paste_item(item: &PasteItem, clear_resource: bool, provider: &UserDataPathProvider) {
-    clear_paste_item_except(item, clear_resource, provider, &[]);
+    clear_paste_item_except(item, clear_resource, provider, None, &[]);
 }
 
 fn clear_paste_item_except(
     item: &PasteItem,
     clear_resource: bool,
     provider: &UserDataPathProvider,
+    owner_coordinate: Option<&PasteCoordinate>,
     protected_paths: &[PathBuf],
 ) {
     if let PasteItem::Files(files) | PasteItem::Images(files) = item
@@ -384,7 +399,16 @@ fn clear_paste_item_except(
         && files.base_path.is_none()
     {
         let root = provider.resolve(app_file_type(item));
-        for path in get_file_paths(item, provider) {
+        for relative_path in &files.relative_path_list {
+            let Some(segments) = (match owner_coordinate {
+                Some(coordinate) => owned_managed_relative_segments(relative_path, coordinate),
+                None => safe_relative_segments(relative_path),
+            }) else {
+                continue;
+            };
+            let path = segments
+                .into_iter()
+                .fold(root.clone(), |acc, segment| acc.join(segment));
             delete_path_under_except(&path, &root, protected_paths);
         }
     }
@@ -1012,22 +1036,30 @@ mod tests {
     fn collection_items_are_cleared_too() {
         let (storage, provider) = setup();
         let files = storage.path().join("files");
-        // Under another paste's id, so only the item cleanup (not the directory one) reaches it
-        let foreign = relative_path(99, DAY, "a.txt");
-        let foreign_file = write(&files, &foreign);
+        // Owned by this paste on an earlier date (not the coordinate's date), so item cleanup
+        // and stored-path directory cleanup both exercise the paste_collection path.
+        let earlier_own = relative_path(7, DAY - 86_400_000, "a.txt");
+        let earlier_own_file = write(&files, &earlier_own);
         let own = relative_path(7, DAY, "b.txt");
         let own_file = write(&files, &own);
+        // Foreign paste id must NOT be touched even if listed in paste_collection.
+        let foreign = relative_path(99, DAY, "keep.txt");
+        let foreign_file = write(&files, &foreign);
         let mut paste = paste_data(
             7,
             DAY,
             PasteItem::Text(create::text(Vec::new(), "text".into(), None)),
         );
-        paste.paste_collection.paste_items = vec![files_item(&[foreign, own], None)];
+        paste.paste_collection.paste_items = vec![files_item(&[earlier_own, own, foreign], None)];
 
         clear_paste_data(&paste, &provider);
 
-        assert!(!foreign_file.exists());
+        assert!(!earlier_own_file.parent().unwrap().exists());
         assert!(!own_file.parent().unwrap().exists());
+        assert!(
+            foreign_file.exists(),
+            "another paste's managed file must survive colliding collection path"
+        );
     }
 
     #[test]
@@ -1225,6 +1257,89 @@ mod tests {
         symlink(&outside, opengraph_root.join("escaped-peer")).unwrap();
         assert_eq!(
             url_rendering_target_path(&item, &escaped_coord, &provider),
+            None
+        );
+    }
+
+    #[test]
+    fn deleting_a_paste_does_not_delete_managed_files_belonging_to_another_paste_id() {
+        let (storage, provider) = setup();
+        let files = storage.path().join("files");
+        let active_path = relative_path(1, DAY, "doc.pdf");
+        let active_file = write(&files, &active_path);
+        let own_file = write(&files, &relative_path(50, DAY, "temp.part"));
+
+        clear_paste_data(&files_paste(50, DAY, &[active_path]), &provider);
+
+        assert!(
+            active_file.exists(),
+            "active paste's managed file must survive colliding legacy path"
+        );
+        assert!(
+            !own_file.parent().unwrap().exists(),
+            "deleted paste's own coordinate directory should still be removed"
+        );
+    }
+
+    #[test]
+    fn deleting_a_paste_does_not_delete_managed_files_belonging_to_another_app_instance() {
+        let (storage, provider) = setup();
+        let files = storage.path().join("files");
+        let other_device_path = create_paste_relative_path(
+            &PasteCoordinate {
+                id: 7,
+                app_instance_id: "other-app".into(),
+                create_time: DAY,
+            },
+            "doc.pdf",
+        );
+        let other_device_file = write(&files, &other_device_path);
+
+        clear_paste_data(&files_paste(7, DAY, &[other_device_path]), &provider);
+
+        assert!(
+            other_device_file.exists(),
+            "another device's managed file must survive"
+        );
+    }
+
+    #[test]
+    fn owned_managed_relative_segments_rejects_absolute_traversal_and_foreign_paths() {
+        let coord = PasteCoordinate {
+            id: 7,
+            app_instance_id: "app".into(),
+            create_time: DAY,
+        };
+        assert_eq!(
+            owned_managed_relative_segments("app/2026-12-08/7/doc.pdf", &coord),
+            Some(vec!["app", "2026-12-08", "7", "doc.pdf"])
+        );
+        assert_eq!(
+            owned_managed_relative_segments(r"app\2026-12-08\7\sub\doc.pdf", &coord),
+            Some(vec!["app", "2026-12-08", "7", "sub", "doc.pdf"])
+        );
+        assert_eq!(
+            owned_managed_relative_segments("/app/2026-12-08/7/doc.pdf", &coord),
+            None
+        );
+        assert_eq!(
+            owned_managed_relative_segments(r"C:\app\2026-12-08\7\doc.pdf", &coord),
+            None
+        );
+        assert_eq!(
+            owned_managed_relative_segments("app/2026-12-08/7/../8/doc.pdf", &coord),
+            None
+        );
+        assert_eq!(
+            owned_managed_relative_segments("app/2026-12-08/8/doc.pdf", &coord),
+            None
+        );
+        assert_eq!(
+            owned_managed_relative_segments("other/2026-12-08/7/doc.pdf", &coord),
+            None
+        );
+        assert_eq!(
+            owned_managed_relative_segments("app/2026-12-08/7", &coord),
             None
         );
     }

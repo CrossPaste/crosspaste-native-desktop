@@ -242,6 +242,9 @@ impl AppHost {
         let pending_cut_tasks = Arc::new(Mutex::new(HashMap::new()));
 
         // Resume any pending delayed-delete tasks left in PREPARING/EXECUTING across restarts.
+        // Always honor persisted `execute_after` even for `EXECUTING` tasks: Kotlin's
+        // `DelayedDeletePasteTaskExecutor` transitions the task row to `EXECUTING` before
+        // sleeping until `executeAfter`, so an interrupted Kotlin Cut may still be unexpired.
         if let Ok(tasks) = task_dao.get_preparing_delayed_delete_tasks() {
             let now = now_epoch_millis();
             for task in tasks {
@@ -249,15 +252,11 @@ impl AppHost {
                     continue;
                 };
                 let already_executing = task.status == task_status::EXECUTING;
-                let delay_ms = if already_executing {
-                    0
-                } else {
-                    match PasteTaskExtraInfo::from_json(&task.extra_info) {
-                        Ok(PasteTaskExtraInfo::DelayedDelete(info)) => {
-                            (info.execute_after - now).max(0) as u64
-                        }
-                        _ => 0,
+                let delay_ms = match PasteTaskExtraInfo::from_json(&task.extra_info) {
+                    Ok(PasteTaskExtraInfo::DelayedDelete(info)) => {
+                        (info.execute_after - now).max(0) as u64
                     }
+                    _ => 0,
                 };
                 Self::spawn_delayed_delete(
                     &runtime,
@@ -2679,12 +2678,6 @@ mod tests {
             let guard = host.service_host.read().unwrap();
             let dao = guard.as_ref().unwrap().app().unwrap().paste_dao();
             let paths = dao.user_data_path_provider();
-            let rel_path = "cut-test/sample.txt";
-            let full_path = paths
-                .resolve(crosspaste_storage::path::AppFileType::File)
-                .join(rel_path);
-            std::fs::create_dir_all(full_path.parent().unwrap()).unwrap();
-            std::fs::write(&full_path, b"hello").unwrap();
 
             let mut tree = indexmap::IndexMap::new();
             tree.insert(
@@ -2694,22 +2687,33 @@ mod tests {
                     hash: "h".into(),
                 },
             );
-            let paste = PasteData {
+            let mut paste = PasteData {
                 app_instance_id: "ui-core-test".into(),
                 paste_type: PasteType::FILE.code,
                 create_time: 6000,
-                paste_appear_item: Some(PasteItem::Files(create::files(
-                    Vec::new(),
-                    None,
-                    vec![rel_path.into()],
-                    tree,
-                    None,
-                ))),
                 ..Default::default()
             };
             let id = dao
                 .create_paste_data(&paste, Some(paste_state::LOADED))
                 .unwrap();
+            paste.id = id;
+            let rel_path = crosspaste_storage::path::create_paste_relative_path(
+                &paste.paste_coordinate(),
+                "sample.txt",
+            );
+            let full_path = paths
+                .resolve(crosspaste_storage::path::AppFileType::File)
+                .join(&rel_path);
+            std::fs::create_dir_all(full_path.parent().unwrap()).unwrap();
+            std::fs::write(&full_path, b"hello").unwrap();
+            paste.paste_appear_item = Some(PasteItem::Files(create::files(
+                Vec::new(),
+                None,
+                vec![rel_path],
+                tree,
+                None,
+            )));
+            dao.update_file_path(&paste).unwrap();
             (id, full_path)
         };
         assert!(managed_file_path.exists());
@@ -4261,5 +4265,98 @@ mod tests {
         assert!(captured.items.lock().unwrap().is_empty());
 
         host.shutdown();
+    }
+
+    #[test]
+    fn startup_resumes_executing_delayed_delete_tasks_honoring_execute_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = start_test_host(dir.path(), 0);
+
+        let (long_id, long_file, long_task_id, short_id, short_file) = {
+            let (paste_dao, task_dao) = host.paste_and_task_daos().unwrap();
+            let paths = paste_dao.user_data_path_provider();
+            let now = crosspaste_core::time::now_epoch_millis();
+
+            let seed_executing_cut = |name: &str, execute_after: i64| {
+                let mut paste = PasteData {
+                    app_instance_id: "ui-core-test".into(),
+                    paste_type: PasteType::FILE.code,
+                    create_time: now - 1_000,
+                    ..Default::default()
+                };
+                let id = paste_dao
+                    .create_paste_data(&paste, Some(paste_state::DELETED))
+                    .unwrap();
+                paste.id = id;
+                let rel_path = crosspaste_storage::path::create_paste_relative_path(
+                    &paste.paste_coordinate(),
+                    name,
+                );
+                let full_path = paths
+                    .resolve(crosspaste_storage::path::AppFileType::File)
+                    .join(&rel_path);
+                std::fs::create_dir_all(full_path.parent().unwrap()).unwrap();
+                std::fs::write(&full_path, b"cut-data").unwrap();
+                paste.paste_appear_item = Some(PasteItem::Files(create::files(
+                    Vec::new(),
+                    None,
+                    vec![rel_path],
+                    indexmap::IndexMap::new(),
+                    None,
+                )));
+                paste_dao.update_file_path(&paste).unwrap();
+
+                // Simulate Kotlin's DelayedDeletePasteTaskExecutor persisting status = EXECUTING
+                // before sleeping until executeAfter.
+                let task_id = task_dao
+                    .create_task(
+                        Some(id),
+                        crosspaste_storage::task::task_type::DELAYED_DELETE_PASTE_TASK,
+                        &PasteTaskExtraInfo::DelayedDelete(
+                            crosspaste_storage::task::DelayedDeleteExtraInfo::new(execute_after),
+                        ),
+                    )
+                    .unwrap();
+                task_dao.executing_task(task_id).unwrap();
+                (id, full_path, task_id)
+            };
+
+            let (long_id, long_file, long_task_id) =
+                seed_executing_cut("long-cut.txt", now + 60_000);
+            let (short_id, short_file, _) = seed_executing_cut("short-cut.txt", now + 250);
+            (long_id, long_file, long_task_id, short_id, short_file)
+        };
+
+        host.shutdown();
+
+        // Restart AppHost on the same directory to trigger full startup reconciliation + resume.
+        let restarted = start_test_host(dir.path(), 0);
+
+        // Wait until the short EXECUTING cut expires and is physically reclaimed.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while short_file.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !short_file.exists(),
+            "short EXECUTING delayed delete must delete once execute_after elapses"
+        );
+
+        // Give CleanScheduler & any 0ms background tasks plenty of extra margin, then verify the
+        // 60s EXECUTING cut was NOT prematurely deleted.
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            long_file.exists(),
+            "unexpired EXECUTING delayed delete must keep its managed file until execute_after"
+        );
+        {
+            let (paste_dao, task_dao) = restarted.paste_and_task_daos().unwrap();
+            assert!(paste_dao.get_delete_paste_data(short_id).unwrap().is_none());
+            assert!(paste_dao.get_delete_paste_data(long_id).unwrap().is_some());
+            let long_task = task_dao.get_task(long_task_id).unwrap().unwrap();
+            assert_eq!(long_task.status, task_status::EXECUTING);
+        }
+
+        restarted.shutdown();
     }
 }
