@@ -252,6 +252,13 @@ impl PairingProtocolV3Service {
             .any(|session| session.peer_app_instance_id == app_instance_id)
     }
 
+    /// True when this device recently accepted a Pairing v3 commit for `app_instance_id`
+    /// within `grace_millis`.
+    pub fn is_within_commit_grace(&self, app_instance_id: &str, grace_millis: i64) -> bool {
+        self.receipt_cache
+            .has_recent_commit_for_peer(app_instance_id, grace_millis)
+    }
+
     // Acceptor role
 
     pub async fn handle_intent(

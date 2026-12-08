@@ -389,7 +389,7 @@ impl AppModule {
             sync_resolver.attach_mdns(discovery);
         }
         let sync_manager = Arc::new(SyncManager::new(
-            sync_resolver,
+            sync_resolver.clone(),
             sync_runtime_info_dao.clone(),
         ));
         paste_sync.attach_sync_manager(&sync_manager);
@@ -443,6 +443,7 @@ impl AppModule {
             PairingV3Timings::default(),
             clock.clone(),
         ));
+        sync_resolver.attach_pairing_v3(&pairing_protocol_v3_service);
         let qr_token_service = Arc::new(QrTokenService::new(
             network_interface_service.clone(),
             sync_info_factory.clone(),
