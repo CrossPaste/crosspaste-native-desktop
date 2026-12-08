@@ -867,11 +867,12 @@ mod tests {
         .unwrap() else {
             panic!("not images");
         };
+        let sep = std::path::MAIN_SEPARATOR;
         assert_eq!(jpg.identifiers, ["image/x-java-image"]);
         assert_eq!(jpg.base_path, None);
         assert_eq!(jpg.relative_path_list.len(), 1);
-        assert!(jpg.relative_path_list[0].starts_with("app/"));
-        assert!(jpg.relative_path_list[0].ends_with("/7/Photo.JPG"));
+        assert!(jpg.relative_path_list[0].starts_with(&format!("app{sep}")));
+        assert!(jpg.relative_path_list[0].ends_with(&format!("{sep}7{sep}Photo.JPG")));
         let written = storage.join("images").join(&jpg.relative_path_list[0]);
         assert_eq!(
             jpg.file_info_tree_map.get("Photo.JPG"),
@@ -902,7 +903,7 @@ mod tests {
                 panic!("not images for {src}");
             };
             assert!(
-                item.relative_path_list[0].ends_with(&format!("/{id}/{expected_name}")),
+                item.relative_path_list[0].ends_with(&format!("{sep}{id}{sep}{expected_name}")),
                 "{:?}",
                 item.relative_path_list
             );
@@ -1014,11 +1015,12 @@ mod tests {
         .unwrap() else {
             panic!("not files");
         };
+        let sep = std::path::MAIN_SEPARATOR;
         assert_eq!(item.identifiers, ["application/x-java-file-list"]);
         assert_eq!(item.base_path, None);
         assert_eq!(item.relative_path_list.len(), 2);
-        assert!(item.relative_path_list[0].ends_with("/5/unnamed.config"));
-        assert!(item.relative_path_list[1].ends_with("/5/sub"));
+        assert!(item.relative_path_list[0].ends_with(&format!("{sep}5{sep}unnamed.config")));
+        assert!(item.relative_path_list[1].ends_with(&format!("{sep}5{sep}sub")));
         assert_eq!(
             item.file_info_tree_map.keys().collect::<Vec<_>>(),
             ["unnamed.config", "sub"]

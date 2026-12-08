@@ -106,7 +106,7 @@ pub struct AppHost {
     app_instance_id: String,
     first_launch: bool,
     localization: Arc<LocalizationService>,
-    guide: Arc<DesktopGuidePasteDataService>,
+    guide: Mutex<Option<Arc<DesktopGuidePasteDataService>>>,
     notifications: Arc<NotificationService>,
     notification_center: Arc<NotificationCenterService>,
     settings: Arc<SettingsService>,
@@ -366,7 +366,7 @@ impl AppHost {
             app_instance_id,
             first_launch,
             localization,
-            guide,
+            guide: Mutex::new(Some(guide)),
             notifications,
             notification_center,
             settings,
@@ -1721,6 +1721,10 @@ impl AppHost {
         let info = crate::i18n::I18nCatalog::global()
             .locale_info(locale)
             .ok_or_else(|| UiError::InvalidInput(format!("unsupported locale: {locale}")))?;
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         {
             let guard = self
                 .service_host
@@ -1733,7 +1737,14 @@ impl AppHost {
             })?;
         }
         let snapshot = self.localization.set_locale(&info.code)?;
-        if let Err(error) = self.guide.update_data() {
+        let guide = self
+            .guide
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(guide) = guide
+            && let Err(error) = guide.update_data()
+        {
             tracing::warn!(%error, locale = %info.code, "Failed to update guide cards for new locale");
         }
         Ok(snapshot)
@@ -2175,6 +2186,10 @@ impl AppHost {
             sync_progress.shutdown();
         }
         self.localization.shutdown();
+        self.guide
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         if let Some(history) = self
             .history
             .lock()
