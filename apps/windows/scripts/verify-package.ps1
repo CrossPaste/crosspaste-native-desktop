@@ -134,7 +134,7 @@ function Invoke-RuntimeSmoke {
             try {
                 $null = $proc.CloseMainWindow()
                 if (-not $proc.WaitForExit(5000)) {
-                    $proc.Kill($true)
+                    $proc.Kill()
                     $null = $proc.WaitForExit(5000)
                 }
             } catch {
