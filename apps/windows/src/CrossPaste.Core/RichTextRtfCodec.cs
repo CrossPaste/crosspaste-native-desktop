@@ -63,18 +63,75 @@ public static unsafe partial class RichTextRtfCodec
         char* lpWideCharStr,
         int cchWideChar);
 
+    /// Picks a 24-bit RGB value matching <paramref name="preferredArgb"/> (or nudged by 1 LSB if
+    /// an explicit foreground run in <paramref name="document"/> already uses that exact RGB) so
+    /// WinUI <c>RichEditBox</c> renders uncolored runs in the active theme ink instead of Win32
+    /// <c>COLOR_WINDOWTEXT</c> black in dark mode, while <see cref="FromRtf"/> maps those runs
+    /// cleanly back to <c>ForegroundArgb = null</c> without stripping explicit colors.
+    /// </summary>
+    public static uint ResolveAutoForegroundRgb(RichTextDocument? document, uint preferredArgb)
+    {
+        var explicitRgbs = new HashSet<uint>();
+        if (document is not null)
+        {
+            foreach (var paragraph in document.Paragraphs)
+            {
+                foreach (var run in paragraph.Runs)
+                {
+                    if (run.Style.ForegroundArgb is int raw)
+                    {
+                        var unsigned = unchecked((uint)raw);
+                        if (((unsigned >> 24) & 0xFF) != 0)
+                        {
+                            explicitRgbs.Add(unsigned & 0x00FF_FFFFu);
+                        }
+                    }
+                }
+            }
+        }
+
+        var preferred = preferredArgb & 0x00FF_FFFFu;
+        if (!explicitRgbs.Contains(preferred))
+        {
+            return preferred;
+        }
+
+        // Try minimal visually-indistinguishable 1..2-LSB channel nudges before scanning.
+        ReadOnlySpan<uint> masks = [0x0000_0001u, 0x0000_0100u, 0x0001_0000u, 0x0000_0002u, 0x0000_0200u, 0x0002_0000u];
+        foreach (var mask in masks)
+        {
+            var candidate = preferred ^ mask;
+            if (!explicitRgbs.Contains(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        for (uint delta = 1; delta < 0x00FF_FFFFu; delta++)
+        {
+            var candidate = (preferred + delta) & 0x00FF_FFFFu;
+            if (!explicitRgbs.Contains(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        return preferred;
+    }
+
     /// <summary>
     /// Serializes a <see cref="RichTextDocument"/> into compact RTF 1.x suitable for single-call
     /// bulk import into WinUI <c>RichEditBox</c>. Writes <c>\par</c> strictly between paragraphs
     /// (leaving the final end-of-document marker to the control) so repeated save round-trips
-    /// never append extra blank lines. Auto-colored runs use <c>\cf0</c> / <c>\highlight0</c>;
-    /// explicit colors use distinct non-zero <c>\colortbl</c> indices even when their RGB matches
-    /// the current theme's default ink or background color.
+    /// never append extra blank lines. Auto-colored runs use <c>\cf0</c> / <c>\highlight0</c> by
+    /// default, or an explicit collision-free <paramref name="autoForegroundRgb"/> entry when
+    /// supplied so <c>msftedit.dll</c> renders uncolored text in the active dark/light theme ink.
     /// </summary>
     public static string ToRtf(
         RichTextDocument? document,
         string? fontFamilyName = null,
-        double fontSizePt = DefaultFontSizePt)
+        double fontSizePt = DefaultFontSizePt,
+        uint? autoForegroundRgb = null)
     {
         var normalized = RichTextDocumentHelpers.Normalize(document);
 
@@ -83,18 +140,9 @@ public static unsafe partial class RichTextRtfCodec
         var colorIndexByRgb = new Dictionary<uint, int>();
         var palette = new List<uint>();
 
-        int RegisterColor(int? argb)
+        int RegisterRgb(uint rgb24)
         {
-            if (argb is not int raw)
-            {
-                return 0;
-            }
-            var unsigned = unchecked((uint)raw);
-            if (((unsigned >> 24) & 0xFF) == 0)
-            {
-                return 0;
-            }
-            var rgb = unsigned & 0x00FF_FFFFu;
+            var rgb = rgb24 & 0x00FF_FFFFu;
             if (!colorIndexByRgb.TryGetValue(rgb, out var idx))
             {
                 palette.Add(rgb);
@@ -104,12 +152,28 @@ public static unsafe partial class RichTextRtfCodec
             return idx;
         }
 
+        var autoFgIdx = autoForegroundRgb is uint autoRgb ? RegisterRgb(autoRgb) : 0;
+
+        int RegisterColor(int? argb, int defaultIdx)
+        {
+            if (argb is not int raw)
+            {
+                return defaultIdx;
+            }
+            var unsigned = unchecked((uint)raw);
+            if (((unsigned >> 24) & 0xFF) == 0)
+            {
+                return defaultIdx;
+            }
+            return RegisterRgb(unsigned);
+        }
+
         foreach (var paragraph in normalized.Paragraphs)
         {
             foreach (var run in paragraph.Runs)
             {
-                _ = RegisterColor(run.Style.ForegroundArgb);
-                _ = RegisterColor(run.Style.BackgroundArgb);
+                _ = RegisterColor(run.Style.ForegroundArgb, autoFgIdx);
+                _ = RegisterColor(run.Style.BackgroundArgb, 0);
             }
         }
 
@@ -136,7 +200,7 @@ public static unsafe partial class RichTextRtfCodec
         sb.Append('}');
 
         sb.Append(@"\viewkind4");
-        var paragraphPrefix = $@"\pard\plain\f0\fs{fontHalfPoints.ToString(CultureInfo.InvariantCulture)}\cf0\highlight0 ";
+        var paragraphPrefix = $@"\pard\plain\f0\fs{fontHalfPoints.ToString(CultureInfo.InvariantCulture)}\cf{autoFgIdx.ToString(CultureInfo.InvariantCulture)}\highlight0 ";
 
         for (var p = 0; p < normalized.Paragraphs.Length; p++)
         {
@@ -150,7 +214,7 @@ public static unsafe partial class RichTextRtfCodec
             var curItalic = false;
             var curUnderline = false;
             var curStrike = false;
-            var curFg = 0;
+            var curFg = autoFgIdx;
             var curBg = 0;
 
             foreach (var run in normalized.Paragraphs[p].Runs)
@@ -161,8 +225,8 @@ public static unsafe partial class RichTextRtfCodec
                 }
 
                 var style = run.Style;
-                var fgIdx = RegisterColor(style.ForegroundArgb);
-                var bgIdx = RegisterColor(style.BackgroundArgb);
+                var fgIdx = RegisterColor(style.ForegroundArgb, autoFgIdx);
+                var bgIdx = RegisterColor(style.BackgroundArgb, 0);
 
                 var wroteControl = false;
                 if (style.Bold != curBold)
@@ -216,6 +280,262 @@ public static unsafe partial class RichTextRtfCodec
     }
 
     /// <summary>
+    /// Rewrites any <c>\cfN</c> foreground control word in <paramref name="rtf"/> whose
+    /// <c>\colortbl</c> entry matches <paramref name="autoForegroundRgb"/> back to <c>\cf0</c>
+    /// (RTF auto color), leaving explicit user colors, fonts, encodings, and all other RTF
+    /// formatting untouched. Used when copying or cutting from the dark/light <c>RichEditBox</c>
+    /// so the temporary theme display ink never leaks to target documents.
+    /// </summary>
+    public static string StripAutoForegroundFromRtf(string? rtf, uint autoForegroundRgb)
+    {
+        if (string.IsNullOrEmpty(rtf))
+        {
+            return rtf ?? string.Empty;
+        }
+
+        var targetRgb = autoForegroundRgb & 0x00FF_FFFFu;
+        var autoIndices = FindColorTableIndicesMatchingRgb(rtf, targetRgb);
+        if (autoIndices.Count == 0)
+        {
+            return rtf;
+        }
+
+        var sb = new StringBuilder(rtf.Length);
+        var i = 0;
+        var len = rtf.Length;
+        var depth = 0;
+        var colorTableDepth = -1;
+
+        while (i < len)
+        {
+            var ch = rtf[i];
+            if (ch == '{')
+            {
+                depth++;
+                sb.Append(ch);
+                i++;
+                continue;
+            }
+            if (ch == '}')
+            {
+                if (colorTableDepth == depth)
+                {
+                    colorTableDepth = -1;
+                }
+                depth = Math.Max(0, depth - 1);
+                sb.Append(ch);
+                i++;
+                continue;
+            }
+            if (ch != '\\')
+            {
+                sb.Append(ch);
+                i++;
+                continue;
+            }
+
+            if (i + 1 >= len)
+            {
+                sb.Append(ch);
+                i++;
+                break;
+            }
+
+            var next = rtf[i + 1];
+            if (!IsAsciiLetter(next))
+            {
+                // Control symbol (\\, \{, \}, \'hh, \~, \-, \_, \* etc.) — copy verbatim.
+                if (next == '\'' && i + 3 < len)
+                {
+                    sb.Append(rtf, i, 4);
+                    i += 4;
+                }
+                else
+                {
+                    sb.Append(rtf, i, 2);
+                    i += 2;
+                }
+                continue;
+            }
+
+            var wordStart = i + 1;
+            var j = wordStart;
+            while (j < len && IsAsciiLetter(rtf[j]))
+            {
+                j++;
+            }
+            var wordLen = j - wordStart;
+
+            var numStart = j;
+            if (j < len && rtf[j] == '-')
+            {
+                j++;
+            }
+            var digitStart = j;
+            while (j < len && rtf[j] >= '0' && rtf[j] <= '9')
+            {
+                j++;
+            }
+            var hasNumber = j > digitStart;
+
+            if (colorTableDepth < 0
+                && wordLen == 8
+                && string.CompareOrdinal(rtf, wordStart, "colortbl", 0, 8) == 0)
+            {
+                colorTableDepth = depth;
+                sb.Append(rtf, i, j - i);
+                i = j;
+                continue;
+            }
+
+            if (colorTableDepth < 0
+                && wordLen == 2
+                && rtf[wordStart] == 'c'
+                && rtf[wordStart + 1] == 'f'
+                && hasNumber
+                && int.TryParse(rtf.AsSpan(numStart, j - numStart), NumberStyles.Integer, CultureInfo.InvariantCulture, out var cfIndex)
+                && autoIndices.Contains(cfIndex))
+            {
+                sb.Append(@"\cf0");
+                i = j;
+                continue;
+            }
+
+            sb.Append(rtf, i, j - i);
+            i = j;
+        }
+
+        return sb.ToString();
+    }
+
+    private static HashSet<int> FindColorTableIndicesMatchingRgb(string rtf, uint targetRgb)
+    {
+        var matches = new HashSet<int>();
+        var i = 0;
+        var len = rtf.Length;
+        var depth = 0;
+        var colorTableDepth = -1;
+        var colorIdx = 0;
+        var hasChannel = false;
+        var r = 0;
+        var g = 0;
+        var b = 0;
+
+        while (i < len)
+        {
+            var ch = rtf[i];
+            if (ch == '{')
+            {
+                depth++;
+                i++;
+                continue;
+            }
+            if (ch == '}')
+            {
+                if (colorTableDepth == depth)
+                {
+                    break;
+                }
+                depth = Math.Max(0, depth - 1);
+                i++;
+                continue;
+            }
+
+            if (colorTableDepth >= 0 && ch == ';')
+            {
+                if (hasChannel)
+                {
+                    var rgb = (uint)(((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF));
+                    if (rgb == targetRgb && colorIdx > 0)
+                    {
+                        matches.Add(colorIdx);
+                    }
+                }
+                colorIdx++;
+                hasChannel = false;
+                r = g = b = 0;
+                i++;
+                continue;
+            }
+
+            if (ch != '\\')
+            {
+                i++;
+                continue;
+            }
+
+            if (i + 1 >= len)
+            {
+                break;
+            }
+            if (!IsAsciiLetter(rtf[i + 1]))
+            {
+                i += rtf[i + 1] == '\'' && i + 3 < len ? 4 : 2;
+                continue;
+            }
+
+            var wordStart = i + 1;
+            var j = wordStart;
+            while (j < len && IsAsciiLetter(rtf[j]))
+            {
+                j++;
+            }
+            var wordLen = j - wordStart;
+
+            var numStart = j;
+            if (j < len && rtf[j] == '-')
+            {
+                j++;
+            }
+            var digitStart = j;
+            while (j < len && rtf[j] >= '0' && rtf[j] <= '9')
+            {
+                j++;
+            }
+            var hasNumber = j > digitStart;
+
+            if (colorTableDepth < 0)
+            {
+                if (wordLen == 8 && string.CompareOrdinal(rtf, wordStart, "colortbl", 0, 8) == 0)
+                {
+                    colorTableDepth = depth;
+                    colorIdx = 0;
+                    hasChannel = false;
+                    r = g = b = 0;
+                }
+            }
+            else if (hasNumber
+                && int.TryParse(rtf.AsSpan(numStart, j - numStart), NumberStyles.Integer, CultureInfo.InvariantCulture, out var channel))
+            {
+                var clamped = Math.Clamp(channel, 0, 255);
+                if (wordLen == 3 && string.CompareOrdinal(rtf, wordStart, "red", 0, 3) == 0)
+                {
+                    r = clamped;
+                    hasChannel = true;
+                }
+                else if (wordLen == 5 && string.CompareOrdinal(rtf, wordStart, "green", 0, 5) == 0)
+                {
+                    g = clamped;
+                    hasChannel = true;
+                }
+                else if (wordLen == 4 && string.CompareOrdinal(rtf, wordStart, "blue", 0, 4) == 0)
+                {
+                    b = clamped;
+                    hasChannel = true;
+                }
+            }
+
+            if (j < len && rtf[j] == ' ')
+            {
+                j++;
+            }
+            i = j;
+        }
+
+        return matches;
+    }
+
+    /// <summary>
     /// Parses RTF 1.x produced by WinUI <c>RichEditBox</c> (or <see cref="ToRtf"/>) back into a
     /// normalized <see cref="RichTextDocument"/>, decoding per-font <c>\fcharset</c> ANSI byte
     /// escapes and preserving explicit color palette indices even when their RGB matches the
@@ -225,7 +545,8 @@ public static unsafe partial class RichTextRtfCodec
         string? rtf,
         bool stripTrailingRichEditPar = true,
         int maxParagraphs = int.MaxValue,
-        int maxChars = int.MaxValue)
+        int maxChars = int.MaxValue,
+        uint? autoForegroundRgb = null)
     {
         if (string.IsNullOrWhiteSpace(rtf))
         {
@@ -319,6 +640,12 @@ public static unsafe partial class RichTextRtfCodec
             int? fg = s.ForegroundIndex > 0 && s.ForegroundIndex < colorTable.Count
                 ? colorTable[s.ForegroundIndex]
                 : null;
+            if (fg is int fgRaw
+                && autoForegroundRgb is uint autoRgb
+                && (unchecked((uint)fgRaw) & 0x00FF_FFFFu) == (autoRgb & 0x00FF_FFFFu))
+            {
+                fg = null;
+            }
             int? bg = s.BackgroundIndex > 0 && s.BackgroundIndex < colorTable.Count
                 ? colorTable[s.BackgroundIndex]
                 : null;
