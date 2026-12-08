@@ -264,8 +264,12 @@ impl PasteCardViewModel {
             Some(PasteItem::Files(files) | PasteItem::Images(files)) => {
                 files.file_info_tree_map.keys().next().cloned().or_else(|| {
                     files.relative_path_list.first().and_then(|rel| {
-                        rel.rsplit(['/', '\\'])
-                            .next()
+                        let candidate = if files.base_path.is_some() {
+                            rel.rsplit('/').next()
+                        } else {
+                            rel.rsplit(['/', '\\']).next()
+                        };
+                        candidate
                             .filter(|name| !name.is_empty())
                             .map(ToOwned::to_owned)
                     })
@@ -834,5 +838,44 @@ mod tests {
             card.preview,
             "winnative2mac_1_35mb.bin, 说明-winNative2mac.txt"
         );
+    }
+
+    #[test]
+    fn reference_file_with_literal_backslash_preserves_original_name() {
+        use crosspaste_core::paste::{PasteCollection, create};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = UserDataPathProvider::new(dir.path().to_path_buf());
+        let files_item = create::files(
+            vec!["application/x-file-list".into()],
+            Some("/tmp/downloads".into()),
+            vec![r"client\invoice.pdf".into(), r"vendor\invoice.pdf".into()],
+            Default::default(),
+            None,
+        );
+        let paste = PasteData {
+            id: 22,
+            app_instance_id: "mac-local".into(),
+            paste_appear_item: Some(PasteItem::Files(files_item)),
+            paste_collection: PasteCollection {
+                paste_items: Vec::new(),
+            },
+            paste_type: PasteType::FILE.code,
+            size: 40_000_000,
+            hash: "reffiles".into(),
+            create_time: 1_700_000_000_000,
+            paste_state: paste_state::LOADED,
+            remote: false,
+            source: Some("Finder".into()),
+            favorite: false,
+            paste_search_content: None,
+        };
+
+        let card = PasteCardViewModel::from_paste_data(&paste, &paths);
+        assert_eq!(
+            card.primary_file_name.as_deref(),
+            Some(r"client\invoice.pdf")
+        );
+        assert_eq!(card.preview, r"client\invoice.pdf, vendor\invoice.pdf");
     }
 }
