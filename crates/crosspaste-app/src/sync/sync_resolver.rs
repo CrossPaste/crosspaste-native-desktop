@@ -24,6 +24,7 @@ use crate::net::sync_api::VersionRelation;
 use crate::net::sync_info_factory::SyncInfoFactory;
 use crate::net::telnet_helper::{FAST_TIMEOUT, SLOW_TIMEOUT, TelnetHelper};
 use crate::net::ws::{WsClientConnector, WsSessionManager};
+use crate::pairing::protocol_service::PairingProtocolV3Service;
 use crate::secure::SecureStore;
 use crate::striped_mutex::StripedMutex;
 use crate::sync::sync_device_manager::SyncDeviceManager;
@@ -66,11 +67,32 @@ pub struct SyncResolver {
     pending_heartbeat_advertise: Mutex<HashSet<String>>,
     discovery_attempts: Mutex<HashMap<(String, HostAndPort), tokio::time::Instant>>,
     mdns: OnceLock<Weak<MdnsDiscovery>>,
+    pairing_v3: OnceLock<Weak<PairingProtocolV3Service>>,
 }
+
+/// Grace window after accepting a Pairing v3 commit during which a premature heartbeat
+/// `DECRYPT_FAIL` from the initiator (still persisting our key) must retry instead of wiping
+/// the freshly paired key.
+const POST_PAIRING_COMMIT_GRACE_MILLIS: i64 = 5_000;
+const POST_PAIRING_HEARTBEAT_RETRY_DELAY: Duration = Duration::from_millis(250);
+const POST_PAIRING_HEARTBEAT_MAX_RETRIES: usize = 3;
 
 impl SyncResolver {
     pub fn attach_mdns(&self, mdns: &Arc<MdnsDiscovery>) {
         let _ = self.mdns.set(Arc::downgrade(mdns));
+    }
+
+    pub fn attach_pairing_v3(&self, service: &Arc<PairingProtocolV3Service>) {
+        let _ = self.pairing_v3.set(Arc::downgrade(service));
+    }
+
+    fn is_within_pairing_commit_grace(&self, app_instance_id: &str) -> bool {
+        self.pairing_v3
+            .get()
+            .and_then(Weak::upgrade)
+            .is_some_and(|svc| {
+                svc.is_within_commit_grace(app_instance_id, POST_PAIRING_COMMIT_GRACE_MILLIS)
+            })
     }
 
     pub fn ws_sessions(&self) -> &Arc<WsSessionManager> {
@@ -115,6 +137,7 @@ impl SyncResolver {
             pending_heartbeat_advertise: Mutex::default(),
             discovery_attempts: Mutex::default(),
             mdns: OnceLock::new(),
+            pairing_v3: OnceLock::new(),
         }
     }
 
@@ -474,7 +497,7 @@ impl SyncResolver {
             return self.to_unverified(info, host, prefix).await;
         }
         match self
-            .heartbeat(host, port(info), app_instance_id, callback)
+            .heartbeat_with_pairing_grace(host, port(info), app_instance_id, callback)
             .await
         {
             sync_state::CONNECTED => {
@@ -590,7 +613,7 @@ impl SyncResolver {
         // The address itself, whether or not it is still in the host list: with the list
         // capped, a live connect address can be evicted by newer ones.
         match self
-            .heartbeat(host, port(info), app_instance_id, callback)
+            .heartbeat_with_pairing_grace(host, port(info), app_instance_id, callback)
             .await
         {
             sync_state::CONNECTED => {
@@ -614,6 +637,43 @@ impl SyncResolver {
                 );
                 self.discover_and_connect(info, callback).await
             }
+        }
+    }
+
+    /// Runs [`Self::heartbeat`], retrying briefly without reporting `UNMATCHED` if the peer
+    /// just completed a Pairing v3 commit and may still be persisting our public key.
+    async fn heartbeat_with_pairing_grace(
+        &self,
+        host: &str,
+        port: u16,
+        app_instance_id: &str,
+        callback: &ResolveCallback,
+    ) -> i32 {
+        let mut state = self.heartbeat(host, port, app_instance_id, callback).await;
+        if !matches!(state, sync_state::UNMATCHED | sync_state::DISCONNECTED)
+            || !self.is_within_pairing_commit_grace(app_instance_id)
+        {
+            return state;
+        }
+        for attempt in 1..=POST_PAIRING_HEARTBEAT_MAX_RETRIES {
+            tracing::info!(
+                "heartbeat returned state={state} for {app_instance_id} during post-pairing commit grace; retrying ({attempt}/{POST_PAIRING_HEARTBEAT_MAX_RETRIES})"
+            );
+            tokio::time::sleep(POST_PAIRING_HEARTBEAT_RETRY_DELAY).await;
+            state = self.heartbeat(host, port, app_instance_id, callback).await;
+            if !matches!(state, sync_state::UNMATCHED | sync_state::DISCONNECTED)
+                || !self.is_within_pairing_commit_grace(app_instance_id)
+            {
+                break;
+            }
+        }
+        if state == sync_state::UNMATCHED && self.is_within_pairing_commit_grace(app_instance_id) {
+            tracing::info!(
+                "deferring key clear for {app_instance_id} while still within post-pairing commit grace"
+            );
+            sync_state::DISCONNECTED
+        } else {
+            state
         }
     }
 

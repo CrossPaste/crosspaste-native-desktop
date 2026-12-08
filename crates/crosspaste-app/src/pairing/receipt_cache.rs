@@ -125,6 +125,27 @@ impl PairingReceiptCache {
         }
     }
 
+    /// True when an unexpired commit receipt for `peer_app_instance_id` was recorded within
+    /// `max_age_millis` of the current clock.
+    ///
+    /// Used by `SyncResolver` to avoid deleting a newly paired peer's key when our first
+    /// post-commit heartbeat reaches the initiator before it finishes persisting our key.
+    pub fn has_recent_commit_for_peer(
+        &self,
+        peer_app_instance_id: &str,
+        max_age_millis: i64,
+    ) -> bool {
+        if max_age_millis <= 0 {
+            return false;
+        }
+        let entries = self.lock_and_evict();
+        let now = (self.now_epoch_millis)();
+        entries.values().any(|entry| {
+            entry.peer_app_instance_id == peer_app_instance_id
+                && now.saturating_sub(entry.stored_at) <= max_age_millis
+        })
+    }
+
     fn lock_and_evict(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
         let mut entries = super::lock(&self.entries);
         let cutoff = (self.now_epoch_millis)() - self.ttl_millis;
@@ -261,5 +282,23 @@ mod tests {
             cache.lookup("s3", "peer", "mac-3"),
             Lookup::Hit(_)
         ));
+    }
+
+    #[test]
+    fn recent_commit_for_peer_honors_grace_window_and_peer_scope() {
+        let clock = ManualClock::default();
+        let cache = cache(&clock, 60_000);
+        assert!(!cache.has_recent_commit_for_peer("peer", 5_000));
+
+        cache.record_or_lookup("s1", "peer", "mac-1", &ack("s1", 2));
+        assert!(cache.has_recent_commit_for_peer("peer", 5_000));
+        assert!(!cache.has_recent_commit_for_peer("other-peer", 5_000));
+        assert!(!cache.has_recent_commit_for_peer("peer", 0));
+
+        clock.advance(5_000);
+        assert!(cache.has_recent_commit_for_peer("peer", 5_000));
+
+        clock.advance(1);
+        assert!(!cache.has_recent_commit_for_peer("peer", 5_000));
     }
 }

@@ -1037,6 +1037,9 @@ window.cp-main-window.csd {{
 
 .cp-main-sidebar-scroll > scrollbar slider,
 .cp-main-content-scroll > scrollbar slider {{
+    border: none;
+    margin: 0;
+    padding: 0;
     min-width: 5px;
     min-height: 24px;
     border-radius: 3px;
@@ -3690,6 +3693,9 @@ window.cp-paste-panel-window {{
 }}
 
 scrolledwindow.cp-paste-panel-scroll scrollbar slider {{
+    border: none;
+    margin: 0;
+    padding: 0;
     min-width: 6px;
     border-radius: 3px;
     background-color: transparent;
@@ -4044,5 +4050,19 @@ mod tests {
         // .cp-plugin-row inherits padding: 10px 16px from .cp-setting-row -> 40 + 20 = 60px total.
         let plugin_row = block_for(".cp-plugin-row {");
         assert!(plugin_row.contains("min-height: 40px;"));
+
+        // Scrollbar sliders must reset theme borders/margins (e.g. KDE Breeze 4px transparent
+        // borders) so narrow min-width (5px/6px) never triggers negative GtkGizmo min-size warnings.
+        let main_slider = block_for(
+            ".cp-main-sidebar-scroll > scrollbar slider,\n.cp-main-content-scroll > scrollbar slider {",
+        );
+        assert!(main_slider.contains("border: none;"));
+        assert!(main_slider.contains("margin: 0;"));
+        assert!(main_slider.contains("padding: 0;"));
+
+        let panel_slider = block_for("scrolledwindow.cp-paste-panel-scroll scrollbar slider {");
+        assert!(panel_slider.contains("border: none;"));
+        assert!(panel_slider.contains("margin: 0;"));
+        assert!(panel_slider.contains("padding: 0;"));
     }
 }

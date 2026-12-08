@@ -252,6 +252,11 @@ impl CliPairingService {
 
         let advertised_pairing_version = nearby.as_ref().and_then(|n| n.app_info.pairing_version);
 
+        // The CLI owns this pairing flow: suppress automatic GUI Unverified modals so a
+        // running desktop shell does not spawn a competing `start_pairing` session and cancel
+        // the CLI session on the remote acceptor.
+        self.sync_manager.ignore_verify(app_instance_id);
+
         if let Some(nearby_info) = nearby {
             self.sync_manager
                 .upsert_unpaired_sync_info(&nearby_info)
