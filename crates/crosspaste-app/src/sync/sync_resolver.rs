@@ -2041,4 +2041,179 @@ mod tests {
         resolver.ws_sessions().stop().await;
         phone_ws.sessions().stop().await;
     }
+
+    #[tokio::test]
+    async fn post_pairing_commit_grace_retries_decrypt_fail_and_preserves_key() {
+        use crosspaste_core::dto::pairing_v3::PairingCommitAckV3;
+        use crosspaste_crypto::pairing::Spake2PakeProvider;
+
+        use crate::net::client_api::pairing_v3::PairingV3ClientApi;
+        use crate::net::paste_client::PasteClient;
+        use crate::pairing::acceptance_window::PairingAcceptanceWindow;
+        use crate::pairing::protocol_service::PairingV3Timings;
+        use crate::pairing::rate_limiter::PairingRateLimiter;
+        use crate::pairing::receipt_cache::{Lookup, PairingReceiptCache};
+        use crate::pairing::session_store::PairingSessionStore;
+        use crate::pairing::test_clock::ManualClock;
+
+        let desktop = Device::new("desktop");
+        desktop.interfaces.lock().unwrap().clear();
+        let phone = Device::new("phone");
+        desktop.trust("phone", &phone);
+
+        let clock = ManualClock::default();
+        let receipt_cache = Arc::new(PairingReceiptCache::new(60_000, 8, clock.clock()));
+        let paste_client = Arc::new(PasteClient::new(
+            desktop.app_info.app_instance_id.clone(),
+            desktop.secure_store.clone(),
+        ));
+        let pairing_v3 = Arc::new(PairingProtocolV3Service::new(
+            desktop.app_info.clone(),
+            Arc::new(PairingV3ClientApi::new(paste_client)),
+            Arc::new(Spake2PakeProvider::new()),
+            receipt_cache.clone(),
+            Arc::new(PairingRateLimiter::with_defaults(clock.clock())),
+            desktop.secure_store.clone(),
+            Arc::new(PairingSessionStore::with_defaults(clock.clock())),
+            Arc::new(PairingAcceptanceWindow::with_defaults(clock.clock())),
+            Arc::new(|| true),
+            PairingV3Timings::default(),
+            clock.clock(),
+        ));
+
+        let ack = PairingCommitAckV3 {
+            session_id: b"s1".to_vec(),
+            transcript_hash: vec![1; 32],
+            receipt_mac: vec![2; 32],
+        };
+        receipt_cache.record_or_lookup("s1", "phone", "mac-1", &ack);
+
+        // Configurable peer that returns `DECRYPT_FAIL` for the next `remaining_failures`
+        // heartbeats and `200 OK` afterwards.
+        let remaining_failures = Arc::new(Mutex::new(1usize));
+        let failures_for_route = remaining_failures.clone();
+        let peer = serve(
+            Router::new()
+                .route(
+                    "/sync/telnet",
+                    get(|| async {
+                        let mut response = success_json(VERSION_FOR_TESTS);
+                        response
+                            .headers_mut()
+                            .insert(HEADER_APP_INSTANCE_ID, HeaderValue::from_static("phone"));
+                        response
+                    }),
+                )
+                .route(
+                    "/sync/heartbeat",
+                    get(move || {
+                        let failures = failures_for_route.clone();
+                        async move {
+                            let should_fail = {
+                                let mut remaining = failures.lock().unwrap();
+                                if *remaining > 0 {
+                                    *remaining -= 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if should_fail {
+                                fail_response(StandardErrorCode::DECRYPT_FAIL)
+                            } else {
+                                success_json(VERSION_FOR_TESTS).into_response()
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let resolver = desktop.resolver();
+        resolver.attach_pairing_v3(&pairing_v3);
+        desktop.know(
+            &phone,
+            peer.port,
+            Vec::new(),
+            sync_state::CONNECTING,
+            Some(LOOPBACK),
+        );
+
+        // 1. First heartbeat fails with DECRYPT_FAIL during grace; retry succeeds and keeps key.
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::CONNECTED
+        );
+        assert!(desktop.trusts("phone"));
+
+        // 2. Past the initial 5s window, an authenticated commit retry (`Lookup::Hit`) re-arms
+        //    the grace window so the triggered heartbeat retry still succeeds without wiping key.
+        clock.advance(POST_PAIRING_COMMIT_GRACE_MILLIS + 1_000);
+        assert!(!pairing_v3.is_within_commit_grace("phone", POST_PAIRING_COMMIT_GRACE_MILLIS));
+        assert_eq!(
+            receipt_cache.lookup("s1", "phone", "mac-1"),
+            Lookup::Hit(ack)
+        );
+        assert!(pairing_v3.is_within_commit_grace("phone", POST_PAIRING_COMMIT_GRACE_MILLIS));
+
+        *remaining_failures.lock().unwrap() = 1;
+        desktop.know(
+            &phone,
+            peer.port,
+            Vec::new(),
+            sync_state::CONNECTING,
+            Some(LOOPBACK),
+        );
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::CONNECTED
+        );
+        assert!(desktop.trusts("phone"));
+
+        // 3. Persistent DECRYPT_FAIL while still inside grace defers key deletion (DISCONNECTED).
+        *remaining_failures.lock().unwrap() = 10;
+        desktop.know(
+            &phone,
+            peer.port,
+            Vec::new(),
+            sync_state::CONNECTING,
+            Some(LOOPBACK),
+        );
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::DISCONNECTED
+        );
+        assert!(desktop.trusts("phone"));
+
+        // 4. Once grace expires, DECRYPT_FAIL resumes normal stale-key cleanup (UNVERIFIED).
+        clock.advance(POST_PAIRING_COMMIT_GRACE_MILLIS + 1);
+        desktop.know(
+            &phone,
+            peer.port,
+            Vec::new(),
+            sync_state::CONNECTING,
+            Some(LOOPBACK),
+        );
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::UNVERIFIED
+        );
+        assert!(!desktop.trusts("phone"));
+    }
 }

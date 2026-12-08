@@ -252,6 +252,12 @@ impl CliPairingService {
 
         let advertised_pairing_version = nearby.as_ref().and_then(|n| n.app_info.pairing_version);
 
+        if nearby.is_none() && existing.is_none() {
+            return InitiateOutcome::DeviceNotFound(format!(
+                "Device '{app_instance_id}' was not found nearby. Make sure CrossPaste is running on it and both are on the same network."
+            ));
+        }
+
         // The CLI owns this pairing flow: suppress automatic GUI Unverified modals so a
         // running desktop shell does not spawn a competing `start_pairing` session and cancel
         // the CLI session on the remote acceptor.
@@ -261,14 +267,10 @@ impl CliPairingService {
             self.sync_manager
                 .upsert_unpaired_sync_info(&nearby_info)
                 .await;
-        } else if existing.is_some() {
+        } else {
             self.sync_manager
                 .refresh(&[app_instance_id.to_owned()])
                 .await;
-        } else {
-            return InitiateOutcome::DeviceNotFound(format!(
-                "Device '{app_instance_id}' was not found nearby. Make sure CrossPaste is running on it and both are on the same network."
-            ));
         }
 
         let Some(resolved) = self.await_pairable_state(app_instance_id).await else {
