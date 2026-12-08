@@ -1304,19 +1304,25 @@ public sealed partial class CrossPasteMainWindow : Window
         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var row = new StackPanel
+        var row = new Grid
         {
-            Orientation = Orientation.Horizontal,
-            Spacing = 10,
+            ColumnSpacing = 10,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        row.Children.Add(new CrossPasteIconView
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var iconView = new CrossPasteIconView
         {
             Icon = icon,
             IconSize = iconSize,
             Foreground = ThemeBrushHelper.BrushFromArgb(fgArgb),
-        });
-        row.Children.Add(new TextBlock
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(iconView, 0);
+        row.Children.Add(iconView);
+
+        var titleText = new TextBlock
         {
             Text = title,
             FontFamily = ThemeBrushHelper.ResolveFontFamily(_settingsStore.Snapshot.Font),
@@ -1326,7 +1332,9 @@ public sealed partial class CrossPasteMainWindow : Window
             TextTrimming = TextTrimming.CharacterEllipsis,
             MaxLines = 1,
             VerticalAlignment = VerticalAlignment.Center,
-        });
+        };
+        Grid.SetColumn(titleText, 1);
+        row.Children.Add(titleText);
         Grid.SetColumn(row, 0);
         rowGrid.Children.Add(row);
 

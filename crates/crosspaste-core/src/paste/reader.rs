@@ -60,7 +60,7 @@ pub fn to_hex_string(item: &ColorPasteItem) -> String {
 fn file_names(item: &FilesPasteItem) -> String {
     item.relative_path_list
         .iter()
-        .map(|path| path.rsplit('/').next().unwrap_or(path))
+        .map(|path| path.rsplit(['/', '\\']).next().unwrap_or(path))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -96,5 +96,20 @@ mod tests {
 
         let rtf = PasteItem::Rtf(create::rtf(Vec::new(), r"{\rtf1 Hello}".into(), None));
         assert_eq!(get_raw(&rtf), r"{\rtf1 Hello}");
+    }
+
+    #[test]
+    fn file_summary_strips_both_posix_and_windows_path_prefixes() {
+        let item = PasteItem::Files(create::files(
+            Vec::new(),
+            None,
+            vec![
+                "peer/2026-12-08/1/report.pdf".into(),
+                r"peer\2026-12-08\2\说明.txt".into(),
+            ],
+            Default::default(),
+            None,
+        ));
+        assert_eq!(get_summary(&item), "report.pdf, 说明.txt");
     }
 }

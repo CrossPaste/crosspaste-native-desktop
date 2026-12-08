@@ -63,18 +63,75 @@ public static unsafe partial class RichTextRtfCodec
         char* lpWideCharStr,
         int cchWideChar);
 
+    /// Picks a 24-bit RGB value matching <paramref name="preferredArgb"/> (or nudged by 1 LSB if
+    /// an explicit foreground run in <paramref name="document"/> already uses that exact RGB) so
+    /// WinUI <c>RichEditBox</c> renders uncolored runs in the active theme ink instead of Win32
+    /// <c>COLOR_WINDOWTEXT</c> black in dark mode, while <see cref="FromRtf"/> maps those runs
+    /// cleanly back to <c>ForegroundArgb = null</c> without stripping explicit colors.
+    /// </summary>
+    public static uint ResolveAutoForegroundRgb(RichTextDocument? document, uint preferredArgb)
+    {
+        var explicitRgbs = new HashSet<uint>();
+        if (document is not null)
+        {
+            foreach (var paragraph in document.Paragraphs)
+            {
+                foreach (var run in paragraph.Runs)
+                {
+                    if (run.Style.ForegroundArgb is int raw)
+                    {
+                        var unsigned = unchecked((uint)raw);
+                        if (((unsigned >> 24) & 0xFF) != 0)
+                        {
+                            explicitRgbs.Add(unsigned & 0x00FF_FFFFu);
+                        }
+                    }
+                }
+            }
+        }
+
+        var preferred = preferredArgb & 0x00FF_FFFFu;
+        if (!explicitRgbs.Contains(preferred))
+        {
+            return preferred;
+        }
+
+        // Try minimal visually-indistinguishable 1..2-LSB channel nudges before scanning.
+        ReadOnlySpan<uint> masks = [0x0000_0001u, 0x0000_0100u, 0x0001_0000u, 0x0000_0002u, 0x0000_0200u, 0x0002_0000u];
+        foreach (var mask in masks)
+        {
+            var candidate = preferred ^ mask;
+            if (!explicitRgbs.Contains(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        for (uint delta = 1; delta < 0x00FF_FFFFu; delta++)
+        {
+            var candidate = (preferred + delta) & 0x00FF_FFFFu;
+            if (!explicitRgbs.Contains(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        return preferred;
+    }
+
     /// <summary>
     /// Serializes a <see cref="RichTextDocument"/> into compact RTF 1.x suitable for single-call
     /// bulk import into WinUI <c>RichEditBox</c>. Writes <c>\par</c> strictly between paragraphs
     /// (leaving the final end-of-document marker to the control) so repeated save round-trips
-    /// never append extra blank lines. Auto-colored runs use <c>\cf0</c> / <c>\highlight0</c>;
-    /// explicit colors use distinct non-zero <c>\colortbl</c> indices even when their RGB matches
-    /// the current theme's default ink or background color.
+    /// never append extra blank lines. Auto-colored runs use <c>\cf0</c> / <c>\highlight0</c> by
+    /// default, or an explicit collision-free <paramref name="autoForegroundRgb"/> entry when
+    /// supplied so <c>msftedit.dll</c> renders uncolored text in the active dark/light theme ink.
     /// </summary>
     public static string ToRtf(
         RichTextDocument? document,
         string? fontFamilyName = null,
-        double fontSizePt = DefaultFontSizePt)
+        double fontSizePt = DefaultFontSizePt,
+        uint? autoForegroundRgb = null)
     {
         var normalized = RichTextDocumentHelpers.Normalize(document);
 
@@ -83,18 +140,9 @@ public static unsafe partial class RichTextRtfCodec
         var colorIndexByRgb = new Dictionary<uint, int>();
         var palette = new List<uint>();
 
-        int RegisterColor(int? argb)
+        int RegisterRgb(uint rgb24)
         {
-            if (argb is not int raw)
-            {
-                return 0;
-            }
-            var unsigned = unchecked((uint)raw);
-            if (((unsigned >> 24) & 0xFF) == 0)
-            {
-                return 0;
-            }
-            var rgb = unsigned & 0x00FF_FFFFu;
+            var rgb = rgb24 & 0x00FF_FFFFu;
             if (!colorIndexByRgb.TryGetValue(rgb, out var idx))
             {
                 palette.Add(rgb);
@@ -104,12 +152,28 @@ public static unsafe partial class RichTextRtfCodec
             return idx;
         }
 
+        var autoFgIdx = autoForegroundRgb is uint autoRgb ? RegisterRgb(autoRgb) : 0;
+
+        int RegisterColor(int? argb, int defaultIdx)
+        {
+            if (argb is not int raw)
+            {
+                return defaultIdx;
+            }
+            var unsigned = unchecked((uint)raw);
+            if (((unsigned >> 24) & 0xFF) == 0)
+            {
+                return defaultIdx;
+            }
+            return RegisterRgb(unsigned);
+        }
+
         foreach (var paragraph in normalized.Paragraphs)
         {
             foreach (var run in paragraph.Runs)
             {
-                _ = RegisterColor(run.Style.ForegroundArgb);
-                _ = RegisterColor(run.Style.BackgroundArgb);
+                _ = RegisterColor(run.Style.ForegroundArgb, autoFgIdx);
+                _ = RegisterColor(run.Style.BackgroundArgb, 0);
             }
         }
 
@@ -136,7 +200,7 @@ public static unsafe partial class RichTextRtfCodec
         sb.Append('}');
 
         sb.Append(@"\viewkind4");
-        var paragraphPrefix = $@"\pard\plain\f0\fs{fontHalfPoints.ToString(CultureInfo.InvariantCulture)}\cf0\highlight0 ";
+        var paragraphPrefix = $@"\pard\plain\f0\fs{fontHalfPoints.ToString(CultureInfo.InvariantCulture)}\cf{autoFgIdx.ToString(CultureInfo.InvariantCulture)}\highlight0 ";
 
         for (var p = 0; p < normalized.Paragraphs.Length; p++)
         {
@@ -150,7 +214,7 @@ public static unsafe partial class RichTextRtfCodec
             var curItalic = false;
             var curUnderline = false;
             var curStrike = false;
-            var curFg = 0;
+            var curFg = autoFgIdx;
             var curBg = 0;
 
             foreach (var run in normalized.Paragraphs[p].Runs)
@@ -161,8 +225,8 @@ public static unsafe partial class RichTextRtfCodec
                 }
 
                 var style = run.Style;
-                var fgIdx = RegisterColor(style.ForegroundArgb);
-                var bgIdx = RegisterColor(style.BackgroundArgb);
+                var fgIdx = RegisterColor(style.ForegroundArgb, autoFgIdx);
+                var bgIdx = RegisterColor(style.BackgroundArgb, 0);
 
                 var wroteControl = false;
                 if (style.Bold != curBold)
@@ -225,7 +289,8 @@ public static unsafe partial class RichTextRtfCodec
         string? rtf,
         bool stripTrailingRichEditPar = true,
         int maxParagraphs = int.MaxValue,
-        int maxChars = int.MaxValue)
+        int maxChars = int.MaxValue,
+        uint? autoForegroundRgb = null)
     {
         if (string.IsNullOrWhiteSpace(rtf))
         {
@@ -319,6 +384,12 @@ public static unsafe partial class RichTextRtfCodec
             int? fg = s.ForegroundIndex > 0 && s.ForegroundIndex < colorTable.Count
                 ? colorTable[s.ForegroundIndex]
                 : null;
+            if (fg is int fgRaw
+                && autoForegroundRgb is uint autoRgb
+                && (unchecked((uint)fgRaw) & 0x00FF_FFFFu) == (autoRgb & 0x00FF_FFFFu))
+            {
+                fg = null;
+            }
             int? bg = s.BackgroundIndex > 0 && s.BackgroundIndex < colorTable.Count
                 ? colorTable[s.BackgroundIndex]
                 : null;

@@ -661,6 +661,37 @@ public sealed class BubbleEditorTests
         Assert.True(secondSaved);
     }
 
+    [Fact]
+    public void RichTextRtfCodec_AutoForegroundRgb_RendersUncoloredRunsAndPreservesExplicitThemeColor()
+    {
+        const uint darkInkArgb = 0xFFE6_E1E5u;
+        const int explicitThemeInk = unchecked((int)darkInkArgb);
+        const int explicitBlue = unchecked((int)0xFF25_63EBu);
+
+        var doc = new RichTextDocument([
+            new RichTextParagraph([
+                new RichTextRun("Uncolored ", new RichTextStyle(true, false, false, false, null, null)),
+                new RichTextRun("ExplicitInk ", new RichTextStyle(false, false, false, false, explicitThemeInk, null)),
+                new RichTextRun("Blue", new RichTextStyle(false, false, false, false, explicitBlue, null)),
+            ]),
+        ]);
+
+        var autoRgb = RichTextRtfCodec.ResolveAutoForegroundRgb(doc, darkInkArgb);
+        Assert.NotEqual(darkInkArgb & 0x00FF_FFFFu, autoRgb);
+
+        var rtf = RichTextRtfCodec.ToRtf(doc, "Segoe UI", autoForegroundRgb: autoRgb);
+        Assert.DoesNotContain(@"\cf0", rtf);
+
+        var roundTripped = RichTextRtfCodec.FromRtf(rtf, stripTrailingRichEditPar: false, autoForegroundRgb: autoRgb);
+        Assert.Single(roundTripped.Paragraphs);
+        var runs = roundTripped.Paragraphs[0].Runs;
+        Assert.Equal(3, runs.Length);
+        Assert.Null(runs[0].Style.ForegroundArgb);
+        Assert.True(runs[0].Style.Bold);
+        Assert.Equal(explicitThemeInk, runs[1].Style.ForegroundArgb);
+        Assert.Equal(explicitBlue, runs[2].Style.ForegroundArgb);
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 2000)
     {
         var deadline = Environment.TickCount64 + timeoutMs;
