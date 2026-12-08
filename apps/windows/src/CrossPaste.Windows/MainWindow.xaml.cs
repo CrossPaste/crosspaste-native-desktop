@@ -4151,7 +4151,7 @@ public sealed partial class MainWindow : Window
                 _historyStore.GetRelativeTimeLabel(detail.Id),
                 _palette,
                 _localeStore,
-                _dispatcher,
+                DispatcherQueue,
                 onCopy: id => _ = HandleCopyPasteAsync(id),
                 onPaste: (id, mode) => TriggerPaste(id, mode),
                 onToggleTagAsync: (id, tagId) => _historyStore.TogglePasteTagAsync(id, tagId),
