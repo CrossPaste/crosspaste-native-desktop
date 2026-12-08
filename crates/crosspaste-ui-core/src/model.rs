@@ -1,6 +1,7 @@
 use crosspaste_app::SyncStartupState;
 use crosspaste_core::paste::{
     PasteCoordinate, PasteData, PasteItem, PasteTag, PasteType, paste_state, properties, reader,
+    search_content,
 };
 use crosspaste_storage::paste::files::{
     external_folder_name, get_file_paths, url_rendering_file_path,
@@ -263,9 +264,14 @@ impl PasteCardViewModel {
             Some(PasteItem::Files(files) | PasteItem::Images(files)) => {
                 files.file_info_tree_map.keys().next().cloned().or_else(|| {
                     files.relative_path_list.first().and_then(|rel| {
-                        std::path::Path::new(rel)
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
+                        let candidate = if files.base_path.is_some() {
+                            rel.rsplit('/').next()
+                        } else {
+                            rel.rsplit(['/', '\\']).next()
+                        };
+                        candidate
+                            .filter(|name| !name.is_empty())
+                            .map(ToOwned::to_owned)
                     })
                 })
             }
@@ -563,12 +569,11 @@ impl HistoryQuery {
     }
 
     pub fn to_paste_search(&self) -> PasteSearch {
-        let search_terms: Vec<String> = self
-            .search_text
-            .split_whitespace()
-            .filter(|term| !term.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
+        let search_terms = if self.search_text.trim().is_empty() {
+            Vec::new()
+        } else {
+            search_content::create_search_terms(&self.search_text)
+        };
         let paste_type_list: Vec<i32> = self
             .kind_filter
             .iter()
@@ -771,5 +776,106 @@ mod tests {
         assert!(preview_html.contains("Item 0"));
         assert!(preview_html.contains("<b>"));
         assert_eq!(card.rich_background_argb, Some(0xFF1E_1E1E_u32 as i32));
+    }
+
+    #[test]
+    fn history_query_segments_cjk_search_terms_like_fts_index() {
+        let query = HistoryQuery {
+            search_text: "富文本同步".into(),
+            ..HistoryQuery::default()
+        };
+        let search = query.to_paste_search();
+        assert_eq!(
+            search.search_terms,
+            search_content::create_search_terms("富文本同步")
+        );
+        assert!(
+            search.search_terms.len() > 1,
+            "multi-word CJK query must be dictionary-segmented for FTS5 matching"
+        );
+    }
+
+    #[test]
+    fn windows_backslash_relative_path_extracts_clean_primary_file_name() {
+        use crosspaste_core::paste::{PasteCollection, create};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = UserDataPathProvider::new(dir.path().to_path_buf());
+        let files_item = create::files(
+            vec!["application/x-file-list".into()],
+            None,
+            vec![
+                r"LIVE-WIN\2026-12-08\21\winnative2mac_1_35mb.bin".into(),
+                r"LIVE-WIN\2026-12-08\21\说明-winNative2mac.txt".into(),
+            ],
+            Default::default(),
+            None,
+        );
+        let paste = PasteData {
+            id: 21,
+            app_instance_id: "LIVE-WIN".into(),
+            paste_appear_item: Some(PasteItem::Files(files_item)),
+            paste_collection: PasteCollection {
+                paste_items: Vec::new(),
+            },
+            paste_type: PasteType::FILE.code,
+            size: 1_415_785,
+            hash: "winfiles".into(),
+            create_time: 1_700_000_000_000,
+            paste_state: paste_state::LOADED,
+            remote: false,
+            source: Some("Explorer".into()),
+            favorite: false,
+            paste_search_content: None,
+        };
+
+        let card = PasteCardViewModel::from_paste_data(&paste, &paths);
+        assert_eq!(
+            card.primary_file_name.as_deref(),
+            Some("winnative2mac_1_35mb.bin")
+        );
+        assert_eq!(
+            card.preview,
+            "winnative2mac_1_35mb.bin, 说明-winNative2mac.txt"
+        );
+    }
+
+    #[test]
+    fn reference_file_with_literal_backslash_preserves_original_name() {
+        use crosspaste_core::paste::{PasteCollection, create};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = UserDataPathProvider::new(dir.path().to_path_buf());
+        let files_item = create::files(
+            vec!["application/x-file-list".into()],
+            Some("/tmp/downloads".into()),
+            vec![r"client\invoice.pdf".into(), r"vendor\invoice.pdf".into()],
+            Default::default(),
+            None,
+        );
+        let paste = PasteData {
+            id: 22,
+            app_instance_id: "mac-local".into(),
+            paste_appear_item: Some(PasteItem::Files(files_item)),
+            paste_collection: PasteCollection {
+                paste_items: Vec::new(),
+            },
+            paste_type: PasteType::FILE.code,
+            size: 40_000_000,
+            hash: "reffiles".into(),
+            create_time: 1_700_000_000_000,
+            paste_state: paste_state::LOADED,
+            remote: false,
+            source: Some("Finder".into()),
+            favorite: false,
+            paste_search_content: None,
+        };
+
+        let card = PasteCardViewModel::from_paste_data(&paste, &paths);
+        assert_eq!(
+            card.primary_file_name.as_deref(),
+            Some(r"client\invoice.pdf")
+        );
+        assert_eq!(card.preview, r"client\invoice.pdf, vendor\invoice.pdf");
     }
 }

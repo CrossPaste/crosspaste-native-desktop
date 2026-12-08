@@ -76,6 +76,7 @@ internal sealed class BubbleEditorWindow : Window
     private string? _richProgrammaticBaselinePlainText;
     private bool _richAppliedThemeIsDark;
     private uint _richAppliedTextArgb;
+    private uint? _richAutoForegroundRgb;
     private string? _richAppliedFontUri;
     private int _richPendingCaretPosition;
     private bool _suppressRichTextChanged;
@@ -829,6 +830,7 @@ internal sealed class BubbleEditorWindow : Window
         _richHasSessionBaseline = false;
         _richHasPendingReadback = false;
         _richProgrammaticBaselinePlainText = null;
+        _richAutoForegroundRgb = null;
         _richAppliedThemeIsDark = false;
         _richAppliedTextArgb = 0;
         _richAppliedFontUri = null;
@@ -1195,6 +1197,7 @@ internal sealed class BubbleEditorWindow : Window
         _richHasSessionBaseline = false;
         _richHasPendingReadback = false;
         _richProgrammaticBaselinePlainText = null;
+        _richAutoForegroundRgb = null;
         _richPendingCaretPosition = 0;
         _richHistory = new EditHistoryStack<RichTextDocument>(
             initialDoc,
@@ -1283,6 +1286,8 @@ internal sealed class BubbleEditorWindow : Window
         _richAppliedFontUri = _fontUri;
 
         richEdit.PreviewKeyDown += RichEditBox_PreviewKeyDown;
+        richEdit.CopyingToClipboard += RichEditBox_CopyingToClipboard;
+        richEdit.CuttingToClipboard += RichEditBox_CuttingToClipboard;
         richEdit.Loaded += (_, _) =>
         {
             if (_richEditBox != richEdit || _store.Session is null)
@@ -1299,11 +1304,12 @@ internal sealed class BubbleEditorWindow : Window
                 richEdit.IsReadOnly = false;
                 try
                 {
-                    RichEditDocumentAdapter.LoadDocument(
+                    _richAutoForegroundRgb = RichEditDocumentAdapter.LoadDocument(
                         richEdit,
                         docToLoad,
-                        FontUriHelper.FamilyNameFromUri(_fontUri));
-                    var loadedDoc = RichEditDocumentAdapter.ReadDocument(richEdit);
+                        FontUriHelper.FamilyNameFromUri(_fontUri),
+                        textArgb);
+                    var loadedDoc = RichEditDocumentAdapter.ReadDocument(richEdit, _richAutoForegroundRgb);
                     richEdit.Document.GetText(TextGetOptions.None, out var baselinePlain);
 
                     if (resetSessionBaseline)
@@ -1359,6 +1365,8 @@ internal sealed class BubbleEditorWindow : Window
         _richEditBox.TextChanged -= RichEditBox_TextChanged;
         _richEditBox.SelectionChanged -= RichEditBox_SelectionChanged;
         _richEditBox.PreviewKeyDown -= RichEditBox_PreviewKeyDown;
+        _richEditBox.CopyingToClipboard -= RichEditBox_CopyingToClipboard;
+        _richEditBox.CuttingToClipboard -= RichEditBox_CuttingToClipboard;
         _richEditBox = null;
     }
 
@@ -1382,7 +1390,7 @@ internal sealed class BubbleEditorWindow : Window
             _richEditBox.Document.GetText(TextGetOptions.None, out var currentPlain);
             if (string.Equals(currentPlain ?? string.Empty, baseline, StringComparison.Ordinal))
             {
-                var updated = RichEditDocumentAdapter.ReadDocument(_richEditBox);
+                var updated = RichEditDocumentAdapter.ReadDocument(_richEditBox, _richAutoForegroundRgb);
                 if (_richCurrentDocument is not null
                     && RichTextDocumentComparer.Instance.Equals(updated, _richCurrentDocument))
                 {
@@ -1414,6 +1422,97 @@ internal sealed class BubbleEditorWindow : Window
         if (!_suppressRichTextChanged)
         {
             UpdateRichFormatButtonHighlights();
+        }
+    }
+
+    private void RichEditBox_CopyingToClipboard(
+        RichEditBox sender,
+        TextControlCopyingToClipboardEventArgs args)
+    {
+        if (TryWriteSanitizedRichSelectionToClipboard(sender))
+        {
+            args.Handled = true;
+        }
+    }
+
+    private void RichEditBox_CuttingToClipboard(
+        RichEditBox sender,
+        TextControlCuttingToClipboardEventArgs args)
+    {
+        if (_store.IsSaving || sender.IsReadOnly)
+        {
+            args.Handled = true;
+            return;
+        }
+
+        if (!TryWriteSanitizedRichSelectionToClipboard(sender))
+        {
+            return;
+        }
+
+        args.Handled = true;
+        if (_richHasPendingReadback)
+        {
+            FlushPendingRichReadback(pushToHistory: true);
+        }
+
+        _suppressRichTextChanged = true;
+        try
+        {
+            sender.Document.Selection.SetText(TextSetOptions.None, string.Empty);
+        }
+        finally
+        {
+            _suppressRichTextChanged = false;
+        }
+
+        SyncLiveRichDocumentFromControl(pushToHistory: true);
+        UpdateToolbarButtonStates();
+    }
+
+    /// <summary>
+    /// Copies the selected rich text to the system clipboard with the editor's temporary
+    /// auto-foreground display color stripped back to <c>\cf0</c> so pasting into light/dark
+    /// target applications never leaks theme-colored text.
+    /// </summary>
+    private bool TryWriteSanitizedRichSelectionToClipboard(RichEditBox editor)
+    {
+        if (_richAutoForegroundRgb is not uint autoRgb)
+        {
+            return false;
+        }
+
+        var selection = editor.Document.Selection;
+        if (selection.StartPosition == selection.EndPosition)
+        {
+            return false;
+        }
+
+        selection.GetText(TextGetOptions.UseCrlf, out var plainText);
+        selection.GetText(TextGetOptions.FormatRtf, out var rawRtf);
+        var sanitizedRtf = RichTextRtfCodec.StripAutoForegroundFromRtf(rawRtf, autoRgb);
+
+        try
+        {
+            var package = new DataPackage
+            {
+                RequestedOperation = DataPackageOperation.Copy,
+            };
+            if (!string.IsNullOrEmpty(plainText))
+            {
+                package.SetText(plainText);
+            }
+            if (!string.IsNullOrEmpty(sanitizedRtf))
+            {
+                package.SetRtf(sanitizedRtf);
+            }
+            Clipboard.SetContent(package);
+            Clipboard.Flush();
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -1548,7 +1647,7 @@ internal sealed class BubbleEditorWindow : Window
         CancelRichDebounce();
         _richHasPendingReadback = false;
 
-        var updated = RichEditDocumentAdapter.ReadDocument(_richEditBox);
+        var updated = RichEditDocumentAdapter.ReadDocument(_richEditBox, _richAutoForegroundRgb);
         if (_richCurrentDocument is null
             || !RichTextDocumentComparer.Instance.Equals(updated, _richCurrentDocument))
         {
@@ -1593,7 +1692,7 @@ internal sealed class BubbleEditorWindow : Window
             CancelRichDebounce();
             _richHasPendingReadback = false;
             _richProgrammaticBaselinePlainText = null;
-            var updated = RichEditDocumentAdapter.ReadDocument(_richEditBox);
+            var updated = RichEditDocumentAdapter.ReadDocument(_richEditBox, _richAutoForegroundRgb);
             _richHistory?.ClearRedo();
             _richCurrentDocument = updated;
             _richHistory?.Push(updated);
@@ -1671,10 +1770,11 @@ internal sealed class BubbleEditorWindow : Window
         try
         {
             var prevStart = _richEditBox.Document.Selection.StartPosition;
-            RichEditDocumentAdapter.LoadDocument(
+            _richAutoForegroundRgb = RichEditDocumentAdapter.LoadDocument(
                 _richEditBox,
                 doc,
-                FontUriHelper.FamilyNameFromUri(_fontUri));
+                FontUriHelper.FamilyNameFromUri(_fontUri),
+                _richAppliedTextArgb);
             _richEditBox.Document.GetText(TextGetOptions.None, out var fullText);
             _richProgrammaticBaselinePlainText = fullText ?? string.Empty;
             var maxPos = Math.Max(0, (fullText?.Length ?? 1) - 1);

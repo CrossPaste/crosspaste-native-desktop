@@ -661,6 +661,63 @@ public sealed class BubbleEditorTests
         Assert.True(secondSaved);
     }
 
+    [Fact]
+    public void RichTextRtfCodec_AutoForegroundRgb_RendersUncoloredRunsAndPreservesExplicitThemeColor()
+    {
+        const uint darkInkArgb = 0xFFE6_E1E5u;
+        const int explicitThemeInk = unchecked((int)darkInkArgb);
+        const int explicitBlue = unchecked((int)0xFF25_63EBu);
+
+        var doc = new RichTextDocument([
+            new RichTextParagraph([
+                new RichTextRun("Uncolored ", new RichTextStyle(true, false, false, false, null, null)),
+                new RichTextRun("ExplicitInk ", new RichTextStyle(false, false, false, false, explicitThemeInk, null)),
+                new RichTextRun("Blue", new RichTextStyle(false, false, false, false, explicitBlue, null)),
+            ]),
+        ]);
+
+        var autoRgb = RichTextRtfCodec.ResolveAutoForegroundRgb(doc, darkInkArgb);
+        Assert.NotEqual(darkInkArgb & 0x00FF_FFFFu, autoRgb);
+
+        var rtf = RichTextRtfCodec.ToRtf(doc, "Segoe UI", autoForegroundRgb: autoRgb);
+        Assert.DoesNotContain(@"\cf0", rtf);
+
+        var roundTripped = RichTextRtfCodec.FromRtf(rtf, stripTrailingRichEditPar: false, autoForegroundRgb: autoRgb);
+        Assert.Single(roundTripped.Paragraphs);
+        var runs = roundTripped.Paragraphs[0].Runs;
+        Assert.Equal(3, runs.Length);
+        Assert.Null(runs[0].Style.ForegroundArgb);
+        Assert.True(runs[0].Style.Bold);
+        Assert.Equal(explicitThemeInk, runs[1].Style.ForegroundArgb);
+        Assert.Equal(explicitBlue, runs[2].Style.ForegroundArgb);
+    }
+
+    [Fact]
+    public void RichTextRtfCodec_StripAutoForegroundFromRtf_ResetsTemporaryInkWithoutTouchingExplicitColorsOrLiterals()
+    {
+        const uint tempInkRgb = 0x00FA_FAFAu;
+        const string msftRtf =
+            @"{\rtf1\ansi\ansicpg936\deff0"
+            + @"{\colortbl ;\red250\green250\blue250;\red37\green99\blue235;\red0\green0\blue0;\red1\green2\blue3;\red4\green5\blue6;\red7\green8\blue9;\red10\green11\blue12;\red13\green14\blue15;\red16\green17\blue18;\red19\green20\blue21;}"
+            + @"\viewkind4\uc1\pard\f0\fs22\cf1\b AutoText\b0  \cf2 BlueText \cf10 TenthColor \\cf1 literal\par}";
+
+        var sanitized = RichTextRtfCodec.StripAutoForegroundFromRtf(msftRtf, tempInkRgb);
+
+        Assert.Contains(@"\cf0\b AutoText", sanitized);
+        Assert.Contains(@"\cf2 BlueText", sanitized);
+        Assert.Contains(@"\cf10 TenthColor", sanitized);
+        Assert.Contains(@"\\cf1 literal", sanitized);
+        Assert.DoesNotContain(@"\cf1\b", sanitized);
+
+        // Verify parsed result keeps explicit colors and maps stripped auto color to null.
+        var parsed = RichTextRtfCodec.FromRtf(sanitized, stripTrailingRichEditPar: true);
+        var runs = parsed.Paragraphs[0].Runs;
+        Assert.Null(runs[0].Style.ForegroundArgb);
+        Assert.Equal("AutoText", runs[0].Text);
+        Assert.Equal(unchecked((int)0xFF25_63EBu), runs[2].Style.ForegroundArgb);
+        Assert.Equal(unchecked((int)0xFF13_1415u), runs[3].Style.ForegroundArgb);
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 2000)
     {
         var deadline = Environment.TickCount64 + timeoutMs;

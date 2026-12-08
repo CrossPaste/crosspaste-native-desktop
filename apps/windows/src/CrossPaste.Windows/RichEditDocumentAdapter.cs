@@ -21,17 +21,27 @@ internal static class RichEditDocumentAdapter
     /// import so large highlighted documents open without UI stalls and preserve explicit vs. auto
     /// colors accurately.
     /// </summary>
-    public static void LoadDocument(
+    public static uint? LoadDocument(
         RichEditBox editor,
         RichTextDocument document,
-        string? fontFamilyName)
+        string? fontFamilyName,
+        uint? defaultTextArgb = null)
     {
-        var rtf = RichTextRtfCodec.ToRtf(document, fontFamilyName);
+        uint? autoForegroundRgb = defaultTextArgb is uint argb
+            ? RichTextRtfCodec.ResolveAutoForegroundRgb(document, argb)
+            : null;
+        var rtf = RichTextRtfCodec.ToRtf(document, fontFamilyName, autoForegroundRgb: autoForegroundRgb);
         var doc = editor.Document;
 
         doc.BatchDisplayUpdates();
         try
         {
+            if (autoForegroundRgb is uint rgb)
+            {
+                var defaultFormat = doc.GetDefaultCharacterFormat();
+                defaultFormat.ForegroundColor = ThemeBrushHelper.ColorFromArgb(0xFF00_0000u | rgb);
+                doc.SetDefaultCharacterFormat(defaultFormat);
+            }
             doc.SetText(TextSetOptions.FormatRtf, rtf);
             doc.Selection.SetRange(0, 0);
         }
@@ -39,13 +49,15 @@ internal static class RichEditDocumentAdapter
         {
             doc.ApplyDisplayUpdates();
         }
+
+        return autoForegroundRgb;
     }
 
     /// <summary>
     /// Reads the current content and inline formatting of <paramref name="editor"/> back into a
     /// normalized <see cref="RichTextDocument"/> via single-call RTF export.
     /// </summary>
-    public static RichTextDocument ReadDocument(RichEditBox editor)
+    public static RichTextDocument ReadDocument(RichEditBox editor, uint? autoForegroundRgb = null)
     {
         var doc = editor.Document;
         doc.GetText(TextGetOptions.FormatRtf, out var rtf);
@@ -54,7 +66,10 @@ internal static class RichEditDocumentAdapter
             return RichTextDocumentHelpers.EmptyDocument();
         }
 
-        return RichTextRtfCodec.FromRtf(rtf, stripTrailingRichEditPar: true);
+        return RichTextRtfCodec.FromRtf(
+            rtf,
+            stripTrailingRichEditPar: true,
+            autoForegroundRgb: autoForegroundRgb);
     }
 
     /// <summary>
