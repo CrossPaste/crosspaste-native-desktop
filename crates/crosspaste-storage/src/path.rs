@@ -156,7 +156,10 @@ impl UserDataPathProvider {
             && !temp_meta.file_type().is_symlink()
         {
             let rtf_temp = temp_root.join(format!("{id}.rtf"));
-            if !protected_paths.contains(&rtf_temp)
+            let rtf_protected = protected_paths
+                .iter()
+                .any(|protected| is_inside(&rtf_temp, protected));
+            if !rtf_protected
                 && let Ok(file_meta) = std::fs::symlink_metadata(&rtf_temp)
                 && file_meta.is_file()
                 && !file_meta.file_type().is_symlink()

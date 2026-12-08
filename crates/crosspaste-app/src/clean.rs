@@ -1138,4 +1138,41 @@ mod tests {
                 .is_some()
         );
     }
+
+    #[test]
+    fn bulk_drain_of_external_file_references_reclaims_all_rows_without_touching_external_files() {
+        let f = Fixture::new(AppConfig::default());
+        let now = now_epoch_millis();
+        let external_dir = tempfile::tempdir().unwrap();
+        let external_file = external_dir.path().join("big-archive.zip");
+        fs::write(&external_file, b"external-bytes").unwrap();
+
+        for i in 0..1_000_i64 {
+            let ext_paste = PasteData {
+                app_instance_id: "local".into(),
+                paste_type: PasteType::FILE.code,
+                paste_appear_item: Some(PasteItem::Files(create::files(
+                    Vec::new(),
+                    Some(external_dir.path().to_string_lossy().into_owned()),
+                    vec!["big-archive.zip".into()],
+                    IndexMap::new(),
+                    None,
+                ))),
+                size: 14,
+                hash: format!("h-ext-bulk-{i}"),
+                create_time: now - 10_000 + i,
+                ..PasteData::default()
+            };
+            let id = f
+                .paste_dao
+                .create_paste_data(&ext_paste, Some(paste_state::LOADED))
+                .unwrap();
+            f.paste_dao.mark_delete_paste_data(id).unwrap();
+        }
+
+        let reclaimed = drain_delete_paste_tasks(&f.paste_dao, &f.task_dao).unwrap();
+        assert_eq!(reclaimed, 1_000);
+        assert!(external_file.exists());
+        assert!(f.paste_dao.get_deleted_paste_ids().unwrap().is_empty());
+    }
 }

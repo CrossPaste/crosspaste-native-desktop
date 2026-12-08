@@ -35,7 +35,6 @@ use crate::Database;
 use crate::database::immediate;
 use crate::path::{
     AppFileType, UserDataPathProvider, create_paste_relative_path, delete_path_under_except,
-    is_inside, owned_managed_relative_segments,
 };
 use crate::task::{PasteTaskExtraInfo, TaskBuilder, task_status, task_type};
 
@@ -1506,13 +1505,12 @@ WHERE id = :id",
         };
         let managed_refs = managed_reference_file_paths(&paste_data, &self.user_data_path_provider);
         let protected_paths = if !managed_refs.is_empty()
-            || paste_touches_managed_file_or_image_roots(&paste_data, &self.user_data_path_provider)
+            || paste_touches_managed_paths(&paste_data, &self.user_data_path_provider)
         {
             let conn = self.database.connection();
             active_managed_reference_paths(
                 &conn,
-                &paste_data,
-                &managed_refs,
+                paste_data.id,
                 &self.user_data_path_provider,
                 reclaim_cache.as_deref_mut(),
             )?
@@ -2278,82 +2276,54 @@ fn paste_data_from_row(row: &Row) -> Result<PasteData> {
 const BASE_PATH_JSON_FILTER: &str =
     "(pasteAppearItem LIKE '%basePath%' OR pasteCollection LIKE '%basePath%')";
 
-fn paste_touches_managed_file_or_image_roots(
-    paste_data: &PasteData,
-    provider: &UserDataPathProvider,
-) -> bool {
-    if paste_data
-        .appear_items()
-        .any(|item| matches!(item, PasteItem::Files(_) | PasteItem::Images(_)))
-    {
+/// Returns `true` when deleting `paste_data` may remove any file or directory inside managed
+/// storage (`files/`, `images/`, `opengraph/`, or an exported `<temp>/<id>.rtf` preview).
+///
+/// Plain text rows and external `basePath` file references that have no on-disk managed
+/// directories or exported RTF file return `false` so bulk deletion skips reference lookups.
+fn paste_touches_managed_paths(paste_data: &PasteData, provider: &UserDataPathProvider) -> bool {
+    if paste_data.appear_items().any(|item| {
+        matches!(
+            item,
+            PasteItem::Files(files) | PasteItem::Images(files) if files.base_path.is_none()
+        )
+    }) {
         return true;
     }
     if paste_data.id <= 0 {
         return false;
     }
     let coordinate_rel = create_paste_relative_path(&paste_data.paste_coordinate(), "_");
-    let Some(coordinate_dir) = Path::new(&coordinate_rel).parent() else {
-        return false;
-    };
-    [AppFileType::File, AppFileType::Image]
+    if let Some(coordinate_dir) = Path::new(&coordinate_rel).parent()
+        && [
+            AppFileType::File,
+            AppFileType::Image,
+            AppFileType::OpenGraph,
+        ]
         .into_iter()
         .any(|root_type| {
             std::fs::symlink_metadata(provider.resolve(root_type).join(coordinate_dir)).is_ok()
         })
-}
-
-/// Collects the managed `files/` and `images/` target paths that deleting `paste_data` may remove
-/// (its own managed paste directories plus any managed reference paths it holds).
-fn managed_deletion_targets(
-    paste_data: &PasteData,
-    managed_refs: &[(AppFileType, PathBuf)],
-    provider: &UserDataPathProvider,
-) -> Vec<PathBuf> {
-    let mut targets: Vec<PathBuf> = managed_refs.iter().map(|(_, p)| p.clone()).collect();
-    if paste_data.id > 0 {
-        let paste_coordinate = paste_data.paste_coordinate();
-        let coordinate_dir = Path::new(&create_paste_relative_path(&paste_coordinate, "_"))
-            .parent()
-            .map(Path::to_path_buf);
-        let stored_dirs = paste_data
-            .appear_items()
-            .filter_map(|item| match item {
-                PasteItem::Files(files) | PasteItem::Images(files) if files.base_path.is_none() => {
-                    Some(&files.relative_path_list)
-                }
-                _ => None,
-            })
-            .flatten()
-            .filter_map(|path| owned_managed_relative_segments(path, &paste_coordinate))
-            .map(|segments| segments[..3].iter().collect::<PathBuf>());
-        let mut rel_dirs: Vec<PathBuf> = Vec::new();
-        for dir in coordinate_dir.into_iter().chain(stored_dirs) {
-            if !rel_dirs.contains(&dir) {
-                rel_dirs.push(dir);
-            }
-        }
-        for root_type in [AppFileType::File, AppFileType::Image] {
-            let root = provider.resolve(root_type);
-            for rel_dir in &rel_dirs {
-                targets.push(root.join(rel_dir));
-            }
-        }
+    {
+        return true;
     }
-    targets
+    let rtf_temp = provider
+        .resolve(AppFileType::Temp)
+        .join(format!("{}.rtf", paste_data.id));
+    std::fs::symlink_metadata(&rtf_temp).is_ok()
 }
 
 /// Collects every resolved managed-storage file path referenced via explicit `basePath` by any
 /// other row that still holds its files: either active (`pasteState != -1`), or `DELETED` with an
 /// unexpired delayed-delete deadline (such as a Cut whose undo/clipboard window has not elapsed).
 ///
-/// `DELETED` candidate rows are checked against `PasteTaskEntity` only when their managed
-/// reference paths actually overlap the targets of `paste_data`, so unrelated bulk deletions never
-/// scan `PasteTaskEntity`. When `reclaim_cache` is supplied, overlapping checks reuse its
-/// incremental `taskId > max_task_id` index scan across the entire drain.
+/// `DELETED` candidates are filtered by delayed-delete deadline *before* decoding JSON or touching
+/// the filesystem, so bulk deletions with many queued `DELETED` reference rows never repeatedly
+/// decode or canonicalize non-Cut paths. When `reclaim_cache` is supplied, deadline checks reuse
+/// its incremental `taskId > max_task_id` primary-key range scan across the drain.
 fn active_managed_reference_paths(
     conn: &Connection,
-    paste_data: &PasteData,
-    managed_refs: &[(AppFileType, PathBuf)],
+    excluding_paste_id: i64,
     provider: &UserDataPathProvider,
     reclaim_cache: Option<&mut DeleteReclaimCache>,
 ) -> Result<Vec<PathBuf>> {
@@ -2364,7 +2334,7 @@ WHERE id != ?1
   AND {BASE_PATH_JSON_FILTER}"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([paste_data.id], |row| {
+    let rows = stmt.query_map([excluding_paste_id], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, i32>(1)?,
@@ -2372,27 +2342,12 @@ WHERE id != ?1
             row.get::<_, String>(3)?,
         ))
     })?;
-    let deletion_targets = managed_deletion_targets(paste_data, managed_refs, provider);
     let mut protected = Vec::new();
-    let mut overlapping_deleted: Vec<(i64, Vec<PathBuf>)> = Vec::new();
+    let mut deleted_candidates: Vec<(i64, Option<String>, String)> = Vec::new();
     for row in rows {
         let (row_id, state, appear_json, collection_json) = row?;
         if state == paste_state::DELETED {
-            let mut candidate_paths = Vec::new();
-            collect_managed_reference_paths(
-                appear_json.as_deref(),
-                &collection_json,
-                provider,
-                &mut candidate_paths,
-            );
-            let overlaps = candidate_paths.iter().any(|candidate| {
-                deletion_targets
-                    .iter()
-                    .any(|target| is_inside(candidate, target) || is_inside(target, candidate))
-            });
-            if overlaps {
-                overlapping_deleted.push((row_id, candidate_paths));
-            }
+            deleted_candidates.push((row_id, appear_json, collection_json));
             continue;
         }
         collect_managed_reference_paths(
@@ -2402,27 +2357,37 @@ WHERE id != ?1
             &mut protected,
         );
     }
-    if !overlapping_deleted.is_empty() {
+    if !deleted_candidates.is_empty() {
         let now = now_epoch_millis();
         if let Some(cache) = reclaim_cache {
             cache.refresh(conn)?;
-            for (row_id, candidate_paths) in overlapping_deleted {
+            for (row_id, appear_json, collection_json) in deleted_candidates {
                 if cache
                     .deadline(row_id)
                     .is_some_and(|deadline| deadline > now)
                 {
-                    protected.extend(candidate_paths);
+                    collect_managed_reference_paths(
+                        appear_json.as_deref(),
+                        &collection_json,
+                        provider,
+                        &mut protected,
+                    );
                 }
             }
         } else {
-            let candidate_ids: Vec<i64> = overlapping_deleted.iter().map(|(id, _)| *id).collect();
+            let candidate_ids: Vec<i64> = deleted_candidates.iter().map(|(id, _, _)| *id).collect();
             let deadlines = pending_delayed_delete_deadlines(conn, &candidate_ids)?;
-            for (row_id, candidate_paths) in overlapping_deleted {
+            for (row_id, appear_json, collection_json) in deleted_candidates {
                 if deadlines
                     .get(&row_id)
                     .is_some_and(|&deadline| deadline > now)
                 {
-                    protected.extend(candidate_paths);
+                    collect_managed_reference_paths(
+                        appear_json.as_deref(),
+                        &collection_json,
+                        provider,
+                        &mut protected,
+                    );
                 }
             }
         }
@@ -4819,50 +4784,42 @@ mod tests {
             .unwrap();
         f.dao.cut_paste_data(cut_ref_id, 60_000).unwrap();
 
-        // 2. Delete 100 text rows and 20 unrelated file rows with the cache: PasteTaskEntity must
-        //    never even be scanned (`cache.initialized == false`).
+        // 2. Delete 100 text rows and 50 external file reference rows with the cache:
+        //    PasteTaskEntity must never even be scanned (`cache.initialized == false`).
+        let external_dir = tempfile::tempdir().unwrap();
+        let external_file = external_dir.path().join("external.bin");
+        std::fs::write(&external_file, b"ext").unwrap();
         let mut cache = DeleteReclaimCache::new();
         for i in 0..100 {
             let tid = f.insert_with_state(&format!("txt-{i}"), paste_state::DELETED);
             f.dao.delete_paste_data_with_cache(tid, &mut cache).unwrap();
         }
-        for i in 0..20 {
-            let mut other = PasteData {
+        for i in 0..50 {
+            let ext_paste = PasteData {
                 app_instance_id: "local".into(),
                 paste_type: PasteType::FILE.code,
-                size: 1,
-                hash: format!("h-other-{i}"),
+                size: 3,
+                hash: format!("h-ext-{i}"),
                 create_time: day + i,
-                ..PasteData::default()
-            };
-            let oid = f
-                .dao
-                .create_paste_data(&other, Some(paste_state::DELETED))
-                .unwrap();
-            other.id = oid;
-            let rel = crate::path::create_paste_relative_path(&other.paste_coordinate(), "u.bin");
-            let path = f
-                .dao
-                .user_data_path_provider
-                .resolve(crate::path::AppFileType::File)
-                .join(&rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, b"x").unwrap();
-            other.paste_appear_item =
-                Some(PasteItem::Files(crosspaste_core::paste::create::files(
+                paste_appear_item: Some(PasteItem::Files(crosspaste_core::paste::create::files(
                     Vec::new(),
-                    None,
-                    vec![rel],
+                    Some(external_dir.path().to_string_lossy().into_owned()),
+                    vec!["external.bin".into()],
                     Default::default(),
                     None,
-                )));
-            f.dao.update_file_path(&other).unwrap();
-            f.dao.delete_paste_data_with_cache(oid, &mut cache).unwrap();
-            assert!(!path.exists());
+                ))),
+                ..PasteData::default()
+            };
+            let eid = f
+                .dao
+                .create_paste_data(&ext_paste, Some(paste_state::DELETED))
+                .unwrap();
+            f.dao.delete_paste_data_with_cache(eid, &mut cache).unwrap();
         }
+        assert!(external_file.exists(), "external file must stay intact");
         assert!(
             !cache.initialized,
-            "unrelated text and file deletions must not scan PasteTaskEntity"
+            "plain text and external file reference deletions must not scan PasteTaskEntity"
         );
 
         // 3. Deleting the overlapping owner initializes the cache once and preserves the file.
@@ -4906,5 +4863,89 @@ mod tests {
             .unwrap();
         assert!(!owner_file.exists());
         assert!(!owner_dir.exists());
+    }
+
+    #[test]
+    fn deleting_rtf_paste_preserves_exported_temp_file_referenced_by_active_or_unexpired_cut_paste()
+    {
+        let f = fixture();
+        let temp_root = f.dao.user_data_path_provider.resolve(AppFileType::Temp);
+        std::fs::create_dir_all(&temp_root).unwrap();
+
+        let make_rtf_with_temp = |body: &str, hash: &str| {
+            let paste = PasteData {
+                app_instance_id: "local".into(),
+                paste_type: PasteType::RTF.code,
+                paste_appear_item: Some(PasteItem::Rtf(crosspaste_core::paste::create::rtf(
+                    vec!["text/rtf".into()],
+                    body.into(),
+                    None,
+                ))),
+                size: body.len() as i64,
+                hash: hash.into(),
+                create_time: 1_700_000_000_000,
+                ..PasteData::default()
+            };
+            let id = f
+                .dao
+                .create_paste_data(&paste, Some(paste_state::LOADED))
+                .unwrap();
+            let rtf_path = temp_root.join(format!("{id}.rtf"));
+            std::fs::write(&rtf_path, body).unwrap();
+            (id, rtf_path)
+        };
+
+        let make_temp_ref = |file_name: String, hash: &str| {
+            let ref_paste = PasteData {
+                app_instance_id: "local".into(),
+                paste_type: PasteType::FILE.code,
+                paste_appear_item: Some(PasteItem::Files(crosspaste_core::paste::create::files(
+                    Vec::new(),
+                    Some(temp_root.to_string_lossy().into_owned()),
+                    vec![file_name],
+                    Default::default(),
+                    None,
+                ))),
+                size: 16,
+                hash: hash.into(),
+                create_time: 1_700_000_001_000,
+                ..PasteData::default()
+            };
+            f.dao
+                .create_paste_data(&ref_paste, Some(paste_state::LOADED))
+                .unwrap()
+        };
+
+        // 1. Exported RTF temp file referenced by an active history file entry must survive.
+        let (active_rtf_id, active_rtf_path) =
+            make_rtf_with_temp(r"{\rtf1 active}", "h-rtf-active");
+        let _active_ref_id = make_temp_ref(format!("{active_rtf_id}.rtf"), "h-ref-rtf-active");
+        f.dao.mark_delete_paste_data(active_rtf_id).unwrap();
+        f.dao.delete_paste_data(active_rtf_id).unwrap();
+        assert!(
+            active_rtf_path.exists(),
+            "exported RTF temp file referenced by an active file entry must not be deleted"
+        );
+
+        // 2. Exported RTF temp file referenced by an unexpired Cut file entry must also survive.
+        let (cut_rtf_id, cut_rtf_path) = make_rtf_with_temp(r"{\rtf1 cut}", "h-rtf-cut");
+        let cut_ref_id = make_temp_ref(format!("{cut_rtf_id}.rtf"), "h-ref-rtf-cut");
+        f.dao.cut_paste_data(cut_ref_id, 60_000).unwrap();
+        f.dao.mark_delete_paste_data(cut_rtf_id).unwrap();
+        f.dao.delete_paste_data(cut_rtf_id).unwrap();
+        assert!(
+            cut_rtf_path.exists(),
+            "exported RTF temp file referenced by an unexpired Cut entry must not be deleted"
+        );
+
+        // 3. Unreferenced exported RTF temp file is still removed cleanly.
+        let (unreferenced_rtf_id, unreferenced_rtf_path) =
+            make_rtf_with_temp(r"{\rtf1 unref}", "h-rtf-unref");
+        f.dao.mark_delete_paste_data(unreferenced_rtf_id).unwrap();
+        f.dao.delete_paste_data(unreferenced_rtf_id).unwrap();
+        assert!(
+            !unreferenced_rtf_path.exists(),
+            "unreferenced exported RTF temp file must still be deleted"
+        );
     }
 }
