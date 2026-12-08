@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crosspaste_core::paste::PasteType;
 use crosspaste_core::time::now_epoch_millis;
-use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::paste::{DeleteReclaimCache, SqlPasteDao};
 use crosspaste_storage::task::{PasteTaskExtraInfo, SqlTaskDao, task_type};
 use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::task::JoinHandle;
@@ -198,6 +198,7 @@ pub fn drain_delete_paste_tasks(
     task_dao: &SqlTaskDao,
 ) -> Result<usize, crosspaste_storage::Error> {
     let mut reclaimed = 0usize;
+    let mut reclaim_cache = DeleteReclaimCache::new();
     loop {
         let tasks = task_dao.get_pending_delete_paste_tasks(DELETE_DRAIN_BATCH)?;
         if tasks.is_empty() {
@@ -208,7 +209,9 @@ pub fn drain_delete_paste_tasks(
             if let Some(paste_id) = task.paste_data_id {
                 match paste_dao.get_delete_paste_data(paste_id) {
                     Ok(Some(_)) => {
-                        if let Err(err) = paste_dao.delete_paste_data(paste_id) {
+                        if let Err(err) =
+                            paste_dao.delete_paste_data_with_cache(paste_id, &mut reclaim_cache)
+                        {
                             warn!(task_id = task.task_id, paste_id, %err, "Failed to delete paste row during cleanup");
                             let _ = task_dao.failure_task(task.task_id, false, None);
                             continue;
@@ -1009,6 +1012,130 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn bulk_drain_preserves_unexpired_managed_file_cut_while_reclaiming_owner_and_many_rows() {
+        let f = Fixture::new(AppConfig::default());
+        let now = now_epoch_millis();
+
+        // Seed a file owner + an unexpired Cut reference copy sharing that managed file.
+        let owner_id = f
+            .paste_dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "local".into(),
+                    paste_type: PasteType::FILE.code,
+                    size: 6,
+                    hash: "h-bulk-owner".into(),
+                    create_time: now - 50_000,
+                    ..PasteData::default()
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+        let owner_coord = crosspaste_core::paste::PasteCoordinate {
+            id: owner_id,
+            app_instance_id: "local".into(),
+            create_time: now - 50_000,
+        };
+        let owner_rel =
+            crosspaste_storage::path::create_paste_relative_path(&owner_coord, "bulk.pdf");
+        let owner_file = f.provider.resolve(AppFileType::File).join(&owner_rel);
+        let owner_dir = owner_file.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&owner_dir).unwrap();
+        fs::write(&owner_file, b"shared").unwrap();
+        let mut owner_row = f
+            .paste_dao
+            .get_loaded_paste_data(owner_id)
+            .unwrap()
+            .unwrap();
+        owner_row.paste_appear_item = Some(PasteItem::Files(create::files(
+            Vec::new(),
+            None,
+            vec![owner_rel],
+            IndexMap::new(),
+            None,
+        )));
+        f.paste_dao.update_file_path(&owner_row).unwrap();
+
+        let make_ref = |hash: &str, ts: i64| PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::FILE.code,
+            size: 6,
+            hash: hash.into(),
+            create_time: ts,
+            paste_appear_item: Some(PasteItem::Files(create::files(
+                Vec::new(),
+                Some(owner_dir.to_string_lossy().into_owned()),
+                vec!["bulk.pdf".into()],
+                IndexMap::new(),
+                None,
+            ))),
+            ..PasteData::default()
+        };
+        let cut_ref_id = f
+            .paste_dao
+            .create_paste_data(
+                &make_ref("h-bulk-cut-ref", now - 40_000),
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+        f.paste_dao.cut_paste_data(cut_ref_id, 60_000).unwrap();
+
+        // Queue owner + 10 sibling reference copies + 500 text rows for bulk reclamation.
+        f.paste_dao.mark_delete_paste_data(owner_id).unwrap();
+        for i in 0..10_i64 {
+            let sid = f
+                .paste_dao
+                .create_paste_data(
+                    &make_ref(&format!("h-bulk-sib-{i}"), now - 30_000 + i),
+                    Some(paste_state::LOADED),
+                )
+                .unwrap();
+            f.paste_dao.mark_delete_paste_data(sid).unwrap();
+        }
+        for i in 0..500_i64 {
+            let tid = f
+                .paste_dao
+                .create_paste_data(
+                    &PasteData {
+                        app_instance_id: "local".into(),
+                        paste_type: PasteType::TEXT.code,
+                        paste_appear_item: Some(PasteItem::Text(create::text(
+                            Vec::new(),
+                            format!("text-{i}"),
+                            None,
+                        ))),
+                        size: 8,
+                        hash: format!("h-bulk-txt-{i}"),
+                        create_time: now - 20_000 + i,
+                        ..PasteData::default()
+                    },
+                    Some(paste_state::LOADED),
+                )
+                .unwrap();
+            f.paste_dao.mark_delete_paste_data(tid).unwrap();
+        }
+
+        let reclaimed = drain_delete_paste_tasks(&f.paste_dao, &f.task_dao).unwrap();
+        assert_eq!(reclaimed, 511);
+        assert!(
+            owner_file.exists(),
+            "unexpired Cut managed file must survive bulk drain"
+        );
+        assert!(
+            f.paste_dao
+                .get_delete_paste_data(owner_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            f.paste_dao
+                .get_delete_paste_data(cut_ref_id)
+                .unwrap()
+                .is_some()
         );
     }
 }

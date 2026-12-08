@@ -8,8 +8,8 @@ mod tag_dao;
 
 pub use icon::SourceIcon;
 pub use paste_dao::{
-    FileReceivePrepare, LivePasteReceipt, PasteCursor, PastePage, PasteResourceInfo, PasteSearch,
-    RawPasteSnapshot, SqlPasteDao, rewrite_managed_base_paths,
+    DeleteReclaimCache, FileReceivePrepare, LivePasteReceipt, PasteCursor, PastePage,
+    PasteResourceInfo, PasteSearch, RawPasteSnapshot, SqlPasteDao, rewrite_managed_base_paths,
 };
 pub use tag_dao::{SqlPasteTagDao, SwitchPinOutcome};
 

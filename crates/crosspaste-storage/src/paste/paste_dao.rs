@@ -33,7 +33,10 @@ use super::files::{
 use super::{in_list, paste_search_fts_query};
 use crate::Database;
 use crate::database::immediate;
-use crate::path::{UserDataPathProvider, delete_path_under_except};
+use crate::path::{
+    AppFileType, UserDataPathProvider, create_paste_relative_path, delete_path_under_except,
+    is_inside, owned_managed_relative_segments,
+};
 use crate::task::{PasteTaskExtraInfo, TaskBuilder, task_status, task_type};
 
 const DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
@@ -58,6 +61,117 @@ const SEARCH_FILTERS: &str = "CASE WHEN :appInstanceId IS NOT NULL
         )
         ELSE TRUE
     END";
+
+/// Per-drain incremental cache of latest delayed-delete deadlines for `PasteState::DELETED` rows,
+/// avoiding repeated full-table scans of `PasteTaskEntity` during bulk reclamation.
+///
+/// Lazily initializes on the first deletion that actually overlaps a `DELETED` managed file
+/// reference (or a `DELETED` original owner), and tracks the highest `taskId` observed so
+/// subsequent checks only read newly inserted tasks via `INTEGER PRIMARY KEY (taskId > ?)`.
+#[derive(Debug, Default)]
+pub struct DeleteReclaimCache {
+    initialized: bool,
+    max_task_id: i64,
+    deadlines: HashMap<i64, i64>,
+}
+
+impl DeleteReclaimCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn refresh(&mut self, conn: &Connection) -> Result<()> {
+        if !self.initialized {
+            let latest_task_id: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(taskId), 0) FROM PasteTaskEntity",
+                [],
+                |row| row.get(0),
+            )?;
+            let sql = format!(
+                "SELECT t.pasteDataId, t.taskType, t.extraInfo
+FROM PasteTaskEntity t
+CROSS JOIN PasteDataEntity p ON p.id = t.pasteDataId
+WHERE p.pasteState = {}
+  AND t.taskType IN ({}, {})
+ORDER BY t.taskId DESC",
+                paste_state::DELETED,
+                task_type::DELETE_PASTE_TASK,
+                task_type::DELAYED_DELETE_PASTE_TASK,
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i32>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut seen = HashSet::new();
+            self.deadlines.clear();
+            for row in rows {
+                let (paste_data_id, task_kind, extra_info) = row?;
+                if !seen.insert(paste_data_id) {
+                    continue;
+                }
+                if task_kind == task_type::DELAYED_DELETE_PASTE_TASK
+                    && let Ok(PasteTaskExtraInfo::DelayedDelete(info)) =
+                        PasteTaskExtraInfo::from_json(&extra_info)
+                {
+                    self.deadlines.insert(paste_data_id, info.execute_after);
+                }
+            }
+            self.max_task_id = latest_task_id;
+            self.initialized = true;
+            return Ok(());
+        }
+
+        // Incremental delta using `INTEGER PRIMARY KEY (taskId > ?)` so concurrent Cuts or
+        // immediate deletes are reflected immediately without re-scanning `PasteTaskEntity`.
+        let sql = format!(
+            "SELECT taskId, pasteDataId, taskType, extraInfo
+FROM PasteTaskEntity
+WHERE taskId > ?1
+  AND taskType IN ({}, {})
+ORDER BY taskId ASC",
+            task_type::DELETE_PASTE_TASK,
+            task_type::DELAYED_DELETE_PASTE_TASK,
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([self.max_task_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, i32>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (task_id, paste_data_id, task_kind, extra_info) = row?;
+            if task_id > self.max_task_id {
+                self.max_task_id = task_id;
+            }
+            let Some(paste_data_id) = paste_data_id else {
+                continue;
+            };
+            if task_kind == task_type::DELAYED_DELETE_PASTE_TASK {
+                if let Ok(PasteTaskExtraInfo::DelayedDelete(info)) =
+                    PasteTaskExtraInfo::from_json(&extra_info)
+                {
+                    self.deadlines.insert(paste_data_id, info.execute_after);
+                } else {
+                    self.deadlines.remove(&paste_data_id);
+                }
+            } else {
+                self.deadlines.remove(&paste_data_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn deadline(&self, paste_id: i64) -> Option<i64> {
+        self.deadlines.get(&paste_id).copied()
+    }
+}
 
 /// The filters of a paste search (Kotlin `searchPasteData` parameters).
 #[derive(Debug, Clone)]
@@ -1365,22 +1479,51 @@ WHERE id = :id",
     /// managed storage and its tag links. A row not marked deleted is left alone.
     ///
     /// Managed files still referenced via `basePath` by another active (`pasteState != -1`) row
-    /// are preserved until the last active reference is deleted, at which point orphaned managed
-    /// files whose original owner row is already gone are reclaimed.
+    /// or unexpired Cut row are preserved until the last reference is deleted, at which point
+    /// orphaned managed files whose original owner row is already gone are reclaimed.
     pub fn delete_paste_data(&self, id: i64) -> Result<()> {
+        self.delete_paste_data_inner(id, None)
+    }
+
+    /// Like [`Self::delete_paste_data`], reusing a caller-owned [`DeleteReclaimCache`] across a
+    /// bulk cleanup pass so overlapping unexpired Cut deadlines are tracked incrementally instead
+    /// of re-scanning `PasteTaskEntity` for every row.
+    pub fn delete_paste_data_with_cache(
+        &self,
+        id: i64,
+        reclaim_cache: &mut DeleteReclaimCache,
+    ) -> Result<()> {
+        self.delete_paste_data_inner(id, Some(reclaim_cache))
+    }
+
+    fn delete_paste_data_inner(
+        &self,
+        id: i64,
+        mut reclaim_cache: Option<&mut DeleteReclaimCache>,
+    ) -> Result<()> {
         let Some(paste_data) = self.get_delete_paste_data(id)? else {
             return Ok(());
         };
-        let protected_paths = {
+        let managed_refs = managed_reference_file_paths(&paste_data, &self.user_data_path_provider);
+        let protected_paths = if !managed_refs.is_empty()
+            || paste_touches_managed_file_or_image_roots(&paste_data, &self.user_data_path_provider)
+        {
             let conn = self.database.connection();
-            active_managed_reference_paths(&conn, id, &self.user_data_path_provider)?
+            active_managed_reference_paths(
+                &conn,
+                &paste_data,
+                &managed_refs,
+                &self.user_data_path_provider,
+                reclaim_cache.as_deref_mut(),
+            )?
+        } else {
+            Vec::new()
         };
         clear_paste_data_except(&paste_data, &self.user_data_path_provider, &protected_paths);
 
         // If this row was a reference copy pointing into managed storage and its original owner
         // row is already gone (and not held by an unexpired Cut) with no other active references
         // left, reclaim those orphaned files.
-        let managed_refs = managed_reference_file_paths(&paste_data, &self.user_data_path_provider);
         if !managed_refs.is_empty() {
             let conn = self.database.connection();
             let now = now_epoch_millis();
@@ -1402,9 +1545,18 @@ WHERE id = :id",
                     .optional()?;
                 let owner_still_holds_files = match owner_state {
                     Some(state) if state != paste_state::DELETED => true,
-                    Some(_) => pending_delayed_delete_deadlines(&conn, &[owner_id])?
-                        .get(&owner_id)
-                        .is_some_and(|&deadline| deadline > now),
+                    Some(_) => {
+                        if let Some(cache) = reclaim_cache.as_deref_mut() {
+                            cache.refresh(&conn)?;
+                            cache
+                                .deadline(owner_id)
+                                .is_some_and(|deadline| deadline > now)
+                        } else {
+                            pending_delayed_delete_deadlines(&conn, &[owner_id])?
+                                .get(&owner_id)
+                                .is_some_and(|&deadline| deadline > now)
+                        }
+                    }
                     None => false,
                 };
                 if owner_still_holds_files {
@@ -1419,7 +1571,11 @@ WHERE id = :id",
         let tx = immediate(&mut conn)?;
         tx.execute("DELETE FROM PasteTagEntity WHERE pasteId IN (?1)", [id])?;
         tx.execute("DELETE FROM PasteDataEntity\nWHERE id IN (?1)", [id])?;
-        tx.commit()
+        tx.commit()?;
+        if let Some(cache) = reclaim_cache {
+            cache.deadlines.remove(&id);
+        }
+        Ok(())
     }
 
     /// Kotlin `searchPasteData`. Without search terms the list walks the `createTime` index
@@ -2122,13 +2278,84 @@ fn paste_data_from_row(row: &Row) -> Result<PasteData> {
 const BASE_PATH_JSON_FILTER: &str =
     "(pasteAppearItem LIKE '%basePath%' OR pasteCollection LIKE '%basePath%')";
 
+fn paste_touches_managed_file_or_image_roots(
+    paste_data: &PasteData,
+    provider: &UserDataPathProvider,
+) -> bool {
+    if paste_data
+        .appear_items()
+        .any(|item| matches!(item, PasteItem::Files(_) | PasteItem::Images(_)))
+    {
+        return true;
+    }
+    if paste_data.id <= 0 {
+        return false;
+    }
+    let coordinate_rel = create_paste_relative_path(&paste_data.paste_coordinate(), "_");
+    let Some(coordinate_dir) = Path::new(&coordinate_rel).parent() else {
+        return false;
+    };
+    [AppFileType::File, AppFileType::Image]
+        .into_iter()
+        .any(|root_type| {
+            std::fs::symlink_metadata(provider.resolve(root_type).join(coordinate_dir)).is_ok()
+        })
+}
+
+/// Collects the managed `files/` and `images/` target paths that deleting `paste_data` may remove
+/// (its own managed paste directories plus any managed reference paths it holds).
+fn managed_deletion_targets(
+    paste_data: &PasteData,
+    managed_refs: &[(AppFileType, PathBuf)],
+    provider: &UserDataPathProvider,
+) -> Vec<PathBuf> {
+    let mut targets: Vec<PathBuf> = managed_refs.iter().map(|(_, p)| p.clone()).collect();
+    if paste_data.id > 0 {
+        let paste_coordinate = paste_data.paste_coordinate();
+        let coordinate_dir = Path::new(&create_paste_relative_path(&paste_coordinate, "_"))
+            .parent()
+            .map(Path::to_path_buf);
+        let stored_dirs = paste_data
+            .appear_items()
+            .filter_map(|item| match item {
+                PasteItem::Files(files) | PasteItem::Images(files) if files.base_path.is_none() => {
+                    Some(&files.relative_path_list)
+                }
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|path| owned_managed_relative_segments(path, &paste_coordinate))
+            .map(|segments| segments[..3].iter().collect::<PathBuf>());
+        let mut rel_dirs: Vec<PathBuf> = Vec::new();
+        for dir in coordinate_dir.into_iter().chain(stored_dirs) {
+            if !rel_dirs.contains(&dir) {
+                rel_dirs.push(dir);
+            }
+        }
+        for root_type in [AppFileType::File, AppFileType::Image] {
+            let root = provider.resolve(root_type);
+            for rel_dir in &rel_dirs {
+                targets.push(root.join(rel_dir));
+            }
+        }
+    }
+    targets
+}
+
 /// Collects every resolved managed-storage file path referenced via explicit `basePath` by any
 /// other row that still holds its files: either active (`pasteState != -1`), or `DELETED` with an
 /// unexpired delayed-delete deadline (such as a Cut whose undo/clipboard window has not elapsed).
+///
+/// `DELETED` candidate rows are checked against `PasteTaskEntity` only when their managed
+/// reference paths actually overlap the targets of `paste_data`, so unrelated bulk deletions never
+/// scan `PasteTaskEntity`. When `reclaim_cache` is supplied, overlapping checks reuse its
+/// incremental `taskId > max_task_id` index scan across the entire drain.
 fn active_managed_reference_paths(
     conn: &Connection,
-    excluding_paste_id: i64,
+    paste_data: &PasteData,
+    managed_refs: &[(AppFileType, PathBuf)],
     provider: &UserDataPathProvider,
+    reclaim_cache: Option<&mut DeleteReclaimCache>,
 ) -> Result<Vec<PathBuf>> {
     let sql = format!(
         "SELECT id, pasteState, pasteAppearItem, pasteCollection
@@ -2137,7 +2364,7 @@ WHERE id != ?1
   AND {BASE_PATH_JSON_FILTER}"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([excluding_paste_id], |row| {
+    let rows = stmt.query_map([paste_data.id], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, i32>(1)?,
@@ -2145,12 +2372,27 @@ WHERE id != ?1
             row.get::<_, String>(3)?,
         ))
     })?;
+    let deletion_targets = managed_deletion_targets(paste_data, managed_refs, provider);
     let mut protected = Vec::new();
-    let mut deleted_candidates: Vec<(i64, Option<String>, String)> = Vec::new();
+    let mut overlapping_deleted: Vec<(i64, Vec<PathBuf>)> = Vec::new();
     for row in rows {
         let (row_id, state, appear_json, collection_json) = row?;
         if state == paste_state::DELETED {
-            deleted_candidates.push((row_id, appear_json, collection_json));
+            let mut candidate_paths = Vec::new();
+            collect_managed_reference_paths(
+                appear_json.as_deref(),
+                &collection_json,
+                provider,
+                &mut candidate_paths,
+            );
+            let overlaps = candidate_paths.iter().any(|candidate| {
+                deletion_targets
+                    .iter()
+                    .any(|target| is_inside(candidate, target) || is_inside(target, candidate))
+            });
+            if overlaps {
+                overlapping_deleted.push((row_id, candidate_paths));
+            }
             continue;
         }
         collect_managed_reference_paths(
@@ -2160,21 +2402,28 @@ WHERE id != ?1
             &mut protected,
         );
     }
-    if !deleted_candidates.is_empty() {
+    if !overlapping_deleted.is_empty() {
         let now = now_epoch_millis();
-        let candidate_ids: Vec<i64> = deleted_candidates.iter().map(|(id, _, _)| *id).collect();
-        let deadlines = pending_delayed_delete_deadlines(conn, &candidate_ids)?;
-        for (row_id, appear_json, collection_json) in deleted_candidates {
-            if deadlines
-                .get(&row_id)
-                .is_some_and(|&deadline| deadline > now)
-            {
-                collect_managed_reference_paths(
-                    appear_json.as_deref(),
-                    &collection_json,
-                    provider,
-                    &mut protected,
-                );
+        if let Some(cache) = reclaim_cache {
+            cache.refresh(conn)?;
+            for (row_id, candidate_paths) in overlapping_deleted {
+                if cache
+                    .deadline(row_id)
+                    .is_some_and(|deadline| deadline > now)
+                {
+                    protected.extend(candidate_paths);
+                }
+            }
+        } else {
+            let candidate_ids: Vec<i64> = overlapping_deleted.iter().map(|(id, _)| *id).collect();
+            let deadlines = pending_delayed_delete_deadlines(conn, &candidate_ids)?;
+            for (row_id, candidate_paths) in overlapping_deleted {
+                if deadlines
+                    .get(&row_id)
+                    .is_some_and(|&deadline| deadline > now)
+                {
+                    protected.extend(candidate_paths);
+                }
             }
         }
     }
@@ -4484,5 +4733,178 @@ mod tests {
                 .is_empty(),
             "expired delayed delete task must be marked SUCCESS"
         );
+    }
+
+    #[test]
+    fn reclaim_cache_skips_unrelated_pastes_uses_pk_delta_scan_and_tracks_concurrent_cut_changes() {
+        let f = fixture();
+        let day = 1_700_000_000_000_i64;
+
+        // Verify incremental delta query uses INTEGER PRIMARY KEY range lookup with no temp sort.
+        let delta_plan_sql = format!(
+            "EXPLAIN QUERY PLAN
+             SELECT taskId, pasteDataId, taskType, extraInfo
+             FROM PasteTaskEntity
+             WHERE taskId > ?1
+               AND taskType IN ({}, {})
+             ORDER BY taskId ASC",
+            task_type::DELETE_PASTE_TASK,
+            task_type::DELAYED_DELETE_PASTE_TASK,
+        );
+        let delta_plan: String = f
+            .database
+            .connection()
+            .query_row(&delta_plan_sql, [10_i64], |row| row.get(3))
+            .unwrap();
+        assert!(
+            delta_plan.contains("USING INTEGER PRIMARY KEY"),
+            "expected primary-key range search for reclaim cache delta: {delta_plan}"
+        );
+        assert!(
+            !delta_plan.contains("TEMP B-TREE"),
+            "reclaim cache delta should not require a temp B-tree: {delta_plan}"
+        );
+
+        // 1. Seed file owner + unexpired Cut reference copy pointing into owner's managed dir.
+        let mut owner = PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::FILE.code,
+            size: 4,
+            hash: "h-shared-owner".into(),
+            create_time: day,
+            ..PasteData::default()
+        };
+        let owner_id = f
+            .dao
+            .create_paste_data(&owner, Some(paste_state::DELETED))
+            .unwrap();
+        owner.id = owner_id;
+        let owner_rel =
+            crate::path::create_paste_relative_path(&owner.paste_coordinate(), "shared.bin");
+        let owner_file = f
+            .dao
+            .user_data_path_provider
+            .resolve(crate::path::AppFileType::File)
+            .join(&owner_rel);
+        let owner_dir = owner_file.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&owner_dir).unwrap();
+        std::fs::write(&owner_file, b"keep").unwrap();
+        owner.paste_appear_item = Some(PasteItem::Files(crosspaste_core::paste::create::files(
+            Vec::new(),
+            None,
+            vec![owner_rel],
+            Default::default(),
+            None,
+        )));
+        f.dao.update_file_path(&owner).unwrap();
+
+        let make_ref = |hash: &str| PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::FILE.code,
+            size: 4,
+            hash: hash.into(),
+            create_time: day + 1_000,
+            paste_appear_item: Some(PasteItem::Files(crosspaste_core::paste::create::files(
+                Vec::new(),
+                Some(owner_dir.to_string_lossy().into_owned()),
+                vec!["shared.bin".into()],
+                Default::default(),
+                None,
+            ))),
+            ..PasteData::default()
+        };
+        let cut_ref_id = f
+            .dao
+            .create_paste_data(&make_ref("h-cut-ref"), Some(paste_state::LOADED))
+            .unwrap();
+        f.dao.cut_paste_data(cut_ref_id, 60_000).unwrap();
+
+        // 2. Delete 100 text rows and 20 unrelated file rows with the cache: PasteTaskEntity must
+        //    never even be scanned (`cache.initialized == false`).
+        let mut cache = DeleteReclaimCache::new();
+        for i in 0..100 {
+            let tid = f.insert_with_state(&format!("txt-{i}"), paste_state::DELETED);
+            f.dao.delete_paste_data_with_cache(tid, &mut cache).unwrap();
+        }
+        for i in 0..20 {
+            let mut other = PasteData {
+                app_instance_id: "local".into(),
+                paste_type: PasteType::FILE.code,
+                size: 1,
+                hash: format!("h-other-{i}"),
+                create_time: day + i,
+                ..PasteData::default()
+            };
+            let oid = f
+                .dao
+                .create_paste_data(&other, Some(paste_state::DELETED))
+                .unwrap();
+            other.id = oid;
+            let rel = crate::path::create_paste_relative_path(&other.paste_coordinate(), "u.bin");
+            let path = f
+                .dao
+                .user_data_path_provider
+                .resolve(crate::path::AppFileType::File)
+                .join(&rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"x").unwrap();
+            other.paste_appear_item =
+                Some(PasteItem::Files(crosspaste_core::paste::create::files(
+                    Vec::new(),
+                    None,
+                    vec![rel],
+                    Default::default(),
+                    None,
+                )));
+            f.dao.update_file_path(&other).unwrap();
+            f.dao.delete_paste_data_with_cache(oid, &mut cache).unwrap();
+            assert!(!path.exists());
+        }
+        assert!(
+            !cache.initialized,
+            "unrelated text and file deletions must not scan PasteTaskEntity"
+        );
+
+        // 3. Deleting the overlapping owner initializes the cache once and preserves the file.
+        f.dao
+            .delete_paste_data_with_cache(owner_id, &mut cache)
+            .unwrap();
+        assert!(cache.initialized);
+        assert!(owner_file.exists());
+
+        // 4. Add a new sibling Cut mid-drain and verify the incremental `taskId > max_task_id`
+        //    delta discovers it; then supersede both Cuts with immediate deletes and verify the
+        //    last sibling reclamation removes the shared file cleanly.
+        let sibling_a = f
+            .dao
+            .create_paste_data(&make_ref("h-sib-a"), Some(paste_state::DELETED))
+            .unwrap();
+        let sibling_b = f
+            .dao
+            .create_paste_data(&make_ref("h-sib-b"), Some(paste_state::LOADED))
+            .unwrap();
+        f.dao.cut_paste_data(sibling_b, 60_000).unwrap();
+
+        // Cancel/supersede original cut_ref_id with an immediate delete; sibling_b is still an
+        // unexpired Cut, so deleting sibling_a + cut_ref_id must still preserve owner_file.
+        f.dao.mark_delete_paste_data(cut_ref_id).unwrap();
+        f.dao
+            .delete_paste_data_with_cache(sibling_a, &mut cache)
+            .unwrap();
+        f.dao
+            .delete_paste_data_with_cache(cut_ref_id, &mut cache)
+            .unwrap();
+        assert!(
+            owner_file.exists(),
+            "mid-drain Cut on sibling_b must be observed via incremental delta and keep owner_file"
+        );
+
+        // Once sibling_b itself is deleted, owner_file and owner_dir are reclaimed.
+        f.dao.mark_delete_paste_data(sibling_b).unwrap();
+        f.dao
+            .delete_paste_data_with_cache(sibling_b, &mut cache)
+            .unwrap();
+        assert!(!owner_file.exists());
+        assert!(!owner_dir.exists());
     }
 }
