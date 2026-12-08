@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crosspaste_core::paste::PasteType;
 use crosspaste_core::time::now_epoch_millis;
-use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::paste::{DeleteReclaimCache, SqlPasteDao};
 use crosspaste_storage::task::{PasteTaskExtraInfo, SqlTaskDao, task_type};
 use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::task::JoinHandle;
@@ -198,6 +198,7 @@ pub fn drain_delete_paste_tasks(
     task_dao: &SqlTaskDao,
 ) -> Result<usize, crosspaste_storage::Error> {
     let mut reclaimed = 0usize;
+    let mut reclaim_cache = DeleteReclaimCache::new();
     loop {
         let tasks = task_dao.get_pending_delete_paste_tasks(DELETE_DRAIN_BATCH)?;
         if tasks.is_empty() {
@@ -208,7 +209,9 @@ pub fn drain_delete_paste_tasks(
             if let Some(paste_id) = task.paste_data_id {
                 match paste_dao.get_delete_paste_data(paste_id) {
                     Ok(Some(_)) => {
-                        if let Err(err) = paste_dao.delete_paste_data(paste_id) {
+                        if let Err(err) =
+                            paste_dao.delete_paste_data_with_cache(paste_id, &mut reclaim_cache)
+                        {
                             warn!(task_id = task.task_id, paste_id, %err, "Failed to delete paste row during cleanup");
                             let _ = task_dao.failure_task(task.task_id, false, None);
                             continue;
@@ -902,5 +905,274 @@ mod tests {
         assert!(!keep_file.exists());
         assert!(!bundle_dir.exists());
         assert!(!dir_owner_root.exists());
+    }
+
+    #[test]
+    fn startup_sweep_reclaims_orphaned_deleted_rows_via_background_drain_while_preserving_unexpired_cut()
+     {
+        let f = Fixture::new(AppConfig::default());
+        let now = now_epoch_millis();
+
+        // 1. Orphaned DELETED row with managed file and no pending delete task.
+        let orphan_id = f
+            .paste_dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "local".into(),
+                    paste_type: PasteType::FILE.code,
+                    size: 5,
+                    hash: "h-orphan".into(),
+                    create_time: now - 10_000,
+                    paste_state: paste_state::DELETED,
+                    ..PasteData::default()
+                },
+                Some(paste_state::DELETED),
+            )
+            .unwrap();
+        let orphan_coord = crosspaste_core::paste::PasteCoordinate {
+            id: orphan_id,
+            app_instance_id: "local".into(),
+            create_time: now - 10_000,
+        };
+        let orphan_rel =
+            crosspaste_storage::path::create_paste_relative_path(&orphan_coord, "a.bin");
+        let orphan_file = f.provider.resolve(AppFileType::File).join(&orphan_rel);
+        fs::create_dir_all(orphan_file.parent().unwrap()).unwrap();
+        fs::write(&orphan_file, b"stale").unwrap();
+        let mut orphan_row = f
+            .paste_dao
+            .get_delete_paste_data(orphan_id)
+            .unwrap()
+            .unwrap();
+        orphan_row.paste_appear_item = Some(PasteItem::Files(create::files(
+            Vec::new(),
+            None,
+            vec![orphan_rel],
+            IndexMap::new(),
+            None,
+        )));
+        f.paste_dao.update_file_path(&orphan_row).unwrap();
+
+        // 2. Unexpired Cut row whose file must remain readable until its deadline passes.
+        let cut_id = f
+            .paste_dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "local".into(),
+                    paste_type: PasteType::FILE.code,
+                    size: 4,
+                    hash: "h-cut".into(),
+                    create_time: now - 1_000,
+                    paste_state: paste_state::LOADED,
+                    ..PasteData::default()
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+        let cut_coord = crosspaste_core::paste::PasteCoordinate {
+            id: cut_id,
+            app_instance_id: "local".into(),
+            create_time: now - 1_000,
+        };
+        let cut_rel = crosspaste_storage::path::create_paste_relative_path(&cut_coord, "cut.bin");
+        let cut_file = f.provider.resolve(AppFileType::File).join(&cut_rel);
+        fs::create_dir_all(cut_file.parent().unwrap()).unwrap();
+        fs::write(&cut_file, b"live").unwrap();
+        let mut cut_row = f.paste_dao.get_loaded_paste_data(cut_id).unwrap().unwrap();
+        cut_row.paste_appear_item = Some(PasteItem::Files(create::files(
+            Vec::new(),
+            None,
+            vec![cut_rel],
+            IndexMap::new(),
+            None,
+        )));
+        f.paste_dao.update_file_path(&cut_row).unwrap();
+        f.paste_dao.cut_paste_data(cut_id, 60_000).unwrap();
+
+        // Startup sweep queues orphan_id without deleting synchronously and leaves cut_id deferred.
+        f.paste_dao.discard_interrupted_receives().unwrap();
+        assert!(orphan_file.exists());
+        assert!(cut_file.exists());
+
+        // Background CleanScheduler drain reclaims orphan_id and preserves unexpired cut_id.
+        let reclaimed = drain_delete_paste_tasks(&f.paste_dao, &f.task_dao).unwrap();
+        assert_eq!(reclaimed, 1);
+        assert!(!orphan_file.exists());
+        assert!(
+            f.paste_dao
+                .get_delete_paste_data(orphan_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(cut_file.exists(), "unexpired Cut file must stay readable");
+        assert!(f.paste_dao.get_delete_paste_data(cut_id).unwrap().is_some());
+        assert_eq!(
+            f.task_dao
+                .get_preparing_delayed_delete_tasks()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn bulk_drain_preserves_unexpired_managed_file_cut_while_reclaiming_owner_and_many_rows() {
+        let f = Fixture::new(AppConfig::default());
+        let now = now_epoch_millis();
+
+        // Seed a file owner + an unexpired Cut reference copy sharing that managed file.
+        let owner_id = f
+            .paste_dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "local".into(),
+                    paste_type: PasteType::FILE.code,
+                    size: 6,
+                    hash: "h-bulk-owner".into(),
+                    create_time: now - 50_000,
+                    ..PasteData::default()
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+        let owner_coord = crosspaste_core::paste::PasteCoordinate {
+            id: owner_id,
+            app_instance_id: "local".into(),
+            create_time: now - 50_000,
+        };
+        let owner_rel =
+            crosspaste_storage::path::create_paste_relative_path(&owner_coord, "bulk.pdf");
+        let owner_file = f.provider.resolve(AppFileType::File).join(&owner_rel);
+        let owner_dir = owner_file.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&owner_dir).unwrap();
+        fs::write(&owner_file, b"shared").unwrap();
+        let mut owner_row = f
+            .paste_dao
+            .get_loaded_paste_data(owner_id)
+            .unwrap()
+            .unwrap();
+        owner_row.paste_appear_item = Some(PasteItem::Files(create::files(
+            Vec::new(),
+            None,
+            vec![owner_rel],
+            IndexMap::new(),
+            None,
+        )));
+        f.paste_dao.update_file_path(&owner_row).unwrap();
+
+        let make_ref = |hash: &str, ts: i64| PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::FILE.code,
+            size: 6,
+            hash: hash.into(),
+            create_time: ts,
+            paste_appear_item: Some(PasteItem::Files(create::files(
+                Vec::new(),
+                Some(owner_dir.to_string_lossy().into_owned()),
+                vec!["bulk.pdf".into()],
+                IndexMap::new(),
+                None,
+            ))),
+            ..PasteData::default()
+        };
+        let cut_ref_id = f
+            .paste_dao
+            .create_paste_data(
+                &make_ref("h-bulk-cut-ref", now - 40_000),
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+        f.paste_dao.cut_paste_data(cut_ref_id, 60_000).unwrap();
+
+        // Queue owner + 10 sibling reference copies + 500 text rows for bulk reclamation.
+        f.paste_dao.mark_delete_paste_data(owner_id).unwrap();
+        for i in 0..10_i64 {
+            let sid = f
+                .paste_dao
+                .create_paste_data(
+                    &make_ref(&format!("h-bulk-sib-{i}"), now - 30_000 + i),
+                    Some(paste_state::LOADED),
+                )
+                .unwrap();
+            f.paste_dao.mark_delete_paste_data(sid).unwrap();
+        }
+        for i in 0..500_i64 {
+            let tid = f
+                .paste_dao
+                .create_paste_data(
+                    &PasteData {
+                        app_instance_id: "local".into(),
+                        paste_type: PasteType::TEXT.code,
+                        paste_appear_item: Some(PasteItem::Text(create::text(
+                            Vec::new(),
+                            format!("text-{i}"),
+                            None,
+                        ))),
+                        size: 8,
+                        hash: format!("h-bulk-txt-{i}"),
+                        create_time: now - 20_000 + i,
+                        ..PasteData::default()
+                    },
+                    Some(paste_state::LOADED),
+                )
+                .unwrap();
+            f.paste_dao.mark_delete_paste_data(tid).unwrap();
+        }
+
+        let reclaimed = drain_delete_paste_tasks(&f.paste_dao, &f.task_dao).unwrap();
+        assert_eq!(reclaimed, 511);
+        assert!(
+            owner_file.exists(),
+            "unexpired Cut managed file must survive bulk drain"
+        );
+        assert!(
+            f.paste_dao
+                .get_delete_paste_data(owner_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            f.paste_dao
+                .get_delete_paste_data(cut_ref_id)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn bulk_drain_of_external_file_references_reclaims_all_rows_without_touching_external_files() {
+        let f = Fixture::new(AppConfig::default());
+        let now = now_epoch_millis();
+        let external_dir = tempfile::tempdir().unwrap();
+        let external_file = external_dir.path().join("big-archive.zip");
+        fs::write(&external_file, b"external-bytes").unwrap();
+
+        for i in 0..1_000_i64 {
+            let ext_paste = PasteData {
+                app_instance_id: "local".into(),
+                paste_type: PasteType::FILE.code,
+                paste_appear_item: Some(PasteItem::Files(create::files(
+                    Vec::new(),
+                    Some(external_dir.path().to_string_lossy().into_owned()),
+                    vec!["big-archive.zip".into()],
+                    IndexMap::new(),
+                    None,
+                ))),
+                size: 14,
+                hash: format!("h-ext-bulk-{i}"),
+                create_time: now - 10_000 + i,
+                ..PasteData::default()
+            };
+            let id = f
+                .paste_dao
+                .create_paste_data(&ext_paste, Some(paste_state::LOADED))
+                .unwrap();
+            f.paste_dao.mark_delete_paste_data(id).unwrap();
+        }
+
+        let reclaimed = drain_delete_paste_tasks(&f.paste_dao, &f.task_dao).unwrap();
+        assert_eq!(reclaimed, 1_000);
+        assert!(external_file.exists());
+        assert!(f.paste_dao.get_deleted_paste_ids().unwrap().is_empty());
     }
 }
