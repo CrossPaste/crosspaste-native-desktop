@@ -9,6 +9,12 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      # `uniffi` minor bumps change FFI metadata/module conventions and must move
+      # in lockstep with `NordSecurity/uniffi-bindgen-cs` (pinned to 0.32.x in
+      # apps/windows/scripts/gen-bindings.ps1) plus local macOS/Windows validation.
+      - dependency-name: "uniffi"
+        versions: [">= 0.33.0"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
