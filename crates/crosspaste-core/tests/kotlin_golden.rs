@@ -296,6 +296,12 @@ const RTF_DIVERGENCES: &[(&str, &str)] = &[
     // A lone surrogate cannot live in a Rust string. (Kotlin keeps it in memory; the fixture
     // shows `?` because writing it as UTF-8 replaces it.)
     ("{\\rtf1\\ansi \\u55357? lone}", "\u{FFFD} lone\n"),
+    // Bare `\ansi` without `\ansicpgN` decodes 0x80..=0x9F via Windows-1252 per RTF 1.9.1
+    // (matching macOS `textutil`), whereas Swing's `ansi.txt` drops 0x93/0x94.
+    (
+        "{\\rtf1\\ansi caf\\'e9 \\'93quoted\\'94 tab\\tab end}",
+        "café “quoted” tab\tend\n",
+    ),
     // Clean-room RTF 1.9.1 `\binN` skips the optional single delimiter space and N raw binary
     // bytes (`xyz`), whereas Swing's `RTFParser` emits the parameter digit `3` (`before3after\n`).
     ("{\\rtf1\\ansi before\\bin3 xyzafter}", "beforeafter\n"),

@@ -28,11 +28,15 @@ const REPLACEMENT_CHAR: char = '\u{FFFD}';
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Charset {
-    AnsiGraphic,
-    Mac,
     Pc,
     Pca,
     Encoding(&'static Encoding),
+}
+
+impl Charset {
+    fn is_multibyte(self) -> bool {
+        matches!(self, Self::Encoding(enc) if !enc.is_single_byte())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +85,7 @@ struct RtfReader<'a> {
     doc_charset: Charset,
     doc_charset_explicit: bool,
     deff: i32,
+    seen_fonttbl: bool,
     font_table: HashMap<i32, Charset>,
     known_styles: HashSet<i32>,
     pending_bytes: Vec<u8>,
@@ -96,9 +101,10 @@ impl<'a> RtfReader<'a> {
             pos: 0,
             out: String::new(),
             stack: Vec::new(),
-            doc_charset: Charset::AnsiGraphic,
+            doc_charset: Charset::Encoding(encoding_rs::WINDOWS_1252),
             doc_charset_explicit: false,
             deff: 0,
+            seen_fonttbl: false,
             font_table: HashMap::new(),
             known_styles: HashSet::new(),
             pending_bytes: Vec::new(),
@@ -116,9 +122,10 @@ impl<'a> RtfReader<'a> {
             if self.stack.is_empty() {
                 match b {
                     b'{' => {
-                        self.doc_charset = Charset::AnsiGraphic;
+                        self.doc_charset = Charset::Encoding(encoding_rs::WINDOWS_1252);
                         self.doc_charset_explicit = false;
                         self.deff = 0;
+                        self.seen_fonttbl = false;
                         self.font_table.clear();
                         self.known_styles.clear();
                         self.pending_bytes.clear();
@@ -171,11 +178,16 @@ impl<'a> RtfReader<'a> {
                             continue;
                         }
                     }
-                    self.flush_pending_bytes();
                     if self.skip_fallback > 0 {
                         self.skip_fallback -= 1;
                         continue;
                     }
+                    if self.active_charset().is_multibyte() {
+                        self.flush_surrogate();
+                        self.pending_bytes.push(b);
+                        continue;
+                    }
+                    self.flush_pending_bytes();
                     self.flush_surrogate();
                     self.out.push(char::from(b));
                     self.in_paragraph = true;
@@ -230,7 +242,11 @@ impl<'a> RtfReader<'a> {
             return;
         }
 
-        self.skip_fallback = 0;
+        if self.skip_fallback > 0 {
+            self.skip_fallback -= 1;
+            return;
+        }
+
         match next {
             b'\\' | b'{' | b'}' => {
                 self.flush_surrogate();
@@ -339,12 +355,14 @@ impl<'a> RtfReader<'a> {
         };
 
         if name == "bin" {
-            self.skip_fallback = 0;
             if let Some(count) = param
                 && count > 0
             {
                 let skip = (count as usize).min(self.bytes.len() - self.pos);
                 self.pos += skip;
+            }
+            if !in_skip && self.skip_fallback > 0 {
+                self.skip_fallback -= 1;
             }
             return;
         }
@@ -379,10 +397,12 @@ impl<'a> RtfReader<'a> {
 
         // Handle destinations first (both plain `{ \dest ... }` and `{ \* \dest ... }`).
         if is_skip_destination(name) {
+            self.skip_fallback = 0;
             if let Some(top) = self.stack.last_mut() {
                 top.skip_group = true;
                 if name == "fonttbl" {
                     top.in_fonttbl = true;
+                    self.seen_fonttbl = true;
                 } else if name == "stylesheet" {
                     top.in_stylesheet = true;
                 }
@@ -393,16 +413,18 @@ impl<'a> RtfReader<'a> {
         // `\*` causes the group to be skipped if the immediately following control word is not a
         // recognized keyword (or an undeclared `\csN` style) with compatible parameter arity.
         if ignorable && !self.is_recognized_keyword(name, param) {
+            self.skip_fallback = 0;
             if let Some(top) = self.stack.last_mut() {
                 top.skip_group = true;
             }
             return;
         }
 
-        // `\uN` may pair with an immediately following `\uM` surrogate after its fallback skip,
-        // so any non-`\u` control word cancels leftover fallback skipping.
-        if name != "u" {
-            self.skip_fallback = 0;
+        // Per RTF 1.9.1, a control word following `\uN` counts as one ANSI fallback unit unless
+        // another `\uN` arrives (e.g., an unpadded surrogate pair).
+        if name != "u" && self.skip_fallback > 0 {
+            self.skip_fallback -= 1;
+            return;
         }
 
         match name {
@@ -416,11 +438,11 @@ impl<'a> RtfReader<'a> {
                 }
             }
             "ansi" => {
-                self.doc_charset = Charset::AnsiGraphic;
+                self.doc_charset = Charset::Encoding(encoding_rs::WINDOWS_1252);
                 self.doc_charset_explicit = true;
             }
             "mac" => {
-                self.doc_charset = Charset::Mac;
+                self.doc_charset = Charset::Encoding(encoding_rs::MACINTOSH);
                 self.doc_charset_explicit = true;
             }
             "pc" => {
@@ -438,8 +460,15 @@ impl<'a> RtfReader<'a> {
                 }
             }
             "deff" => {
-                if let Some(id) = param {
+                if !self.seen_fonttbl
+                    && let Some(id) = param
+                {
                     self.deff = id;
+                }
+            }
+            "plain" => {
+                if let Some(top) = self.stack.last_mut() {
+                    top.font_id = Some(self.deff);
                 }
             }
             "f" => {
@@ -622,11 +651,6 @@ impl<'a> RtfReader<'a> {
         let start_len = self.out.len();
 
         match charset {
-            Charset::AnsiGraphic => {
-                for b in bytes {
-                    charsets::push_table_byte(&charsets::ANSI_GRAPHIC, b, &mut self.out);
-                }
-            }
             Charset::Pc => {
                 for b in bytes {
                     charsets::push_table_byte(&charsets::CP437, b, &mut self.out);
@@ -636,10 +660,6 @@ impl<'a> RtfReader<'a> {
                 for b in bytes {
                     charsets::push_table_byte(&charsets::CP850, b, &mut self.out);
                 }
-            }
-            Charset::Mac => {
-                let (decoded, _) = encoding_rs::MACINTOSH.decode_without_bom_handling(&bytes);
-                self.out.push_str(&decoded);
             }
             Charset::Encoding(enc) => {
                 let (decoded, _) = enc.decode_without_bom_handling(&bytes);
@@ -764,7 +784,7 @@ fn charset_from_codepage(cpg: i32) -> Charset {
         1256 => Charset::Encoding(encoding_rs::WINDOWS_1256),
         1257 => Charset::Encoding(encoding_rs::WINDOWS_1257),
         1258 => Charset::Encoding(encoding_rs::WINDOWS_1258),
-        10000 => Charset::Mac,
+        10000 => Charset::Encoding(encoding_rs::MACINTOSH),
         65001 => Charset::Encoding(encoding_rs::UTF_8),
         _ => Charset::Encoding(encoding_rs::WINDOWS_1252),
     }
@@ -774,7 +794,7 @@ fn charset_from_codepage(cpg: i32) -> Charset {
 fn charset_from_fcharset(fcharset: i32) -> Charset {
     match fcharset {
         0 | 2 | 130 => Charset::Encoding(encoding_rs::WINDOWS_1252),
-        77 => Charset::Mac,
+        77 => Charset::Encoding(encoding_rs::MACINTOSH),
         128 => Charset::Encoding(encoding_rs::SHIFT_JIS),
         129 => Charset::Encoding(encoding_rs::EUC_KR),
         134 => Charset::Encoding(encoding_rs::GBK),
@@ -835,5 +855,54 @@ mod tests {
     fn rejects_unmatched_closing_brace() {
         assert_eq!(get_text("}"), None);
         assert_eq!(get_text(r"{\rtf1 a}}"), None);
+    }
+
+    #[test]
+    fn consumes_unicode_fallback_by_rtf_token_and_preserves_group_boundary() {
+        assert_eq!(
+            get_text(r"{\rtf1\ansi\uc1 \u123\{word}").as_deref(),
+            Some("{word\n")
+        );
+        assert_eq!(
+            get_text(r"{\rtf1\ansi\uc1 \u55357\~\u56832?}").as_deref(),
+            Some("😀\n")
+        );
+        assert_eq!(
+            get_text(r"{\rtf1\ansi\uc1 \u123\bin3 xyzword}").as_deref(),
+            Some("{word\n")
+        );
+        assert_eq!(
+            get_text(r"{\rtf1\ansi\uc1 \u123{\b group}word}").as_deref(),
+            Some("{groupword\n")
+        );
+    }
+
+    #[test]
+    fn plain_resets_active_font_to_header_default() {
+        assert_eq!(
+            get_text(r"{\rtf1\ansi\deff0{\fonttbl{\f0\fcharset0 A;}{\f1\fcharset204 C;}}\f1\'ef\plain \'e9}").as_deref(),
+            Some("пé\n")
+        );
+        assert_eq!(
+            get_text(r"{\rtf1\ansi\deff1{\fonttbl{\f0\fcharset134 S;}{\f1\fcharset0 A;}}\f0\'d6\'d0\plain \'e9}").as_deref(),
+            Some("中é\n")
+        );
+    }
+
+    #[test]
+    fn bare_ansi_preserves_windows_1252_punctuation_and_shift_jis_combines_literal_trail_bytes() {
+        assert_eq!(
+            get_text(r"{\rtf1\ansi Start\'85end}").as_deref(),
+            Some("Start…end\n")
+        );
+        assert_eq!(
+            get_text(r"{\rtf1\ansi\ansicpg932{\fonttbl{\f0\fcharset128 MS;}}\f0\'83A}").as_deref(),
+            Some("ア\n")
+        );
+        assert_eq!(
+            get_text(r"{\rtf1\ansi\ansicpg932{\fonttbl{\f0\fcharset128 MS;}}\f0\'83A\'83C}")
+                .as_deref(),
+            Some("アイ\n")
+        );
     }
 }

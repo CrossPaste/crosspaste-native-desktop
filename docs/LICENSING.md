@@ -22,10 +22,10 @@ GPLv2-only sources, so new code must not translate such sources into Rust.
   fixture; no JDK code is involved.
 - `crosspaste-core::rtf` (`crates/crosspaste-core/src/rtf/mod.rs` and `charsets.rs`) is a
   clean-room implementation from the Microsoft RTF 1.9.1 specification using `encoding_rs`
-  (MIT/Apache-2.0) for `\mac`, `\ansicpgN`, and `\fcharsetN` code pages and single-byte tables
-  (`ANSI_GRAPHIC`, `CP437`, `CP850`) generated from the official Unicode Consortium mapping files
-  (`8859-1.TXT`, `CP437.TXT`, `CP850.TXT`) with the Unicode License V3 copyright and permission
-  notice preserved in `charsets.rs`; no JDK/Swing code or data is used.
+  (MIT/Apache-2.0) for `\ansi`, `\mac`, `\ansicpgN`, and `\fcharsetN` code pages and single-byte
+  tables (`CP437`, `CP850`) generated from the official Unicode Consortium mapping files
+  (`CP437.TXT`, `CP850.TXT`) with the full Unicode License V3 copyright and permission notice
+  preserved in `charsets.rs`; no JDK/Swing code or data is used.
 - Shared Material Symbols Rounded SVGs in `assets/icons/material/` — along with the normalized
   `0 0 24 24` path data and platform catalogs generated from them into
   `apps/macos/Sources/CrossPasteCore/Icons/CrossPasteIcons.swift`,
