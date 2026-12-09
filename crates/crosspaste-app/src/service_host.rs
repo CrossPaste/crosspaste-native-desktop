@@ -130,10 +130,28 @@ pub struct ServiceHostOptions {
     pub allow_storage_migration: bool,
 }
 
+/// Environment variable that disables OS launch-at-login synchronization when set to `1`,
+/// `true`, or `yes`. Intended for automated Release FFI / packaging smoke tests so isolated
+/// test hosts never touch the host user's login items or Windows `HKCU\...\Run` registry.
+pub const DISABLE_AUTO_START_SYNC_ENV: &str = "CROSSPASTE_DISABLE_AUTO_START_SYNC";
+
+fn parse_disable_auto_start_sync(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
+fn auto_start_sync_disabled_by_env() -> bool {
+    parse_disable_auto_start_sync(std::env::var(DISABLE_AUTO_START_SYNC_ENV).ok().as_deref())
+}
+
 impl ServiceHostOptions {
     pub fn for_mode(mode: LaunchMode) -> Self {
         Self {
-            apply_launch_at_login: mode == LaunchMode::Gui,
+            apply_launch_at_login: mode == LaunchMode::Gui && !auto_start_sync_disabled_by_env(),
             pasteboard: None,
             allow_storage_migration: !cfg!(debug_assertions),
         }
@@ -763,5 +781,21 @@ mod tests {
             "target directory must remain untouched"
         );
         host.shutdown();
+    }
+
+    #[test]
+    fn disable_auto_start_sync_env_parsing_accepts_truthy_values_only() {
+        for truthy in ["1", "true", "TRUE", " yes ", "Yes"] {
+            assert!(
+                parse_disable_auto_start_sync(Some(truthy)),
+                "expected truthy value: {truthy:?}"
+            );
+        }
+        for falsy in [None, Some(""), Some("0"), Some("false"), Some("no")] {
+            assert!(
+                !parse_disable_auto_start_sync(falsy),
+                "expected falsy value: {falsy:?}"
+            );
+        }
     }
 }

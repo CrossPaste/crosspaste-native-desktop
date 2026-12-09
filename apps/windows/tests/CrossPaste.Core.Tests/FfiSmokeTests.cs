@@ -43,11 +43,14 @@ public sealed class FfiSmokeTests
         Assert.True(File.Exists(dllPath), $"Expected native library at {dllPath}");
 
         // Isolate USERPROFILE so Release smoke tests never collide with a live CrossPaste instance's
-        // app.lock or touch the developer's production %USERPROFILE%\.crosspaste directory.
+        // app.lock or touch the developer's production %USERPROFILE%\.crosspaste directory, and disable
+        // OS launch-at-login sync so Release FFI startup never touches HKCU\...\Run\CrossPaste.
         var tempHome = Path.Combine(Path.GetTempPath(), $"crosspaste-ffi-smoke-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempHome);
         var originalUserProfile = Environment.GetEnvironmentVariable("USERPROFILE");
+        var originalDisableAutoStartSync = Environment.GetEnvironmentVariable("CROSSPASTE_DISABLE_AUTO_START_SYNC");
         Environment.SetEnvironmentVariable("USERPROFILE", tempHome);
+        Environment.SetEnvironmentVariable("CROSSPASTE_DISABLE_AUTO_START_SYNC", "1");
 
         try
         {
@@ -245,6 +248,7 @@ public sealed class FfiSmokeTests
         }
         finally
         {
+            Environment.SetEnvironmentVariable("CROSSPASTE_DISABLE_AUTO_START_SYNC", originalDisableAutoStartSync);
             Environment.SetEnvironmentVariable("USERPROFILE", originalUserProfile);
             try
             {
