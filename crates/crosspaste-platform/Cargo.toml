@@ -39,7 +39,7 @@ windows = { version = "0.62", features = [
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-chardetng = "0.1"
+chardetng = "1.0"
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 libc = "0.2"
