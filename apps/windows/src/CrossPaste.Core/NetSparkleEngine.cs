@@ -1112,15 +1112,21 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         string? downloadDirectory = null,
         TimeSpan? checkTimeout = null,
         string? baseDirectoryOverride = null,
-        bool? isPortableDirWritableOverride = null)
+        bool? isPortableDirWritableOverride = null,
+        bool allowEnvironmentOverrides = true)
     {
         _targetArchitecture = targetArchitecture ?? RuntimeInformation.ProcessArchitecture;
         _appcastUrlOverride = NormalizeOptional(appcastUrlOverride)
-            ?? NormalizeOptional(Environment.GetEnvironmentVariable("CROSSPASTE_SPARKLE_APPCAST_URL"));
+            ?? (allowEnvironmentOverrides
+                ? NormalizeOptional(Environment.GetEnvironmentVariable("CROSSPASTE_SPARKLE_APPCAST_URL"))
+                : null);
         var effectiveBaseDir = string.IsNullOrWhiteSpace(baseDirectoryOverride)
             ? AppContext.BaseDirectory
             : baseDirectoryOverride;
-        _publicEd25519Key = ResolvePublicEd25519Key(publicEd25519KeyOverride, effectiveBaseDir);
+        _publicEd25519Key = ResolvePublicEd25519Key(
+            publicEd25519KeyOverride,
+            effectiveBaseDir,
+            allowEnvironmentOverrides);
         _downloadDirectory = string.IsNullOrWhiteSpace(downloadDirectory)
             ? Path.Combine(Path.GetTempPath(), "CrossPaste", "updates")
             : downloadDirectory;
@@ -1577,7 +1583,10 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         return sparkle;
     }
 
-    private static string? ResolvePublicEd25519Key(string? explicitOverride, string baseDirectory)
+    private static string? ResolvePublicEd25519Key(
+        string? explicitOverride,
+        string baseDirectory,
+        bool allowEnvironmentOverrides)
     {
         var direct = NormalizeOptional(explicitOverride);
         if (direct is not null)
@@ -1585,10 +1594,13 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
             return direct;
         }
 
-        var fromEnv = NormalizeOptional(Environment.GetEnvironmentVariable("CROSSPASTE_SPARKLE_PUBLIC_ED_KEY"));
-        if (fromEnv is not null)
+        if (allowEnvironmentOverrides)
         {
-            return fromEnv;
+            var fromEnv = NormalizeOptional(Environment.GetEnvironmentVariable("CROSSPASTE_SPARKLE_PUBLIC_ED_KEY"));
+            if (fromEnv is not null)
+            {
+                return fromEnv;
+            }
         }
 
         try

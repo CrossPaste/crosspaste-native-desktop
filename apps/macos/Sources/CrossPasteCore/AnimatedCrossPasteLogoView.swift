@@ -116,39 +116,15 @@ public enum CrossPasteGlyphMetrics {
                 length += hypot(next.x - current.x, next.y - current.y)
                 current = next
             case .addQuadCurveToPoint:
-                let c = element.points[0]
+                let control = element.points[0]
                 let end = element.points[1]
-                let steps = 24
-                var prev = current
-                for i in 1 ... steps {
-                    let t = CGFloat(i) / CGFloat(steps)
-                    let mt = 1 - t
-                    let pt = CGPoint(
-                        x: mt * mt * current.x + 2 * mt * t * c.x + t * t * end.x,
-                        y: mt * mt * current.y + 2 * mt * t * c.y + t * t * end.y
-                    )
-                    length += hypot(pt.x - prev.x, pt.y - prev.y)
-                    prev = pt
-                }
+                length += quadBezierLength(from: current, control: control, to: end, steps: 24)
                 current = end
             case .addCurveToPoint:
                 let c1 = element.points[0]
                 let c2 = element.points[1]
                 let end = element.points[2]
-                let steps = 32
-                var prev = current
-                for i in 1 ... steps {
-                    let t = CGFloat(i) / CGFloat(steps)
-                    let mt = 1 - t
-                    let mt2 = mt * mt
-                    let t2 = t * t
-                    let pt = CGPoint(
-                        x: mt2 * mt * current.x + 3 * mt2 * t * c1.x + 3 * mt * t2 * c2.x + t2 * t * end.x,
-                        y: mt2 * mt * current.y + 3 * mt2 * t * c1.y + 3 * mt * t2 * c2.y + t2 * t * end.y
-                    )
-                    length += hypot(pt.x - prev.x, pt.y - prev.y)
-                    prev = pt
-                }
+                length += cubicBezierLength(from: current, control1: c1, control2: c2, to: end, steps: 32)
                 current = end
             case .closeSubpath:
                 length += hypot(subpathStart.x - current.x, subpathStart.y - current.y)
@@ -158,6 +134,61 @@ public enum CrossPasteGlyphMetrics {
             }
         }
         return length
+    }
+
+    /// Approximates quadratic Bezier arc length using uniform chord subdivision.
+    private static func quadBezierLength(
+        from start: CGPoint,
+        control: CGPoint,
+        to end: CGPoint,
+        steps: Int
+    ) -> CGFloat {
+        var total: CGFloat = 0
+        var prev = start
+        for i in 1 ... steps {
+            let t = CGFloat(i) / CGFloat(steps)
+            let mt = 1 - t
+            let a = mt * mt
+            let b = 2 * mt * t
+            let c = t * t
+            let pt = CGPoint(
+                x: a * start.x + b * control.x + c * end.x,
+                y: a * start.y + b * control.y + c * end.y
+            )
+            total += hypot(pt.x - prev.x, pt.y - prev.y)
+            prev = pt
+        }
+        return total
+    }
+
+    /// Approximates cubic Bezier arc length using uniform chord subdivision.
+    private static func cubicBezierLength(
+        from start: CGPoint,
+        control1: CGPoint,
+        control2: CGPoint,
+        to end: CGPoint,
+        steps: Int
+    ) -> CGFloat {
+        var total: CGFloat = 0
+        var prev = start
+        for i in 1 ... steps {
+            let t = CGFloat(i) / CGFloat(steps)
+            let mt = 1 - t
+            let mt2 = mt * mt
+            let t2 = t * t
+            let w0 = mt2 * mt
+            let w1 = 3 * mt2 * t
+            let w2 = 3 * mt * t2
+            let w3 = t2 * t
+            let px: CGFloat = w0 * start.x + w1 * control1.x
+            let qx: CGFloat = w2 * control2.x + w3 * end.x
+            let py: CGFloat = w0 * start.y + w1 * control1.y
+            let qy: CGFloat = w2 * control2.y + w3 * end.y
+            let pt = CGPoint(x: px + qx, y: py + qy)
+            total += hypot(pt.x - prev.x, pt.y - prev.y)
+            prev = pt
+        }
+        return total
     }
 }
 
