@@ -11,8 +11,8 @@ Native C# + WinUI 3 shell for CrossPaste Desktop on Windows, wired to `crosspast
 | `Microsoft.WindowsAppSDK` | `1.8.260921001` |
 | `Microsoft.Windows.SDK.BuildTools` | `10.0.28000.2957` |
 | `Microsoft.Windows.CsWinRT` | `2.2.0` (with `CsWinRTAotOptimizerEnabled=true`) |
-| `WindowsSdkPackageVersion` | `10.0.22621.38` |
-| .NET SDK | `.NET 8` (`net8.0-windows10.0.22621.0`) |
+| `WindowsSdkPackageVersion` | `10.0.26100.56` |
+| .NET SDK | `.NET 8` (`net8.0-windows10.0.26100.0`) |
 
 ## Prerequisites (Windows 10 1809+ / Windows 11)
 

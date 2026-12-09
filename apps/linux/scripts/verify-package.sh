@@ -81,6 +81,9 @@ LOCAL_APT_SOURCE=""
 
 cleanup() {
     if [[ -n "${APP_PID}" ]]; then
+        if command -v pkill >/dev/null 2>&1; then
+            pkill -TERM -P "${APP_PID}" 2>/dev/null || true
+        fi
         kill "${APP_PID}" 2>/dev/null || true
         wait "${APP_PID}" 2>/dev/null || true
     fi
@@ -200,12 +203,16 @@ run_xvfb_gui_cli_e2e() {
         XDG_SESSION_TYPE=x11 \
         DISPLAY="${display}" \
         G_SLICE=always-malloc \
+        GTK_A11Y=none \
+        NO_AT_BRIDGE=1 \
+        GSK_RENDERER=cairo \
+        GIO_USE_VFS=local \
         dbus-run-session -- "${gui_bin}" --minimize > "${WORK_DIR}/gui.log" 2>&1 &
     APP_PID=$!
 
     local ready=0
     local ready_ms="0"
-    for _ in $(seq 1 60); do
+    for _ in $(seq 1 120); do
         if APPIMAGE_EXTRACT_AND_RUN=1 \
             HOME="${e2e_home}" \
             XDG_CONFIG_HOME="${e2e_home}/.config" \
@@ -225,7 +232,15 @@ run_xvfb_gui_cli_e2e() {
 
     if [[ "${ready}" -ne 1 ]]; then
         echo "error: packaged crosspaste-linux did not become CLI-ready on Xvfb" >&2
-        cat "${WORK_DIR}/gui.log" >&2 || true
+        if [[ -s "${WORK_DIR}/gui.log" ]]; then
+            cat "${WORK_DIR}/gui.log" >&2 || true
+        else
+            echo "(gui.log is empty)" >&2
+        fi
+        if [[ -s "${WORK_DIR}/xvfb.log" ]]; then
+            echo "--- xvfb.log ---" >&2
+            cat "${WORK_DIR}/xvfb.log" >&2 || true
+        fi
         exit 1
     fi
 
