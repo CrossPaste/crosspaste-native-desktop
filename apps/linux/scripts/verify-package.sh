@@ -76,15 +76,39 @@ PKG_PATH="$(realpath "${PKG_PATH}")"
 WORK_DIR="$(mktemp -d)"
 XVFB_PID=""
 APP_PID=""
+APP_PGID=""
+E2E_PID_FILE=""
 LOCAL_DNF_REPO=""
 LOCAL_APT_SOURCE=""
 
 cleanup() {
-    if [[ -n "${APP_PID}" ]]; then
-        if command -v pkill >/dev/null 2>&1; then
-            pkill -TERM -P "${APP_PID}" 2>/dev/null || true
+    if [[ -n "${E2E_PID_FILE}" && -s "${E2E_PID_FILE}" ]]; then
+        local gui_pid
+        gui_pid="$(tr -d '[:space:]' < "${E2E_PID_FILE}" 2>/dev/null || true)"
+        if [[ "${gui_pid}" =~ ^[0-9]+$ ]] && kill -0 "${gui_pid}" 2>/dev/null; then
+            kill -TERM "${gui_pid}" 2>/dev/null || true
+            for _ in $(seq 1 10); do
+                kill -0 "${gui_pid}" 2>/dev/null || break
+                sleep 0.1
+            done
         fi
-        kill "${APP_PID}" 2>/dev/null || true
+    fi
+    if [[ -n "${APP_PID}" ]]; then
+        local self_pgid=""
+        self_pgid="$(ps -o pgid= -p $$ 2>/dev/null | tr -d '[:space:]' || true)"
+        if [[ -n "${APP_PGID}" && "${APP_PGID}" =~ ^[0-9]+$ && "${APP_PGID}" != "${self_pgid}" ]]; then
+            kill -TERM -- "-${APP_PGID}" 2>/dev/null || true
+            for _ in $(seq 1 10); do
+                kill -0 -- "-${APP_PGID}" 2>/dev/null || break
+                sleep 0.1
+            done
+            kill -KILL -- "-${APP_PGID}" 2>/dev/null || true
+        else
+            if command -v pkill >/dev/null 2>&1; then
+                pkill -TERM -P "${APP_PID}" 2>/dev/null || true
+            fi
+            kill "${APP_PID}" 2>/dev/null || true
+        fi
         wait "${APP_PID}" 2>/dev/null || true
     fi
     if [[ -n "${XVFB_PID}" ]]; then
@@ -193,22 +217,44 @@ run_xvfb_gui_cli_e2e() {
     local start_ms
     start_ms="$(date +%s%3N 2>/dev/null || printf '0')"
 
-    APPIMAGE_EXTRACT_AND_RUN=1 \
-        HOME="${e2e_home}" \
-        XDG_CONFIG_HOME="${e2e_home}/.config" \
-        XDG_DATA_HOME="${e2e_home}/.local/share" \
-        XDG_CACHE_HOME="${e2e_home}/.cache" \
-        XDG_RUNTIME_DIR="${runtime_dir}" \
-        CROSSPASTE_USER_DATA_DIR="${e2e_data}" \
-        XDG_SESSION_TYPE=x11 \
-        DISPLAY="${display}" \
-        G_SLICE=always-malloc \
-        GTK_A11Y=none \
-        NO_AT_BRIDGE=1 \
-        GSK_RENDERER=cairo \
-        GIO_USE_VFS=local \
-        dbus-run-session -- "${gui_bin}" --minimize > "${WORK_DIR}/gui.log" 2>&1 &
-    APP_PID=$!
+    E2E_PID_FILE="${e2e_data}/crosspaste.pid"
+    APP_PGID=""
+    if command -v setsid >/dev/null 2>&1; then
+        APPIMAGE_EXTRACT_AND_RUN=1 \
+            HOME="${e2e_home}" \
+            XDG_CONFIG_HOME="${e2e_home}/.config" \
+            XDG_DATA_HOME="${e2e_home}/.local/share" \
+            XDG_CACHE_HOME="${e2e_home}/.cache" \
+            XDG_RUNTIME_DIR="${runtime_dir}" \
+            CROSSPASTE_USER_DATA_DIR="${e2e_data}" \
+            XDG_SESSION_TYPE=x11 \
+            DISPLAY="${display}" \
+            G_SLICE=always-malloc \
+            GTK_A11Y=none \
+            NO_AT_BRIDGE=1 \
+            GSK_RENDERER=cairo \
+            GIO_USE_VFS=local \
+            setsid dbus-run-session -- "${gui_bin}" --minimize > "${WORK_DIR}/gui.log" 2>&1 &
+        APP_PID=$!
+        APP_PGID="${APP_PID}"
+    else
+        APPIMAGE_EXTRACT_AND_RUN=1 \
+            HOME="${e2e_home}" \
+            XDG_CONFIG_HOME="${e2e_home}/.config" \
+            XDG_DATA_HOME="${e2e_home}/.local/share" \
+            XDG_CACHE_HOME="${e2e_home}/.cache" \
+            XDG_RUNTIME_DIR="${runtime_dir}" \
+            CROSSPASTE_USER_DATA_DIR="${e2e_data}" \
+            XDG_SESSION_TYPE=x11 \
+            DISPLAY="${display}" \
+            G_SLICE=always-malloc \
+            GTK_A11Y=none \
+            NO_AT_BRIDGE=1 \
+            GSK_RENDERER=cairo \
+            GIO_USE_VFS=local \
+            dbus-run-session -- "${gui_bin}" --minimize > "${WORK_DIR}/gui.log" 2>&1 &
+        APP_PID=$!
+    fi
 
     local ready=0
     local ready_ms="0"
@@ -305,6 +351,8 @@ run_xvfb_gui_cli_e2e() {
     local exit_code=0
     wait "${APP_PID}" || exit_code=$?
     APP_PID=""
+    APP_PGID=""
+    E2E_PID_FILE=""
     if [[ "${exit_code}" -ne 0 ]]; then
         echo "error: crosspaste-linux exited with non-zero status ${exit_code} after SIGTERM" >&2
         cat "${WORK_DIR}/gui.log" >&2 || true

@@ -12,13 +12,15 @@ Native C# + WinUI 3 shell for CrossPaste Desktop on Windows, wired to `crosspast
 | `Microsoft.Windows.SDK.BuildTools` | `10.0.28000.2957` |
 | `Microsoft.Windows.CsWinRT` | `2.2.0` (with `CsWinRTAotOptimizerEnabled=true`) |
 | `WindowsSdkPackageVersion` | `10.0.26100.56` |
-| .NET SDK | `.NET 8` (`net8.0-windows10.0.26100.0`) |
+| .NET SDK | `.NET 8` (`net8.0-windows10.0.26100.0`, minimum runtime OS `10.0.17763.0` / Windows 10 1809+) |
 
-## Prerequisites (Windows 10 1809+ / Windows 11)
+## Prerequisites (Build Host & Runtime)
 
+- **Minimum runtime OS**: Windows 10 version 1809 (`10.0.17763.0`) or Windows 11 (`TargetPlatformMinVersion`)
 - Rust toolchain (`cargo`, MSVC target `x86_64-pc-windows-msvc` and/or `aarch64-pc-windows-msvc`)
 - .NET 8 SDK (`dotnet`)
-- Visual Studio 2022 Build Tools with **Desktop development with C++** (required for Rust MSVC linking and `.NET NativeAOT` builds)
+- Visual Studio 2022/2026 Build Tools with **Desktop development with C++** (required for Rust MSVC linking and `.NET NativeAOT` builds)
+- **Windows 11 SDK (`10.0.26100.0`)** installed locally (required by `Microsoft.Windows.CsWinRT` 2.2.0 to read `Platforms\UAP\10.0.26100.0\Platform.xml` during WinUI 3 `build`/`publish`, and also provides `makeappx.exe` and `signtool.exe` for MSIX packaging and Authenticode signing)
 - Pinned `uniffi-bindgen-cs`:
 
 ```powershell
@@ -27,7 +29,6 @@ cargo install uniffi-bindgen-cs --git https://github.com/NordSecurity/uniffi-bin
 
 - Optional packaging tools:
   - **Inno Setup 6** (`ISCC.exe`) for building the desktop installer (`CrossPaste-<version>-windows-<arch>-setup.exe`)
-  - **Windows 10/11 SDK** (`makeappx.exe`, `signtool.exe`) for building Microsoft Store MSIX packages and Authenticode signing
   - **Python 3 + OpenSSL** for generating/verifying Ed25519-signed `appcast-windows.xml` and `checksum.txt`
 
 ## Build, Test & Package
