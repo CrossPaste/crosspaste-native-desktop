@@ -54,7 +54,7 @@ def _build_synthetic_deb(
         f"Section: utils\n"
         f"Priority: optional\n"
         f"Architecture: {arch}\n"
-        f"Depends: libgtk-4-1, curl\n"
+        f"Depends: libgtk-4-1, curl, ca-certificates\n"
         f"Maintainer: CrossPaste <support@crosspaste.com>\n"
         f"Description: CrossPaste test package\n"
         f" Synthetic test package.\n"
@@ -359,10 +359,18 @@ class PackagingManifestAndScriptTests(unittest.TestCase):
         )
 
         spec = (LINUX_DIR / "packaging/crosspaste.spec").read_text(encoding="utf-8")
+        self.assertIn("Requires:       ca-certificates", spec)
         self.assertIn("%if 0%{?with_repo_config}", spec)
         self.assertIn("%config(noreplace) /etc/yum.repos.d/crosspaste.repo", spec)
         self.assertIn("/etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste", spec)
         self.assertIn("__provides_exclude_from", spec)
+
+        build_sh = (SCRIPTS_DIR / "build.sh").read_text(encoding="utf-8")
+        self.assertRegex(build_sh, r"(?m)^Depends:.*\bca-certificates\b")
+
+        verify_sh = (SCRIPTS_DIR / "verify-package.sh").read_text(encoding="utf-8")
+        self.assertIn("Depends is missing ca-certificates", verify_sh)
+        self.assertIn("Requires is missing ca-certificates", verify_sh)
 
         metainfo = ET.parse(LINUX_DIR / "data/com.crosspaste.desktop.metainfo.xml")
         root = metainfo.getroot()

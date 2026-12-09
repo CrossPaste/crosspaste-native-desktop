@@ -78,9 +78,12 @@ impl PasteClient {
         let default_redirects = reqwest::redirect::Policy::default();
         let client = reqwest::Client::builder()
             .no_proxy()
+            // LAN sync only speaks plain HTTP (with application-layer encryption), so bypass
+            // OS CA root loading to avoid startup panics on minimal Linux hosts without
+            // `ca-certificates`.
+            .tls_certs_only([])
             .default_headers(headers)
             .timeout(DEFAULT_TIMEOUT)
-            .no_proxy()
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
                 // Keep file transfers and discovery proofs on the selected endpoint.
                 if attempt.previous().first().is_some_and(|url| {

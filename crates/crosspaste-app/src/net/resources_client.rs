@@ -303,23 +303,30 @@ struct ProxyKey {
 /// proxy settings from [`ConfigManager`].
 pub struct DesktopResourcesClient {
     config_manager: Arc<ConfigManager>,
-    direct_public_client: reqwest::Client,
-    direct_any_client: reqwest::Client,
+    direct_public_client: Result<reqwest::Client, String>,
+    direct_any_client: Result<reqwest::Client, String>,
     proxy_clients: Mutex<HashMap<ProxyKey, reqwest::Client>>,
 }
 
 impl DesktopResourcesClient {
     pub fn new(config_manager: Arc<ConfigManager>) -> Self {
-        let direct_public_client =
-            build_client(None, true).expect("public-only reqwest client should build");
-        let direct_any_client =
-            build_client(None, false).expect("direct reqwest client should build");
+        let direct_public_client = build_client_with_tls_fallback(None, true);
+        let direct_any_client = build_client_with_tls_fallback(None, false);
         Self {
             config_manager,
             direct_public_client,
             direct_any_client,
             proxy_clients: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn direct_client(&self, public_only: bool) -> Result<reqwest::Client, ResourceError> {
+        let client = if public_only {
+            &self.direct_public_client
+        } else {
+            &self.direct_any_client
+        };
+        client.clone().map_err(ResourceError::Transport)
     }
 
     fn current_proxy_key(&self, block_private_redirects: bool) -> Option<ProxyKey> {
@@ -351,7 +358,7 @@ impl DesktopResourcesClient {
         if let Some(client) = cache.get(&key) {
             return Some(client.clone());
         }
-        match build_client(Some(&key), key.block_private_redirects) {
+        match build_client_with_tls_fallback(Some(&key), key.block_private_redirects) {
             Ok(client) => {
                 if cache.len() >= MAX_CACHED_PROXY_CLIENTS {
                     cache.clear();
@@ -367,9 +374,49 @@ impl DesktopResourcesClient {
     }
 }
 
+fn build_client_with_tls_fallback(
+    proxy: Option<&ProxyKey>,
+    public_only: bool,
+) -> Result<reqwest::Client, String> {
+    build_client_with_fallback_using(
+        || build_client(proxy, public_only, false),
+        || build_client(proxy, public_only, true),
+        proxy.is_some(),
+        public_only,
+    )
+}
+
+fn build_client_with_fallback_using<FPrimary, FFallback, E>(
+    primary: FPrimary,
+    fallback: FFallback,
+    has_proxy: bool,
+    public_only: bool,
+) -> Result<reqwest::Client, String>
+where
+    FPrimary: FnOnce() -> Result<reqwest::Client, E>,
+    FFallback: FnOnce() -> Result<reqwest::Client, E>,
+    E: std::fmt::Display,
+{
+    match primary() {
+        Ok(client) => Ok(client),
+        Err(tls_error) => {
+            warn!(
+                error = %tls_error,
+                has_proxy,
+                public_only,
+                "Failed to build resources client with system CA certificates; falling back to HTTP-only client"
+            );
+            fallback().map_err(|fallback_error| {
+                format!("TLS client error: {tls_error}; HTTP-only fallback error: {fallback_error}")
+            })
+        }
+    }
+}
+
 fn build_client(
     proxy: Option<&ProxyKey>,
     public_only: bool,
+    http_only_fallback: bool,
 ) -> Result<reqwest::Client, reqwest::Error> {
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
@@ -399,6 +446,14 @@ fn build_client(
         .timeout(REQUEST_TIMEOUT)
         .connect_timeout(REQUEST_TIMEOUT)
         .redirect(redirect);
+
+    if http_only_fallback {
+        // Bypass OS CA root store loading when the host has no system CA certificates installed
+        // (e.g., minimal Linux containers). An empty root store keeps TLS verification strict
+        // (HTTPS fails with a certificate error rather than accepting untrusted certs) while
+        // allowing plain HTTP requests and preventing startup panics.
+        builder = builder.tls_certs_only([]);
+    }
 
     if let Some(proxy) = proxy {
         let scheme = if proxy.is_socks { "socks5h" } else { "http" };
@@ -448,11 +503,11 @@ impl ResourcesClient for DesktopResourcesClient {
                     Some(client) => (client, is_public),
                     None => {
                         if policy == ResourceFetchPolicy::PublicOnly {
-                            (self.direct_public_client.clone(), true)
+                            (self.direct_client(true)?, true)
                         } else if host_resolves_to_non_public(host, port).await {
-                            (self.direct_any_client.clone(), false)
+                            (self.direct_client(false)?, false)
                         } else {
-                            (self.direct_public_client.clone(), true)
+                            (self.direct_client(true)?, true)
                         }
                     }
                 }
@@ -460,11 +515,11 @@ impl ResourcesClient for DesktopResourcesClient {
                 if is_non_public_host_literal(host) {
                     return Err(ResourceError::BlockedPrivateAddress(url.to_owned()));
                 }
-                (self.direct_public_client.clone(), true)
+                (self.direct_client(true)?, true)
             } else if host_resolves_to_non_public(host, port).await {
-                (self.direct_any_client.clone(), false)
+                (self.direct_client(false)?, false)
             } else {
-                (self.direct_public_client.clone(), true)
+                (self.direct_client(true)?, true)
             };
 
             let mut response = client.get(url).send().await.map_err(|e| {
@@ -658,6 +713,91 @@ mod tests {
             .unwrap();
         assert_eq!(allowed.body, b"ok");
         assert!(!allowed.fetched_from_public);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tls_fallback_builds_http_only_client_and_unavailable_client_returns_transport_error() {
+        use axum::Router;
+        use axum::routing::get;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/", get(|| async { "http-fallback-ok" }));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(ConfigManager::for_user_dir(
+            dir.path(),
+            AppConfig::default(),
+        ));
+
+        let fallback_public = build_client_with_fallback_using(
+            || {
+                Err::<reqwest::Client, _>(
+                    "No CA certificates were loaded from the system".to_owned(),
+                )
+            },
+            || build_client(None, true, true).map_err(|e| e.to_string()),
+            false,
+            true,
+        );
+        let fallback_any = build_client_with_fallback_using(
+            || {
+                Err::<reqwest::Client, _>(
+                    "No CA certificates were loaded from the system".to_owned(),
+                )
+            },
+            || build_client(None, false, true).map_err(|e| e.to_string()),
+            false,
+            false,
+        );
+        let degraded_client = DesktopResourcesClient {
+            config_manager: cfg.clone(),
+            direct_public_client: fallback_public,
+            direct_any_client: fallback_any,
+            proxy_clients: Mutex::new(HashMap::new()),
+        };
+
+        let url = format!("http://{addr}/");
+        let resp = degraded_client
+            .request_with_policy(&url, limits::HTML, ResourceFetchPolicy::AllowPrivateInitial)
+            .await
+            .expect("HTTP-only fallback client should serve plain HTTP requests");
+        assert_eq!(resp.body, b"http-fallback-ok");
+
+        let blocked = degraded_client
+            .request_with_policy(&url, limits::IMAGE, ResourceFetchPolicy::PublicOnly)
+            .await;
+        assert!(matches!(
+            blocked,
+            Err(ResourceError::BlockedPrivateAddress(_))
+        ));
+
+        let both_failed = build_client_with_fallback_using(
+            || Err::<reqwest::Client, _>("No CA certificates were loaded from the system"),
+            || Err::<reqwest::Client, _>("fallback failed"),
+            false,
+            true,
+        );
+        assert!(both_failed.is_err());
+
+        let unavailable_client = DesktopResourcesClient {
+            config_manager: cfg,
+            direct_public_client: Err("simulated init failure".into()),
+            direct_any_client: Err("simulated init failure".into()),
+            proxy_clients: Mutex::new(HashMap::new()),
+        };
+        let err = unavailable_client
+            .request_with_policy(&url, limits::HTML, ResourceFetchPolicy::AllowPrivateInitial)
+            .await
+            .expect_err("unavailable client should surface Transport error without panicking");
+        assert!(
+            matches!(err, ResourceError::Transport(msg) if msg.contains("simulated init failure"))
+        );
 
         server.abort();
     }
