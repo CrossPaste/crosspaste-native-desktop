@@ -1,5 +1,4 @@
 using CrossPaste.FFI;
-using Microsoft.Win32;
 using Xunit;
 
 namespace CrossPaste.Core.Tests;
@@ -44,36 +43,14 @@ public sealed class FfiSmokeTests
         Assert.True(File.Exists(dllPath), $"Expected native library at {dllPath}");
 
         // Isolate USERPROFILE so Release smoke tests never collide with a live CrossPaste instance's
-        // app.lock or touch the developer's production %USERPROFILE%\.crosspaste directory.
+        // app.lock or touch the developer's production %USERPROFILE%\.crosspaste directory, and disable
+        // OS launch-at-login sync so Release FFI startup never touches HKCU\...\Run\CrossPaste.
         var tempHome = Path.Combine(Path.GetTempPath(), $"crosspaste-ffi-smoke-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempHome);
         var originalUserProfile = Environment.GetEnvironmentVariable("USERPROFILE");
+        var originalDisableAutoStartSync = Environment.GetEnvironmentVariable("CROSSPASTE_DISABLE_AUTO_START_SYNC");
         Environment.SetEnvironmentVariable("USERPROFILE", tempHome);
-
-        // Snapshot HKCU\...\Run\CrossPaste before starting the Release FFI host, which syncs
-        // launch-at-login using AppConfig defaults (`enableAutoStartUp = true`). Always restore
-        // it in `finally` so test runs never clobber a developer's entry or leave a dangling
-        // registration that blocks verify-package.ps1 -TestInstallerLifecycle on clean CI runners.
-        const string runSubKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        const string runValueName = "CrossPaste";
-        var hadRunValue = false;
-        object? prevRunValue = null;
-        var prevRunKind = RegistryValueKind.String;
-        using (var runKeyRead = Registry.CurrentUser.OpenSubKey(runSubKeyPath, writable: false))
-        {
-            if (runKeyRead is not null)
-            {
-                prevRunValue = runKeyRead.GetValue(
-                    runValueName,
-                    defaultValue: null,
-                    RegistryValueOptions.DoNotExpandEnvironmentNames);
-                if (prevRunValue is not null)
-                {
-                    hadRunValue = true;
-                    prevRunKind = runKeyRead.GetValueKind(runValueName);
-                }
-            }
-        }
+        Environment.SetEnvironmentVariable("CROSSPASTE_DISABLE_AUTO_START_SYNC", "1");
 
         try
         {
@@ -271,24 +248,7 @@ public sealed class FfiSmokeTests
         }
         finally
         {
-            try
-            {
-                if (hadRunValue && prevRunValue is not null)
-                {
-                    using var runKeyWrite = Registry.CurrentUser.CreateSubKey(runSubKeyPath, writable: true);
-                    runKeyWrite?.SetValue(runValueName, prevRunValue, prevRunKind);
-                }
-                else
-                {
-                    using var runKeyWrite = Registry.CurrentUser.OpenSubKey(runSubKeyPath, writable: true);
-                    runKeyWrite?.DeleteValue(runValueName, throwOnMissingValue: false);
-                }
-            }
-            catch
-            {
-                // Best-effort restore of HKCU Run autostart entry.
-            }
-
+            Environment.SetEnvironmentVariable("CROSSPASTE_DISABLE_AUTO_START_SYNC", originalDisableAutoStartSync);
             Environment.SetEnvironmentVariable("USERPROFILE", originalUserProfile);
             try
             {
