@@ -1,6 +1,6 @@
 # Pre-Cutover `native-preview` 3-Platform Release Drill Runbook
 
-This runbook captures the end-to-end pre-cutover verification drill tracked in [#163](https://github.com/CrossPaste/crosspaste-native-desktop/issues/163). It exercises real signed 3-platform packaging, isolated OSS staging/publishing, rollback, in-place Kotlin `2.3.x -> Native 3.0.0` upgrades, and the remaining real-device acceptance matrix **without exposing anything to live Kotlin production users**.
+This runbook captures the end-to-end pre-cutover verification drill tracked in [#163](https://github.com/CrossPaste/crosspaste-native-desktop/issues/163). It exercises real signed 3-platform packaging, isolated OSS staging/publishing, rollback, in-place Kotlin `2.3.x -> Native 3.0.0` upgrades, native `3.0.0.1 -> 3.0.0.2` self-updates, and the remaining real-device acceptance matrix **without exposing anything to live Kotlin production users**.
 
 For architecture and production cutover rules, see [release.md](release.md).
 
@@ -19,11 +19,11 @@ Running this drill does **not** publish a release to users and does **not** touc
 | Live update feeds & repos | `https://oss.crosspaste.com/site/` | `https://oss.crosspaste.com/site-native/` | No |
 | Alibaba Cloud DCDN refresh | `site/` | `site-native/` only | No |
 | Apple Developer ID notarization | Gatekeeper ticket only | Gatekeeper ticket only (not App Store) | No |
-| Installed desktop auto-updaters | Poll `site/` by default | Poll `site-native/` **only** when test env vars / test repo URLs are set explicitly | No |
+| Installed desktop auto-updaters | Poll `site/` by default | Poll `site-native/` (or local loopback for legacy Kotlin Portable ZIP) **only** when test overrides / preview repos are configured explicitly | No |
 
 ### Hard Guardrails During the Drill
 
-1. **Do NOT dispatch `.github/workflows/windows-msstore-publish.yml`.** That workflow submits directly to Microsoft Partner Center. To verify MSIX upgrades during the drill, build the signed `.msix` via `windows-release.yml` and sideload it locally on a Windows test machine (or use a private Partner Center Package Flight only when ready).
+1. **Do NOT dispatch `.github/workflows/windows-msstore-publish.yml`.** That workflow submits directly to Microsoft Partner Center. To verify MSIX upgrades during the drill, download the unsigned Store `.msix` from `windows-release.yml`, sign it locally with a test-machine-trusted certificate matching `AppxManifest` `Publisher`, and sideload it locally (or use a private Partner Center Package Flight only when ready).
 2. **Do NOT create a GitHub Release or release tag.**
 3. **Keep `channel=native-preview`** on both `stage-release.yml` and `publish-release.yml`. Switching to `channel=production` is blocked unless you explicitly type `STAGE-PRODUCTION` or `PUBLISH-PRODUCTION-SITE` in `confirm_production`.
 4. **Stage 1 writes zero bytes to OSS.** You can validate all three signed platform builds and full unified staging (`upload_to_oss=false`) before touching OSS at all.
@@ -48,7 +48,7 @@ Configure secrets on `CrossPaste/crosspaste-native-desktop` in two tiers (verify
 | macOS | `LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY` | Exported 96-byte Conveyor `sparkle.key` (`conveyor keys export`) so existing macOS `2.3.x` Conveyor installs accept `appcast-{aarch64,amd64}.rss` |
 | Windows | `WINDOWS_SPARKLE_PRIVATE_ED_KEY` | Ed25519 private key for `appcast-windows.xml` & `appcast-windows-portable.xml` |
 | Windows | `WINDOWS_SPARKLE_PUBLIC_ED_KEY` | Matching Ed25519 public key embedded into native binaries (`NetSparkle_Ed25519.pub`) |
-| Windows | `WINDOWS_SIGN_PFX_BASE64` | Authenticode `.pfx` certificate (Base64) for signing EXE / DLL / installer / MSIX |
+| Windows | `WINDOWS_SIGN_PFX_BASE64` | Authenticode `.pfx` certificate (Base64) for signing desktop EXE / DLL / Inno Setup installer (Store MSIX stays unsigned for Microsoft Store signing) |
 | Windows | `WINDOWS_SIGN_CERT_PASSWORD` | Password for `WINDOWS_SIGN_PFX_BASE64` |
 | Windows | `WINDOWS_TIMESTAMP_URL` | Optional RFC 3161 timestamp server URL override |
 | Linux | `APT_SIGNING_KEY` | ASCII-armored GPG private key for signing Debian/Ubuntu `InRelease` / `Release.gpg` |
@@ -63,11 +63,17 @@ Configure secrets on `CrossPaste/crosspaste-native-desktop` in two tiers (verify
 
 ### Deferred Until Formal Cutover (Do NOT Trigger During Drill)
 
-- `MSSTORE_TENANT_ID`, `MSSTORE_SELLER_ID`, `MSSTORE_CLIENT_ID`, `MSSTORE_CLIENT_SECRET`, `WINDOWS_STORE_ID` (used only by `.github/workflows/windows-msstore-publish.yml`).
+Used only by `.github/workflows/windows-msstore-publish.yml`:
+- Reused as-is from `CrossPaste/crosspaste-desktop`: `WINDOWS_STORE_ID`
+- Renamed from legacy Kotlin secret names (must be mapped on cutover):
+  - `WINDOWS_TENANT_ID` → `MSSTORE_TENANT_ID`
+  - `WINDOWS_SELLER_ID` → `MSSTORE_SELLER_ID`
+  - `WINDOWS_CLIENT_ID` → `MSSTORE_CLIENT_ID`
+  - `WINDOWS_CLIENT_SECRET` → `MSSTORE_CLIENT_SECRET`
 
 ---
 
-## 3. Stage 1 — Zero-OSS Signed 3-Platform Build & Dry-Run Audit
+## 3. Stage 1 — Zero-OSS Signed 3-Platform Build & Dry-Run Audit (`3.0.0.1`)
 
 This stage validates real code signing, Apple notarization, Sparkle/NetSparkle Ed25519 feeds, signed APT/DNF repositories, and unified staging assembly **without uploading anything to OSS**.
 
@@ -88,7 +94,7 @@ gh workflow run macos-release.yml \
   -f emit_legacy_rss=true \
   -f notarize=true
 
-# 2. Windows x64 signed Portable ZIP + Inno Setup installer + Store MSIX + appcasts
+# 2. Windows x64 signed Portable ZIP + Inno Setup installer + unsigned Store MSIX + appcasts
 gh workflow run windows-release.yml \
   -f version="${VER}" \
   -f revision="${REV}" \
@@ -117,9 +123,9 @@ gh run list --workflow linux-release.yml --limit 3
 ### 3.2 Run Unified Staging Dry-Run (`upload_to_oss=false`)
 
 ```bash
-MACOS_RUN="<run-id>"
-WINDOWS_RUN="<run-id>"
-LINUX_RUN="<run-id>"
+MACOS_RUN="<macos-rev1-run-id>"
+WINDOWS_RUN="<windows-rev1-run-id>"
+LINUX_RUN="<linux-rev1-run-id>"
 
 gh workflow run stage-release.yml \
   -f version="${VER}" \
@@ -129,20 +135,25 @@ gh workflow run stage-release.yml \
   -f windows_run_id="${WINDOWS_RUN}" \
   -f linux_run_id="${LINUX_RUN}" \
   -f upload_to_oss=false
+
+sleep 5
+STAGE_DRY_RUN_ID="$(gh run list --workflow stage-release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
+echo "Watching stage-release.yml dry-run: ${STAGE_DRY_RUN_ID}"
+gh run watch "${STAGE_DRY_RUN_ID}" --exit-status
 ```
 
 ### 3.3 Stage 1 Audit Checklist
 
-Download the `release-staging-native-preview-3.0.0.1` artifact from the `stage-release.yml` run and verify:
+Download the `release-staging-native-preview-3.0.0.1` artifact from `${STAGE_DRY_RUN_ID}` and verify:
 
 - [ ] `macos-release.yml`: Developer ID signing, `xcrun notarytool` notarization, `stapler`, and `spctl` succeeded; `appcast-macos.xml`, `appcast-aarch64.rss`, and `appcast-amd64.rss` all reference `https://oss.crosspaste.com/native-releases/3.0.0.1/...` and carry valid Ed25519 signatures.
-- [ ] `windows-release.yml`: Authenticode signatures applied, silent Inno Setup install/uninstall E2E passed, and `appcast-windows.xml`, `appcast-windows-portable.xml`, `crosspaste-3.0.0-1-windows-amd64.zip`, `CrossPaste-3.0.0-windows-x64-setup.exe`, and `crosspaste-3.0.0-store.x64.msix` are present with valid Ed25519 signatures.
-- [ ] `linux-release.yml`: `.deb`, `.rpm`, `.tar.gz`, `.AppImage` built for `amd64` + `arm64`; APT `InRelease`/`Release.gpg` and DNF `repomd.xml.asc` signed with `APT_SIGNING_KEY` / `RPM_SIGNING_KEY` and embedded repo configs point at `site-native/`.
+- [ ] `windows-release.yml`: Desktop Authenticode signatures applied to `CrossPaste.exe`, `crosspaste-cli.exe`, `crosspaste_ffi.dll`, and `CrossPaste-3.0.0-windows-x64-setup.exe`; silent Inno Setup install/uninstall E2E passed; `appcast-windows.xml`, `appcast-windows-portable.xml`, `crosspaste-3.0.0-1-windows-amd64.zip`, and `CrossPaste-3.0.0-windows-x64-setup.exe` carry valid Ed25519 signatures; `crosspaste-3.0.0-store.x64.msix` is present in `checksum.txt` and **intentionally left unsigned** (for Microsoft Store signing; `apps/windows/scripts/build.ps1` only signs MSIX when a separate MSIX certificate matching `AppxManifest` `Publisher` is provided).
+- [ ] `linux-release.yml`: `.deb`, `.rpm`, `.tar.gz`, `.AppImage` built for `amd64` + `arm64`; APT `dists/stable/InRelease` / `Release.gpg` and DNF `repodata/repomd.xml.asc` signed with `APT_SIGNING_KEY` / `RPM_SIGNING_KEY`, and embedded repo configs point at `site-native/`.
 - [ ] `stage-release.yml` dry-run: `release/checksum.txt`, `site-staging/meta/metadata.properties`, and `site-staging/meta/manifest.json` (`channel == "native-preview"`, all 3 platforms listed) pass `assemble_release.py verify-staging`.
 
 ---
 
-## 4. Stage 2 — Isolated `native-preview` OSS Upload, Publish & Rollback Drill
+## 4. Stage 2 — Stage & Publish Baseline `3.0.0.1` to `site-native/`
 
 Only proceed after Stage 1 passes cleanly and Tier B OSS secrets are configured.
 
@@ -157,129 +168,226 @@ Before uploading anything, verify both:
 curl -fsSL https://oss.crosspaste.com/site/metadata.properties
 ```
 
-### 4.2 Stage and Publish `3.0.0.1` to `site-native/`
+### 4.2 Stage `3.0.0.1` to OSS and Wait for Completion
 
 ```bash
-# Upload assembled 3.0.0.1 artifacts to native-releases/3.0.0.1/ and site-staging-native/3.0.0.1/
+# Assumes VER, REV, FULL_VER, MACOS_RUN, WINDOWS_RUN, LINUX_RUN are set for this revision
 gh workflow run stage-release.yml \
-  -f version="3.0.0" \
-  -f revision="1" \
+  -f version="${VER}" \
+  -f revision="${REV}" \
   -f channel=native-preview \
   -f macos_run_id="${MACOS_RUN}" \
   -f windows_run_id="${WINDOWS_RUN}" \
   -f linux_run_id="${LINUX_RUN}" \
   -f upload_to_oss=true
 
-# Publish site-staging-native/3.0.0.1/ -> site-native/ (two-pass copy + DCDN refresh)
-gh workflow run publish-release.yml \
-  -f full_version="3.0.0.1" \
-  -f channel=native-preview \
-  -f refresh_cdn=true
+sleep 5
+STAGE_RUN_ID="$(gh run list --workflow stage-release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
+echo "Watching stage-release.yml upload: ${STAGE_RUN_ID}"
+gh run watch "${STAGE_RUN_ID}" --exit-status
 ```
 
-### 4.3 Verify Live `site-native/` & Unchanged Production `site/`
+### 4.3 Publish `3.0.0.1` to `site-native/` and Wait for Completion
+
+Only run this after `gh run watch "${STAGE_RUN_ID}" --exit-status` succeeds (`staging-complete` is written last by `stage-release.yml`):
 
 ```bash
-# Verify preview endpoints are live
+gh workflow run publish-release.yml \
+  -f full_version="${FULL_VER}" \
+  -f channel=native-preview \
+  -f refresh_cdn=true
+
+sleep 5
+PUBLISH_RUN_ID="$(gh run list --workflow publish-release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
+echo "Watching publish-release.yml: ${PUBLISH_RUN_ID}"
+gh run watch "${PUBLISH_RUN_ID}" --exit-status
+```
+
+### 4.4 Verify Live `site-native/` (`3.0.0.1`) & Unchanged Production `site/`
+
+Run only after `PUBLISH_RUN_ID` succeeds:
+
+```bash
+# Verify preview endpoints are live (note APT InRelease lives under debian/dists/stable/)
 curl -fsSL https://oss.crosspaste.com/site-native/metadata.properties
 curl -fsSI https://oss.crosspaste.com/site-native/appcast-macos.xml
 curl -fsSI https://oss.crosspaste.com/site-native/appcast-aarch64.rss
 curl -fsSI https://oss.crosspaste.com/site-native/appcast-amd64.rss
 curl -fsSI https://oss.crosspaste.com/site-native/appcast-windows.xml
 curl -fsSI https://oss.crosspaste.com/site-native/appcast-windows-portable.xml
-curl -fsSI https://oss.crosspaste.com/site-native/debian/InRelease
+curl -fsSI https://oss.crosspaste.com/site-native/debian/dists/stable/InRelease
 curl -fsSI https://oss.crosspaste.com/site-native/rpm/repodata/repomd.xml.asc
 
 # Confirm live Kotlin production metadata is byte-for-byte unchanged
 curl -fsSL https://oss.crosspaste.com/site/metadata.properties
 ```
 
-### 4.4 Publish Second Preview Snapshot (`3.0.0.2`) & Verify Rollback to `3.0.0.1`
+---
 
-To exercise native `3.0.0.1 -> 3.0.0.2` self-updates and atomic rollback without leaving stale feeds:
+## 5. Stage 3A — Real-Machine Kotlin `2.3.x -> Native 3.0.0.1` In-Place Upgrades & Baseline Installs
 
-1. Repeat Section 3.1 + 4.2 with `REV="2"` (`full_version=3.0.0.2`, `download_base_url=https://oss.crosspaste.com/native-releases/3.0.0.2`).
-2. Complete the native-to-native self-update checks in Section 5 below (`3.0.0.1 -> 3.0.0.2`).
-3. Roll `site-native/` back to `3.0.0.1`:
-   ```bash
-   gh workflow run publish-release.yml \
-     -f full_version="3.0.0.1" \
-     -f channel=native-preview \
-     -f refresh_cdn=true
+Execute **all of Section 5 while `site-native/` is still serving `3.0.0.1`**, before building and publishing `3.0.0.2`. Back up each test machine's user data directory before running upgrade checks.
+
+### 5.1 macOS (Apple Silicon & Intel) — Conveyor `2.3.x -> 3.0.0.1`
+
+- [ ] Starting from installed Kotlin `2.3.x` (Conveyor build), point Sparkle at `https://oss.crosspaste.com/site-native/appcast-aarch64.rss` (Apple Silicon) / `https://oss.crosspaste.com/site-native/appcast-amd64.rss` (Intel) and run in-place upgrade to `3.0.0.1`.
+- [ ] Verify `spctl -a -vv /Applications/CrossPaste.app` passes Gatekeeper notarization without quarantine warnings.
+- [ ] Verify existing history, `appConfig.json`, Keychain identity (`appInstanceId` unchanged, paired devices remain `CONNECTED` without re-pairing), and launch-at-login setting are preserved.
+
+### 5.2 Windows Portable ZIP — Kotlin `2.3.x -> 3.0.0.1` via Loopback Preview Source
+
+Released Kotlin `2.3.2` (`PRODUCTION`) builds in `WindowsZipUpdater.kt` only accept a **loopback** base URL override (`http://127.0.0.1:<port>` or `http://localhost:<port>`) and expect `metadata.properties`, `checksum.txt`, and `crosspaste-<ver>-<rev>-windows-amd64.zip` under that **single** base URL (whereas `site-native/` and `native-releases/3.0.0.1/` live under two separate OSS prefixes).
+
+1. On the Windows test machine, assemble one local folder containing all three files from the `3.0.0.1` preview snapshot and serve it on loopback:
+   ```powershell
+   $PreviewDir = "C:\temp\crosspaste-preview-3.0.0.1"
+   New-Item -ItemType Directory -Force -Path $PreviewDir | Out-Null
+   Invoke-WebRequest "https://oss.crosspaste.com/site-native/metadata.properties" `
+     -OutFile "$PreviewDir\metadata.properties"
+   Invoke-WebRequest "https://oss.crosspaste.com/native-releases/3.0.0.1/checksum.txt" `
+     -OutFile "$PreviewDir\checksum.txt"
+   Invoke-WebRequest "https://oss.crosspaste.com/native-releases/3.0.0.1/crosspaste-3.0.0-1-windows-amd64.zip" `
+     -OutFile "$PreviewDir\crosspaste-3.0.0-1-windows-amd64.zip"
+
+   python -m http.server 18080 --bind 127.0.0.1 --directory $PreviewDir
    ```
-4. Confirm `https://oss.crosspaste.com/site-native/metadata.properties` reports `3.0.0.1` again and no stale feeds remain.
+2. Launch the existing Kotlin `2.3.x` Portable ZIP installation pointed at that loopback server (if the Conveyor launcher does not propagate the environment variable, temporarily add `-Dcrosspaste.update.base.url=http://127.0.0.1:18080` under `[JavaOptions]` in `<install_dir>\app\CrossPaste.cfg` before launching):
+   ```powershell
+   $env:CROSSPASTE_UPDATE_BASE_URL = "http://127.0.0.1:18080"
+   & "C:\path\to\KotlinCrossPaste\CrossPaste.exe"
+   ```
+3. Verify:
+   - [ ] `WindowsZipUpdater.kt` detects `3.0.0` (`3.0.0.1`), downloads and SHA-256 verifies `crosspaste-3.0.0-1-windows-amd64.zip`, replaces the install directory, and relaunches into native `bin\CrossPaste.exe`.
+   - [ ] Desktop/taskbar shortcuts, autostart, `<install_dir>\app\bin` user `PATH` (`crosspaste-cli.exe`), DPAPI keys, history, and paired devices are preserved.
+
+### 5.3 Windows Inno Setup (`3.0.0.1`) & Locally Signed Sideloaded Store MSIX
+
+- [ ] Download and install `CrossPaste-3.0.0-windows-x64-setup.exe` (`3.0.0.1`, Authenticode publisher verified) to establish the `3.0.0.1` Inno baseline for Section 6.2.
+- [ ] **MSIX sideload upgrade check** (`crosspaste-3.0.0-store.x64.msix` from `windows-release.yml` is intentionally unsigned for Store signing and cannot be installed with `Add-AppxPackage` until signed):
+  1. On the Windows test machine, sign the downloaded `crosspaste-3.0.0-store.x64.msix` with a test-machine-trusted certificate (installed in `LocalMachine\TrustedPeople` / `LocalMachine\Root`) whose `Subject` matches the package `AppxManifest.xml` `Publisher` exactly:
+     ```powershell
+     & .\apps\windows\scripts\sign-binaries.ps1 `
+       -Files @("C:\path\to\crosspaste-3.0.0-store.x64.msix") `
+       -CertPath "C:\path\to\msix-sideload-test.pfx" `
+       -CertPassword "<pfx-password>"
+     ```
+  2. Sideload with `Add-AppxPackage C:\path\to\crosspaste-3.0.0-store.x64.msix` (note: an in-place upgrade over a real Microsoft Store-signed Kotlin `2.3.x` install requires matching Store signature, so validate real Store-to-Store upgrade via a private Partner Center Package Flight when ready; local sideload verifies MSIX manifest, identity, DPAPI data directory compatibility, and runtime launch).
+
+### 5.4 Linux APT & DNF — Kotlin `2.3.x -> 3.0.0.1`
+
+- [ ] **Debian / Ubuntu (`apt upgrade`)**: On a test machine with Kotlin `2.3.x` `.deb` installed, install the preview keyring (`https://oss.crosspaste.com/site-native/debian/crosspaste-archive-keyring.gpg` → `/usr/share/keyrings/crosspaste-archive-keyring.gpg`) and configure `/etc/apt/sources.list.d/crosspaste.sources`:
+  ```text
+  Types: deb
+  URIs: https://oss.crosspaste.com/site-native/debian
+  Suites: stable
+  Components: main
+  Signed-By: /usr/share/keyrings/crosspaste-archive-keyring.gpg
+  ```
+  Run `sudo apt update && sudo apt upgrade` and verify GPG signature verification, `secure.data` (`0600`) preservation, history, paired devices, and autostart.
+- [ ] **Fedora / EL9 (`dnf upgrade`)**: On a test machine with Kotlin `2.3.x` `.rpm` installed, point `/etc/yum.repos.d/crosspaste.repo` at `baseurl=https://oss.crosspaste.com/site-native/rpm/` with `gpgkey=https://oss.crosspaste.com/site-native/rpm/RPM-GPG-KEY-CrossPaste` (`gpgcheck=1`, `repo_gpgcheck=1`), run `sudo dnf upgrade crosspaste`, and verify RPM signature check, history, paired devices, and autostart.
 
 ---
 
-## 5. Stage 3 — Real-Machine Kotlin `2.3.x -> Native 3.0.0` In-Place Upgrade Matrix
+## 6. Stage 3B — Publish `3.0.0.2`, Verify Native Self-Updates, Then Roll Back to `3.0.0.1`
 
-Back up each test machine's user data directory before running upgrade checks.
+Run this stage only after Section 5 has upgraded test machines onto `3.0.0.1`.
 
-### 5.1 macOS (Apple Silicon & Intel)
+### 6.1 Build, Stage, and Publish `3.0.0.2`
 
-- [ ] Starting from installed Kotlin `2.3.x` (Conveyor build), point Sparkle at `https://oss.crosspaste.com/site-native/appcast-aarch64.rss` (Apple Silicon) / `appcast-amd64.rss` (Intel) and run in-place upgrade to `3.0.0.1`.
-- [ ] Verify `spctl -a -vv /Applications/CrossPaste.app` passes Gatekeeper notarization without quarantine warnings.
-- [ ] Verify existing history, `appConfig.json`, Keychain identity (`appInstanceId` unchanged, paired devices remain `CONNECTED` without re-pairing), and launch-at-login setting are preserved.
-- [ ] Verify native Sparkle 2 self-update `3.0.0.1 -> 3.0.0.2`:
+1. Dispatch all three packaging workflows again with `REV="2"`:
+   ```bash
+   VER="3.0.0"
+   REV="2"
+   FULL_VER="${VER}.${REV}"
+   PREVIEW_DL_URL="https://oss.crosspaste.com/native-releases/${FULL_VER}"
+
+   gh workflow run macos-release.yml \
+     -f version="${VER}" -f revision="${REV}" -f arch_mode=universal \
+     -f download_base_url="${PREVIEW_DL_URL}" -f emit_legacy_rss=true -f notarize=true
+
+   gh workflow run windows-release.yml \
+     -f version="${VER}" -f revision="${REV}" -f publish_mode=SelfContained \
+     -f build_arm64=false -f download_base_url="${PREVIEW_DL_URL}" -f run_installer_e2e=true
+
+   gh workflow run linux-release.yml \
+     -f version="${VER}" -f revision="${REV}" -f build_arm64=true \
+     -f apt_repo_url="https://oss.crosspaste.com/site-native/debian" \
+     -f rpm_repo_url="https://oss.crosspaste.com/site-native/rpm/"
+   ```
+2. Wait for all three `revision=2` builds to succeed and record the **new** run IDs into `MACOS_RUN`, `WINDOWS_RUN`, and `LINUX_RUN` (do **not** reuse `revision=1` run IDs).
+3. Run Sections 4.2, 4.3, and 4.4 with `VER="3.0.0"`, `REV="2"`, `FULL_VER="3.0.0.2"`, and the three new `revision=2` run IDs. Confirm `https://oss.crosspaste.com/site-native/metadata.properties` now serves `3.0.0.2`.
+
+### 6.2 Verify Native `3.0.0.1 -> 3.0.0.2` Self-Updates
+
+- [ ] **macOS Sparkle 2**:
   ```bash
   CROSSPASTE_SPARKLE_APPCAST_URL="https://oss.crosspaste.com/site-native/appcast-macos.xml" \
     /Applications/CrossPaste.app/Contents/MacOS/CrossPaste
   ```
-
-### 5.2 Windows Portable ZIP
-
-- [ ] Starting from Kotlin `2.3.x` Portable ZIP, trigger `WindowsZipUpdater.kt` against `crosspaste-3.0.0-1-windows-amd64.zip` and verify in-place upgrade succeeds cleanly.
-- [ ] Verify desktop/taskbar shortcuts, autostart, `<install_dir>\app\bin` user `PATH` (`crosspaste-cli.exe`), DPAPI keys, history, and paired devices are preserved.
-- [ ] Verify native Ed25519-signed Portable ZIP self-update `3.0.0.1 -> 3.0.0.2` (and rollback on tampered ZIP if tested):
+- [ ] **Windows Portable ZIP (Ed25519-signed in-place self-update)**:
   ```powershell
   $env:CROSSPASTE_SPARKLE_APPCAST_URL = "https://oss.crosspaste.com/site-native/appcast-windows-portable.xml"
   & "C:\path\to\CrossPaste\bin\CrossPaste.exe"
   ```
-
-### 5.3 Windows Inno Setup & Sideloaded Store MSIX
-
-- [ ] Install `CrossPaste-3.0.0-windows-x64-setup.exe` (Authenticode publisher verified), run NetSparkle 3 update `3.0.0.1 -> 3.0.0.2`, then verify clean uninstall:
+- [ ] **Windows Inno Setup (NetSparkle 3 update + clean uninstall)**:
   ```powershell
   $env:CROSSPASTE_SPARKLE_APPCAST_URL = "https://oss.crosspaste.com/site-native/appcast-windows.xml"
   & "$env:LOCALAPPDATA\Programs\CrossPaste\CrossPaste.exe"
   ```
-- [ ] Sideload signed `crosspaste-3.0.0-store.x64.msix` over an existing local Kotlin `2.3.x` Store installation (`Add-AppxPackage`) without submitting to Partner Center; verify user data, DPAPI keys, and paired devices survive intact.
-
-### 5.4 Linux APT & DNF
-
-- [ ] **Debian / Ubuntu (`apt upgrade`)**: On a test machine with Kotlin `2.3.x` `.deb` installed, point `/etc/apt/sources.list.d/crosspaste.sources` at `https://oss.crosspaste.com/site-native/debian` (with preview keyring), run `sudo apt update && sudo apt upgrade`, and verify GPG signature check, `secure.data` (`0600`) preservation, history, paired devices, and autostart.
-- [ ] **Fedora / EL9 (`dnf upgrade`)**: On a test machine with Kotlin `2.3.x` `.rpm` installed, point `/etc/yum.repos.d/crosspaste.repo` at `https://oss.crosspaste.com/site-native/rpm/` (`gpgcheck=1`, `repo_gpgcheck=1`), run `sudo dnf upgrade crosspaste`, and verify RPM signature check, history, paired devices, and autostart.
-- [ ] Verify update banner check against preview metadata:
+  After confirming update to `3.0.0.2`, run uninstaller and verify clean uninstall.
+- [ ] **Linux metadata update check (`apt`/`dnf upgrade` to `3.0.0.2` optional)**:
   ```bash
   CROSSPASTE_UPDATE_BASE_URL="https://oss.crosspaste.com/site-native" crosspaste-linux
   ```
 
+### 6.3 Verify Atomic Rollback of `site-native/` Back to `3.0.0.1`
+
+```bash
+gh workflow run publish-release.yml \
+  -f full_version="3.0.0.1" \
+  -f channel=native-preview \
+  -f refresh_cdn=true
+
+sleep 5
+ROLLBACK_RUN_ID="$(gh run list --workflow publish-release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
+echo "Watching rollback publish-release.yml: ${ROLLBACK_RUN_ID}"
+gh run watch "${ROLLBACK_RUN_ID}" --exit-status
+
+# Confirm site-native/ reverted cleanly to 3.0.0.1 and production site/ is still untouched
+curl -fsSL https://oss.crosspaste.com/site-native/metadata.properties
+curl -fsSL https://oss.crosspaste.com/site/metadata.properties
+```
+
 ---
 
-## 6. Stage 4 — Remaining Real-Device Acceptance (No Release Pipeline Needed)
+## 7. Stage 4 — Remaining Real-Device Acceptance (No Release Pipeline Needed)
 
 These items from `#163` are independent of OSS/signing and can be executed at any time on local builds:
 
-### 6.1 Physical iOS `2.3.1+` ↔ Native `3.0.0` Interop
+### 7.1 Physical iOS `2.3.1+` ↔ Native `3.0.0` Interop
 
 - [ ] Mutual LAN mDNS discovery (`_crosspasteService._tcp`).
 - [ ] Pairing v3 (SPAKE2) in both roles (Desktop initiator → iOS acceptor, and iOS initiator → Desktop acceptor), verifying immediate `CONNECTED` state and initial history pull.
 - [ ] Encrypted bidirectional sync (`enableEncryptSync=true`) across UTF-8/CJK/emoji text, URLs, images, and multi-file payloads (>1 MiB chunked transfer, SHA-256 verified).
 - [ ] Offline backfill after disconnect/reconnect and bidirectional device removal (`notify_remove`).
 
-### 6.2 Linux GNOME Wayland & Pure X11 Sessions
+### 7.2 Linux GNOME Wayland & Pure X11 Sessions
 
 KDE Plasma Wayland + XWayland has already been verified on physical Ubuntu 24.04 (`docs/rewrite/verification.md`). Remaining session matrix:
 
 - [ ] **GNOME Wayland**: Clipboard capture/write (`zwlr-data-control-v1` / GTK fallback), Search & Main window focus/dismiss, AppIndicator tray menu, global shortcuts (`xdg-desktop-portal` GlobalShortcuts), paste simulation / clipboard fallback, HiDPI scaling, CJK IME.
 - [ ] **Pure X11**: Clipboard capture/write (`x11rb`), `XTEST` auto-paste with focus restoration, global hotkey grabs & conflict detection, tray menu, HiDPI scaling, CJK IME.
 
+### 7.3 Explicit Scope Exclusion: Chrome / Browser Extension
+
+Per [REWRITE.md](REWRITE.md#first-release-scope), [rewrite/plan.md](rewrite/plan.md#decisions), and [rewrite/after-migration.md](rewrite/after-migration.md), **Chrome / browser extension interoperability is NOT required for the 3.0.0 first release** (its production build caps pairing at v2 and browser-extension LAN sync / native-messaging cooperation is deferred to post-first-release). Browser extension real-device verification is therefore intentionally excluded from this 3.0.0 drill gate.
+
 ---
 
-## 7. Drill Sign-Off
+## 8. Drill Sign-Off
 
-When all stages above are verified:
+When Stages 1–4 above are verified:
 
-1. Append dated evidence (versions, artifact sizes, upgrade paths, and interop results) to [docs/rewrite/verification.md](rewrite/verification.md).
-2. Check off the corresponding items in [docs/release.md](release.md#kotlin-2x--native-300-direct-upgrade-pre-cutover-checklist) and close [#163](https://github.com/CrossPaste/crosspaste-native-desktop/issues/163).
+1. Append dated evidence (versions, artifact sizes, upgrade paths, rollback check, and interop results) to [docs/rewrite/verification.md](rewrite/verification.md).
+2. Check off the corresponding items in [docs/release.md](release.md#kotlin-2x--native-300-direct-upgrade-pre-cutover-checklist) and close [#163](https://github.com/CrossPaste/crosspaste-native-desktop/issues/163) with a closing note recording that Chrome / browser extension verification is waived for 3.0.0 per [REWRITE.md](REWRITE.md#first-release-scope).
 3. Keep `channel=native-preview` until you explicitly decide to run the production cutover procedure in [docs/release.md](release.md).

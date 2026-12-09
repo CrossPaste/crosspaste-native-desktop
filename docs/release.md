@@ -128,7 +128,12 @@ python3 tools/release/assemble_release.py verify-staging \
 ## Secret Compatibility Checklist for `CrossPaste/crosspaste-desktop` Cutover
 
 When migrating this repository into `CrossPaste/crosspaste-desktop` to replace the legacy Kotlin build:
-- **Reused as-is**: `ALIYUN_ACCESSKEY_ID`, `ALIYUN_ACCESSKEY_SECRET`, `DEVELOPER_ID_APPLICATION`, `APPLE_ASP`, `AUTH_KEY`, `KEY_ID`, `ISSUER_ID`, `RPM_SIGNING_KEY`, `MSSTORE_CLIENT_ID`, `MSSTORE_CLIENT_SECRET`, `MSSTORE_TENANT_ID`, `MSSTORE_SELLER_ID`, `WINDOWS_STORE_ID`.
+- **Reused as-is**: `ALIYUN_ACCESSKEY_ID`, `ALIYUN_ACCESSKEY_SECRET`, `DEVELOPER_ID_APPLICATION`, `APPLE_ASP`, `AUTH_KEY`, `KEY_ID`, `ISSUER_ID`, `RPM_SIGNING_KEY`, `WINDOWS_STORE_ID`.
+- **Renamed from legacy Kotlin Microsoft Store secrets** (`.github/workflows/windows-msstore-publish.yml` expects `MSSTORE_*` names instead of legacy `WINDOWS_*`):
+  - `WINDOWS_TENANT_ID` → `MSSTORE_TENANT_ID`
+  - `WINDOWS_SELLER_ID` → `MSSTORE_SELLER_ID`
+  - `WINDOWS_CLIENT_ID` → `MSSTORE_CLIENT_ID`
+  - `WINDOWS_CLIENT_SECRET` → `MSSTORE_CLIENT_SECRET`
 - **Additional native release secrets to configure**:
   - `MACOS_SPARKLE_PRIVATE_ED_KEY` (+ optional `MACOS_SPARKLE_PUBLIC_ED_KEY`, and `LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY` exported from Conveyor's root mnemonic via `conveyor keys export` so existing macOS 2.x installs upgrade cleanly)
   - `WINDOWS_SPARKLE_PRIVATE_ED_KEY` (+ `WINDOWS_SPARKLE_PUBLIC_ED_KEY`, `WINDOWS_SIGN_PFX_BASE64`, `WINDOWS_SIGN_CERT_PASSWORD`, optional `WINDOWS_TIMESTAMP_URL`)
