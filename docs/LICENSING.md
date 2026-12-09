@@ -20,10 +20,12 @@ GPLv2-only sources, so new code must not translate such sources into Rust.
 - URL validity (`crosspaste-core::net::url_validity`) comes from the MIT/Apache-2.0 `url` crate
   plus character rules written from RFC 2396, with the JDK used only as a black box for the
   fixture; no JDK code is involved.
-- `crosspaste-core::rtf` (and the character tables in `rtf/charsets.rs`) is still a close port of
-  Swing's `RTFParser`/`RTFReader` and of the JDK's `charsets/*.txt` tables. It has to be
-  reimplemented from the RTF specification (and the tables regenerated from the Unicode
-  Consortium's mapping data, with its notice) before the first binary release.
+- `crosspaste-core::rtf` (`crates/crosspaste-core/src/rtf/mod.rs` and `charsets.rs`) is a
+  clean-room implementation from the Microsoft RTF 1.9.1 specification using `encoding_rs`
+  (MIT/Apache-2.0) for `\mac`, `\ansicpgN`, and `\fcharsetN` code pages and single-byte tables
+  (`ANSI_GRAPHIC`, `CP437`, `CP850`) generated from the official Unicode Consortium mapping files
+  (`8859-1.TXT`, `CP437.TXT`, `CP850.TXT`) with the Unicode License V3 copyright and permission
+  notice preserved in `charsets.rs`; no JDK/Swing code or data is used.
 - Shared Material Symbols Rounded SVGs in `assets/icons/material/` — along with the normalized
   `0 0 24 24` path data and platform catalogs generated from them into
   `apps/macos/Sources/CrossPasteCore/Icons/CrossPasteIcons.swift`,

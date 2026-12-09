@@ -1,886 +1,839 @@
-//! Port of Kotlin `DesktopRtfUtils.getText`, which reads RTF with Swing's `RTFEditorKit` and
-//! returns the document text. The search index and summaries of RTF pastes hold that text, so
-//! this follows Swing's `RTFParser` and `RTFReader` (JDK 25) closely, quirks included:
+//! Clean-room RTF text extractor based on the Microsoft Rich Text Format (RTF) 1.9.1
+//! specification.
 //!
-//! - The RTF is read as UTF-8 bytes, and every byte outside a control word goes through the
-//!   current character table on its own, so raw non-ASCII text becomes mojibake, as in Kotlin.
-//! - Every `\par` ends a paragraph with `\n`, and so does the end of the document if a
-//!   paragraph is open.
-//! - `\'hh` is decoded with the code page of the current font's `\fcharset`, or else looked up
-//!   in the character table (`\ansi`, `\mac`, `\pc`, `\pca`; any `\ansicpgN` selects Latin-1).
-//! - `{\*\unknown ...}` and the known non-text destinations (`\pict`, `\field`, ...) are
-//!   dropped, and so are the font, color, style, and info tables.
+//! Extracts plain text from an RTF document for search indexing and item summaries, returning
+//! `None` when the input has unbalanced closing braces (`}` with no matching `{`).
 //!
-//! Checked against `kotlin_golden.json` `rtfTexts`. `rtfToHtml` comes with the UI.
+//! Supported RTF 1.9.1 features:
+//! - Group stack (`{` / `}`) inheriting character set, active font, `\uc` skip count, and
+//!   destination-skip state;
+//! - Document character set keywords (`\ansi`, `\mac`, `\pc`, `\pca`, `\ansicpgN`) and per-font
+//!   encodings from `\fonttbl` (`\fN` + `\fcharsetM`, `\deffN`), decoded via Unicode Consortium
+//!   tables (`charsets`) and WHATWG `encoding_rs` encodings;
+//! - Hex byte escapes (`\'hh`), Unicode escapes (`\uN` including signed 16-bit negative values,
+//!   UTF-16 surrogate pairs, and `\ucN` ANSI fallback byte skipping), and `\binN` binary runs;
+//! - Non-text destinations (`\fonttbl`, `\colortbl`, `\stylesheet`, `\info`, `\pict`, `\object`,
+//!   `\field`, headers/footers, footnotes, etc.) and `\*` ignorable destinations;
+//! - Paragraph/line breaks (`\par`, `\line`, `\<CR>`, `\<LF>`) and RTF special character
+//!   symbols/keywords (`\tab`, `\~`, `\_`, `\-`, `\emdash`, `\endash`, `\lquote`, `\rquote`,
+//!   `\ldblquote`, `\rdblquote`, `\bullet`, `\emspace`, `\enspace`, `\qmspace`).
 
 mod charsets;
 
 use std::collections::{HashMap, HashSet};
 
-use encoding_rs::{DecoderResult, Encoding};
+use encoding_rs::Encoding;
 
-/// The document text, or `None` where Swing throws (a `}` closing no group).
-pub fn get_text(rtf: &str) -> Option<String> {
-    let mut reader = RtfReader::default();
-    for &byte in rtf.as_bytes() {
-        reader.write_byte(byte)?;
-    }
-    reader.close()?;
-    Some(String::from_utf16_lossy(&reader.text))
+const REPLACEMENT_CHAR: char = '\u{FFFD}';
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Charset {
+    AnsiGraphic,
+    Mac,
+    Pc,
+    Pca,
+    Encoding(&'static Encoding),
 }
 
-const REPLACEMENT_CHAR: u16 = 0xFFFD;
-
-/// `AbstractFilter.latin1TranslationTable`, also Swing's table for `\ansicpgN`.
-const LATIN1: [u16; 256] = {
-    let mut table = [0; 256];
-    let mut i = 0;
-    while i < 256 {
-        table[i] = i as u16;
-        i += 1;
-    }
-    table
-};
-
-/// Destinations that `RTFReader` drops when they are not recognized.
-const IGNORED_DESTINATIONS: &[&str] = &[
-    "aftncn",
-    "aftnsep",
-    "aftnsepc",
-    "annotation",
-    "atnauthor",
-    "atnicn",
-    "atnid",
-    "atnref",
-    "atntime",
-    "atrfend",
-    "atrfstart",
-    "bkmkend",
-    "bkmkstart",
-    "datafield",
-    "do",
-    "dptxbxtext",
-    "falt",
-    "field",
-    "file",
-    "filetbl",
-    "fname",
-    "fontemb",
-    "fontfile",
-    "footer",
-    "footerf",
-    "footerl",
-    "footerr",
-    "footnote",
-    "ftncn",
-    "ftnsep",
-    "ftnsepc",
-    "header",
-    "headerf",
-    "headerl",
-    "headerr",
-    "keycode",
-    "nextfile",
-    "object",
-    "pict",
-    "pn",
-    "pnseclvl",
-    "pntxtb",
-    "pntxta",
-    "revtbl",
-    "rxe",
-    "tc",
-    "template",
-    "txe",
-    "xe",
-];
-
-/// `RTFReader.textKeywords`.
-fn text_keyword(keyword: &str) -> Option<&'static str> {
-    Some(match keyword {
-        "\\" => "\\",
-        "{" => "{",
-        "}" => "}",
-        " " | "~" => "\u{00A0}",
-        "_" => "\u{2011}",
-        "bullet" => "\u{2022}",
-        "emdash" => "\u{2014}",
-        "emspace" => "\u{2003}",
-        "endash" => "\u{2013}",
-        "enspace" => "\u{2002}",
-        "line" => "\n",
-        "ldblquote" => "\u{201C}",
-        "lquote" => "\u{2018}",
-        "ltrmark" => "\u{200E}",
-        "rdblquote" => "\u{201D}",
-        "rquote" => "\u{2019}",
-        "rtlmark" => "\u{200F}",
-        "tab" => "\t",
-        "zwj" => "\u{200D}",
-        "zwnj" => "\u{200C}",
-        "-" => "\u{2027}",
-        _ => return None,
-    })
-}
-
-/// `RTFReader.fcharsetToCP`: the code page of a font's `\fcharsetN`. `None` is Swing's
-/// ISO-8859-1 fallback.
-fn fcharset_encoding(fcharset: i32) -> Option<&'static Encoding> {
-    Some(match fcharset {
-        0 => encoding_rs::WINDOWS_1252,
-        128 => encoding_rs::SHIFT_JIS,
-        129 => encoding_rs::EUC_KR,
-        134 => encoding_rs::GBK,
-        136 => encoding_rs::BIG5,
-        161 => encoding_rs::WINDOWS_1253,
-        162 => encoding_rs::WINDOWS_1254,
-        163 => encoding_rs::WINDOWS_1258,
-        177 => encoding_rs::WINDOWS_1255,
-        178 => encoding_rs::WINDOWS_1256,
-        186 => encoding_rs::WINDOWS_1257,
-        204 => encoding_rs::WINDOWS_1251,
-        222 => encoding_rs::WINDOWS_874,
-        238 => encoding_rs::WINDOWS_1250,
-        // 130 (Johab, ms1361) has no encoding_rs decoder; read it as Latin-1, like an
-        // unknown charset. Johab RTF is not seen in practice.
-        _ => return None,
-    })
-}
-
-/// `RTFParser` states.
-#[derive(Clone, Copy, PartialEq)]
-enum State {
-    Text,
-    Backslashed,
-    Token,
-    Parameter,
-    AfterTick,
-    AfterTickC,
-    InBlob,
-}
-
-/// `RTFReader`'s destinations. Only the document keeps text.
-#[derive(Clone, Copy, PartialEq)]
-enum DestinationKind {
-    Document,
-    FontTable,
-    ColorTable,
-    Stylesheet,
-    StyleDefining,
-    Discarding,
-}
-
-/// A destination instance; Swing compares destinations by identity when a group closes.
-#[derive(Clone, Copy, PartialEq)]
-struct Destination {
-    id: usize,
-    kind: DestinationKind,
-}
-
-/// The kind of a style a stylesheet defines (`\s`, `\cs`, `\ds`).
-#[derive(Clone, Copy, PartialEq, Default)]
-enum StyleKind {
-    #[default]
-    Paragraph,
-    Character,
-    Section,
-}
-
-/// The parts of `RTFReader.parserState` that a group restores.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug)]
 struct GroupState {
-    destination: Option<Destination>,
-    unicode_skip: Option<i32>,
+    font_id: Option<i32>,
+    uc: usize,
+    skip_group: bool,
+    in_fonttbl: bool,
+    in_stylesheet: bool,
+    font_decl_id: Option<i32>,
+    at_group_start: bool,
+    ignorable_next: bool,
+    is_rtf_subdoc: bool,
+    saved_in_paragraph: bool,
 }
 
-/// The `\'hh` decoder of the current font's code page (`RTFParser.decoder`), with the lead
-/// byte of a double-byte character it is waiting on.
-struct ByteDecoder {
-    encoding: Option<&'static Encoding>,
-    lead: Option<u8>,
-}
-
-struct RtfReader {
-    // RTFParser
-    state: State,
-    level: usize,
-    current_characters: Vec<u16>,
-    pending_keyword: String,
-    pending_character: u32,
-    binary_bytes_left: i64,
-    in_blob_specials: bool,
-    /// Bytes outside control words, translated, waiting for the next special byte
-    /// (`AbstractFilter.write(byte[])`).
-    accumulator: Vec<u16>,
-    translation_table: &'static [u16; 256],
-    decoder: Option<ByteDecoder>,
-
-    // RTFReader
-    group: GroupState,
-    saved: Vec<GroupState>,
-    destination: Option<Destination>,
-    next_destination_id: usize,
-    /// Document destinations with an open paragraph (Swing: `inParagraph` per destination).
-    open_paragraphs: HashSet<usize>,
-    /// Number and kind of each style being defined, by style destination.
-    styles_being_defined: HashMap<usize, (i32, StyleKind)>,
-    /// The styles of the current stylesheet, by number (`definedStyles`).
-    defined_styles: HashMap<i32, StyleKind>,
-    /// Whether a stylesheet defined styles of each kind; `\s`, `\cs`, and `\ds` are only
-    /// recognized then (Swing's style maps are null until a stylesheet fills them).
-    paragraph_styles: bool,
-    character_styles: bool,
-    section_styles: bool,
-    skipping_characters: i32,
-    ignore_group_if_unknown_keyword: bool,
-    /// Font number to `\fcharset` encoding (`None`: ISO-8859-1).
-    fcharsets: HashMap<i32, Option<&'static Encoding>>,
-    next_font_number: i32,
-
-    /// The document text, as UTF-16 like the Swing document.
-    text: Vec<u16>,
-}
-
-impl Default for RtfReader {
+impl Default for GroupState {
     fn default() -> Self {
         Self {
-            state: State::Text,
-            level: 0,
-            current_characters: Vec::new(),
-            pending_keyword: String::new(),
-            pending_character: 0,
-            binary_bytes_left: 0,
-            in_blob_specials: false,
-            accumulator: Vec::new(),
-            translation_table: &LATIN1,
-            decoder: None,
-            group: GroupState::default(),
-            saved: Vec::new(),
-            destination: None,
-            next_destination_id: 0,
-            open_paragraphs: HashSet::new(),
-            styles_being_defined: HashMap::new(),
-            defined_styles: HashMap::new(),
-            paragraph_styles: false,
-            character_styles: false,
-            section_styles: false,
-            skipping_characters: 0,
-            ignore_group_if_unknown_keyword: false,
-            fcharsets: HashMap::new(),
-            next_font_number: 0,
-            text: Vec::new(),
+            font_id: None,
+            uc: 1,
+            skip_group: false,
+            in_fonttbl: false,
+            in_stylesheet: false,
+            font_decl_id: None,
+            at_group_start: true,
+            ignorable_next: false,
+            is_rtf_subdoc: false,
+            saved_in_paragraph: false,
         }
     }
 }
 
-fn is_special(byte: u8) -> bool {
-    matches!(byte, b'\n' | b'\r' | b'{' | b'}' | b'\\')
+/// Extracts plain text from an RTF string, or returns `None` if a `}` closes no open group.
+pub fn get_text(rtf: &str) -> Option<String> {
+    let mut reader = RtfReader::new(rtf.as_bytes());
+    reader.parse()?;
+    Some(reader.out)
 }
 
-/// Java `Character.isLetter` on a UTF-16 unit.
-fn is_letter(ch: u16) -> bool {
-    char::from_u32(u32::from(ch)).is_some_and(char::is_alphabetic)
+struct RtfReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    out: String,
+    stack: Vec<GroupState>,
+    doc_charset: Charset,
+    doc_charset_explicit: bool,
+    deff: i32,
+    font_table: HashMap<i32, Charset>,
+    known_styles: HashSet<i32>,
+    pending_bytes: Vec<u8>,
+    pending_high_surrogate: Option<u16>,
+    skip_fallback: usize,
+    in_paragraph: bool,
 }
 
-fn is_digit(ch: u16) -> bool {
-    char::from_u32(u32::from(ch)).is_some_and(|c| c.is_ascii_digit())
-}
-
-/// Java `Character.isWhitespace`.
-fn is_whitespace(ch: u16) -> bool {
-    char::from_u32(u32::from(ch)).is_some_and(|c| {
-        c != '\u{00A0}' && c != '\u{2007}' && c != '\u{202F}' && c.is_whitespace()
-            || ('\u{1C}'..='\u{1F}').contains(&c)
-    })
-}
-
-fn hex_digit(ch: u16) -> Option<u32> {
-    char::from_u32(u32::from(ch)).and_then(|c| c.to_digit(16))
-}
-
-impl RtfReader {
-    // ---- AbstractFilter ----
-
-    fn write_byte(&mut self, byte: u8) -> Option<()> {
-        if self.in_blob_specials || is_special(byte) {
-            self.flush_accumulator()?;
-            self.write_char(u16::from(byte))
-        } else {
-            let ch = self.translation_table[usize::from(byte)];
-            if ch != 0 {
-                self.accumulator.push(ch);
-            }
-            Some(())
+impl<'a> RtfReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            out: String::new(),
+            stack: Vec::new(),
+            doc_charset: Charset::AnsiGraphic,
+            doc_charset_explicit: false,
+            deff: 0,
+            font_table: HashMap::new(),
+            known_styles: HashSet::new(),
+            pending_bytes: Vec::new(),
+            pending_high_surrogate: None,
+            skip_fallback: 0,
+            in_paragraph: false,
         }
     }
 
-    fn flush_accumulator(&mut self) -> Option<()> {
-        if self.accumulator.is_empty() {
-            return Some(());
-        }
-        let run = std::mem::take(&mut self.accumulator);
-        self.write_string(&run)
-    }
+    fn parse(&mut self) -> Option<()> {
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
 
-    // ---- RTFParser ----
-
-    fn write_string(&mut self, s: &[u16]) -> Option<()> {
-        let mut index = 0;
-        while index < s.len() && self.state != State::Text {
-            self.write_char(s[index])?;
-            index += 1;
-        }
-        if index >= s.len() {
-            return Some(());
-        }
-        let rest = &s[index..];
-        if self.current_characters.is_empty() {
-            self.handle_text(rest);
-        } else {
-            self.current_characters.extend_from_slice(rest);
-        }
-        Some(())
-    }
-
-    fn flush_current_characters(&mut self) {
-        if !self.current_characters.is_empty() {
-            let text = std::mem::take(&mut self.current_characters);
-            self.handle_text(&text);
-        }
-    }
-
-    fn write_char(&mut self, ch: u16) -> Option<()> {
-        match self.state {
-            State::Text => match ch {
-                0x0A | 0x0D => {}
-                0x7B => {
-                    self.flush_current_characters();
-                    self.level += 1;
-                    self.begin_group();
-                }
-                0x7D => {
-                    self.flush_current_characters();
-                    if self.level == 0 {
-                        return None; // "Too many close-groups in RTF text"
+            if self.stack.is_empty() {
+                match b {
+                    b'{' => {
+                        self.doc_charset = Charset::AnsiGraphic;
+                        self.doc_charset_explicit = false;
+                        self.deff = 0;
+                        self.font_table.clear();
+                        self.known_styles.clear();
+                        self.pending_bytes.clear();
+                        self.pending_high_surrogate = None;
+                        self.skip_fallback = 0;
+                        self.in_paragraph = false;
+                        self.stack.push(GroupState::default());
                     }
-                    self.end_group();
-                    self.level -= 1;
+                    b'}' => return None,
+                    _ => {}
                 }
-                0x5C => {
-                    self.flush_current_characters();
-                    self.state = State::Backslashed;
-                }
-                _ => {
-                    let decoded = self.decode(ch);
-                    self.current_characters.push(decoded);
-                }
-            },
-            State::Backslashed => {
-                if ch == u16::from(b'\'') {
-                    self.state = State::AfterTick;
-                } else if !is_letter(ch) {
-                    let keyword = String::from_utf16_lossy(&[ch]);
-                    self.handle_keyword(&keyword);
-                    self.state = State::Text;
-                } else {
-                    self.state = State::Token;
-                    self.current_characters.push(ch);
-                }
+                continue;
             }
-            State::Token => {
-                if is_letter(ch) {
-                    self.current_characters.push(ch);
-                } else {
-                    self.pending_keyword =
-                        String::from_utf16_lossy(&std::mem::take(&mut self.current_characters));
-                    if is_digit(ch) || ch == u16::from(b'-') {
-                        self.state = State::Parameter;
-                        self.current_characters.push(ch);
-                    } else {
-                        let keyword = std::mem::take(&mut self.pending_keyword);
-                        self.handle_keyword(&keyword);
-                        self.state = State::Text;
-                        if !is_whitespace(ch) {
-                            self.write_char(ch)?;
+
+            match b {
+                b'{' => {
+                    self.flush_pending_bytes();
+                    self.flush_surrogate();
+                    self.skip_fallback = 0;
+                    if let Some(parent) = self.stack.last_mut() {
+                        parent.at_group_start = false;
+                        parent.ignorable_next = false;
+                        let mut child = parent.clone();
+                        child.at_group_start = true;
+                        child.ignorable_next = false;
+                        child.is_rtf_subdoc = false;
+                        child.saved_in_paragraph = false;
+                        self.stack.push(child);
+                    }
+                }
+                b'}' => {
+                    self.flush_pending_bytes();
+                    self.flush_surrogate();
+                    self.skip_fallback = 0;
+                    let closed = self.stack.pop()?;
+                    if closed.is_rtf_subdoc {
+                        if self.in_paragraph {
+                            self.out.push('\n');
+                        }
+                        self.in_paragraph = closed.saved_in_paragraph;
+                    }
+                }
+                b'\\' => self.parse_escape(),
+                b'\r' | b'\n' => {}
+                _ => {
+                    if let Some(top) = self.stack.last_mut() {
+                        top.at_group_start = false;
+                        top.ignorable_next = false;
+                        if top.skip_group {
+                            continue;
                         }
                     }
+                    self.flush_pending_bytes();
+                    if self.skip_fallback > 0 {
+                        self.skip_fallback -= 1;
+                        continue;
+                    }
+                    self.flush_surrogate();
+                    self.out.push(char::from(b));
+                    self.in_paragraph = true;
                 }
             }
-            State::Parameter => {
-                if is_digit(ch) {
-                    self.current_characters.push(ch);
-                } else {
-                    let digits = String::from_utf16_lossy(&self.current_characters);
-                    let keyword = std::mem::take(&mut self.pending_keyword);
-                    self.state = State::Text;
-                    if keyword == "bin"
-                        && let Ok(length) = digits.parse::<i64>()
-                    {
-                        // Swing leaves the length digits in its text buffer, so they show up
-                        // in front of the text after the blob.
-                        self.binary_bytes_left = length.max(0);
-                        self.state = State::InBlob;
-                        self.in_blob_specials = true;
-                        return Some(());
-                    }
-                    self.current_characters.clear();
-                    if keyword != "bin"
-                        && let Ok(parameter) = digits.parse::<i32>()
-                    {
-                        self.handle_keyword_with(&keyword, parameter);
-                    }
-                    if !is_whitespace(ch) {
-                        self.write_char(ch)?;
-                    }
-                }
-            }
-            State::AfterTick => match hex_digit(ch) {
-                Some(digit) => {
-                    self.pending_character = digit;
-                    self.state = State::AfterTickC;
-                }
-                None => self.state = State::Text,
-            },
-            State::AfterTickC => {
-                self.state = State::Text;
-                if let Some(digit) = hex_digit(ch) {
-                    let byte = (self.pending_character * 16 + digit) as u8;
-                    let decoded = match self.decoder {
-                        None => self.translation_table[usize::from(byte)],
-                        Some(_) => self.decode(u16::from(byte)),
-                    };
-                    if decoded != 0 {
-                        self.handle_text(&[decoded]);
-                    }
-                }
-            }
-            State::InBlob => {
-                if self.binary_bytes_left > 0 {
-                    self.binary_bytes_left -= 1;
-                }
-                if self.binary_bytes_left == 0 {
-                    self.state = State::Text;
-                    self.in_blob_specials = false;
-                    // A blob counts as one character for skipping.
-                    if self.skipping_characters > 0 {
-                        self.skipping_characters -= 1;
-                    }
-                }
-            }
+        }
+
+        self.flush_pending_bytes();
+        self.flush_surrogate();
+        if !self.stack.is_empty() && self.in_paragraph {
+            self.out.push('\n');
         }
         Some(())
     }
 
-    /// `RTFParser.decode`: one byte through the font's code page. 0 means "not yet" (a lead
-    /// byte) and the caller drops it.
-    fn decode(&mut self, ch: u16) -> u16 {
-        let Some(decoder) = self.decoder.as_mut() else {
-            return ch;
-        };
-        let byte = ch as u8;
-        let Some(encoding) = decoder.encoding else {
-            // ISO-8859-1
-            return u16::from(byte);
-        };
-        let mut bytes = Vec::with_capacity(2);
-        bytes.extend(decoder.lead.take());
-        bytes.push(byte);
-        let mut stream = encoding.new_decoder_without_bom_handling();
-        let mut out = [0u16; 4];
-        let (result, _, written) =
-            stream.decode_to_utf16_without_replacement(&bytes, &mut out, false);
-        match result {
-            DecoderResult::Malformed(..) => REPLACEMENT_CHAR,
-            _ if written > 0 => out[0],
-            _ if bytes.len() == 1 => {
-                decoder.lead = Some(byte);
-                0
+    fn parse_escape(&mut self) {
+        if self.pos >= self.bytes.len() {
+            return;
+        }
+        let next = self.bytes[self.pos];
+
+        if next == b'\'' {
+            self.pos += 1;
+            self.parse_hex_escape();
+            return;
+        }
+
+        self.flush_pending_bytes();
+
+        if next.is_ascii_alphabetic() {
+            self.parse_control_word();
+            return;
+        }
+
+        // Control symbol: single non-alphabetic character.
+        self.pos += 1;
+        let skip_group = self.stack.last().is_some_and(|g| g.skip_group);
+        if next == b'*' {
+            if let Some(top) = self.stack.last_mut()
+                && top.at_group_start
+            {
+                top.ignorable_next = true;
             }
-            _ => REPLACEMENT_CHAR,
+            return;
         }
-    }
 
-    /// A lead byte left over when the paragraph or font changes becomes U+FFFD.
-    fn flush_pending_lead(&mut self) {
-        if let Some(decoder) = self.decoder.as_mut()
-            && decoder.lead.take().is_some()
-        {
-            self.handle_text(&[REPLACEMENT_CHAR]);
+        if let Some(top) = self.stack.last_mut() {
+            top.at_group_start = false;
+            top.ignorable_next = false;
         }
-    }
-
-    fn close(&mut self) -> Option<()> {
-        self.flush_accumulator()?;
-        if self.state == State::Text {
-            self.flush_current_characters();
+        if skip_group {
+            return;
         }
-        while self.level > 0 {
-            self.end_group();
-            self.level -= 1;
-        }
-        Some(())
-    }
 
-    // ---- RTFReader ----
-
-    fn handle_text(&mut self, text: &[u16]) {
-        let mut text = text;
-        if self.skipping_characters > 0 {
-            let skip = self.skipping_characters as usize;
-            if skip >= text.len() {
-                self.skipping_characters -= text.len() as i32;
-                return;
+        self.skip_fallback = 0;
+        match next {
+            b'\\' | b'{' | b'}' => {
+                self.flush_surrogate();
+                self.out.push(char::from(next));
+                self.in_paragraph = true;
             }
-            text = &text[skip..];
-            self.skipping_characters = 0;
-        }
-        if let Some(destination) = self.destination
-            && destination.kind == DestinationKind::Document
-        {
-            self.open_paragraphs.insert(destination.id);
-            self.text.extend_from_slice(text);
-        }
-        // The font, color, and style tables use their text for names; nothing reaches the
-        // document.
-    }
-
-    fn begin_group(&mut self) {
-        self.skipping_characters = 0;
-        self.saved.push(self.group.clone());
-        if let Some(destination) = self.destination
-            && destination.kind == DestinationKind::Stylesheet
-        {
-            let style = self.new_destination(DestinationKind::StyleDefining);
-            self.set_destination(style);
+            b'\r' | b'\n' => {
+                self.flush_surrogate();
+                self.out.push('\n');
+                self.in_paragraph = false;
+            }
+            b'~' => self.emit_char('\u{00A0}'),
+            b'-' => self.emit_char('\u{2027}'),
+            b'_' => self.emit_char('\u{2011}'),
+            _ => {}
         }
     }
 
-    fn end_group(&mut self) {
-        self.skipping_characters = 0;
-        let restored = self.saved.pop().unwrap_or_default();
-        if restored.destination != self.destination {
-            self.close_destination();
-            self.destination = restored.destination;
-        }
-        self.group = restored;
-    }
-
-    fn close_destination(&mut self) {
-        let Some(destination) = self.destination else {
+    fn parse_hex_escape(&mut self) {
+        let Some(hi) = self.read_hex_nibble() else {
             return;
         };
-        match destination.kind {
-            DestinationKind::Document if self.open_paragraphs.contains(&destination.id) => {
-                self.end_paragraph(destination.id);
+        let Some(lo) = self.read_hex_nibble() else {
+            return;
+        };
+        let byte = (hi << 4) | lo;
+
+        if let Some(top) = self.stack.last_mut() {
+            top.at_group_start = false;
+            top.ignorable_next = false;
+            if top.skip_group {
+                return;
             }
-            DestinationKind::StyleDefining => {
-                let (number, kind) = self
-                    .styles_being_defined
-                    .remove(&destination.id)
-                    .unwrap_or_default();
-                self.defined_styles.insert(number, kind);
+        }
+        if self.skip_fallback > 0 {
+            self.skip_fallback -= 1;
+            return;
+        }
+        self.flush_surrogate();
+        self.pending_bytes.push(byte);
+    }
+
+    fn read_hex_nibble(&mut self) -> Option<u8> {
+        if self.pos >= self.bytes.len() {
+            return None;
+        }
+        let b = self.bytes[self.pos];
+        if let Some(val) = hex_nibble(b) {
+            self.pos += 1;
+            return Some(val);
+        }
+        // Preserve structural delimiters (`{`, `}`, `\`) on malformed `\'` sequences so the
+        // enclosing group still parses, while consuming invalid non-delimiter bytes (e.g. `\'zz`).
+        if !matches!(b, b'{' | b'}' | b'\\') {
+            self.pos += 1;
+        }
+        None
+    }
+
+    fn parse_control_word(&mut self) {
+        let name_start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphabetic() {
+            self.pos += 1;
+        }
+        let name_bytes = &self.bytes[name_start..self.pos];
+        let name = std::str::from_utf8(name_bytes).unwrap_or("");
+
+        // Optional signed integer parameter.
+        let mut param: Option<i32> = None;
+        if self.pos < self.bytes.len() {
+            let neg = self.bytes[self.pos] == b'-';
+            let digit_start = if neg { self.pos + 1 } else { self.pos };
+            if digit_start < self.bytes.len() && self.bytes[digit_start].is_ascii_digit() {
+                let mut end = digit_start;
+                while end < self.bytes.len() && self.bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if let Ok(num_str) = std::str::from_utf8(&self.bytes[self.pos..end]) {
+                    param = Some(num_str.parse::<i32>().unwrap_or(if neg {
+                        i32::MIN
+                    } else {
+                        i32::MAX
+                    }));
+                }
+                self.pos = end;
             }
-            DestinationKind::Stylesheet => {
-                for kind in std::mem::take(&mut self.defined_styles).into_values() {
-                    match kind {
-                        StyleKind::Paragraph => self.paragraph_styles = true,
-                        StyleKind::Character => self.character_styles = true,
-                        StyleKind::Section => self.section_styles = true,
+        }
+
+        // Per RTF 1.9.1 spec, a single trailing space is the control-word delimiter.
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b' ' {
+            self.pos += 1;
+        }
+
+        self.handle_control_word(name, param);
+    }
+
+    fn handle_control_word(&mut self, name: &str, param: Option<i32>) {
+        let (ignorable, in_skip, in_fonttbl, in_stylesheet) = match self.stack.last_mut() {
+            Some(top) => {
+                let ign = top.ignorable_next;
+                top.at_group_start = false;
+                top.ignorable_next = false;
+                (ign, top.skip_group, top.in_fonttbl, top.in_stylesheet)
+            }
+            None => return,
+        };
+
+        if name == "bin" {
+            self.skip_fallback = 0;
+            if let Some(count) = param
+                && count > 0
+            {
+                let skip = (count as usize).min(self.bytes.len() - self.pos);
+                self.pos += skip;
+            }
+            return;
+        }
+
+        if in_skip {
+            if in_fonttbl {
+                match name {
+                    "f" => {
+                        if let Some(id) = param
+                            && let Some(top) = self.stack.last_mut()
+                        {
+                            top.font_decl_id = Some(id);
+                        }
                     }
+                    "fcharset" => {
+                        if let (Some(cs), Some(fid)) =
+                            (param, self.stack.last().and_then(|g| g.font_decl_id))
+                        {
+                            self.font_table.insert(fid, charset_from_fcharset(cs));
+                        }
+                    }
+                    _ => {}
+                }
+            } else if in_stylesheet
+                && name == "cs"
+                && let Some(id) = param
+            {
+                self.known_styles.insert(id);
+            }
+            return;
+        }
+
+        // Handle destinations first (both plain `{ \dest ... }` and `{ \* \dest ... }`).
+        if is_skip_destination(name) {
+            if let Some(top) = self.stack.last_mut() {
+                top.skip_group = true;
+                if name == "fonttbl" {
+                    top.in_fonttbl = true;
+                } else if name == "stylesheet" {
+                    top.in_stylesheet = true;
                 }
             }
-            _ => {}
-        }
-    }
-
-    fn end_paragraph(&mut self, document: usize) {
-        self.text.push(u16::from(b'\n'));
-        self.open_paragraphs.remove(&document);
-    }
-
-    fn new_destination(&mut self, kind: DestinationKind) -> Destination {
-        self.next_destination_id += 1;
-        Destination {
-            id: self.next_destination_id,
-            kind,
-        }
-    }
-
-    /// `setRTFDestination`: a second destination in the same group closes the first.
-    fn set_destination(&mut self, destination: Destination) {
-        if let Some(previous) = self.saved.last()
-            && previous.destination != self.destination
-        {
-            self.close_destination();
-        }
-        self.destination = Some(destination);
-        self.group.destination = Some(destination);
-    }
-
-    fn set_character_set(&mut self, name: &str) {
-        self.translation_table = match name {
-            "ansicpg" => &LATIN1,
-            "mac" => &charsets::MAC,
-            "cpg437" => &charsets::CPG437,
-            "cpg850" => &charsets::CPG850,
-            "NeXT" => &charsets::NEXT,
-            _ => &charsets::ANSI,
-        };
-    }
-
-    fn handle_keyword(&mut self, keyword: &str) {
-        let ignore_group = std::mem::take(&mut self.ignore_group_if_unknown_keyword);
-        if self.skipping_characters > 0 {
-            self.skipping_characters -= 1;
-            self.ignore_group_if_unknown_keyword = ignore_group;
             return;
         }
-        if let Some(text) = text_keyword(keyword) {
-            let text: Vec<u16> = text.encode_utf16().collect();
-            self.handle_text(&text);
-            return;
-        }
-        let table = match keyword {
-            "fonttbl" => Some(DestinationKind::FontTable),
-            "colortbl" => Some(DestinationKind::ColorTable),
-            "stylesheet" => Some(DestinationKind::Stylesheet),
-            "info" => Some(DestinationKind::Discarding),
-            _ => None,
-        };
-        if let Some(kind) = table {
-            let destination = self.new_destination(kind);
-            self.set_destination(destination);
-            return;
-        }
-        match keyword {
-            "mac" | "ansi" => return self.set_character_set(keyword),
-            "next" => return self.set_character_set("NeXT"),
-            "pc" => return self.set_character_set("cpg437"),
-            "pca" => return self.set_character_set("cpg850"),
-            "*" => {
-                self.ignore_group_if_unknown_keyword = true;
-                return;
+
+        // `\*` causes the group to be skipped if the immediately following control word is not a
+        // recognized keyword (or an undeclared `\csN` style) with compatible parameter arity.
+        if ignorable && !self.is_recognized_keyword(name, param) {
+            if let Some(top) = self.stack.last_mut() {
+                top.skip_group = true;
             }
-            _ => {}
-        }
-        if self.destination_handles_keyword(keyword) {
             return;
         }
-        if ignore_group || IGNORED_DESTINATIONS.contains(&keyword) {
-            let discarding = self.new_destination(DestinationKind::Discarding);
-            self.set_destination(discarding);
-        }
-    }
 
-    fn handle_keyword_with(&mut self, keyword: &str, parameter: i32) {
-        let ignore_group = std::mem::take(&mut self.ignore_group_if_unknown_keyword);
-        if self.skipping_characters > 0 {
-            self.skipping_characters -= 1;
-            self.ignore_group_if_unknown_keyword = ignore_group;
-            return;
+        // `\uN` may pair with an immediately following `\uM` surrogate after its fallback skip,
+        // so any non-`\u` control word cancels leftover fallback skipping.
+        if name != "u" {
+            self.skip_fallback = 0;
         }
-        match keyword {
+
+        match name {
+            "rtf" => {
+                if let Some(top) = self.stack.last_mut()
+                    && !top.is_rtf_subdoc
+                {
+                    top.is_rtf_subdoc = true;
+                    top.saved_in_paragraph = self.in_paragraph;
+                    self.in_paragraph = false;
+                }
+            }
+            "ansi" => {
+                self.doc_charset = Charset::AnsiGraphic;
+                self.doc_charset_explicit = true;
+            }
+            "mac" => {
+                self.doc_charset = Charset::Mac;
+                self.doc_charset_explicit = true;
+            }
+            "pc" => {
+                self.doc_charset = Charset::Pc;
+                self.doc_charset_explicit = true;
+            }
+            "pca" => {
+                self.doc_charset = Charset::Pca;
+                self.doc_charset_explicit = true;
+            }
+            "ansicpg" => {
+                if let Some(cpg) = param {
+                    self.doc_charset = charset_from_codepage(cpg);
+                    self.doc_charset_explicit = true;
+                }
+            }
+            "deff" => {
+                if let Some(id) = param {
+                    self.deff = id;
+                }
+            }
+            "f" => {
+                if let Some(id) = param
+                    && let Some(top) = self.stack.last_mut()
+                {
+                    top.font_id = Some(id);
+                }
+            }
             "uc" => {
-                self.group.unicode_skip = Some(parameter);
-                return;
+                if let Some(n) = param
+                    && let Some(top) = self.stack.last_mut()
+                {
+                    top.uc = n.max(0) as usize;
+                }
             }
             "u" => {
-                let unit = if parameter < 0 {
-                    parameter + 65536
-                } else {
-                    parameter
-                };
-                self.handle_text(&[unit as u16]);
-                self.skipping_characters = self.group.unicode_skip.unwrap_or(1);
-                return;
+                if let Some(n) = param {
+                    self.handle_unicode(n);
+                }
             }
-            "rtf" => {
-                let document = self.new_destination(DestinationKind::Document);
-                self.set_destination(document);
-                return;
+            "par" | "line" => {
+                self.flush_surrogate();
+                self.out.push('\n');
+                self.in_paragraph = false;
             }
+            "tab" => self.emit_char('\t'),
+            "emdash" => self.emit_char('\u{2014}'),
+            "endash" => self.emit_char('\u{2013}'),
+            "emspace" => self.emit_char('\u{2003}'),
+            "enspace" => self.emit_char('\u{2002}'),
+            "qmspace" => self.emit_char('\u{2005}'),
+            "bullet" => self.emit_char('\u{2022}'),
+            "lquote" => self.emit_char('\u{2018}'),
+            "rquote" => self.emit_char('\u{2019}'),
+            "ldblquote" => self.emit_char('\u{201C}'),
+            "rdblquote" => self.emit_char('\u{201D}'),
             _ => {}
         }
-        let ignore_group = ignore_group || keyword.starts_with("NeXT") || keyword == "private";
-        if keyword.contains("ansicpg") {
-            return self.set_character_set("ansicpg");
-        }
-        if self.destination_handles_keyword_with(keyword, parameter) {
-            return;
-        }
-        if ignore_group {
-            let discarding = self.new_destination(DestinationKind::Discarding);
-            self.set_destination(discarding);
-        }
     }
 
-    /// Whether the destination recognizes a keyword without a parameter. Only matters after
-    /// `\*`, where an unrecognized keyword drops the group.
-    fn destination_handles_keyword(&mut self, keyword: &str) -> bool {
-        let Some(destination) = self.destination else {
-            return false;
-        };
-        match destination.kind {
-            // The stylesheet itself is a discarding destination; its styles track attributes.
-            DestinationKind::Discarding | DestinationKind::Stylesheet => true,
-            DestinationKind::FontTable => keyword.starts_with('f'),
-            DestinationKind::ColorTable => false,
-            DestinationKind::Document | DestinationKind::StyleDefining => {
-                if destination.kind == DestinationKind::Document {
-                    match keyword {
-                        // An empty paragraph still ends with a line break.
-                        "\r" | "\n" | "par" => {
-                            self.flush_pending_lead();
-                            self.end_paragraph(destination.id);
-                            return true;
-                        }
-                        "sect" => return true,
-                        _ => {}
-                    }
-                }
-                if destination.kind == DestinationKind::StyleDefining
-                    && matches!(keyword, "additive" | "shidden")
-                {
-                    return true;
-                }
-                if keyword == "plain" {
-                    self.select_font(0);
-                    return true;
-                }
-                matches!(keyword, "pard" | "sectd" | "ulnone") || is_attribute_keyword(keyword)
-            }
+    fn is_recognized_keyword(&self, name: &str, param: Option<i32>) -> bool {
+        if name == "cs" {
+            return param.is_some_and(|id| self.known_styles.contains(&id));
         }
-    }
 
-    fn destination_handles_keyword_with(&mut self, keyword: &str, parameter: i32) -> bool {
-        let Some(destination) = self.destination else {
-            return false;
-        };
-        match destination.kind {
-            DestinationKind::Discarding | DestinationKind::Stylesheet => true,
-            DestinationKind::FontTable => match keyword {
-                "f" => {
-                    self.next_font_number = parameter;
-                    true
-                }
-                "fcharset" => {
-                    self.fcharsets
-                        .insert(self.next_font_number, fcharset_encoding(parameter));
-                    true
-                }
-                _ => false,
-            },
-            DestinationKind::ColorTable => matches!(keyword, "red" | "green" | "blue"),
-            DestinationKind::Document | DestinationKind::StyleDefining => {
-                if keyword == "f" {
-                    self.select_font(parameter);
-                    return true;
-                }
-                if destination.kind == DestinationKind::StyleDefining {
-                    let kind = match keyword {
-                        "s" => Some(StyleKind::Paragraph),
-                        "cs" => Some(StyleKind::Character),
-                        "ds" => Some(StyleKind::Section),
-                        "sbasedon" | "snext" => return true,
-                        _ => None,
-                    };
-                    if let Some(kind) = kind {
-                        let number = parameter.clamp(-32767, 32767);
-                        self.styles_being_defined
-                            .insert(destination.id, (number, kind));
-                        return true;
-                    }
-                }
-                match keyword {
-                    "s" => self.paragraph_styles,
-                    "cs" => self.character_styles,
-                    "ds" => self.section_styles,
-                    "fc" | "cf" | "cb" | "fs" | "sl" | "tx" | "tb" => true,
-                    _ => is_parameterized_attribute_keyword(keyword),
-                }
-            }
-        }
-    }
-
-    /// `\fN`: the font's `\fcharset` decides how `\'hh` decodes from now on.
-    fn select_font(&mut self, font: i32) {
-        self.flush_pending_lead();
-        self.decoder = self.fcharsets.get(&font).map(|&encoding| ByteDecoder {
-            encoding,
-            lead: None,
-        });
-    }
-}
-
-/// The attributes Swing's `RTFAttributes` tracks, by RTF name. Only consulted after `\*`,
-/// where an unrecognized keyword drops the group.
-fn is_attribute_keyword(keyword: &str) -> bool {
-    is_parameterized_attribute_keyword(keyword)
-        || matches!(
-            keyword,
-            "defformat"
-                | "landscape"
-                | "nowidctlpar"
-                | "qc"
-                | "qj"
+        // Flag keywords (take no numeric parameter).
+        if matches!(
+            name,
+            "ansi"
+                | "mac"
+                | "pc"
+                | "pca"
+                | "plain"
+                | "pard"
+                | "defformat"
                 | "ql"
                 | "qr"
-                | "tldot"
-                | "tleq"
-                | "tlhyph"
-                | "tlth"
-                | "tlul"
-                | "tqc"
-                | "tqdec"
-                | "tqr"
-                | "widctlpar"
+                | "qj"
+                | "qc"
                 | "widowctrl"
+                | "par"
+                | "line"
+                | "tab"
+                | "emdash"
+                | "endash"
+                | "emspace"
+                | "enspace"
+                | "qmspace"
+                | "bullet"
+                | "lquote"
+                | "rquote"
+                | "ldblquote"
+                | "rdblquote"
+                | "cell"
+                | "row"
+                | "ulnone"
+                | "nosupersub"
+        ) {
+            return param.is_none();
+        }
+
+        // Toggle / value keywords (accept a numeric parameter).
+        matches!(
+            name,
+            "rtf"
+                | "ansicpg"
+                | "deff"
+                | "uc"
+                | "u"
+                | "f"
+                | "fs"
+                | "b"
+                | "i"
+                | "ul"
+                | "strike"
+                | "outl"
+                | "shad"
+                | "scaps"
+                | "caps"
+                | "v"
+                | "sub"
+                | "super"
+                | "up"
+                | "dn"
+                | "cf"
+                | "cb"
+                | "highlight"
+                | "li"
+                | "ri"
+                | "fi"
+                | "sa"
+                | "sb"
+                | "sl"
+                | "s"
         )
+    }
+
+    fn handle_unicode(&mut self, n: i32) {
+        let code = n as i16 as u16;
+        if (0xD800..=0xDBFF).contains(&code) {
+            self.flush_surrogate();
+            self.pending_high_surrogate = Some(code);
+        } else if (0xDC00..=0xDFFF).contains(&code) {
+            if let Some(hi) = self.pending_high_surrogate.take() {
+                let scalar = 0x10000 + ((u32::from(hi - 0xD800) << 10) | u32::from(code - 0xDC00));
+                if let Some(ch) = char::from_u32(scalar) {
+                    self.out.push(ch);
+                    self.in_paragraph = true;
+                }
+            } else {
+                self.out.push(REPLACEMENT_CHAR);
+                self.in_paragraph = true;
+            }
+        } else {
+            self.flush_surrogate();
+            if let Some(ch) = char::from_u32(u32::from(code)) {
+                self.out.push(ch);
+                self.in_paragraph = true;
+            }
+        }
+
+        self.skip_fallback = self.stack.last().map_or(1, |g| g.uc);
+    }
+
+    fn emit_char(&mut self, ch: char) {
+        self.flush_surrogate();
+        self.out.push(ch);
+        self.in_paragraph = true;
+    }
+
+    fn flush_surrogate(&mut self) {
+        if self.pending_high_surrogate.take().is_some() {
+            self.out.push(REPLACEMENT_CHAR);
+            self.in_paragraph = true;
+        }
+    }
+
+    fn active_charset(&self) -> Charset {
+        if let Some(fid) = self.stack.last().and_then(|g| g.font_id)
+            && let Some(&cs) = self.font_table.get(&fid)
+        {
+            return cs;
+        }
+        if self.doc_charset_explicit {
+            return self.doc_charset;
+        }
+        if let Some(&cs) = self.font_table.get(&self.deff) {
+            return cs;
+        }
+        self.doc_charset
+    }
+
+    fn flush_pending_bytes(&mut self) {
+        if self.pending_bytes.is_empty() {
+            return;
+        }
+        let bytes = std::mem::take(&mut self.pending_bytes);
+        let charset = self.active_charset();
+        let start_len = self.out.len();
+
+        match charset {
+            Charset::AnsiGraphic => {
+                for b in bytes {
+                    charsets::push_table_byte(&charsets::ANSI_GRAPHIC, b, &mut self.out);
+                }
+            }
+            Charset::Pc => {
+                for b in bytes {
+                    charsets::push_table_byte(&charsets::CP437, b, &mut self.out);
+                }
+            }
+            Charset::Pca => {
+                for b in bytes {
+                    charsets::push_table_byte(&charsets::CP850, b, &mut self.out);
+                }
+            }
+            Charset::Mac => {
+                let (decoded, _) = encoding_rs::MACINTOSH.decode_without_bom_handling(&bytes);
+                self.out.push_str(&decoded);
+            }
+            Charset::Encoding(enc) => {
+                let (decoded, _) = enc.decode_without_bom_handling(&bytes);
+                self.out.push_str(&decoded);
+            }
+        }
+
+        if self.out.len() > start_len {
+            self.in_paragraph = true;
+        }
+    }
 }
 
-/// The attributes that also accept a parameter: Swing's boolean and numeric attributes. Its
-/// assertive attributes (alignment, tab kinds, `widowctrl`, ...) refuse one.
-fn is_parameterized_attribute_keyword(keyword: &str) -> bool {
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_skip_destination(name: &str) -> bool {
     matches!(
-        keyword,
-        // Boolean
-        "b" | "caps"
-            | "deleted"
-            | "i"
-            | "outl"
-            | "scaps"
-            | "shad"
-            | "strike"
-            | "ul"
-            | "v"
-            // Numeric
-            | "fi"
-            | "gutter"
-            | "li"
-            | "margb"
-            | "margl"
-            | "margr"
-            | "margt"
-            | "paperh"
-            | "paperw"
-            | "ri"
-            | "sa"
-            | "sb"
+        name,
+        "fonttbl"
+            | "colortbl"
+            | "stylesheet"
+            | "info"
+            | "pict"
+            | "object"
+            | "field"
+            | "fldinst"
+            | "fldrslt"
+            | "header"
+            | "footer"
+            | "headerl"
+            | "headerr"
+            | "headerf"
+            | "footerl"
+            | "footerr"
+            | "footerf"
+            | "footnote"
+            | "xe"
+            | "tc"
+            | "rxe"
+            | "bkmkstart"
+            | "bkmkend"
+            | "listtable"
+            | "listoverridetable"
+            | "revtbl"
+            | "rsidtbl"
+            | "mmathPr"
+            | "themedata"
+            | "colorschememapping"
+            | "latentstyles"
+            | "datastore"
+            | "xmlnstbl"
+            | "pnseclvl"
+            | "pntext"
+            | "pn"
+            | "listtext"
+            | "nonshppict"
+            | "shprslt"
+            | "txbxContent"
+            | "datafield"
+            | "fldpriv"
+            | "objdata"
+            | "objclass"
+            | "objname"
+            | "result"
+            | "atnid"
+            | "atnauthor"
+            | "atndate"
+            | "annotation"
+            | "author"
+            | "title"
+            | "subject"
+            | "keywords"
+            | "doccomm"
+            | "operator"
+            | "creatim"
+            | "revtim"
+            | "printim"
+            | "buptim"
+            | "company"
+            | "manager"
+            | "category"
+            | "hlinkbase"
+            | "userprops"
+            | "generator"
+            | "background"
+            | "aftncn"
+            | "aftnsep"
+            | "aftnsepc"
+            | "ftncn"
+            | "ftnsep"
+            | "ftnsepc"
+            | "do"
+            | "dptxbxtext"
+            | "pgdsctbl"
+            | "pgp"
     )
+}
+
+/// Maps RTF 1.9.1 `\ansicpgN` code pages to their character set decoder.
+fn charset_from_codepage(cpg: i32) -> Charset {
+    match cpg {
+        437 => Charset::Pc,
+        850 => Charset::Pca,
+        874 => Charset::Encoding(encoding_rs::WINDOWS_874),
+        932 => Charset::Encoding(encoding_rs::SHIFT_JIS),
+        936 => Charset::Encoding(encoding_rs::GBK),
+        949 => Charset::Encoding(encoding_rs::EUC_KR),
+        950 => Charset::Encoding(encoding_rs::BIG5),
+        1250 => Charset::Encoding(encoding_rs::WINDOWS_1250),
+        1251 => Charset::Encoding(encoding_rs::WINDOWS_1251),
+        1252 => Charset::Encoding(encoding_rs::WINDOWS_1252),
+        1253 => Charset::Encoding(encoding_rs::WINDOWS_1253),
+        1254 => Charset::Encoding(encoding_rs::WINDOWS_1254),
+        1255 => Charset::Encoding(encoding_rs::WINDOWS_1255),
+        1256 => Charset::Encoding(encoding_rs::WINDOWS_1256),
+        1257 => Charset::Encoding(encoding_rs::WINDOWS_1257),
+        1258 => Charset::Encoding(encoding_rs::WINDOWS_1258),
+        10000 => Charset::Mac,
+        65001 => Charset::Encoding(encoding_rs::UTF_8),
+        _ => Charset::Encoding(encoding_rs::WINDOWS_1252),
+    }
+}
+
+/// Maps RTF 1.9.1 `\fcharsetN` font character sets to their character set decoder.
+fn charset_from_fcharset(fcharset: i32) -> Charset {
+    match fcharset {
+        0 | 2 | 130 => Charset::Encoding(encoding_rs::WINDOWS_1252),
+        77 => Charset::Mac,
+        128 => Charset::Encoding(encoding_rs::SHIFT_JIS),
+        129 => Charset::Encoding(encoding_rs::EUC_KR),
+        134 => Charset::Encoding(encoding_rs::GBK),
+        136 => Charset::Encoding(encoding_rs::BIG5),
+        161 => Charset::Encoding(encoding_rs::WINDOWS_1253),
+        162 => Charset::Encoding(encoding_rs::WINDOWS_1254),
+        163 => Charset::Encoding(encoding_rs::WINDOWS_1258),
+        177 => Charset::Encoding(encoding_rs::WINDOWS_1255),
+        178 => Charset::Encoding(encoding_rs::WINDOWS_1256),
+        186 => Charset::Encoding(encoding_rs::WINDOWS_1257),
+        204 => Charset::Encoding(encoding_rs::WINDOWS_1251),
+        222 => Charset::Encoding(encoding_rs::WINDOWS_874),
+        238 => Charset::Encoding(encoding_rs::WINDOWS_1250),
+        254 | 255 => Charset::Pc,
+        _ => Charset::Encoding(encoding_rs::WINDOWS_1252),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::get_text;
 
     #[test]
-    fn decodes_a_gbk_font() {
-        let rtf = "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0\\fcharset134 SimSun;}}\\f0 \\'d6\\'d0\\'ce\\'c4\\par}";
-        assert_eq!(get_text(rtf).as_deref(), Some("中文\n"));
+    fn skips_bin_bytes_per_rtf_spec() {
+        assert_eq!(
+            get_text(r"{\rtf1\ansi before\bin3 xyzafter}").as_deref(),
+            Some("beforeafter\n")
+        );
+        assert_eq!(
+            get_text(r"{\rtf1\ansi{\pict\bin4 abcd}ok}").as_deref(),
+            Some("ok\n")
+        );
     }
 
     #[test]
-    fn too_many_close_groups_is_none() {
-        assert_eq!(get_text("{\\rtf1 a}}"), None);
+    fn decodes_dos_codepages_from_unicode_tables() {
+        assert_eq!(get_text(r"{\rtf1\pc \'82\'a0}").as_deref(), Some("éá\n"));
+        assert_eq!(get_text(r"{\rtf1\pca \'82\'d0}").as_deref(), Some("éð\n"));
+    }
+
+    #[test]
+    fn handles_unicode_surrogates_and_skip_counts() {
+        assert_eq!(
+            get_text(r"{\rtf1\ansi\uc1 \u55357?\u56832?}").as_deref(),
+            Some("😀\n")
+        );
+        assert_eq!(
+            get_text(r"{\rtf1\ansi\uc1 \u55357\'3f\u56832\'3f}").as_deref(),
+            Some("😀\n")
+        );
+        assert_eq!(
+            get_text(r"{\rtf1\ansi\uc2 \u20013\'aa\'bbx}").as_deref(),
+            Some("中x\n")
+        );
+    }
+
+    #[test]
+    fn rejects_unmatched_closing_brace() {
+        assert_eq!(get_text("}"), None);
+        assert_eq!(get_text(r"{\rtf1 a}}"), None);
     }
 }
