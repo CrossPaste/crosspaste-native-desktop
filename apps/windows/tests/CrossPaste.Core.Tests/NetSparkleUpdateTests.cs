@@ -324,7 +324,8 @@ public sealed class NetSparkleUpdateTests
                 appcastUrlOverride: $"{baseUrl}/appcast-windows.xml",
                 targetArchitecture: Architecture.X64,
                 downloadDirectory: tempDir,
-                checkTimeout: TimeSpan.FromSeconds(5));
+                checkTimeout: TimeSpan.FromSeconds(5),
+                allowEnvironmentOverrides: false);
 
             Assert.Equal(WindowsUpdateChannel.Sparkle, driver.Channel);
             Assert.True(driver.IsSparkleActive);
@@ -602,7 +603,8 @@ public sealed class NetSparkleUpdateTests
         using var driver = new NetSparkleUpdateDriver(
             isPackagedStoreAppOverride: false,
             publicEd25519KeyOverride: publicKey,
-            targetArchitecture: Architecture.X64);
+            targetArchitecture: Architecture.X64,
+            allowEnvironmentOverrides: false);
 
         var trailingSlashCandidate = new SparkleUpdateCandidate(
             Version: "3.9.0",
@@ -879,7 +881,8 @@ public sealed class NetSparkleUpdateTests
             using var portableDriver = new NetSparkleUpdateDriver(
                 isPackagedStoreAppOverride: false,
                 baseDirectoryOverride: binDir,
-                isPortableDirWritableOverride: true);
+                isPortableDirWritableOverride: true,
+                allowEnvironmentOverrides: false);
             Assert.Equal(WindowsUpdateChannel.PortableZip, portableDriver.Channel);
             Assert.True(portableDriver.IsSparkleActive);
             Assert.Equal(WindowsUpdatePackageKind.PortableZip, portableDriver.PackageKind);
@@ -888,7 +891,8 @@ public sealed class NetSparkleUpdateTests
             using var readOnlyDriver = new NetSparkleUpdateDriver(
                 isPackagedStoreAppOverride: false,
                 baseDirectoryOverride: binDir,
-                isPortableDirWritableOverride: false);
+                isPortableDirWritableOverride: false,
+                allowEnvironmentOverrides: false);
             Assert.Equal(WindowsUpdateChannel.ManualFallback, readOnlyDriver.Channel);
             Assert.False(readOnlyDriver.IsSparkleActive);
 
@@ -897,7 +901,8 @@ public sealed class NetSparkleUpdateTests
             using var keylessDriver = new NetSparkleUpdateDriver(
                 isPackagedStoreAppOverride: false,
                 baseDirectoryOverride: binDir,
-                isPortableDirWritableOverride: true);
+                isPortableDirWritableOverride: true,
+                allowEnvironmentOverrides: false);
             Assert.Equal(WindowsUpdateChannel.ManualFallback, keylessDriver.Channel);
 
             // Inno Setup installed layout (unins000.exe present) is NOT treated as portable ZIP.
@@ -966,7 +971,8 @@ public sealed class NetSparkleUpdateTests
 
             using var driver = new NetSparkleUpdateDriver(
                 isPackagedStoreAppOverride: false,
-                baseDirectoryOverride: driveRootBin);
+                baseDirectoryOverride: driveRootBin,
+                allowEnvironmentOverrides: false);
             Assert.Equal(WindowsUpdateChannel.ManualFallback, driver.Channel);
             Assert.False(driver.IsSparkleActive);
             Assert.Null(driver.PortableInstallRoot);
@@ -1014,7 +1020,8 @@ public sealed class NetSparkleUpdateTests
             using var driver = new NetSparkleUpdateDriver(
                 isPackagedStoreAppOverride: false,
                 baseDirectoryOverride: binDir,
-                isPortableDirWritableOverride: true);
+                isPortableDirWritableOverride: true,
+                allowEnvironmentOverrides: false);
             Assert.Equal(WindowsUpdateChannel.PortableZip, driver.Channel);
 
             var dangerousSettings = SettingsStore.DefaultSnapshot() with
@@ -1289,7 +1296,8 @@ public sealed class NetSparkleUpdateTests
                 targetArchitecture: Architecture.X64,
                 downloadDirectory: downloadDir,
                 baseDirectoryOverride: binDir,
-                isPortableDirWritableOverride: true);
+                isPortableDirWritableOverride: true,
+                allowEnvironmentOverrides: false);
 
             Assert.Equal(WindowsUpdateChannel.PortableZip, driver.Channel);
 

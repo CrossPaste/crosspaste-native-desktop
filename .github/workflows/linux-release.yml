@@ -263,12 +263,13 @@ jobs:
             -f apps/linux/packaging/Dockerfile.el9 \
             apps/linux/packaging
 
+          mkdir -p dist-linux/site/rpm
           docker run --rm \
             -e RPM_SIGNING_KEY \
             -v "${GITHUB_WORKSPACE}:/workspace" \
             crosspaste-rpm-tools \
             bash -euo pipefail -c 'apps/linux/scripts/build-rpm-repo.sh dist-linux dist-linux/site/rpm'
-          sudo chown -R "$(id -u):$(id -g)" dist-linux/site/rpm
+          sudo chown -R "$(id -u):$(id -g)" dist-linux/site
 
           for image in \
             quay.io/rockylinux/rockylinux:9.8@sha256:8101994123cf3d0a8fee517bee7f39e555c7d92bd2d9eb3303cc988a0eeed00f \
