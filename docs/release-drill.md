@@ -135,10 +135,12 @@ gh workflow run stage-release.yml \
   -f windows_run_id="${WINDOWS_RUN}" \
   -f linux_run_id="${LINUX_RUN}" \
   -f upload_to_oss=false
+```
 
-sleep 5
-STAGE_DRY_RUN_ID="$(gh run list --workflow stage-release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
-echo "Watching stage-release.yml dry-run: ${STAGE_DRY_RUN_ID}"
+Confirm the newly created run ID from `gh run list --workflow stage-release.yml --limit 3` (or the GitHub Actions UI), then wait for that exact run to finish:
+
+```bash
+STAGE_DRY_RUN_ID="<stage-dry-run-id>"
 gh run watch "${STAGE_DRY_RUN_ID}" --exit-status
 ```
 
@@ -180,10 +182,12 @@ gh workflow run stage-release.yml \
   -f windows_run_id="${WINDOWS_RUN}" \
   -f linux_run_id="${LINUX_RUN}" \
   -f upload_to_oss=true
+```
 
-sleep 5
-STAGE_RUN_ID="$(gh run list --workflow stage-release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
-echo "Watching stage-release.yml upload: ${STAGE_RUN_ID}"
+Confirm the newly created run ID from `gh run list --workflow stage-release.yml --limit 3` (matching this dispatch timestamp), then wait for it to succeed before publishing:
+
+```bash
+STAGE_RUN_ID="<stage-upload-run-id>"
 gh run watch "${STAGE_RUN_ID}" --exit-status
 ```
 
@@ -196,10 +200,12 @@ gh workflow run publish-release.yml \
   -f full_version="${FULL_VER}" \
   -f channel=native-preview \
   -f refresh_cdn=true
+```
 
-sleep 5
-PUBLISH_RUN_ID="$(gh run list --workflow publish-release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
-echo "Watching publish-release.yml: ${PUBLISH_RUN_ID}"
+Confirm the newly created run ID from `gh run list --workflow publish-release.yml --limit 3`, then wait for it to succeed before verifying the live site:
+
+```bash
+PUBLISH_RUN_ID="<publish-run-id>"
 gh run watch "${PUBLISH_RUN_ID}" --exit-status
 ```
 
@@ -251,10 +257,11 @@ Released Kotlin `2.3.2` (`PRODUCTION`) builds in `WindowsZipUpdater.kt` only acc
 
    python -m http.server 18080 --bind 127.0.0.1 --directory $PreviewDir
    ```
-2. Launch the existing Kotlin `2.3.x` Portable ZIP installation pointed at that loopback server (if the Conveyor launcher does not propagate the environment variable, temporarily add `-Dcrosspaste.update.base.url=http://127.0.0.1:18080` under `[JavaOptions]` in `<install_dir>\app\CrossPaste.cfg` before launching):
+2. Launch the existing Kotlin `2.3.x` Portable ZIP installation directly from PowerShell via `<install_dir>\bin\CrossPaste.exe` pointed at that loopback server (`WindowsZipUpdater.kt` checks `System.getProperty("crosspaste.update.base.url")` first and falls back to `CROSSPASTE_UPDATE_BASE_URL`; setting `JAVA_TOOL_OPTIONS` as well ensures the JVM system property is picked up even if the native launcher does not forward custom environment variables):
    ```powershell
    $env:CROSSPASTE_UPDATE_BASE_URL = "http://127.0.0.1:18080"
-   & "C:\path\to\KotlinCrossPaste\CrossPaste.exe"
+   $env:JAVA_TOOL_OPTIONS = "-Dcrosspaste.update.base.url=http://127.0.0.1:18080"
+   & "C:\path\to\KotlinCrossPaste\bin\CrossPaste.exe"
    ```
 3. Verify:
    - [ ] `WindowsZipUpdater.kt` detects `3.0.0` (`3.0.0.1`), downloads and SHA-256 verifies `crosspaste-3.0.0-1-windows-amd64.zip`, replaces the install directory, and relaunches into native `bin\CrossPaste.exe`.
@@ -335,10 +342,18 @@ Run this stage only after Section 5 has upgraded test machines onto `3.0.0.1`.
   & "$env:LOCALAPPDATA\Programs\CrossPaste\CrossPaste.exe"
   ```
   After confirming update to `3.0.0.2`, run uninstaller and verify clean uninstall.
-- [ ] **Linux metadata update check (`apt`/`dnf upgrade` to `3.0.0.2` optional)**:
-  ```bash
-  CROSSPASTE_UPDATE_BASE_URL="https://oss.crosspaste.com/site-native" crosspaste-linux
-  ```
+- [ ] **Linux APT & DNF revision upgrade (`3.0.0-1 -> 3.0.0-2`)**:
+  > Note: The in-app `metadata.properties` updater compares SemVer `app.version` only (`3.0.0` vs `3.0.0` returns `has_update=false`), so a revision-only bump (`3.0.0.1 -> 3.0.0.2`) will **not** show an in-app update banner. Verify `3.0.0-2` availability and upgrade through the system package manager instead:
+  - **Debian / Ubuntu**:
+    ```bash
+    sudo apt update && apt-cache policy crosspaste   # confirm Candidate: 3.0.0-2
+    sudo apt upgrade
+    ```
+  - **Fedora / EL9**:
+    ```bash
+    sudo dnf --refresh list --showduplicates crosspaste   # confirm 3.0.0-2 is listed
+    sudo dnf upgrade crosspaste
+    ```
 
 ### 6.3 Verify Atomic Rollback of `site-native/` Back to `3.0.0.1`
 
@@ -347,10 +362,12 @@ gh workflow run publish-release.yml \
   -f full_version="3.0.0.1" \
   -f channel=native-preview \
   -f refresh_cdn=true
+```
 
-sleep 5
-ROLLBACK_RUN_ID="$(gh run list --workflow publish-release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
-echo "Watching rollback publish-release.yml: ${ROLLBACK_RUN_ID}"
+Confirm the newly created rollback run ID from `gh run list --workflow publish-release.yml --limit 3`, then wait for it to succeed before checking the live endpoints:
+
+```bash
+ROLLBACK_RUN_ID="<rollback-run-id>"
 gh run watch "${ROLLBACK_RUN_ID}" --exit-status
 
 # Confirm site-native/ reverted cleanly to 3.0.0.1 and production site/ is still untouched
