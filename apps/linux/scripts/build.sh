@@ -438,7 +438,7 @@ Section: utils
 Priority: optional
 Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
-Depends: libgtk-4-1, libc6, libglib2.0-0, libdbus-1-3, hicolor-icon-theme, curl
+Depends: libgtk-4-1, libc6, libglib2.0-0, libdbus-1-3, hicolor-icon-theme, curl, ca-certificates
 Recommends: tesseract-ocr
 Suggests: tesseract-ocr-eng, tesseract-ocr-chi-sim
 Maintainer: CrossPaste <support@crosspaste.com>

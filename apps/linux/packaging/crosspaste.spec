@@ -18,6 +18,7 @@ Source2:        RPM-GPG-KEY-CrossPaste
 
 Requires:       hicolor-icon-theme
 Requires:       curl
+Requires:       ca-certificates
 Recommends:     tesseract
 Suggests:       tesseract-langpack-eng
 Suggests:       tesseract-langpack-chi_sim

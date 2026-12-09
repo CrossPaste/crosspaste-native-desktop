@@ -3120,8 +3120,33 @@ public sealed class CoreLogicTests
         var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
         listener.Start();
         var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
-        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var stalledHits = 0;
         var fallbackHits = 0;
+
+        static async Task<string?> ReadHttpRequestHeadersAsync(
+            System.Net.Sockets.NetworkStream stream,
+            CancellationToken ct)
+        {
+            var reqBuf = new byte[4096];
+            var total = 0;
+            while (total < reqBuf.Length)
+            {
+                var n = await stream.ReadAsync(reqBuf.AsMemory(total, reqBuf.Length - total), ct);
+                if (n == 0)
+                {
+                    break;
+                }
+                total += n;
+                var text = System.Text.Encoding.ASCII.GetString(reqBuf, 0, total);
+                if (text.Contains("\r\n\r\n", StringComparison.Ordinal))
+                {
+                    return text;
+                }
+            }
+
+            return total == 0 ? null : System.Text.Encoding.ASCII.GetString(reqBuf, 0, total);
+        }
 
         var serverTask = Task.Run(async () =>
         {
@@ -3136,11 +3161,23 @@ public sealed class CoreLogicTests
                         try
                         {
                             var stream = client.GetStream();
-                            var reqBuf = new byte[1024];
-                            var n = await stream.ReadAsync(reqBuf, serverCts.Token);
-                            var reqText = System.Text.Encoding.ASCII.GetString(reqBuf, 0, n);
-                            if (reqText.Contains("/stalled", StringComparison.Ordinal))
+                            var reqText = await ReadHttpRequestHeadersAsync(stream, serverCts.Token);
+                            if (string.IsNullOrEmpty(reqText))
                             {
+                                // Ignore connections closed before any HTTP request bytes were sent
+                                // (e.g. client-side cancellation racing TCP accept).
+                                client.Dispose();
+                                return;
+                            }
+
+                            var firstLineEnd = reqText.IndexOf("\r\n", StringComparison.Ordinal);
+                            var requestLine = firstLineEnd >= 0 ? reqText[..firstLineEnd] : reqText;
+                            var parts = requestLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                            var path = parts.Length >= 2 ? parts[1] : string.Empty;
+
+                            if (string.Equals(path, "/stalled", StringComparison.Ordinal))
+                            {
+                                Interlocked.Increment(ref stalledHits);
                                 // Send response headers + partial body, then stall open until test teardown.
                                 var partial = System.Text.Encoding.ASCII.GetBytes(
                                     "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nContent-Type: text/plain\r\n\r\npartial");
@@ -3161,11 +3198,21 @@ public sealed class CoreLogicTests
                                 return;
                             }
 
-                            Interlocked.Increment(ref fallbackHits);
-                            const string body = "{\"version\":\"3.2.0\",\"revision\":\"1\"}";
-                            var response = System.Text.Encoding.ASCII.GetBytes(
-                                $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n{body}");
-                            await stream.WriteAsync(response, serverCts.Token);
+                            if (string.Equals(path, "/fallback", StringComparison.Ordinal))
+                            {
+                                Interlocked.Increment(ref fallbackHits);
+                                const string body = "{\"version\":\"3.2.0\",\"revision\":\"1\"}";
+                                var response = System.Text.Encoding.ASCII.GetBytes(
+                                    $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n{body}");
+                                await stream.WriteAsync(response, serverCts.Token);
+                                await stream.FlushAsync(serverCts.Token);
+                                client.Dispose();
+                                return;
+                            }
+
+                            var notFound = System.Text.Encoding.ASCII.GetBytes(
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            await stream.WriteAsync(notFound, serverCts.Token);
                             await stream.FlushAsync(serverCts.Token);
                             client.Dispose();
                         }
@@ -3180,6 +3227,9 @@ public sealed class CoreLogicTests
             {
             }
             catch (ObjectDisposedException)
+            {
+            }
+            catch (System.Net.Sockets.SocketException) when (serverCts.IsCancellationRequested)
             {
             }
             finally
@@ -3205,7 +3255,7 @@ public sealed class CoreLogicTests
                 WindowsAppcastUrl: "https://example.test/appcast-windows.xml",
                 MicrosoftStoreUri: "ms-windows-store://pdp?productId=9P6X7D7DMCCR");
             using var sparkleDriver = new ManualFallbackSparkleDriver();
-            var store = new UpdateCheckStore(
+            using var store = new UpdateCheckStore(
                 dispatcher,
                 _ => { },
                 getEndpoints: () => endpoints,
@@ -3214,7 +3264,9 @@ public sealed class CoreLogicTests
                     body.Contains("3.2.0", StringComparison.Ordinal)
                         ? new UpdateCheckEvaluation(true, current, "3.2.0", "3.2.0.1", "https://example.test/releases/3.2.0.1")
                         : null,
-                requestTimeout: TimeSpan.FromMilliseconds(350),
+                // Allow ample headroom for cold SocketsHttpHandler/WinHTTP proxy initialization
+                // on Windows CI runners so /stalled always receives headers + partial body before timing out.
+                requestTimeout: TimeSpan.FromSeconds(1),
                 sparkleDriver: sparkleDriver);
 
             using var localeStore = new LocaleStore(dispatcher);
@@ -3224,22 +3276,24 @@ public sealed class CoreLogicTests
             var settings = SettingsStore.DefaultSnapshot(appVersion: "3.0.0");
 
             await store.CheckForUpdatesAsync(settings, localeStore, notificationStore, userInitiated: true)
-                .WaitAsync(TimeSpan.FromSeconds(5));
+                .WaitAsync(TimeSpan.FromSeconds(10));
             dispatcher.DrainAll();
 
             Assert.False(store.IsChecking);
             Assert.True(store.ShowUpdateDialog);
             Assert.Equal("3.2.0", store.LatestEvaluation?.LatestVersion);
+            Assert.Equal(1, Volatile.Read(ref stalledHits));
             Assert.Equal(1, Volatile.Read(ref fallbackHits));
 
             // Subsequent check must not be blocked by a stuck _isChecking flag.
             store.DismissDialog();
             await store.CheckForUpdatesAsync(settings, localeStore, notificationStore, userInitiated: true)
-                .WaitAsync(TimeSpan.FromSeconds(5));
+                .WaitAsync(TimeSpan.FromSeconds(10));
             dispatcher.DrainAll();
 
             Assert.False(store.IsChecking);
             Assert.True(store.ShowUpdateDialog);
+            Assert.Equal(2, Volatile.Read(ref stalledHits));
             Assert.Equal(2, Volatile.Read(ref fallbackHits));
         }
         finally

@@ -348,6 +348,10 @@ case "${PKG_PATH}" in
             echo "error: .deb Depends is missing curl" >&2
             exit 1
         fi
+        if ! printf '%s\n' "${DEB_INFO}" | grep -Eq '^ Depends:.*\bca-certificates\b'; then
+            echo "error: .deb Depends is missing ca-certificates" >&2
+            exit 1
+        fi
         CONTENTS="$(dpkg-deb --contents "${PKG_PATH}")"
         for required in \
             "./usr/lib/crosspaste/bin/crosspaste-linux" \
@@ -471,6 +475,10 @@ EOF
         printf '%s\n' "${RPM_REQUIRES}"
         if ! printf '%s\n' "${RPM_REQUIRES}" | grep -Fxq "curl"; then
             echo "error: .rpm Requires is missing curl" >&2
+            exit 1
+        fi
+        if ! printf '%s\n' "${RPM_REQUIRES}" | grep -Fxq "ca-certificates"; then
+            echo "error: .rpm Requires is missing ca-certificates" >&2
             exit 1
         fi
         if rpm -qp --provides "${PKG_PATH}" | grep -q '^lib'; then

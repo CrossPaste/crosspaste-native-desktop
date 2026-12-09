@@ -967,19 +967,15 @@ public sealed class UpdateCheckStore : IDisposable
             return null;
         }
 
-        using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        requestCts.CancelAfter(requestTimeout);
-        var effectiveToken = requestCts.Token;
-
-        var connectTimeout = requestTimeout < TimeSpan.FromSeconds(10)
-            ? requestTimeout
-            : TimeSpan.FromSeconds(10);
-
         var proxyResolution = ResolveManualProxy(settings);
         if (proxyResolution.Status == ManualProxyResolutionStatus.Invalid)
         {
             return null;
         }
+
+        var connectTimeout = requestTimeout < TimeSpan.FromSeconds(10)
+            ? requestTimeout
+            : TimeSpan.FromSeconds(10);
 
         using var handler = new SocketsHttpHandler
         {
@@ -1004,6 +1000,10 @@ public sealed class UpdateCheckStore : IDisposable
             NoCache = true,
             NoStore = true,
         };
+
+        using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        requestCts.CancelAfter(requestTimeout);
+        var effectiveToken = requestCts.Token;
 
         try
         {
