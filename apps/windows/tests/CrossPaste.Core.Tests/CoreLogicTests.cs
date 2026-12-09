@@ -2899,6 +2899,7 @@ public sealed class CoreLogicTests
             WindowsAppcastUrl: "https://example.test/appcast-windows.xml",
             MicrosoftStoreUri: "ms-windows-store://pdp?productId=9P6X7D7DMCCR");
 
+        using var sparkleDriver = new ManualFallbackSparkleDriver();
         var mode = "primary-update";
         var store = new UpdateCheckStore(
             dispatcher,
@@ -2917,7 +2918,8 @@ public sealed class CoreLogicTests
             evalVersionJson: (current, body) =>
                 body.Contains("3.0.0", StringComparison.Ordinal)
                     ? new UpdateCheckEvaluation(false, current, "3.0.0", "3.0.0.1", endpoints.ReleasesUrl)
-                    : null);
+                    : null,
+            sparkleDriver: sparkleDriver);
         store.OnRequestShowMainWindowForUpdate = () => showMainWindowCount++;
         store.OnUserCheckUpToDate = msg => upToDateMessages.Add(msg);
 
@@ -3066,6 +3068,7 @@ public sealed class CoreLogicTests
             WindowsAppcastUrl: "https://example.test/appcast-windows.xml",
             MicrosoftStoreUri: "ms-windows-store://pdp?productId=9P6X7D7DMCCR");
 
+        using var sparkleDriver = new ManualFallbackSparkleDriver();
         var store = new UpdateCheckStore(
             dispatcher,
             url => openedUrls.Add(url),
@@ -3077,7 +3080,8 @@ public sealed class CoreLogicTests
             },
             evalMetadataProperties: (_, _) =>
                 new UpdateCheckEvaluation(true, "3.0.0", "9.9.9", "9.9.9.1", endpoints.ReleasesUrl),
-            evalVersionJson: (_, _) => null);
+            evalVersionJson: (_, _) => null,
+            sparkleDriver: sparkleDriver);
         store.OnUserCheckError = msg => userErrors.Add(msg);
 
         using var localeStore = new LocaleStore(dispatcher);
@@ -3200,6 +3204,7 @@ public sealed class CoreLogicTests
                 MacosAppcastUrl: "https://example.test/appcast-macos.xml",
                 WindowsAppcastUrl: "https://example.test/appcast-windows.xml",
                 MicrosoftStoreUri: "ms-windows-store://pdp?productId=9P6X7D7DMCCR");
+            using var sparkleDriver = new ManualFallbackSparkleDriver();
             var store = new UpdateCheckStore(
                 dispatcher,
                 _ => { },
@@ -3209,7 +3214,8 @@ public sealed class CoreLogicTests
                     body.Contains("3.2.0", StringComparison.Ordinal)
                         ? new UpdateCheckEvaluation(true, current, "3.2.0", "3.2.0.1", "https://example.test/releases/3.2.0.1")
                         : null,
-                requestTimeout: TimeSpan.FromMilliseconds(350));
+                requestTimeout: TimeSpan.FromMilliseconds(350),
+                sparkleDriver: sparkleDriver);
 
             using var localeStore = new LocaleStore(dispatcher);
             using var notificationStore = new NotificationStore(
@@ -3448,6 +3454,39 @@ public sealed class CoreLogicTests
         Assert.NotNull(secondResult);
         Assert.True(secondResult!.SetEquals(new long[] { 1, 2 }));
         Assert.True(store.GetCachedPasteTags(42)!.SetEquals(new long[] { 1, 2 }));
+    }
+
+    private sealed class ManualFallbackSparkleDriver : INetSparkleUpdateDriver
+    {
+        public WindowsUpdateChannel Channel => WindowsUpdateChannel.ManualFallback;
+        public bool IsSparkleActive => false;
+
+        public Task<SparkleCheckOutcome> CheckForUpdatesAsync(
+            SettingsSnapshot settings,
+            string appcastUrl,
+            string releasesFallbackUrl,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new SparkleCheckOutcome(Succeeded: false, HasUpdate: false, Candidate: null));
+
+        public Task<SparkleDownloadOutcome> DownloadUpdateAsync(
+            SettingsSnapshot settings,
+            SparkleUpdateCandidate candidate,
+            Action<int>? onProgressPercent,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new SparkleDownloadOutcome(false, false, false, null, "Not supported on ManualFallback"));
+
+        public Task<SparkleInstallResult> InstallUpdateAsync(
+            SparkleUpdateCandidate candidate,
+            string downloadedFilePath,
+            Func<Task<bool>> tryBeginExitForUpdateAsync,
+            Action? onAbortExitForUpdate,
+            Func<Task> closeApplicationAsync,
+            CancellationToken cancellationToken,
+            SettingsSnapshot? currentSettings = null) =>
+            Task.FromResult(SparkleInstallResult.Failed);
+
+        public void CancelDownload() { }
+        public void Dispose() { }
     }
 
     private static async Task WaitUntilAsync(ManualUiDispatcher dispatcher, Func<bool> condition, int timeoutMs = 3000)
