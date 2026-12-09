@@ -220,7 +220,7 @@ jobs:
           python-version: "3.12"
 
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: windows-dist-*
           path: dist-windows
