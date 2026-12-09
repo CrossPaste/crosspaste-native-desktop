@@ -2,6 +2,8 @@
 
 This document describes the unified cross-platform release, OSS staging, atomic two-pass site publish, rollback, and future `CrossPaste/crosspaste-desktop` production cutover workflow.
 
+For the step-by-step zero-impact `native-preview` pre-cutover drill playbook (including exact `gh workflow run` commands, dry-run audit checklist, real-machine upgrade matrix, and remaining real-device acceptance items for [#163](https://github.com/CrossPaste/crosspaste-native-desktop/issues/163)), see [release-drill.md](release-drill.md).
+
 ## Isolation Guarantee (Safe Alongside Legacy Kotlin Production)
 
 While `crosspaste-native-desktop` is developed alongside the active Kotlin `CrossPaste/crosspaste-desktop` production releases, all release workflows are **manual (`workflow_dispatch`-only)** and default to the isolated `native-preview` channel:
@@ -126,8 +128,8 @@ python3 tools/release/assemble_release.py verify-staging \
 ## Secret Compatibility Checklist for `CrossPaste/crosspaste-desktop` Cutover
 
 When migrating this repository into `CrossPaste/crosspaste-desktop` to replace the legacy Kotlin build:
-- **Reused as-is**: `ALIYUN_ACCESSKEY_ID`, `ALIYUN_ACCESSKEY_SECRET`, `DEVELOPER_ID_APPLICATION`, `APPLE_ASP`, `AUTH_KEY`, `KEY_ID`, `ISSUER_ID`, `RPM_SIGNING_KEY`, `WINDOWS_CLIENT_ID`, `WINDOWS_CLIENT_SECRET`, `WINDOWS_TENANT_ID`, `WINDOWS_STORE_ID`, `WINDOWS_IDENTITY_NAME`, `WINDOWS_PUBLISHER`, `WINDOWS_PUBLISHER_DISPLAY_NAME`.
+- **Reused as-is**: `ALIYUN_ACCESSKEY_ID`, `ALIYUN_ACCESSKEY_SECRET`, `DEVELOPER_ID_APPLICATION`, `APPLE_ASP`, `AUTH_KEY`, `KEY_ID`, `ISSUER_ID`, `RPM_SIGNING_KEY`, `MSSTORE_CLIENT_ID`, `MSSTORE_CLIENT_SECRET`, `MSSTORE_TENANT_ID`, `MSSTORE_SELLER_ID`, `WINDOWS_STORE_ID`.
 - **Additional native release secrets to configure**:
-  - `MACOS_SPARKLE_PRIVATE_ED_KEY` (and/or `LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY` exported from Conveyor's root mnemonic via `conveyor keys export` so existing macOS 2.x installs upgrade cleanly)
-  - `WINDOWS_SPARKLE_PRIVATE_ED_KEY` (+ optional `WINDOWS_SPARKLE_PUBLIC_ED_KEY`, `WINDOWS_SIGN_PFX_BASE64`, `WINDOWS_SIGN_CERT_PASSWORD`)
+  - `MACOS_SPARKLE_PRIVATE_ED_KEY` (+ optional `MACOS_SPARKLE_PUBLIC_ED_KEY`, and `LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY` exported from Conveyor's root mnemonic via `conveyor keys export` so existing macOS 2.x installs upgrade cleanly)
+  - `WINDOWS_SPARKLE_PRIVATE_ED_KEY` (+ `WINDOWS_SPARKLE_PUBLIC_ED_KEY`, `WINDOWS_SIGN_PFX_BASE64`, `WINDOWS_SIGN_CERT_PASSWORD`, optional `WINDOWS_TIMESTAMP_URL`)
   - `APT_SIGNING_KEY` (GPG signing key for Debian/Ubuntu APT repository)
