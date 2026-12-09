@@ -1,4 +1,5 @@
 using CrossPaste.FFI;
+using Microsoft.Win32;
 using Xunit;
 
 namespace CrossPaste.Core.Tests;
@@ -48,6 +49,31 @@ public sealed class FfiSmokeTests
         Directory.CreateDirectory(tempHome);
         var originalUserProfile = Environment.GetEnvironmentVariable("USERPROFILE");
         Environment.SetEnvironmentVariable("USERPROFILE", tempHome);
+
+        // Snapshot HKCU\...\Run\CrossPaste before starting the Release FFI host, which syncs
+        // launch-at-login using AppConfig defaults (`enableAutoStartUp = true`). Always restore
+        // it in `finally` so test runs never clobber a developer's entry or leave a dangling
+        // registration that blocks verify-package.ps1 -TestInstallerLifecycle on clean CI runners.
+        const string runSubKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string runValueName = "CrossPaste";
+        var hadRunValue = false;
+        object? prevRunValue = null;
+        var prevRunKind = RegistryValueKind.String;
+        using (var runKeyRead = Registry.CurrentUser.OpenSubKey(runSubKeyPath, writable: false))
+        {
+            if (runKeyRead is not null)
+            {
+                prevRunValue = runKeyRead.GetValue(
+                    runValueName,
+                    defaultValue: null,
+                    RegistryValueOptions.DoNotExpandEnvironmentNames);
+                if (prevRunValue is not null)
+                {
+                    hadRunValue = true;
+                    prevRunKind = runKeyRead.GetValueKind(runValueName);
+                }
+            }
+        }
 
         try
         {
@@ -245,6 +271,24 @@ public sealed class FfiSmokeTests
         }
         finally
         {
+            try
+            {
+                if (hadRunValue && prevRunValue is not null)
+                {
+                    using var runKeyWrite = Registry.CurrentUser.CreateSubKey(runSubKeyPath, writable: true);
+                    runKeyWrite?.SetValue(runValueName, prevRunValue, prevRunKind);
+                }
+                else
+                {
+                    using var runKeyWrite = Registry.CurrentUser.OpenSubKey(runSubKeyPath, writable: true);
+                    runKeyWrite?.DeleteValue(runValueName, throwOnMissingValue: false);
+                }
+            }
+            catch
+            {
+                // Best-effort restore of HKCU Run autostart entry.
+            }
+
             Environment.SetEnvironmentVariable("USERPROFILE", originalUserProfile);
             try
             {
