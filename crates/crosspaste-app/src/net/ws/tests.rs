@@ -1159,11 +1159,15 @@ async fn ack_tracks_commits_permissions_legacy_delivery_and_retries() {
         None,
     )
     .await;
-    // Control frames (HEARTBEAT) are decoupled from business paste ingestion, so wait for the
-    // per-session worker to commit paste 12 before checking the watermark.
+    // Control frames (HEARTBEAT) are decoupled from business paste ingestion, and relay
+    // enqueueing runs after the blocking SQLite commit returns, so await both the watermark
+    // update and the relay job.
     heartbeat_round_trip(&mut socket, &mut auth).await;
     wait_until(|| dao.pull_after_id(client.id()).unwrap() == Some(12)).await;
-    assert!(relays.try_recv().is_ok());
+    timeout(Duration::from_secs(5), relays.recv())
+        .await
+        .expect("timed out waiting for paste 12 relay job")
+        .expect("relay queue closed unexpectedly");
 
     // Retry an ID below the high-water mark after a newer live paste landed.
     raw_paste(&mut socket, &mut auth, &first, Some("older-retry")).await;
