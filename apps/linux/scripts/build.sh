@@ -422,6 +422,43 @@ if [[ "${BUILD_DEB}" -eq 1 ]]; then
         fi
         chmod 644 "${APT_SOURCES_DST}"
         printf '/etc/apt/sources.list.d/crosspaste.sources\n' > "${DEB_ROOT}/DEBIAN/conffiles"
+
+        cat > "${DEB_ROOT}/DEBIAN/preinst" <<'EOF'
+#!/bin/sh
+set -e
+# Conveyor 2.x shipped /etc/apt/sources.list.d/crosspaste.sources as a regular
+# (non-conffile) file referencing /etc/apt/trusted.gpg.d/crosspaste.asc.
+# When upgrading to 3.0.0+ (where crosspaste.sources becomes a conffile and
+# crosspaste.asc is removed), move an unmodified Conveyor source aside before
+# unpack so dpkg installs the new stable conffile without prompting, while
+# preserving any user-customized crosspaste.sources and supporting abort-upgrade.
+LEGACY_SRC="/etc/apt/sources.list.d/crosspaste.sources"
+LEGACY_BAK="/var/lib/crosspaste-conveyor-sources.bak"
+LEGACY_KEY="/etc/apt/trusted.gpg.d/crosspaste.asc"
+LEGACY_KEY_BAK="/var/lib/crosspaste-conveyor-keyring.bak"
+if [ "$1" = "upgrade" ] && [ -n "${2:-}" ] \
+    && dpkg --compare-versions "$2" lt "3.0.0~" \
+    && [ -f "${LEGACY_SRC}" ] && [ ! -L "${LEGACY_SRC}" ]; then
+    if awk '
+        /^[ \t]*$/ { next }
+        { lines[++n] = $0 }
+        END {
+            if (n != 4) exit 1
+            if (lines[1] != "Types: deb") exit 1
+            if (lines[2] !~ /^URIs: (https:\/\/(oss|downloads)\.crosspaste\.com\/(site|site-native)\/?$|https:\/\/github\.com\/CrossPaste\/)/) exit 1
+            if (lines[3] != "Suites: debian/") exit 1
+            if (lines[4] != "Signed-By: /etc/apt/trusted.gpg.d/crosspaste.asc") exit 1
+            exit 0
+        }
+    ' "${LEGACY_SRC}"; then
+        mv -f "${LEGACY_SRC}" "${LEGACY_BAK}"
+    elif [ -f "${LEGACY_KEY}" ] && [ ! -L "${LEGACY_KEY}" ] \
+        && grep -Fq "/etc/apt/trusted.gpg.d/crosspaste.asc" "${LEGACY_SRC}"; then
+        cp -p "${LEGACY_KEY}" "${LEGACY_KEY_BAK}"
+    fi
+fi
+EOF
+        chmod 755 "${DEB_ROOT}/DEBIAN/preinst"
     fi
 
     INSTALLED_KB="$(du -sk "${DEB_ROOT}/usr" | awk '{ print $1 }')"
@@ -452,6 +489,20 @@ EOF
     cat > "${DEB_ROOT}/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
+if [ "$1" = "configure" ]; then
+    rm -f /var/lib/crosspaste-conveyor-sources.bak
+    if [ -f /var/lib/crosspaste-conveyor-keyring.bak ]; then
+        if [ -f /etc/apt/sources.list.d/crosspaste.sources ] \
+            && grep -Fq "/etc/apt/trusted.gpg.d/crosspaste.asc" /etc/apt/sources.list.d/crosspaste.sources \
+            && [ ! -e /etc/apt/trusted.gpg.d/crosspaste.asc ]; then
+            mkdir -p /etc/apt/trusted.gpg.d
+            mv -f /var/lib/crosspaste-conveyor-keyring.bak /etc/apt/trusted.gpg.d/crosspaste.asc
+            chmod 644 /etc/apt/trusted.gpg.d/crosspaste.asc
+        else
+            rm -f /var/lib/crosspaste-conveyor-keyring.bak
+        fi
+    fi
+fi
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database -q /usr/share/applications || true
 fi
@@ -466,6 +517,14 @@ EOF
     cat > "${DEB_ROOT}/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
 set -e
+if [ "$1" = "abort-upgrade" ]; then
+    if [ -f /var/lib/crosspaste-conveyor-sources.bak ] && [ ! -e /etc/apt/sources.list.d/crosspaste.sources ]; then
+        mv -f /var/lib/crosspaste-conveyor-sources.bak /etc/apt/sources.list.d/crosspaste.sources
+    fi
+    rm -f /var/lib/crosspaste-conveyor-keyring.bak
+elif [ "$1" = "purge" ]; then
+    rm -f /var/lib/crosspaste-conveyor-sources.bak /var/lib/crosspaste-conveyor-keyring.bak
+fi
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database -q /usr/share/applications || true
 fi

@@ -10,6 +10,7 @@ require `apt-utils` or `reprepro`, and runs cleanly across Linux and macOS (for 
 from __future__ import annotations
 
 import argparse
+import base64
 import email.utils
 import gzip
 import hashlib
@@ -182,6 +183,22 @@ def _format_packages_stanza(pkg: DebPackageInfo, pool_rel_path: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _decode_gpg_key_material(key_material: str) -> bytes:
+    """Accept ASCII-armored PGP secret keys or Base64-encoded binary OpenPGP keys (e.g. Conveyor `gpg.key`)."""
+    stripped = key_material.strip()
+    if "-----BEGIN " in stripped:
+        return key_material.encode("utf-8")
+    compact = "".join(stripped.split())
+    if compact:
+        try:
+            decoded = base64.b64decode(compact, validate=True)
+            if decoded:
+                return decoded
+        except Exception:
+            pass
+    return key_material.encode("utf-8")
+
+
 def _import_gpg_key(key_material: str, gnupghome: Path) -> str:
     gnupghome.chmod(0o700)
     (gnupghome / "gpg.conf").write_text(
@@ -193,7 +210,7 @@ def _import_gpg_key(key_material: str, gnupghome: Path) -> str:
     env = {**os.environ, "GNUPGHOME": str(gnupghome)}
     subprocess.run(
         ["gpg", "--batch", "--quiet", "--import"],
-        input=key_material.encode("utf-8"),
+        input=_decode_gpg_key_material(key_material),
         env=env,
         check=True,
     )
@@ -211,6 +228,100 @@ def _import_gpg_key(key_material: str, gnupghome: Path) -> str:
     raise RuntimeError("No secret key fingerprint found after GPG import")
 
 
+def _format_release_file(
+    *,
+    origin: str,
+    label: str | None,
+    suite: str,
+    architectures: list[str],
+    component: str,
+    description: str,
+    indexed_files: list[tuple[str, bytes]],
+    now_rfc2822: str,
+    include_codename: bool = True,
+) -> str:
+    release_lines = [f"Origin: {origin}"]
+    if label is not None:
+        release_lines.append(f"Label: {label}")
+    release_lines.append(f"Suite: {suite}")
+    if include_codename:
+        release_lines.append(f"Codename: {suite}")
+    release_lines.extend(
+        [
+            f"Date: {now_rfc2822}",
+            f"Architectures: {' '.join(architectures)}",
+            f"Components: {component}",
+            f"Description: {description}",
+            "MD5Sum:",
+        ]
+    )
+    for rel_path, content in indexed_files:
+        release_lines.append(
+            f" {hashlib.md5(content).hexdigest()} {len(content):16d} {rel_path}"
+        )
+    release_lines.append("SHA1:")
+    for rel_path, content in indexed_files:
+        release_lines.append(
+            f" {hashlib.sha1(content).hexdigest()} {len(content):16d} {rel_path}"
+        )
+    release_lines.append("SHA256:")
+    for rel_path, content in indexed_files:
+        release_lines.append(
+            f" {hashlib.sha256(content).hexdigest()} {len(content):16d} {rel_path}"
+        )
+    return "\n".join(release_lines) + "\n"
+
+
+def _sign_release_file(release_path: Path, gpg_fpr: str, gpg_env: dict[str, str]) -> None:
+    release_dir = release_path.parent
+    release_gpg = release_dir / "Release.gpg"
+    inrelease = release_dir / "InRelease"
+    subprocess.run(
+        [
+            "gpg",
+            "--batch",
+            "--armor",
+            "--detach-sign",
+            "--digest-algo",
+            "SHA256",
+            "--local-user",
+            gpg_fpr,
+            "--output",
+            str(release_gpg),
+            str(release_path),
+        ],
+        env=gpg_env,
+        check=True,
+    )
+    subprocess.run(
+        [
+            "gpg",
+            "--batch",
+            "--clearsign",
+            "--digest-algo",
+            "SHA256",
+            "--local-user",
+            gpg_fpr,
+            "--output",
+            str(inrelease),
+            str(release_path),
+        ],
+        env=gpg_env,
+        check=True,
+    )
+    # Immediately self-verify both detached and clearsigned Release metadata.
+    subprocess.run(
+        ["gpg", "--batch", "--verify", str(release_gpg), str(release_path)],
+        env=gpg_env,
+        check=True,
+    )
+    subprocess.run(
+        ["gpg", "--batch", "--verify", str(inrelease)],
+        env=gpg_env,
+        check=True,
+    )
+
+
 def build_apt_repo(
     deb_paths: list[Path],
     output_dir: Path,
@@ -220,9 +331,35 @@ def build_apt_repo(
     origin: str = "CrossPaste",
     label: str = "CrossPaste",
     signing_key_armored: str | None = None,
+    emit_legacy_flat: bool = False,
+    legacy_flat_suite_prefix: str = "debian",
+    legacy_signing_key_armored: str | None = None,
+    expected_legacy_fingerprint: str | None = None,
+    legacy_keyring_out: Path | None = None,
+    release_date: str | None = None,
 ) -> Path:
     if not deb_paths:
         raise ValueError("No .deb files provided")
+
+    if legacy_signing_key_armored is not None:
+        emit_legacy_flat = True
+
+    flat_prefix = legacy_flat_suite_prefix.strip().strip("/")
+    if emit_legacy_flat:
+        if not flat_prefix or ".." in flat_prefix.split("/"):
+            raise ValueError(
+                f"Invalid legacy flat suite prefix: {legacy_flat_suite_prefix!r}"
+            )
+
+    norm_expected_legacy_fpr: str | None = None
+    if expected_legacy_fingerprint:
+        norm_expected_legacy_fpr = "".join(expected_legacy_fingerprint.split()).upper()
+        if len(norm_expected_legacy_fpr) != 40 or any(
+            ch not in "0123456789ABCDEF" for ch in norm_expected_legacy_fpr
+        ):
+            raise ValueError(
+                f"Invalid --expected-legacy-fingerprint (expected 40 hex chars): {expected_legacy_fingerprint!r}"
+            )
 
     packages: list[DebPackageInfo] = [inspect_deb(p) for p in sorted(deb_paths)]
 
@@ -265,15 +402,21 @@ def build_apt_repo(
     )
 
     gnupghome_obj: tempfile.TemporaryDirectory[str] | None = None
+    legacy_gnupghome_obj: tempfile.TemporaryDirectory[str] | None = None
     gpg_fpr: str | None = None
     gpg_env: dict[str, str] | None = None
+    legacy_gpg_fpr: str | None = None
+    legacy_gpg_env: dict[str, str] | None = None
+    legacy_exported_armored: bytes | None = None
     exported_keyring: bytes | None = None
     swapped = False
 
     try:
-        if signing_key_armored is not None:
+        if signing_key_armored is not None or legacy_signing_key_armored is not None:
             if not shutil.which("gpg"):
                 raise RuntimeError("gpg is required to sign the APT repository")
+
+        if signing_key_armored is not None:
             gnupghome_obj = tempfile.TemporaryDirectory(prefix="cp-apt-gpg-")
             gnupghome = Path(gnupghome_obj.name)
             gpg_fpr = _import_gpg_key(signing_key_armored, gnupghome)
@@ -308,11 +451,33 @@ def build_apt_repo(
                 exported_armored
             )
 
+        if legacy_signing_key_armored is not None:
+            legacy_gnupghome_obj = tempfile.TemporaryDirectory(prefix="cp-apt-lg-")
+            legacy_gnupghome = Path(legacy_gnupghome_obj.name)
+            legacy_gpg_fpr = _import_gpg_key(legacy_signing_key_armored, legacy_gnupghome)
+            if (
+                norm_expected_legacy_fpr is not None
+                and legacy_gpg_fpr.upper() != norm_expected_legacy_fpr
+            ):
+                raise ValueError(
+                    f"Legacy APT signing key fingerprint mismatch: got {legacy_gpg_fpr.upper()}, "
+                    f"expected {norm_expected_legacy_fpr}"
+                )
+            legacy_gpg_env = {**os.environ, "GNUPGHOME": str(legacy_gnupghome)}
+            if legacy_keyring_out is not None:
+                legacy_exported_armored = subprocess.run(
+                    ["gpg", "--batch", "--armor", "--export", legacy_gpg_fpr],
+                    env=legacy_gpg_env,
+                    check=True,
+                    stdout=subprocess.PIPE,
+                ).stdout
+
         dist_dir = staging_dir / "dists" / suite
         dist_dir.mkdir(parents=True, exist_ok=True)
 
         # Copy .debs into standard pool layout and collect index files per architecture.
         indexed_files: list[tuple[str, bytes]] = []
+        legacy_flat_stanzas: list[str] = []
         architectures = sorted(by_arch.keys())
 
         for arch in architectures:
@@ -327,6 +492,12 @@ def build_apt_repo(
                 pool_dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(pkg.source_path, pool_dst)
                 stanzas.append(_format_packages_stanza(pkg, pool_rel))
+                if emit_legacy_flat:
+                    # Conveyor 2.x clients configure `URIs: https://oss.crosspaste.com/site/`
+                    # with `Suites: debian/`; APT resolves flat `Filename:` relative to `URIs`.
+                    legacy_flat_stanzas.append(
+                        _format_packages_stanza(pkg, f"{flat_prefix}/{pool_rel}")
+                    )
 
             packages_raw = "\n".join(stanzas).encode("utf-8")
             packages_gz = gzip.compress(packages_raw, mtime=0)
@@ -344,85 +515,62 @@ def build_apt_repo(
                 (binary_dir / name).write_bytes(content)
                 indexed_files.append((f"{binary_rel_dir}/{name}", content))
 
-        now_rfc2822 = email.utils.format_datetime(
-            datetime.now(timezone.utc), usegmt=True
+        now_rfc2822 = (
+            release_date.strip()
+            if release_date and release_date.strip()
+            else email.utils.format_datetime(datetime.now(timezone.utc), usegmt=True)
         )
-        release_lines = [
-            f"Origin: {origin}",
-            f"Label: {label}",
-            f"Suite: {suite}",
-            f"Codename: {suite}",
-            f"Date: {now_rfc2822}",
-            f"Architectures: {' '.join(architectures)}",
-            f"Components: {component}",
-            "Description: CrossPaste Linux APT repository",
-            "MD5Sum:",
-        ]
-        for rel_path, content in indexed_files:
-            release_lines.append(
-                f" {hashlib.md5(content).hexdigest()} {len(content):16d} {rel_path}"
-            )
-        release_lines.append("SHA1:")
-        for rel_path, content in indexed_files:
-            release_lines.append(
-                f" {hashlib.sha1(content).hexdigest()} {len(content):16d} {rel_path}"
-            )
-        release_lines.append("SHA256:")
-        for rel_path, content in indexed_files:
-            release_lines.append(
-                f" {hashlib.sha256(content).hexdigest()} {len(content):16d} {rel_path}"
-            )
-
         release_path = dist_dir / "Release"
-        release_path.write_text("\n".join(release_lines) + "\n", encoding="utf-8")
+        release_path.write_text(
+            _format_release_file(
+                origin=origin,
+                label=label,
+                suite=suite,
+                architectures=architectures,
+                component=component,
+                description="CrossPaste Linux APT repository",
+                indexed_files=indexed_files,
+                now_rfc2822=now_rfc2822,
+                include_codename=True,
+            ),
+            encoding="utf-8",
+        )
 
         if gpg_fpr is not None and gpg_env is not None:
-            release_gpg = dist_dir / "Release.gpg"
-            inrelease = dist_dir / "InRelease"
-            subprocess.run(
-                [
-                    "gpg",
-                    "--batch",
-                    "--armor",
-                    "--detach-sign",
-                    "--digest-algo",
-                    "SHA256",
-                    "--local-user",
-                    gpg_fpr,
-                    "--output",
-                    str(release_gpg),
-                    str(release_path),
-                ],
-                env=gpg_env,
-                check=True,
+            _sign_release_file(release_path, gpg_fpr, gpg_env)
+
+        if emit_legacy_flat:
+            flat_packages_raw = "\n".join(legacy_flat_stanzas).encode("utf-8")
+            flat_packages_gz = gzip.compress(flat_packages_raw, mtime=0)
+            flat_packages_xz = lzma.compress(flat_packages_raw)
+            flat_indexed: list[tuple[str, bytes]] = []
+            for name, content in (
+                ("Packages", flat_packages_raw),
+                ("Packages.gz", flat_packages_gz),
+                ("Packages.xz", flat_packages_xz),
+            ):
+                (staging_dir / name).write_bytes(content)
+                flat_indexed.append((name, content))
+
+            flat_release_path = staging_dir / "Release"
+            flat_release_path.write_text(
+                _format_release_file(
+                    origin=origin,
+                    # Omit Label to match existing Conveyor 2.x flat Release metadata;
+                    # adding a Label causes cached APT clients to abort `apt-get update`.
+                    label=None,
+                    suite=flat_prefix.rsplit("/", 1)[-1],
+                    architectures=architectures,
+                    component=component,
+                    description="CrossPaste Linux APT repository (legacy Conveyor migration bridge)",
+                    indexed_files=flat_indexed,
+                    now_rfc2822=now_rfc2822,
+                    include_codename=False,
+                ),
+                encoding="utf-8",
             )
-            subprocess.run(
-                [
-                    "gpg",
-                    "--batch",
-                    "--clearsign",
-                    "--digest-algo",
-                    "SHA256",
-                    "--local-user",
-                    gpg_fpr,
-                    "--output",
-                    str(inrelease),
-                    str(release_path),
-                ],
-                env=gpg_env,
-                check=True,
-            )
-            # Immediately self-verify both detached and clearsigned Release metadata.
-            subprocess.run(
-                ["gpg", "--batch", "--verify", str(release_gpg), str(release_path)],
-                env=gpg_env,
-                check=True,
-            )
-            subprocess.run(
-                ["gpg", "--batch", "--verify", str(inrelease)],
-                env=gpg_env,
-                check=True,
-            )
+            if legacy_gpg_fpr is not None and legacy_gpg_env is not None:
+                _sign_release_file(flat_release_path, legacy_gpg_fpr, legacy_gpg_env)
 
         staging_dir.chmod(0o755)
         backup_dir: Path | None = None
@@ -440,11 +588,17 @@ def build_apt_repo(
             raise
         if backup_dir is not None and backup_dir.exists():
             shutil.rmtree(backup_dir)
+
+        if legacy_keyring_out is not None and legacy_exported_armored is not None:
+            legacy_keyring_out.parent.mkdir(parents=True, exist_ok=True)
+            legacy_keyring_out.write_bytes(legacy_exported_armored)
     finally:
         if not swapped and staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
         if gnupghome_obj is not None:
             gnupghome_obj.cleanup()
+        if legacy_gnupghome_obj is not None:
+            legacy_gnupghome_obj.cleanup()
 
     return output_dir
 
@@ -481,6 +635,37 @@ def main(argv: list[str] | None = None) -> int:
         help="Environment variable holding ASCII-armored GPG secret key (default: APT_SIGNING_KEY).",
     )
     parser.add_argument(
+        "--emit-legacy-flat",
+        action="store_true",
+        help="Also emit flat Conveyor-compatible APT index files (Packages*, Release*, InRelease) in --output-dir.",
+    )
+    parser.add_argument(
+        "--legacy-flat-suite-prefix",
+        default="debian",
+        help="Relative suite prefix prepended to pool/ Filename entries in flat Packages (default: debian).",
+    )
+    parser.add_argument(
+        "--legacy-signing-key-env",
+        default="",
+        help="Optional environment variable holding legacy Conveyor GPG secret key (ASCII-armored or Base64 binary).",
+    )
+    parser.add_argument(
+        "--expected-legacy-fingerprint",
+        default="",
+        help="Optional expected 40-hex GPG fingerprint for --legacy-signing-key-env (fail fast on mismatch).",
+    )
+    parser.add_argument(
+        "--legacy-keyring-out",
+        type=Path,
+        default=None,
+        help="Optional output path to export the legacy signing public key (.asc) for CI verification.",
+    )
+    parser.add_argument(
+        "--release-date",
+        default="",
+        help="Optional RFC 2822 UTC Date header override for Release metadata (default: current UTC time).",
+    )
+    parser.add_argument(
         "--no-sign",
         action="store_true",
         help="Skip GPG signing (unsigned metadata only; for offline layout tests).",
@@ -499,11 +684,20 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     signing_key: str | None = None
+    legacy_signing_key: str | None = None
     if not args.no_sign:
         signing_key = os.environ.get(args.signing_key_env, "").strip()
         if not signing_key:
             print(
                 f"error: {args.signing_key_env} is not set (pass --no-sign to generate unsigned metadata)",
+                file=sys.stderr,
+            )
+            return 1
+        if args.legacy_signing_key_env:
+            legacy_signing_key = os.environ.get(args.legacy_signing_key_env, "").strip() or None
+        if args.emit_legacy_flat and legacy_signing_key is None:
+            print(
+                "error: --emit-legacy-flat requires --legacy-signing-key-env to point to a non-empty GPG key (or pass --no-sign)",
                 file=sys.stderr,
             )
             return 1
@@ -516,6 +710,12 @@ def main(argv: list[str] | None = None) -> int:
         origin=args.origin,
         label=args.label,
         signing_key_armored=signing_key,
+        emit_legacy_flat=args.emit_legacy_flat,
+        legacy_flat_suite_prefix=args.legacy_flat_suite_prefix,
+        legacy_signing_key_armored=legacy_signing_key,
+        expected_legacy_fingerprint=args.expected_legacy_fingerprint or None,
+        legacy_keyring_out=args.legacy_keyring_out,
+        release_date=args.release_date or None,
     )
     print(f"==> Built APT repository in {args.output_dir}")
     return 0

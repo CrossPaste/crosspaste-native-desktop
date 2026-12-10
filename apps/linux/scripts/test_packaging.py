@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import io
 import json
 import lzma
+import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -15,6 +18,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 LINUX_DIR = SCRIPTS_DIR.parent
@@ -338,6 +342,233 @@ class AptRepoBuilderTests(unittest.TestCase):
             self.assertEqual(link_out.resolve(), real_target.resolve())
             self.assertEqual(keep_file.read_text(encoding="utf-8"), "do-not-delete\n")
 
+    def test_builds_legacy_flat_apt_bridge_without_duplicating_debs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cp-apt-legacy-flat-") as tmp:
+            tmp_dir = Path(tmp)
+            deb_dir = tmp_dir / "debs"
+            deb_dir.mkdir()
+            amd64_deb = _build_synthetic_deb(
+                deb_dir / "crosspaste_3.0.0-3_amd64.deb",
+                version="3.0.0-3",
+                arch="amd64",
+            )
+            arm64_deb = _build_synthetic_deb(
+                deb_dir / "crosspaste_3.0.0-3_arm64.deb",
+                version="3.0.0-3",
+                arch="arm64",
+            )
+
+            repo_dir = tmp_dir / "site" / "debian"
+            rc = build_apt_repo.main(
+                [
+                    "--deb-dir",
+                    str(deb_dir),
+                    "--output-dir",
+                    str(repo_dir),
+                    "--emit-legacy-flat",
+                    "--no-sign",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            # Only pool/ should contain .deb payloads (no duplicate copies at repo root).
+            self.assertEqual(list(repo_dir.glob("*.deb")), [])
+
+            flat_pkg_raw = (repo_dir / "Packages").read_bytes()
+            self.assertEqual(gzip.decompress((repo_dir / "Packages.gz").read_bytes()), flat_pkg_raw)
+            self.assertEqual(lzma.decompress((repo_dir / "Packages.xz").read_bytes()), flat_pkg_raw)
+            flat_pkg_text = flat_pkg_raw.decode("utf-8")
+            for src_deb in (amd64_deb, arm64_deb):
+                self.assertIn(
+                    f"Filename: debian/pool/main/c/crosspaste/{src_deb.name}",
+                    flat_pkg_text,
+                )
+                self.assertIn(
+                    f"SHA256: {hashlib.sha256(src_deb.read_bytes()).hexdigest()}",
+                    flat_pkg_text,
+                )
+
+            flat_release = (repo_dir / "Release").read_text(encoding="utf-8")
+            self.assertIn("Origin: CrossPaste", flat_release)
+            self.assertNotIn("Label:", flat_release)
+            self.assertIn("Suite: debian", flat_release)
+            self.assertNotIn("Codename:", flat_release)
+            self.assertIn("Architectures: amd64 arm64", flat_release)
+            self.assertIn(" Packages.xz\n", flat_release)
+
+            stable_release = (repo_dir / "dists/stable/Release").read_text(encoding="utf-8")
+            self.assertIn("Label: CrossPaste", stable_release)
+
+    @unittest.skipUnless(shutil.which("gpg"), "gpg is required for signed APT repo test")
+    def test_signed_dual_key_apt_repo_with_base64_legacy_key_and_fingerprint_guard(self) -> None:
+        def _gen_ephemeral_gpg_key(gnupghome: Path, uid: str) -> tuple[str, bytes, str]:
+            gnupghome.mkdir(parents=True, exist_ok=True)
+            gnupghome.chmod(0o700)
+            (gnupghome / "gpg.conf").write_text(
+                "batch\nyes\npinentry-mode loopback\n", encoding="utf-8"
+            )
+            (gnupghome / "gpg-agent.conf").write_text(
+                "allow-loopback-pinentry\n", encoding="utf-8"
+            )
+            env = {**os.environ, "GNUPGHOME": str(gnupghome)}
+            subprocess.run(
+                [
+                    "gpg",
+                    "--batch",
+                    "--passphrase",
+                    "",
+                    "--quick-generate-key",
+                    uid,
+                    "ed25519",
+                    "sign",
+                    "never",
+                ],
+                env=env,
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            out = subprocess.check_output(
+                ["gpg", "--batch", "--with-colons", "--list-secret-keys"],
+                env=env,
+                text=True,
+            )
+            fpr = next(
+                line.split(":")[9]
+                for line in out.splitlines()
+                if line.startswith("fpr:")
+            )
+            armored = subprocess.check_output(
+                ["gpg", "--batch", "--armor", "--export-secret-keys", fpr],
+                env=env,
+                text=True,
+            )
+            binary = subprocess.check_output(
+                ["gpg", "--batch", "--export-secret-keys", fpr],
+                env=env,
+            )
+            return fpr, binary, armored
+
+        gpg_base = "/tmp" if Path("/tmp").is_dir() else None
+        with tempfile.TemporaryDirectory(prefix="cp-apt-g-", dir=gpg_base) as tmp:
+            tmp_dir = Path(tmp)
+            primary_fpr, _, primary_armored = _gen_ephemeral_gpg_key(
+                tmp_dir / "p", "CrossPaste Primary <primary@example.com>"
+            )
+            legacy_fpr, legacy_binary, _ = _gen_ephemeral_gpg_key(
+                tmp_dir / "l", "CrossPaste Legacy <legacy@example.com>"
+            )
+            self.assertNotEqual(primary_fpr, legacy_fpr)
+            legacy_b64 = base64.b64encode(legacy_binary).decode("ascii")
+
+            deb_dir = tmp_dir / "debs"
+            deb_dir.mkdir()
+            _build_synthetic_deb(
+                deb_dir / "crosspaste_3.0.0-3_amd64.deb",
+                version="3.0.0-3",
+                arch="amd64",
+            )
+
+            repo_dir = tmp_dir / "site" / "debian"
+            legacy_pub_out = tmp_dir / "legacy-pub.asc"
+
+            # Mismatched expected fingerprint must fail fast before creating output.
+            bad_fpr = ("0" if legacy_fpr[0] != "0" else "1") + legacy_fpr[1:]
+            with self.assertRaises(ValueError):
+                build_apt_repo.build_apt_repo(
+                    [deb_dir / "crosspaste_3.0.0-3_amd64.deb"],
+                    repo_dir,
+                    signing_key_armored=primary_armored,
+                    emit_legacy_flat=True,
+                    legacy_signing_key_armored=legacy_b64,
+                    expected_legacy_fingerprint=bad_fpr,
+                    legacy_keyring_out=legacy_pub_out,
+                )
+            self.assertFalse(repo_dir.exists())
+            self.assertFalse(legacy_pub_out.exists())
+
+            # Matching fingerprint + Base64 binary legacy key succeeds and signs each index with its own key.
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "TEST_APT_PRIMARY_KEY": primary_armored,
+                    "TEST_APT_LEGACY_KEY": legacy_b64,
+                },
+            ):
+                rc = build_apt_repo.main(
+                    [
+                        "--deb-dir",
+                        str(deb_dir),
+                        "--output-dir",
+                        str(repo_dir),
+                        "--signing-key-env",
+                        "TEST_APT_PRIMARY_KEY",
+                        "--emit-legacy-flat",
+                        "--legacy-signing-key-env",
+                        "TEST_APT_LEGACY_KEY",
+                        "--expected-legacy-fingerprint",
+                        legacy_fpr.lower(),
+                        "--legacy-keyring-out",
+                        str(legacy_pub_out),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue((repo_dir / "dists/stable/InRelease").is_file())
+            self.assertTrue((repo_dir / "InRelease").is_file())
+            self.assertTrue((repo_dir / "Release.gpg").is_file())
+            self.assertTrue(legacy_pub_out.is_file())
+
+            # Verify flat InRelease succeeds ONLY against legacy public key, and dists/stable ONLY against primary.
+            verify_legacy_home = tmp_dir / "verify-legacy"
+            verify_legacy_home.mkdir(mode=0o700)
+            v_legacy_env = {**os.environ, "GNUPGHOME": str(verify_legacy_home)}
+            subprocess.run(
+                ["gpg", "--batch", "--import", str(legacy_pub_out)],
+                env=v_legacy_env,
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            subprocess.run(
+                ["gpg", "--batch", "--verify", str(repo_dir / "InRelease")],
+                env=v_legacy_env,
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            cross_check = subprocess.run(
+                ["gpg", "--batch", "--verify", str(repo_dir / "dists/stable/InRelease")],
+                env=v_legacy_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertNotEqual(cross_check.returncode, 0)
+
+            verify_primary_home = tmp_dir / "verify-primary"
+            verify_primary_home.mkdir(mode=0o700)
+            v_primary_env = {**os.environ, "GNUPGHOME": str(verify_primary_home)}
+            subprocess.run(
+                ["gpg", "--batch", "--import", str(repo_dir / "crosspaste-archive-keyring.gpg")],
+                env=v_primary_env,
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            subprocess.run(
+                ["gpg", "--batch", "--verify", str(repo_dir / "dists/stable/InRelease")],
+                env=v_primary_env,
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            cross_check_2 = subprocess.run(
+                ["gpg", "--batch", "--verify", str(repo_dir / "InRelease")],
+                env=v_primary_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertNotEqual(cross_check_2.returncode, 0)
+
 
 class PackagingManifestAndScriptTests(unittest.TestCase):
     def test_repo_templates_and_spec_contracts(self) -> None:
@@ -367,6 +598,9 @@ class PackagingManifestAndScriptTests(unittest.TestCase):
 
         build_sh = (SCRIPTS_DIR / "build.sh").read_text(encoding="utf-8")
         self.assertRegex(build_sh, r"(?m)^Depends:.*\bca-certificates\b")
+        self.assertIn("DEBIAN/preinst", build_sh)
+        self.assertIn("crosspaste-conveyor-sources.bak", build_sh)
+        self.assertIn('abort-upgrade', build_sh)
 
         verify_sh = (SCRIPTS_DIR / "verify-package.sh").read_text(encoding="utf-8")
         self.assertIn("Depends is missing ca-certificates", verify_sh)
@@ -389,6 +623,8 @@ class PackagingManifestAndScriptTests(unittest.TestCase):
         self.assertIn("CROSSPASTE_APPIMAGE_MAX_GLIBC=2.34", wf)
         self.assertIn("build-rpm-repo.sh", wf)
         self.assertIn("build_apt_repo.py", wf)
+        self.assertIn("LEGACY_CONVEYOR_APT_SIGNING_KEY", wf)
+        self.assertIn("--emit-legacy-flat", wf)
         self.assertIn("generate_release_metadata.py", wf)
         # Pinned appimagetool release with SHA-256 verification (no mutable continuous tag).
         self.assertNotIn("/download/continuous/", wf)

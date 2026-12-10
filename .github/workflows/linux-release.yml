@@ -292,6 +292,8 @@ jobs:
       - name: Build and verify signed APT repository (Debian 12)
         env:
           APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          LEGACY_CONVEYOR_APT_SIGNING_KEY: ${{ secrets.LEGACY_CONVEYOR_APT_SIGNING_KEY }}
+          LEGACY_CONVEYOR_APT_KEY_FINGERPRINT: ${{ vars.LEGACY_CONVEYOR_APT_KEY_FINGERPRINT || secrets.LEGACY_CONVEYOR_APT_KEY_FINGERPRINT }}
         run: |
           set -euo pipefail
           if [[ -z "${APT_SIGNING_KEY:-}" ]]; then
@@ -299,9 +301,27 @@ jobs:
             exit 0
           fi
 
-          python3 apps/linux/scripts/build_apt_repo.py \
-            --deb-dir dist-linux \
+          APT_REPO_ARGS=(
+            --deb-dir dist-linux
             --output-dir dist-linux/site/debian
+          )
+          LEGACY_KEYRING="${RUNNER_TEMP}/legacy-crosspaste.asc"
+          rm -f "${LEGACY_KEYRING}"
+          trap 'rm -f "${LEGACY_KEYRING}"' EXIT
+          if [[ -n "${LEGACY_CONVEYOR_APT_SIGNING_KEY:-}" ]]; then
+            APT_REPO_ARGS+=(
+              --emit-legacy-flat
+              --legacy-signing-key-env LEGACY_CONVEYOR_APT_SIGNING_KEY
+              --legacy-keyring-out "${LEGACY_KEYRING}"
+            )
+            if [[ -n "${LEGACY_CONVEYOR_APT_KEY_FINGERPRINT:-}" ]]; then
+              APT_REPO_ARGS+=(
+                --expected-legacy-fingerprint "${LEGACY_CONVEYOR_APT_KEY_FINGERPRINT}"
+              )
+            fi
+          fi
+
+          python3 apps/linux/scripts/build_apt_repo.py "${APT_REPO_ARGS[@]}"
 
           docker run --rm \
             -v "${GITHUB_WORKSPACE}:/workspace:ro" \
@@ -317,6 +337,102 @@ jobs:
                 --repo-dir dist-linux/site/debian \
                 dist-linux/crosspaste_*_amd64.deb
             '
+
+          if [[ -f "${LEGACY_KEYRING}" ]]; then
+            echo "==> Verifying legacy Conveyor 2.3.x -> native in-place APT upgrade (cached flat Release + conffile migration) on Debian 12..."
+            docker run --rm \
+              -e LEGACY_CONVEYOR_APT_SIGNING_KEY \
+              -v "${GITHUB_WORKSPACE}:/workspace:ro" \
+              -v "${LEGACY_KEYRING}:/tmp/legacy-crosspaste.asc:ro" \
+              -w /workspace \
+              debian:bookworm-slim \
+              bash -euo pipefail -c '
+                apt-get update
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gpg gpg-agent python3
+
+                DEB_PATH="$(ls dist-linux/crosspaste_*_amd64.deb | head -n 1)"
+                DEB_VERSION="$(dpkg-deb -f "${DEB_PATH}" Version)"
+
+                # 1. Build and install a synthetic Conveyor 2.3.2-2845 .deb that mirrors
+                # production byte-for-byte: non-conffile /etc/apt/sources.list.d/crosspaste.sources
+                # pointing at https://oss.crosspaste.com/site/ + /etc/apt/trusted.gpg.d/crosspaste.asc.
+                SITE_DIR="/tmp/sim-site"
+                OLD_DEB_DIR="/tmp/old-debs"
+                mkdir -p "${SITE_DIR}" "${OLD_DEB_DIR}" /tmp/ci-apt.d /tmp/ci-stable.d
+                OLD_ROOT="/tmp/old-deb"
+                mkdir -p "${OLD_ROOT}/DEBIAN" "${OLD_ROOT}/etc/apt/sources.list.d" "${OLD_ROOT}/etc/apt/trusted.gpg.d"
+                cp /tmp/legacy-crosspaste.asc "${OLD_ROOT}/etc/apt/trusted.gpg.d/crosspaste.asc"
+                printf "%s\n" \
+                  "Types: deb" \
+                  "URIs: https://oss.crosspaste.com/site/" \
+                  "Suites: debian/" \
+                  "Signed-By: /etc/apt/trusted.gpg.d/crosspaste.asc" \
+                  > "${OLD_ROOT}/etc/apt/sources.list.d/crosspaste.sources"
+                printf "%s\n" \
+                  "Package: crosspaste" \
+                  "Version: 2.3.2-2845" \
+                  "Architecture: amd64" \
+                  "Maintainer: <support@crosspaste.com>" \
+                  "Description: Legacy Conveyor CrossPaste stub for upgrade E2E" \
+                  > "${OLD_ROOT}/DEBIAN/control"
+                dpkg-deb --build --root-owner-group "${OLD_ROOT}" "${OLD_DEB_DIR}/crosspaste_2.3.2-2845_amd64.deb"
+                dpkg -i "${OLD_DEB_DIR}/crosspaste_2.3.2-2845_amd64.deb"
+
+                # Serve the flat repo from a separate local CI source so the installed
+                # production crosspaste.sources stays untouched for preinst migration.
+                printf "%s\n" \
+                  "Types: deb" \
+                  "URIs: file://${SITE_DIR}/" \
+                  "Suites: debian/" \
+                  "Signed-By: /etc/apt/trusted.gpg.d/crosspaste.asc" \
+                  > /etc/apt/sources.list.d/crosspaste-ci-flat.sources
+                cp /etc/apt/sources.list.d/crosspaste-ci-flat.sources /tmp/ci-apt.d/
+
+                # Publish an initial Conveyor-style flat Release (no Label, strictly earlier Date) and cache it.
+                python3 apps/linux/scripts/build_apt_repo.py \
+                  --deb "${OLD_DEB_DIR}/crosspaste_2.3.2-2845_amd64.deb" \
+                  --output-dir "${SITE_DIR}/debian" \
+                  --signing-key-env LEGACY_CONVEYOR_APT_SIGNING_KEY \
+                  --emit-legacy-flat \
+                  --legacy-signing-key-env LEGACY_CONVEYOR_APT_SIGNING_KEY \
+                  --release-date "Thu, 01 Jan 2026 00:00:00 GMT"
+                ! grep -q "^Label:" "${SITE_DIR}/debian/Release"
+
+                apt-get update \
+                  -o Dir::Etc::sourcelist="/dev/null" \
+                  -o Dir::Etc::sourceparts="/tmp/ci-apt.d" \
+                  -o APT::Get::List-Cleanup="0"
+
+                # 2. Cut over the same URI in-place to the newly built APT repo (with legacy flat bridge).
+                rm -rf "${SITE_DIR}/debian"
+                cp -a dist-linux/site/debian "${SITE_DIR}/debian"
+                ! grep -q "^Label:" "${SITE_DIR}/debian/Release"
+                # Cached client must update cleanly without Label-change or signature errors.
+                apt-get update \
+                  -o Dir::Etc::sourcelist="/dev/null" \
+                  -o Dir::Etc::sourceparts="/tmp/ci-apt.d" \
+                  -o APT::Get::List-Cleanup="0"
+                apt-cache policy crosspaste | grep -Fq "Candidate: ${DEB_VERSION}"
+
+                # Non-interactive upgrade (installing newly introduced deps) must complete without conffile prompt.
+                DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --with-new-pkgs --no-install-recommends </dev/null
+                rm -f /etc/apt/sources.list.d/crosspaste-ci-flat.sources
+                INSTALLED_VER="$(dpkg-query -W -f="\${Version}" crosspaste)"
+                test "${INSTALLED_VER}" = "${DEB_VERSION}"
+                test ! -e /etc/apt/trusted.gpg.d/crosspaste.asc
+                test ! -e /var/lib/crosspaste-conveyor-sources.bak
+                grep -Fxq "Suites: stable" /etc/apt/sources.list.d/crosspaste.sources
+                grep -Fxq "Signed-By: /usr/share/keyrings/crosspaste-archive-keyring.gpg" /etc/apt/sources.list.d/crosspaste.sources
+                test -s /usr/share/keyrings/crosspaste-archive-keyring.gpg
+
+                # 3. Verify the migrated stable source updates cleanly against the local new repo.
+                sed "s|^URIs: .*|URIs: file://${SITE_DIR}/debian|" \
+                  /etc/apt/sources.list.d/crosspaste.sources > /tmp/ci-stable.d/crosspaste.sources
+                apt-get update \
+                  -o Dir::Etc::sourcelist="/dev/null" \
+                  -o Dir::Etc::sourceparts="/tmp/ci-stable.d"
+              '
+          fi
 
       - name: Generate and verify release metadata and checksums
         env:

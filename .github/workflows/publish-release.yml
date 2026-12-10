@@ -168,9 +168,30 @@ jobs:
               pointers.append("metadata.properties")
           Path("pointer-meta-files.txt").write_text("\n".join(pointers) + ("\n" if pointers else ""), encoding="utf-8")
 
-          managed_feeds = ("appcast-macos.xml", "appcast-aarch64.rss", "appcast-amd64.rss", "appcast-windows.xml", "appcast-windows-portable.xml")
+          managed_feeds = (
+              "appcast-macos.xml",
+              "appcast-aarch64.rss",
+              "appcast-amd64.rss",
+              "appcast-windows.xml",
+              "appcast-windows-portable.xml",
+          )
+          legacy_apt_flat_files = (
+              "debian/InRelease",
+              "debian/Release",
+              "debian/Release.gpg",
+              "debian/Packages",
+              "debian/Packages.gz",
+              "debian/Packages.xz",
+          )
           present_feeds = [f for f in managed_feeds if f in meta_keys]
           absent_feeds = [f for f in managed_feeds if f not in meta_keys]
+          for f in legacy_apt_flat_files:
+              if f in meta_keys:
+                  present_feeds.append(f)
+              elif exp_chan != "production":
+                  # Only prune legacy flat APT indexes on preview rollbacks; never delete
+                  # live production flat indexes relied on by existing Conveyor 2.x clients.
+                  absent_feeds.append(f)
           Path("expected-feeds.txt").write_text("\n".join(present_feeds) + ("\n" if present_feeds else ""), encoding="utf-8")
           Path("prune-feeds.txt").write_text("\n".join(absent_feeds) + ("\n" if absent_feeds else ""), encoding="utf-8")
 
