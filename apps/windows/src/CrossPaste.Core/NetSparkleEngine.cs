@@ -550,9 +550,7 @@ public sealed class CrossPasteWindowsAppCastFilter : IAppCastFilter
                 continue;
             }
 
-            var candidateVersion = string.IsNullOrWhiteSpace(item.ShortVersion)
-                ? item.Version
-                : item.ShortVersion;
+            var candidateVersion = ResolveComparableVersion(item);
             if (string.IsNullOrWhiteSpace(candidateVersion))
             {
                 continue;
@@ -569,13 +567,18 @@ public sealed class CrossPasteWindowsAppCastFilter : IAppCastFilter
         // Order descending by version so index 0 is always the newest compatible release.
         matches.Sort((a, b) =>
         {
-            var va = SemVerLike.Parse(string.IsNullOrWhiteSpace(a.ShortVersion) ? a.Version : a.ShortVersion);
-            var vb = SemVerLike.Parse(string.IsNullOrWhiteSpace(b.ShortVersion) ? b.Version : b.ShortVersion);
+            var va = SemVerLike.Parse(ResolveComparableVersion(a));
+            var vb = SemVerLike.Parse(ResolveComparableVersion(b));
             return vb.CompareTo(va);
         });
 
         return matches;
     }
+
+    internal static string ResolveComparableVersion(AppCastItem item) =>
+        !string.IsNullOrWhiteSpace(item.Version)
+            ? item.Version.Trim()
+            : (item.ShortVersion ?? string.Empty).Trim();
 
     public static bool MatchesWindowsArchitecture(AppCastItem item, Architecture targetArch)
     {
@@ -1096,6 +1099,7 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
 {
     private readonly string? _publicEd25519Key;
     private readonly string? _appcastUrlOverride;
+    private readonly string? _installedVersionOverride;
     private readonly Architecture _targetArchitecture;
     private readonly string _downloadDirectory;
     private readonly string? _portableInstallRoot;
@@ -1113,13 +1117,15 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         TimeSpan? checkTimeout = null,
         string? baseDirectoryOverride = null,
         bool? isPortableDirWritableOverride = null,
-        bool allowEnvironmentOverrides = true)
+        bool allowEnvironmentOverrides = true,
+        string? installedVersionOverride = null)
     {
         _targetArchitecture = targetArchitecture ?? RuntimeInformation.ProcessArchitecture;
         _appcastUrlOverride = NormalizeOptional(appcastUrlOverride)
             ?? (allowEnvironmentOverrides
                 ? NormalizeOptional(Environment.GetEnvironmentVariable("CROSSPASTE_SPARKLE_APPCAST_URL"))
                 : null);
+        _installedVersionOverride = NormalizeOptional(installedVersionOverride);
         var effectiveBaseDir = string.IsNullOrWhiteSpace(baseDirectoryOverride)
             ? AppContext.BaseDirectory
             : baseDirectoryOverride;
@@ -1231,16 +1237,22 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
             if (info.Status == UpdateStatus.UpdateAvailable && info.Updates is { Count: > 0 })
             {
                 var latest = info.Updates[0];
-                var version = string.IsNullOrWhiteSpace(latest.ShortVersion)
-                    ? (latest.Version ?? string.Empty)
-                    : latest.ShortVersion;
-                var tag = string.IsNullOrWhiteSpace(latest.Version) ? version : latest.Version;
+                var shortVersion = (latest.ShortVersion ?? string.Empty).Trim();
+                var tag = (latest.Version ?? string.Empty).Trim();
+                var currentShort = (settings.AppVersion ?? string.Empty).Trim().TrimStart('v', 'V');
+                var version = string.IsNullOrWhiteSpace(shortVersion)
+                    ? tag
+                    : (string.Equals(shortVersion.TrimStart('v', 'V'), currentShort, StringComparison.OrdinalIgnoreCase)
+                       && !string.IsNullOrWhiteSpace(tag)
+                        ? tag
+                        : shortVersion);
+                var effectiveTag = string.IsNullOrWhiteSpace(tag) ? version : tag;
                 var releaseUrl = !string.IsNullOrWhiteSpace(latest.ReleaseNotesLink)
                     ? latest.ReleaseNotesLink
                     : releasesFallbackUrl;
                 var candidate = new SparkleUpdateCandidate(
                     Version: version,
-                    Tag: tag,
+                    Tag: effectiveTag,
                     DownloadUrl: latest.DownloadLink ?? string.Empty,
                     ReleaseUrl: releaseUrl,
                     Signature: latest.DownloadSignature ?? string.Empty,
@@ -1561,6 +1573,11 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         var dataDownloader = new CrossPasteAppCastDataDownloader(settings, _checkTimeout, cancellationToken);
         fileDownloader = new CrossPasteUpdateFileDownloader(settings, packageKind: PackageKind);
 
+        var installedVersion = ResolveInstalledVersion(
+            settings.AppVersion,
+            _installedVersionOverride,
+            TryReadRunningProcessFileVersion());
+
         var sparkle = new CrossPasteSparkleUpdater(
             appcastUrl,
             verifier,
@@ -1569,7 +1586,7 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
             portableInstallRoot: _portableInstallRoot)
         {
             UIFactory = null,
-            Configuration = new InMemorySparkleConfiguration(settings.AppVersion),
+            Configuration = new InMemorySparkleConfiguration(installedVersion),
             AppCastDataDownloader = dataDownloader,
             UpdateDownloader = fileDownloader,
             CheckServerFileName = false,
@@ -1581,6 +1598,68 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
             requireSignature: true,
             packageKind: PackageKind);
         return sparkle;
+    }
+
+    /// <summary>
+    /// Resolves the installed version for NetSparkle comparison: prefers an explicit override,
+    /// then the running binary's 4-part <c>FileVersion</c> (e.g. <c>3.0.0.2</c>) when its 3-part
+    /// prefix matches <paramref name="appVersion"/> (e.g. <c>3.0.0</c>), and falls back to
+    /// <paramref name="appVersion"/> otherwise (matching macOS Sparkle 2's <c>CFBundleVersion</c>
+    /// revision semantics so revision-only updates such as <c>3.0.0.2 -> 3.0.0.3</c> are detected
+    /// without re-offering already-installed builds).
+    /// </summary>
+    public static string ResolveInstalledVersion(
+        string? appVersion,
+        string? installedVersionOverride,
+        string? processFileVersion)
+    {
+        var explicitOverride = NormalizeOptional(installedVersionOverride);
+        if (explicitOverride is not null)
+        {
+            return explicitOverride;
+        }
+
+        var normalizedApp = (appVersion ?? string.Empty).Trim().TrimStart('v', 'V');
+        if (string.IsNullOrEmpty(normalizedApp))
+        {
+            normalizedApp = "3.0.0";
+        }
+
+        if (Regex.IsMatch(normalizedApp, @"^\d+\.\d+\.\d+\.\d+$"))
+        {
+            return normalizedApp;
+        }
+
+        var normalizedFile = (processFileVersion ?? string.Empty).Trim().TrimStart('v', 'V');
+        if (Regex.IsMatch(normalizedFile, @"^\d+\.\d+\.\d+\.\d+$")
+            && normalizedFile.StartsWith(normalizedApp + ".", StringComparison.Ordinal))
+        {
+            return normalizedFile;
+        }
+
+        return normalizedApp;
+    }
+
+    private static string? TryReadRunningProcessFileVersion()
+    {
+        try
+        {
+            var processPath = Environment.ProcessPath;
+            if (!string.IsNullOrWhiteSpace(processPath) && File.Exists(processPath))
+            {
+                var fvi = FileVersionInfo.GetVersionInfo(processPath);
+                if (!string.IsNullOrWhiteSpace(fvi.FileVersion))
+                {
+                    return fvi.FileVersion.Trim();
+                }
+            }
+        }
+        catch
+        {
+            // Ignore inaccessible process version metadata.
+        }
+
+        return null;
     }
 
     private static string? ResolvePublicEd25519Key(

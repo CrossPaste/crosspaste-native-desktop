@@ -87,6 +87,7 @@ public sealed partial class MainWindow : Window
     private bool _platformHooksInstalled;
     private bool _trayIconAdded;
     private bool _isQuitting;
+    private int _hostShutdownCompleted;
     private bool _suppressSearchTextChanged;
     private bool _renderedHasMoreSlot;
     private bool _isShowingLoadMoreErrorNotice;
@@ -478,27 +479,48 @@ public sealed partial class MainWindow : Window
 
     public void ShutdownHostSynchronously()
     {
-        Activated -= MainWindow_Activated;
-        if (_bubbleWindow is not null)
+        if (Interlocked.Exchange(ref _hostShutdownCompleted, 1) != 0)
         {
-            _bubbleWindow.ClosedBubble -= OnBubbleClosed;
-            _bubbleWindow.FocusLostToExternalApp -= OnBubbleFocusLostToExternalApp;
-            _bubbleWindow.CloseForShutdown();
-            _bubbleWindow = null;
+            return;
         }
+
+        // AppDomain.ProcessExit runs on a non-UI thread; only touch WinUI controls/timers when
+        // executing on the UI dispatcher thread to avoid RPC_E_WRONG_THREAD (0x8001010E).
+        var onUiThread = false;
+        try
+        {
+            onUiThread = DispatcherQueue?.HasThreadAccess ?? false;
+        }
+        catch
+        {
+            onUiThread = false;
+        }
+
+        if (onUiThread)
+        {
+            Activated -= MainWindow_Activated;
+            if (_bubbleWindow is not null)
+            {
+                _bubbleWindow.ClosedBubble -= OnBubbleClosed;
+                _bubbleWindow.FocusLostToExternalApp -= OnBubbleFocusLostToExternalApp;
+                _bubbleWindow.CloseForShutdown();
+                _bubbleWindow = null;
+            }
+
+            CancelFirstLaunchTrayGuideSchedule();
+            _trayGuideWindow?.CloseForShutdown();
+            _trayGuideWindow = null;
+
+            _pastePanelController.Shutdown();
+            _managementWindow?.CloseForShutdown();
+            _managementWindow = null;
+
+            _searchToastOverlay.Detach();
+            CardStripScrollbar.Detach();
+        }
+
         _bubbleStore.EditOutcomeReported -= OnBubbleEditOutcome;
         _bubbleStore.Dispose();
-
-        CancelFirstLaunchTrayGuideSchedule();
-        _trayGuideWindow?.CloseForShutdown();
-        _trayGuideWindow = null;
-
-        _pastePanelController.Shutdown();
-        _managementWindow?.CloseForShutdown();
-        _managementWindow = null;
-
-        _searchToastOverlay.Detach();
-        CardStripScrollbar.Detach();
         _historyStore.StateChanged -= OnHistoryStateChanged;
         _historyStore.RelativeTimesChanged -= OnRelativeTimesChanged;
         _historyStore.SettingsChanged -= OnSettingsChanged;

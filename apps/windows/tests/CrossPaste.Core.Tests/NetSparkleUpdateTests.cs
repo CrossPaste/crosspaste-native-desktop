@@ -222,14 +222,194 @@ public sealed class NetSparkleUpdateTests
         };
 
         var x64Filter = new CrossPasteWindowsAppCastFilter(targetArch: Architecture.X64, requireSignature: true);
-        var x64Result = x64Filter.GetFilteredAppCastItems(SemVerLike.Parse("3.0.0"), items);
+        var x64Result = x64Filter.GetFilteredAppCastItems(SemVerLike.Parse("3.0.0.1"), items);
         var x64Item = Assert.Single(x64Result);
         Assert.Equal("3.1.0", x64Item.ShortVersion);
 
         var arm64Filter = new CrossPasteWindowsAppCastFilter(targetArch: Architecture.Arm64, requireSignature: true);
-        var arm64Result = arm64Filter.GetFilteredAppCastItems(SemVerLike.Parse("3.0.0"), items);
+        var arm64Result = arm64Filter.GetFilteredAppCastItems(SemVerLike.Parse("3.0.0.1"), items);
         var arm64Item = Assert.Single(arm64Result);
         Assert.Equal("3.3.0", arm64Item.ShortVersion);
+    }
+
+    [Fact]
+    public void CrossPasteWindowsAppCastFilter_AcceptsNewerRevisionAndRejectsEqualOrOlderRevisions()
+    {
+        var items = new List<AppCastItem>
+        {
+            new()
+            {
+                Version = "3.0.0.1",
+                ShortVersion = "3.0.0",
+                OperatingSystem = "windows-x64",
+                DownloadLink = "https://oss.crosspaste.com/native-releases/3.0.0.1/CrossPaste-3.0.0-windows-x64-setup.exe",
+                DownloadSignature = "sig-r1",
+            },
+            new()
+            {
+                Version = "3.0.0.2",
+                ShortVersion = "3.0.0",
+                OperatingSystem = "windows-x64",
+                DownloadLink = "https://oss.crosspaste.com/native-releases/3.0.0.2/CrossPaste-3.0.0-windows-x64-setup.exe",
+                DownloadSignature = "sig-r2",
+            },
+            new()
+            {
+                Version = "3.0.0.3",
+                ShortVersion = "3.0.0",
+                OperatingSystem = "windows-x64",
+                DownloadLink = "https://oss.crosspaste.com/native-releases/3.0.0.3/CrossPaste-3.0.0-windows-x64-setup.exe",
+                DownloadSignature = "sig-r3",
+            },
+        };
+
+        var filter = new CrossPasteWindowsAppCastFilter(targetArch: Architecture.X64, requireSignature: true);
+
+        var fromRev1 = filter.GetFilteredAppCastItems(SemVerLike.Parse("3.0.0.1"), items).ToList();
+        Assert.Equal(["3.0.0.3", "3.0.0.2"], fromRev1.Select(i => i.Version).ToList());
+
+        var fromRev2 = filter.GetFilteredAppCastItems(SemVerLike.Parse("3.0.0.2"), items).ToList();
+        var newest = Assert.Single(fromRev2);
+        Assert.Equal("3.0.0.3", newest.Version);
+
+        var fromRev3 = filter.GetFilteredAppCastItems(SemVerLike.Parse("3.0.0.3"), items).ToList();
+        Assert.Empty(fromRev3);
+    }
+
+    [Fact]
+    public void NetSparkleUpdateDriver_ResolveInstalledVersion_PrefersMatchingFourPartFileVersion()
+    {
+        Assert.Equal("3.0.0.2", NetSparkleUpdateDriver.ResolveInstalledVersion("3.0.0", null, "3.0.0.2"));
+        Assert.Equal("3.0.0.2", NetSparkleUpdateDriver.ResolveInstalledVersion("v3.0.0", null, "3.0.0.2"));
+        Assert.Equal("3.0.0.9", NetSparkleUpdateDriver.ResolveInstalledVersion("3.0.0", "3.0.0.9", "3.0.0.2"));
+        Assert.Equal("3.0.0.4", NetSparkleUpdateDriver.ResolveInstalledVersion("3.0.0.4", null, "3.0.0.2"));
+        // Mismatched host process version (e.g. testhost.exe 17.x) must fall back to settings.AppVersion.
+        Assert.Equal("3.0.0", NetSparkleUpdateDriver.ResolveInstalledVersion("3.0.0", null, "17.10.0.1"));
+        Assert.Equal("3.1.0", NetSparkleUpdateDriver.ResolveInstalledVersion("3.1.0", null, "3.0.0.2"));
+    }
+
+    [Fact]
+    public async Task NetSparkleUpdateDriver_RevisionOnlyAppcastDetectsUpgradeAndAvoidsReinstallLoop()
+    {
+        var (publicKey, expandedPrivateKey) = GenerateEd25519KeyPair();
+        var payload = Encoding.UTF8.GetBytes("CrossPaste-Portable-3.0.0.3-bytes");
+        var signature = Convert.ToBase64String(Ed25519.Sign(payload, expandedPrivateKey));
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var baseUrl = $"http://127.0.0.1:{port}";
+
+        var appcastXml = $"""
+            <?xml version="1.0" encoding="utf-8"?>
+            <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+              <channel>
+                <title>CrossPaste Windows Updates</title>
+                <item>
+                  <title>Version 3.0.0 (x64)</title>
+                  <sparkle:releaseNotesLink>https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3</sparkle:releaseNotesLink>
+                  <enclosure
+                    url="{baseUrl}/CrossPaste-3.0.0-windows-x64-setup.exe"
+                    sparkle:version="3.0.0.3"
+                    sparkle:shortVersionString="3.0.0"
+                    sparkle:os="windows-x64"
+                    sparkle:edSignature="{signature}"
+                    length="{payload.Length}"
+                    type="application/octet-stream" />
+                </item>
+              </channel>
+            </rss>
+            """;
+
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await listener.AcceptTcpClientAsync(serverCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+
+                using (client)
+                {
+                    await using var stream = client.GetStream();
+                    using var reader = new StreamReader(stream, Encoding.ASCII, leaveOpen: true);
+                    var requestLine = await reader.ReadLineAsync().ConfigureAwait(false) ?? string.Empty;
+                    while (true)
+                    {
+                        var header = await reader.ReadLineAsync().ConfigureAwait(false);
+                        if (string.IsNullOrEmpty(header))
+                        {
+                            break;
+                        }
+                    }
+
+                    var bodyBytes = Encoding.UTF8.GetBytes(appcastXml);
+                    var responseHeader =
+                        $"HTTP/1.1 200 OK\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
+                    var headerBytes = Encoding.ASCII.GetBytes(responseHeader);
+                    await stream.WriteAsync(headerBytes, serverCts.Token).ConfigureAwait(false);
+                    await stream.WriteAsync(bodyBytes, serverCts.Token).ConfigureAwait(false);
+                }
+            }
+        }, serverCts.Token);
+
+        try
+        {
+            var settings = SettingsStore.DefaultSnapshot(appVersion: "3.0.0");
+
+            // Running 3.0.0.2 must detect 3.0.0.3 even though ShortVersion is still 3.0.0.
+            var rev2Driver = new NetSparkleUpdateDriver(
+                isPackagedStoreAppOverride: false,
+                publicEd25519KeyOverride: publicKey,
+                appcastUrlOverride: $"{baseUrl}/appcast-windows.xml",
+                targetArchitecture: Architecture.X64,
+                allowEnvironmentOverrides: false,
+                installedVersionOverride: "3.0.0.2");
+            var rev2Outcome = await rev2Driver.CheckForUpdatesAsync(
+                settings,
+                $"{baseUrl}/appcast-windows.xml",
+                "https://github.com/CrossPaste/crosspaste-desktop/releases",
+                CancellationToken.None);
+            Assert.True(rev2Outcome.Succeeded);
+            Assert.True(rev2Outcome.HasUpdate);
+            Assert.NotNull(rev2Outcome.Candidate);
+            Assert.Equal("3.0.0.3", rev2Outcome.Candidate!.Version);
+            Assert.Equal("3.0.0.3", rev2Outcome.Candidate.Tag);
+
+            // Running 3.0.0.3 must report up-to-date and never loop-reinstall.
+            var rev3Driver = new NetSparkleUpdateDriver(
+                isPackagedStoreAppOverride: false,
+                publicEd25519KeyOverride: publicKey,
+                appcastUrlOverride: $"{baseUrl}/appcast-windows.xml",
+                targetArchitecture: Architecture.X64,
+                allowEnvironmentOverrides: false,
+                installedVersionOverride: "3.0.0.3");
+            var rev3Outcome = await rev3Driver.CheckForUpdatesAsync(
+                settings,
+                $"{baseUrl}/appcast-windows.xml",
+                "https://github.com/CrossPaste/crosspaste-desktop/releases",
+                CancellationToken.None);
+            Assert.True(rev3Outcome.Succeeded);
+            Assert.False(rev3Outcome.HasUpdate);
+            Assert.Null(rev3Outcome.Candidate);
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            await serverTask;
+        }
     }
 
     [Fact]
