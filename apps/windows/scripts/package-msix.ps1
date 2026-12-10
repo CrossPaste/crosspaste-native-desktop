@@ -36,6 +36,10 @@ if (-not (Test-Path -LiteralPath (Join-Path $ResolvedPublishDir "bin\crosspaste-
 if (-not (Test-Path -LiteralPath (Join-Path $ResolvedPublishDir "crosspaste_ffi.dll") -PathType Leaf)) {
     throw "Expected crosspaste_ffi.dll inside PublishDir: $ResolvedPublishDir"
 }
+if (-not (Test-Path -LiteralPath (Join-Path $ResolvedPublishDir "resources.pri") -PathType Leaf) -and
+    -not (Test-Path -LiteralPath (Join-Path $ResolvedPublishDir "CrossPaste.pri") -PathType Leaf)) {
+    throw "Expected resources.pri or CrossPaste.pri inside PublishDir: $ResolvedPublishDir"
+}
 
 if ($Version -notmatch '^\d+\.\d+\.\d+$') {
     throw "MSIX Version must be three-part SemVer (x.y.z), got '$Version'."
@@ -141,6 +145,14 @@ try {
         Remove-Item -LiteralPath $SparklePub -Force
     }
 
+    # Unpackaged WinUI 3 publish emits CrossPaste.pri, whereas packaged MSIX activation loads
+    # resources.pri at the package root (otherwise Microsoft.UI.Xaml.dll crashes on startup with 0xc000027b).
+    $ResourcesPri = Join-Path $StageDir "resources.pri"
+    $AppPri = Join-Path $StageDir "CrossPaste.pri"
+    if (-not (Test-Path -LiteralPath $ResourcesPri -PathType Leaf)) {
+        Copy-Item -LiteralPath $AppPri -Destination $ResourcesPri -Force
+    }
+
     $MsixAssetsDir = Join-Path $StageDir "Assets\Msix"
     New-Item -ItemType Directory -Force -Path $MsixAssetsDir | Out-Null
     Resize-PngIcon -SourcePng $SourceIconPng -DestinationPng (Join-Path $MsixAssetsDir "StoreLogo.png") -Size 50
@@ -172,7 +184,7 @@ try {
     $zip = [System.IO.Compression.ZipFile]::OpenRead($OutputPath)
     try {
         $entryNames = @($zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
-        foreach ($required in @("AppxManifest.xml", "CrossPaste.exe", "crosspaste_ffi.dll", "bin/crosspaste-cli.exe", "Assets/Msix/StoreLogo.png", "Assets/Msix/Square44x44Logo.png", "Assets/Msix/Square150x150Logo.png")) {
+        foreach ($required in @("AppxManifest.xml", "resources.pri", "CrossPaste.exe", "crosspaste_ffi.dll", "bin/crosspaste-cli.exe", "Assets/Msix/StoreLogo.png", "Assets/Msix/Square44x44Logo.png", "Assets/Msix/Square150x150Logo.png")) {
             if ($entryNames -notcontains $required) {
                 throw "MSIX verification failed: missing required entry '$required'."
             }

@@ -258,7 +258,7 @@ if (-not [string]::IsNullOrWhiteSpace($MsixPath)) {
     $msix = [System.IO.Compression.ZipFile]::OpenRead($ResolvedMsixPath)
     try {
         $entries = @($msix.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
-        foreach ($req in @("AppxManifest.xml", "CrossPaste.exe", "crosspaste_ffi.dll", "bin/crosspaste-cli.exe", "Assets/Msix/StoreLogo.png", "Assets/Msix/Square44x44Logo.png", "Assets/Msix/Square150x150Logo.png")) {
+        foreach ($req in @("AppxManifest.xml", "resources.pri", "CrossPaste.exe", "crosspaste_ffi.dll", "bin/crosspaste-cli.exe", "Assets/Msix/StoreLogo.png", "Assets/Msix/Square44x44Logo.png", "Assets/Msix/Square150x150Logo.png")) {
             Assert-Condition ($entries -contains $req) "MSIX missing '$req'"
         }
         Assert-Condition (-not ($entries -contains "NetSparkle_Ed25519.pub")) "Store MSIX must not contain NetSparkle_Ed25519.pub"

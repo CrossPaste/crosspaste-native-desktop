@@ -342,9 +342,13 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn('$runKeyWrite.DeleteValue("CrossPaste", $false)', verify_ps1)
         self.assertIn('$runKeyWrite.SetValue("CrossPaste", $prevRunValue, $prevRunKind)', verify_ps1)
         self.assertIn("$ResolvedMsixPath = (Resolve-Path -LiteralPath $MsixPath).Path", verify_ps1)
+        self.assertIn('"resources.pri"', verify_ps1)
 
         package_msix_ps1 = (SCRIPTS_DIR / "package-msix.ps1").read_text(encoding="utf-8")
         self.assertIn("GetUnresolvedProviderPathFromPSPath($OutputPath)", package_msix_ps1)
+        self.assertIn('Join-Path $StageDir "resources.pri"', package_msix_ps1)
+        self.assertIn('Copy-Item -LiteralPath $AppPri -Destination $ResourcesPri -Force', package_msix_ps1)
+        self.assertIn('"resources.pri"', package_msix_ps1)
 
     def test_csproj_assembly_name_and_workflows_are_manual_only(self) -> None:
         csproj = (
