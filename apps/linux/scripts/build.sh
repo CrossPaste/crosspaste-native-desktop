@@ -434,6 +434,8 @@ set -e
 # preserving any user-customized crosspaste.sources and supporting abort-upgrade.
 LEGACY_SRC="/etc/apt/sources.list.d/crosspaste.sources"
 LEGACY_BAK="/var/lib/crosspaste-conveyor-sources.bak"
+LEGACY_KEY="/etc/apt/trusted.gpg.d/crosspaste.asc"
+LEGACY_KEY_BAK="/var/lib/crosspaste-conveyor-keyring.bak"
 if [ "$1" = "upgrade" ] && [ -n "${2:-}" ] \
     && dpkg --compare-versions "$2" lt "3.0.0~" \
     && [ -f "${LEGACY_SRC}" ] && [ ! -L "${LEGACY_SRC}" ]; then
@@ -450,6 +452,9 @@ if [ "$1" = "upgrade" ] && [ -n "${2:-}" ] \
         }
     ' "${LEGACY_SRC}"; then
         mv -f "${LEGACY_SRC}" "${LEGACY_BAK}"
+    elif [ -f "${LEGACY_KEY}" ] && [ ! -L "${LEGACY_KEY}" ] \
+        && grep -Fq "/etc/apt/trusted.gpg.d/crosspaste.asc" "${LEGACY_SRC}"; then
+        cp -p "${LEGACY_KEY}" "${LEGACY_KEY_BAK}"
     fi
 fi
 EOF
@@ -486,6 +491,17 @@ EOF
 set -e
 if [ "$1" = "configure" ]; then
     rm -f /var/lib/crosspaste-conveyor-sources.bak
+    if [ -f /var/lib/crosspaste-conveyor-keyring.bak ]; then
+        if [ -f /etc/apt/sources.list.d/crosspaste.sources ] \
+            && grep -Fq "/etc/apt/trusted.gpg.d/crosspaste.asc" /etc/apt/sources.list.d/crosspaste.sources \
+            && [ ! -e /etc/apt/trusted.gpg.d/crosspaste.asc ]; then
+            mkdir -p /etc/apt/trusted.gpg.d
+            mv -f /var/lib/crosspaste-conveyor-keyring.bak /etc/apt/trusted.gpg.d/crosspaste.asc
+            chmod 644 /etc/apt/trusted.gpg.d/crosspaste.asc
+        else
+            rm -f /var/lib/crosspaste-conveyor-keyring.bak
+        fi
+    fi
 fi
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database -q /usr/share/applications || true
@@ -501,8 +517,13 @@ EOF
     cat > "${DEB_ROOT}/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
 set -e
-if [ "$1" = "abort-upgrade" ] && [ -f /var/lib/crosspaste-conveyor-sources.bak ] && [ ! -e /etc/apt/sources.list.d/crosspaste.sources ]; then
-    mv -f /var/lib/crosspaste-conveyor-sources.bak /etc/apt/sources.list.d/crosspaste.sources
+if [ "$1" = "abort-upgrade" ]; then
+    if [ -f /var/lib/crosspaste-conveyor-sources.bak ] && [ ! -e /etc/apt/sources.list.d/crosspaste.sources ]; then
+        mv -f /var/lib/crosspaste-conveyor-sources.bak /etc/apt/sources.list.d/crosspaste.sources
+    fi
+    rm -f /var/lib/crosspaste-conveyor-keyring.bak
+elif [ "$1" = "purge" ]; then
+    rm -f /var/lib/crosspaste-conveyor-sources.bak /var/lib/crosspaste-conveyor-keyring.bak
 fi
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database -q /usr/share/applications || true
