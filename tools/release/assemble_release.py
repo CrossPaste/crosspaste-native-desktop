@@ -866,6 +866,55 @@ def cmd_verify_staging(args: argparse.Namespace) -> int:
     return 0
 
 
+def plan_package_sync(manifest: dict[str, object]) -> tuple[list[tuple[str, str]], list[str]]:
+    """Partition staged `packages/` files into OSS server-side copies from `release/` vs local uploads.
+
+    A package file is eligible for server-side copy only when a flat file with the exact same
+    basename exists in `manifest["release"]` with an identical SHA-256 digest and byte size.
+    """
+    packages_map = manifest.get("packages") or {}
+    release_map = manifest.get("release") or {}
+    if not isinstance(packages_map, dict) or not isinstance(release_map, dict):
+        raise ValueError("manifest.json must contain object maps for 'packages' and 'release'.")
+
+    server_copies: list[tuple[str, str]] = []
+    local_uploads: list[str] = []
+    for pkg_rel in sorted(packages_map.keys()):
+        if "\t" in pkg_rel or "\n" in pkg_rel or "\r" in pkg_rel:
+            raise ValueError(f"Unsupported control character in staged package path: {pkg_rel!r}")
+        pkg_info = packages_map[pkg_rel]
+        if not isinstance(pkg_info, dict):
+            raise ValueError(f"Invalid manifest entry for package '{pkg_rel}'.")
+        basename = Path(pkg_rel).name
+        rel_info = release_map.get(basename)
+        if (
+            isinstance(rel_info, dict)
+            and rel_info.get("sha256")
+            and rel_info.get("sha256") == pkg_info.get("sha256")
+            and rel_info.get("size") == pkg_info.get("size")
+        ):
+            server_copies.append((basename, pkg_rel))
+        else:
+            local_uploads.append(pkg_rel)
+    return server_copies, local_uploads
+
+
+def cmd_plan_package_sync(args: argparse.Namespace) -> int:
+    manifest_path = Path(args.manifest)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    server_copies, local_uploads = plan_package_sync(manifest)
+
+    server_copy_lines = [f"{src_name}\t{pkg_rel}\n" for src_name, pkg_rel in server_copies]
+    upload_lines = [f"{pkg_rel}\n" for pkg_rel in local_uploads]
+    Path(args.server_copy_out).write_text("".join(server_copy_lines), encoding="utf-8")
+    Path(args.upload_out).write_text("".join(upload_lines), encoding="utf-8")
+    print(
+        f"Planned packages/ sync: {len(server_copies)} server-side copy(ies) from release/, "
+        f"{len(local_uploads)} local upload(s)"
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Assemble, verify, and resolve OSS staging/publish layouts for CrossPaste Desktop."
@@ -917,6 +966,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--require-all-platforms", action="store_true")
     p_ver.add_argument("--skip-url-prefix-check", action="store_true")
     p_ver.set_defaults(func=cmd_verify_staging)
+
+    p_plan = sub.add_parser(
+        "plan-package-sync",
+        help="Split manifest packages/ entries into OSS server-side copies from release/ vs local uploads.",
+    )
+    p_plan.add_argument("--manifest", required=True, help="Path to staged site-staging/meta/manifest.json.")
+    p_plan.add_argument(
+        "--server-copy-out",
+        required=True,
+        help="Output TSV file (<release_basename>\\t<packages_relpath>) for OSS server-side copies.",
+    )
+    p_plan.add_argument(
+        "--upload-out",
+        required=True,
+        help="Output newline-delimited file (<packages_relpath>) for local fallback uploads.",
+    )
+    p_plan.set_defaults(func=cmd_plan_package_sync)
 
     return parser
 
