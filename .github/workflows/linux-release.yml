@@ -412,7 +412,8 @@ jobs:
                   -o Dir::Etc::sourcelist="/dev/null" \
                   -o Dir::Etc::sourceparts="/tmp/ci-apt.d" \
                   -o APT::Get::List-Cleanup="0"
-                apt-cache policy crosspaste | grep -Fq "Candidate: ${DEB_VERSION}"
+                POLICY_OUT="$(apt-cache policy crosspaste)"
+                grep -Fq "Candidate: ${DEB_VERSION}" <<< "${POLICY_OUT}"
 
                 # Non-interactive upgrade (installing newly introduced deps) must complete without conffile prompt.
                 DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --with-new-pkgs --no-install-recommends </dev/null
