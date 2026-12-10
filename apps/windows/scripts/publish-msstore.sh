@@ -120,7 +120,7 @@ read_msix_manifest() {
 }
 
 MANIFEST_XML="$(read_msix_manifest "$MSIX")"
-IDENTITY_TAG="$(printf '%s' "$MANIFEST_XML" | tr '\n' ' ' | grep -o '<Identity [^>]*>')"
+IDENTITY_TAG="$(printf '%s' "$MANIFEST_XML" | tr '\r\n\t' '   ' | grep -o '<Identity [^>]*>')"
 [[ -n "$IDENTITY_TAG" ]] || {
   echo "Failed to locate <Identity ...> in AppxManifest.xml of $MSIX." >&2
   exit 1

@@ -420,6 +420,37 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
             self.assertIn(f"Manifest verified: Version={base_ver}.0, ProcessorArchitecture=x64", proc.stdout)
 
+            # Windows CI checkouts emit CRLF line endings inside AppxManifest.xml.
+            crlf_manifest = (
+                template.replace("__VERSION__", f"{base_ver}.0")
+                .replace("__IDENTITY_NAME__", "ShenzhenCompileFutureTech.CrossPaste")
+                .replace("__PUBLISHER__", "CN=85A51CE1-8911-4CD3-94A0-F98F4E742FED")
+                .replace("__PUBLISHER_DISPLAY_NAME__", "Shenzhen Compile Future Technology Co., Ltd")
+                .replace("__ARCH__", "x64")
+                .replace("\r\n", "\n")
+                .replace("\n", "\r\n")
+            )
+            crlf_msix = Path(tmp) / f"crosspaste-{base_ver}-store-crlf.x64.msix"
+            with zipfile.ZipFile(crlf_msix, "w") as zf:
+                zf.writestr("AppxManifest.xml", crlf_manifest)
+            crlf_proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--msix",
+                    str(crlf_msix),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(crlf_proc.returncode, 0, f"stderr={crlf_proc.stderr}\nstdout={crlf_proc.stdout}")
+            self.assertIn(f"Manifest verified: Version={base_ver}.0, ProcessorArchitecture=x64", crlf_proc.stdout)
+
             # ARM64 Store uploads must be rejected until multi-arch MSIX bundle (#151) is implemented.
             arm64_proc = subprocess.run(
                 [
