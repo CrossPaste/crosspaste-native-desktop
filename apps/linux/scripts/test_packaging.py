@@ -390,10 +390,14 @@ class AptRepoBuilderTests(unittest.TestCase):
 
             flat_release = (repo_dir / "Release").read_text(encoding="utf-8")
             self.assertIn("Origin: CrossPaste", flat_release)
+            self.assertNotIn("Label:", flat_release)
             self.assertIn("Suite: debian", flat_release)
             self.assertNotIn("Codename:", flat_release)
             self.assertIn("Architectures: amd64 arm64", flat_release)
             self.assertIn(" Packages.xz\n", flat_release)
+
+            stable_release = (repo_dir / "dists/stable/Release").read_text(encoding="utf-8")
+            self.assertIn("Label: CrossPaste", stable_release)
 
     @unittest.skipUnless(shutil.which("gpg"), "gpg is required for signed APT repo test")
     def test_signed_dual_key_apt_repo_with_base64_legacy_key_and_fingerprint_guard(self) -> None:
@@ -594,6 +598,9 @@ class PackagingManifestAndScriptTests(unittest.TestCase):
 
         build_sh = (SCRIPTS_DIR / "build.sh").read_text(encoding="utf-8")
         self.assertRegex(build_sh, r"(?m)^Depends:.*\bca-certificates\b")
+        self.assertIn("DEBIAN/preinst", build_sh)
+        self.assertIn("crosspaste-conveyor-sources.bak", build_sh)
+        self.assertIn('abort-upgrade', build_sh)
 
         verify_sh = (SCRIPTS_DIR / "verify-package.sh").read_text(encoding="utf-8")
         self.assertIn("Depends is missing ca-certificates", verify_sh)

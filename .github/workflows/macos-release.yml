@@ -397,11 +397,13 @@ jobs:
               VER_ARGS+=(--legacy-rss-dir dist)
               if [[ -n "${LEGACY_SPARKLE_PRIV}" ]]; then
                 LEGACY_PUB="$(python3 apps/macos/scripts/generate_appcast.py pubkey --private-key "${RUNNER_TEMP}/legacy-sparkle.key")"
-                if [[ -n "${LEGACY_SPARKLE_PUB}" && "${LEGACY_PUB}" != "${LEGACY_SPARKLE_PUB}" ]]; then
-                  echo "error: LEGACY_CONVEYOR_SPARKLE_PUBLIC_ED_KEY does not match LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY" >&2
-                  exit 1
-                fi
                 VER_ARGS+=(--legacy-public-key "${LEGACY_PUB}")
+              else
+                LEGACY_PUB="${PUB_KEY}"
+              fi
+              if [[ -n "${LEGACY_SPARKLE_PUB}" && "${LEGACY_PUB}" != "${LEGACY_SPARKLE_PUB}" ]]; then
+                echo "error: legacy RSS signing public key (${LEGACY_PUB}) does not match LEGACY_CONVEYOR_SPARKLE_PUBLIC_ED_KEY (${LEGACY_SPARKLE_PUB}); check LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY" >&2
+                exit 1
               fi
             fi
             python3 apps/macos/scripts/generate_appcast.py "${VER_ARGS[@]}"

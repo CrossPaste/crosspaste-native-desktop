@@ -708,6 +708,7 @@ class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
         self.assertIn("prune-feeds.txt", publish_text)
         self.assertIn("prune-repos.txt", publish_text)
         self.assertIn('"debian/InRelease"', publish_text)
+        self.assertIn('elif exp_chan != "production":', publish_text)
         self.assertIn('managed_repos = ("debian/dists", "rpm/repodata")', publish_text)
         self.assertNotIn("ossutil stat", publish_text)
         self.assertNotIn("ossutil ls \"oss://${BUCKET}/${STAGING_PREFIX}/packages/\" || true", publish_text)
@@ -716,6 +717,7 @@ class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("LEGACY_CONVEYOR_SPARKLE_PUBLIC_ED_KEY", macos_text)
+        self.assertIn('LEGACY_PUB="${PUB_KEY}"', macos_text)
 
         win_text = (REPO_ROOT / ".github" / "workflows" / "windows-release.yml").read_text(
             encoding="utf-8"

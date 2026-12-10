@@ -231,7 +231,7 @@ def _import_gpg_key(key_material: str, gnupghome: Path) -> str:
 def _format_release_file(
     *,
     origin: str,
-    label: str,
+    label: str | None,
     suite: str,
     architectures: list[str],
     component: str,
@@ -240,11 +240,10 @@ def _format_release_file(
     now_rfc2822: str,
     include_codename: bool = True,
 ) -> str:
-    release_lines = [
-        f"Origin: {origin}",
-        f"Label: {label}",
-        f"Suite: {suite}",
-    ]
+    release_lines = [f"Origin: {origin}"]
+    if label is not None:
+        release_lines.append(f"Label: {label}")
+    release_lines.append(f"Suite: {suite}")
     if include_codename:
         release_lines.append(f"Codename: {suite}")
     release_lines.extend(
@@ -554,7 +553,9 @@ def build_apt_repo(
             flat_release_path.write_text(
                 _format_release_file(
                     origin=origin,
-                    label=label,
+                    # Omit Label to match existing Conveyor 2.x flat Release metadata;
+                    # adding a Label causes cached APT clients to abort `apt-get update`.
+                    label=None,
                     suite=flat_prefix.rsplit("/", 1)[-1],
                     architectures=architectures,
                     component=component,
