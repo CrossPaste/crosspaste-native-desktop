@@ -348,24 +348,23 @@ jobs:
               debian:bookworm-slim \
               bash -euo pipefail -c '
                 apt-get update
-                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gpg python3
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gpg gpg-agent python3
 
                 DEB_PATH="$(ls dist-linux/crosspaste_*_amd64.deb | head -n 1)"
                 DEB_VERSION="$(dpkg-deb -f "${DEB_PATH}" Version)"
 
                 # 1. Build and install a synthetic Conveyor 2.3.2-2845 .deb that mirrors
-                # production: non-conffile /etc/apt/sources.list.d/crosspaste.sources +
-                # /etc/apt/trusted.gpg.d/crosspaste.asc, backed by a cached flat repo
-                # served from a single mutable URI (without Label, matching live Conveyor).
+                # production byte-for-byte: non-conffile /etc/apt/sources.list.d/crosspaste.sources
+                # pointing at https://oss.crosspaste.com/site/ + /etc/apt/trusted.gpg.d/crosspaste.asc.
                 SITE_DIR="/tmp/sim-site"
                 OLD_DEB_DIR="/tmp/old-debs"
-                mkdir -p "${SITE_DIR}" "${OLD_DEB_DIR}"
+                mkdir -p "${SITE_DIR}" "${OLD_DEB_DIR}" /tmp/ci-apt.d /tmp/ci-stable.d
                 OLD_ROOT="/tmp/old-deb"
                 mkdir -p "${OLD_ROOT}/DEBIAN" "${OLD_ROOT}/etc/apt/sources.list.d" "${OLD_ROOT}/etc/apt/trusted.gpg.d"
                 cp /tmp/legacy-crosspaste.asc "${OLD_ROOT}/etc/apt/trusted.gpg.d/crosspaste.asc"
                 printf "%s\n" \
                   "Types: deb" \
-                  "URIs: file://${SITE_DIR}/" \
+                  "URIs: https://oss.crosspaste.com/site/" \
                   "Suites: debian/" \
                   "Signed-By: /etc/apt/trusted.gpg.d/crosspaste.asc" \
                   > "${OLD_ROOT}/etc/apt/sources.list.d/crosspaste.sources"
@@ -379,24 +378,45 @@ jobs:
                 dpkg-deb --build --root-owner-group "${OLD_ROOT}" "${OLD_DEB_DIR}/crosspaste_2.3.2-2845_amd64.deb"
                 dpkg -i "${OLD_DEB_DIR}/crosspaste_2.3.2-2845_amd64.deb"
 
-                # Publish an initial Conveyor-style flat Release (no Label) and cache it in APT.
+                # Serve the flat repo from a separate local CI source so the installed
+                # production crosspaste.sources stays untouched for preinst migration.
+                printf "%s\n" \
+                  "Types: deb" \
+                  "URIs: file://${SITE_DIR}/" \
+                  "Suites: debian/" \
+                  "Signed-By: /etc/apt/trusted.gpg.d/crosspaste.asc" \
+                  > /etc/apt/sources.list.d/crosspaste-ci-flat.sources
+                cp /etc/apt/sources.list.d/crosspaste-ci-flat.sources /tmp/ci-apt.d/
+
+                # Publish an initial Conveyor-style flat Release (no Label, strictly earlier Date) and cache it.
                 python3 apps/linux/scripts/build_apt_repo.py \
                   --deb "${OLD_DEB_DIR}/crosspaste_2.3.2-2845_amd64.deb" \
                   --output-dir "${SITE_DIR}/debian" \
                   --signing-key-env LEGACY_CONVEYOR_APT_SIGNING_KEY \
                   --emit-legacy-flat \
-                  --legacy-signing-key-env LEGACY_CONVEYOR_APT_SIGNING_KEY
+                  --legacy-signing-key-env LEGACY_CONVEYOR_APT_SIGNING_KEY \
+                  --release-date "Thu, 01 Jan 2026 00:00:00 GMT"
                 ! grep -q "^Label:" "${SITE_DIR}/debian/Release"
 
-                apt-get update
+                apt-get update \
+                  -o Dir::Etc::sourcelist="/dev/null" \
+                  -o Dir::Etc::sourceparts="/tmp/ci-apt.d" \
+                  -o APT::Get::List-Cleanup="0"
+
                 # 2. Cut over the same URI in-place to the newly built APT repo (with legacy flat bridge).
                 rm -rf "${SITE_DIR}/debian"
                 cp -a dist-linux/site/debian "${SITE_DIR}/debian"
                 ! grep -q "^Label:" "${SITE_DIR}/debian/Release"
                 # Cached client must update cleanly without Label-change or signature errors.
-                apt-get update
-                # Non-interactive upgrade must complete without conffile prompt (stdin closed).
-                DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends </dev/null
+                apt-get update \
+                  -o Dir::Etc::sourcelist="/dev/null" \
+                  -o Dir::Etc::sourceparts="/tmp/ci-apt.d" \
+                  -o APT::Get::List-Cleanup="0"
+                apt-cache policy crosspaste | grep -Fq "Candidate: ${DEB_VERSION}"
+
+                # Non-interactive upgrade (installing newly introduced deps) must complete without conffile prompt.
+                DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --with-new-pkgs --no-install-recommends </dev/null
+                rm -f /etc/apt/sources.list.d/crosspaste-ci-flat.sources
                 INSTALLED_VER="$(dpkg-query -W -f="\${Version}" crosspaste)"
                 test "${INSTALLED_VER}" = "${DEB_VERSION}"
                 test ! -e /etc/apt/trusted.gpg.d/crosspaste.asc
@@ -406,8 +426,11 @@ jobs:
                 test -s /usr/share/keyrings/crosspaste-archive-keyring.gpg
 
                 # 3. Verify the migrated stable source updates cleanly against the local new repo.
-                sed -i "s|^URIs: .*|URIs: file://${SITE_DIR}/debian|" /etc/apt/sources.list.d/crosspaste.sources
-                apt-get update
+                sed "s|^URIs: .*|URIs: file://${SITE_DIR}/debian|" \
+                  /etc/apt/sources.list.d/crosspaste.sources > /tmp/ci-stable.d/crosspaste.sources
+                apt-get update \
+                  -o Dir::Etc::sourcelist="/dev/null" \
+                  -o Dir::Etc::sourceparts="/tmp/ci-stable.d"
               '
           fi
 

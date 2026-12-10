@@ -443,7 +443,7 @@ if [ "$1" = "upgrade" ] && [ -n "${2:-}" ] \
         END {
             if (n != 4) exit 1
             if (lines[1] != "Types: deb") exit 1
-            if (lines[2] !~ /^URIs: (https:\/\/(oss|downloads)\.crosspaste\.com\/|https:\/\/github\.com\/CrossPaste\/|file:\/\/\/)/) exit 1
+            if (lines[2] !~ /^URIs: (https:\/\/(oss|downloads)\.crosspaste\.com\/(site|site-native)\/?$|https:\/\/github\.com\/CrossPaste\/)/) exit 1
             if (lines[3] != "Suites: debian/") exit 1
             if (lines[4] != "Signed-By: /etc/apt/trusted.gpg.d/crosspaste.asc") exit 1
             exit 0

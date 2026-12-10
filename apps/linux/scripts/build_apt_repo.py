@@ -336,6 +336,7 @@ def build_apt_repo(
     legacy_signing_key_armored: str | None = None,
     expected_legacy_fingerprint: str | None = None,
     legacy_keyring_out: Path | None = None,
+    release_date: str | None = None,
 ) -> Path:
     if not deb_paths:
         raise ValueError("No .deb files provided")
@@ -514,8 +515,10 @@ def build_apt_repo(
                 (binary_dir / name).write_bytes(content)
                 indexed_files.append((f"{binary_rel_dir}/{name}", content))
 
-        now_rfc2822 = email.utils.format_datetime(
-            datetime.now(timezone.utc), usegmt=True
+        now_rfc2822 = (
+            release_date.strip()
+            if release_date and release_date.strip()
+            else email.utils.format_datetime(datetime.now(timezone.utc), usegmt=True)
         )
         release_path = dist_dir / "Release"
         release_path.write_text(
@@ -658,6 +661,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional output path to export the legacy signing public key (.asc) for CI verification.",
     )
     parser.add_argument(
+        "--release-date",
+        default="",
+        help="Optional RFC 2822 UTC Date header override for Release metadata (default: current UTC time).",
+    )
+    parser.add_argument(
         "--no-sign",
         action="store_true",
         help="Skip GPG signing (unsigned metadata only; for offline layout tests).",
@@ -707,6 +715,7 @@ def main(argv: list[str] | None = None) -> int:
         legacy_signing_key_armored=legacy_signing_key,
         expected_legacy_fingerprint=args.expected_legacy_fingerprint or None,
         legacy_keyring_out=args.legacy_keyring_out,
+        release_date=args.release_date or None,
     )
     print(f"==> Built APT repository in {args.output_dir}")
     return 0
