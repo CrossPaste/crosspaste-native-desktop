@@ -664,6 +664,66 @@ class TestUnifiedReleaseAssembly(unittest.TestCase):
                 )
                 self.assertNotEqual(rc, 0, f"Expected staging to reject invalid portable ZIP case: {case_name}")
 
+    def test_plan_package_sync_splits_matching_server_copies_and_fallbacks(self) -> None:
+        manifest = {
+            "release": {
+                "crosspaste_3.0.0-4_amd64.deb": {"size": 1024, "sha256": "a" * 64},
+                "crosspaste-3.0.0-4.x86_64.rpm": {"size": 2048, "sha256": "b" * 64},
+                "mismatch.deb": {"size": 512, "sha256": "c" * 64},
+            },
+            "packages": {
+                "debian/pool/main/c/crosspaste/crosspaste_3.0.0-4_amd64.deb": {
+                    "size": 1024,
+                    "sha256": "a" * 64,
+                },
+                "rpm/crosspaste-3.0.0-4.x86_64.rpm": {
+                    "size": 2048,
+                    "sha256": "b" * 64,
+                },
+                "debian/pool/main/c/crosspaste/mismatch.deb": {
+                    "size": 512,
+                    "sha256": "d" * 64,
+                },
+                "rpm/repo-only.rpm": {
+                    "size": 999,
+                    "sha256": "e" * 64,
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            manifest_path = tmp / "manifest.json"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            copy_out = tmp / "server-copy.tsv"
+            upload_out = tmp / "upload.txt"
+
+            rc = ar.main(
+                [
+                    "plan-package-sync",
+                    "--manifest",
+                    str(manifest_path),
+                    "--server-copy-out",
+                    str(copy_out),
+                    "--upload-out",
+                    str(upload_out),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                copy_out.read_text(encoding="utf-8").splitlines(),
+                [
+                    "crosspaste_3.0.0-4_amd64.deb\tdebian/pool/main/c/crosspaste/crosspaste_3.0.0-4_amd64.deb",
+                    "crosspaste-3.0.0-4.x86_64.rpm\trpm/crosspaste-3.0.0-4.x86_64.rpm",
+                ],
+            )
+            self.assertEqual(
+                upload_out.read_text(encoding="utf-8").splitlines(),
+                [
+                    "debian/pool/main/c/crosspaste/mismatch.deb",
+                    "rpm/repo-only.rpm",
+                ],
+            )
+
 
 class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
     def test_stage_and_publish_workflows_are_manual_and_isolated(self) -> None:
@@ -688,6 +748,15 @@ class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
         # (never `ossutil stat`, which fails with 403 without GetObjectACL).
         self.assertIn('STAGING_MARKER_URI="oss://${BUCKET}/${STAGING_PREFIX}/staging-complete"', stage_text)
         self.assertIn('RELEASE_CHECKSUM_URI="oss://${BUCKET}/${RELEASE_PREFIX}/checksum.txt"', stage_text)
+        self.assertIn("cmp -s remote-checksum.txt staged/release/checksum.txt", stage_text)
+        self.assertIn('--exclude "checksum.txt"', stage_text)
+        self.assertIn("--bigfile-threshold=4194304", stage_text)
+        self.assertIn("--part-size=4194304", stage_text)
+        self.assertIn("plan-package-sync", stage_text)
+        self.assertLess(
+            stage_text.index('--exclude "checksum.txt"'),
+            stage_text.index("Writing release checksum.txt"),
+        )
         self.assertNotIn("ossutil stat", stage_text)
 
         publish_text = (REPO_ROOT / ".github" / "workflows" / "publish-release.yml").read_text(

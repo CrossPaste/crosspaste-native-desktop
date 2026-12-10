@@ -52,6 +52,10 @@ on:
         description: "OSS bucket name"
         required: false
         default: "crosspaste-desktop"
+      oss_endpoint:
+        description: "OSS endpoint hostname (default: oss-cn-shenzhen.aliyuncs.com; use oss-accelerate.aliyuncs.com when Transfer Acceleration is enabled)"
+        required: false
+        default: "oss-cn-shenzhen.aliyuncs.com"
 
 permissions:
   actions: read
@@ -64,6 +68,7 @@ concurrency:
 jobs:
   stage:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 
@@ -83,10 +88,16 @@ jobs:
           INPUT_UPLOAD_OSS: ${{ inputs.upload_to_oss }}
           INPUT_CONFIRM: ${{ inputs.confirm_production }}
           INPUT_BUCKET: ${{ inputs.oss_bucket }}
+          INPUT_OSS_ENDPOINT: ${{ inputs.oss_endpoint }}
         run: |
           set -euo pipefail
           if [[ ! "${INPUT_REVISION}" =~ ^(0|[1-9][0-9]*)$ ]] || (( 10#${INPUT_REVISION} < 0 || 10#${INPUT_REVISION} > 65535 )); then
             echo "error: invalid revision '${INPUT_REVISION}' (expected canonical decimal 0..65535 without leading zeros)" >&2
+            exit 1
+          fi
+          OSS_ENDPOINT="${INPUT_OSS_ENDPOINT:-oss-cn-shenzhen.aliyuncs.com}"
+          if [[ ! "${OSS_ENDPOINT}" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.aliyuncs\.com$ ]]; then
+            echo "error: invalid oss_endpoint '${OSS_ENDPOINT}' (expected an *.aliyuncs.com hostname)" >&2
             exit 1
           fi
           FULL_VER="${INPUT_VERSION}.${INPUT_REVISION}"
@@ -116,11 +127,14 @@ jobs:
             fi
           fi
 
-          python3 tools/release/assemble_release.py resolve-oss-paths \
-            --channel "${INPUT_CHANNEL}" \
-            --full-version "${FULL_VER}" \
-            --bucket "${INPUT_BUCKET}" \
-            --format github-output >> "${GITHUB_OUTPUT}"
+          {
+            python3 tools/release/assemble_release.py resolve-oss-paths \
+              --channel "${INPUT_CHANNEL}" \
+              --full-version "${FULL_VER}" \
+              --bucket "${INPUT_BUCKET}" \
+              --format github-output
+            echo "oss_endpoint=${OSS_ENDPOINT}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Download platform release bundles
         env:
@@ -197,7 +211,7 @@ jobs:
         if: inputs.upload_to_oss == true
         uses: manyuanrong/setup-ossutil@v3.0
         with:
-          endpoint: "oss-cn-shenzhen.aliyuncs.com"
+          endpoint: "${{ steps.meta.outputs.oss_endpoint }}"
           access-key-id: ${{ secrets.ALIYUN_ACCESSKEY_ID }}
           access-key-secret: ${{ secrets.ALIYUN_ACCESSKEY_SECRET }}
 
@@ -210,9 +224,9 @@ jobs:
           FULL_VER: ${{ steps.meta.outputs.full_version }}
         run: |
           set -euo pipefail
-          # Refuse to overwrite an already-completed staging snapshot or already-uploaded
-          # versioned release archive: published appcasts cache downloads for 30 days and
-          # pin exact byte lengths + Ed25519 signatures. Increment `revision` for rebuilt artifacts.
+          # Refuse to overwrite an already-completed staging snapshot or a versioned release archive
+          # from a different build: published appcasts cache downloads for 30 days and pin exact byte
+          # lengths + Ed25519 signatures. Increment `revision` for rebuilt artifacts.
           # Use standalone `ossutil ls` (not `stat`, which requires GetObjectACL, and not inside `if`
           # where `set -e` is suppressed) so 403/503/network errors abort immediately instead of
           # being misclassified as missing objects.
@@ -226,32 +240,86 @@ jobs:
           RELEASE_CHECKSUM_URI="oss://${BUCKET}/${RELEASE_PREFIX}/checksum.txt"
           RELEASE_CHECKSUM_LISTING="$(ossutil ls "${RELEASE_CHECKSUM_URI}")"
           if awk -v target="${RELEASE_CHECKSUM_URI}" '$NF == target { found = 1 } END { exit(found ? 0 : 1) }' <<< "${RELEASE_CHECKSUM_LISTING}"; then
-            echo "error: ${RELEASE_CHECKSUM_URI} already exists; refusing to overwrite immutable release archive ${FULL_VER}. Bump revision for rebuilt artifacts." >&2
-            exit 1
+            ossutil cp -f "${RELEASE_CHECKSUM_URI}" remote-checksum.txt
+            if ! cmp -s remote-checksum.txt staged/release/checksum.txt; then
+              echo "error: ${RELEASE_CHECKSUM_URI} already exists with different content; refusing to overwrite immutable release archive ${FULL_VER}. Bump revision for rebuilt artifacts." >&2
+              exit 1
+            fi
+            echo "==> Found matching ${RELEASE_CHECKSUM_URI} without staging-complete; resuming incomplete upload for identical ${FULL_VER} artifacts."
           fi
 
-          echo "==> Uploading versioned release files to oss://${BUCKET}/${RELEASE_PREFIX}/..."
+          # Use 4 MiB multipart chunks with concurrent file/part uploads so cross-region transfers
+          # saturate high-RTT links instead of stalling single TCP streams on 30-100 MiB installers.
+          OSSUTIL_UPLOAD_ARGS=(
+            --jobs=6
+            --parallel=8
+            --bigfile-threshold=4194304
+            --part-size=4194304
+            --retry-times=10
+          )
+
+          echo "==> Uploading versioned release binaries (excluding checksum.txt) to oss://${BUCKET}/${RELEASE_PREFIX}/..."
           ossutil cp -r -f \
+            "${OSSUTIL_UPLOAD_ARGS[@]}" \
+            --exclude "checksum.txt" \
             --meta "Cache-Control:public, max-age=2592000" \
             staged/release/ "oss://${BUCKET}/${RELEASE_PREFIX}/"
 
+          # Upload checksum.txt only after every release binary finishes so interrupted uploads do not
+          # publish a partial release index.
+          echo "==> Writing release checksum.txt..."
+          ossutil cp -f \
+            --retry-times=10 \
+            --meta "Cache-Control:public, max-age=2592000" \
+            staged/release/checksum.txt \
+            "${RELEASE_CHECKSUM_URI}"
+
           if [[ -n "$(find staged/site-staging/packages -type f -print -quit)" ]]; then
-            echo "==> Uploading immutable packages/ to oss://${BUCKET}/${STAGING_PREFIX}/packages/..."
-            ossutil cp -r -f \
-              --meta "Cache-Control:public, max-age=2592000" \
-              staged/site-staging/packages/ "oss://${BUCKET}/${STAGING_PREFIX}/packages/"
+            python3 tools/release/assemble_release.py plan-package-sync \
+              --manifest staged/site-staging/meta/manifest.json \
+              --server-copy-out server-copy-packages.tsv \
+              --upload-out upload-packages.txt
+
+            if [[ -s server-copy-packages.tsv ]]; then
+              echo "==> Server-side copying immutable packages/ from oss://${BUCKET}/${RELEASE_PREFIX}/..."
+              while IFS=$'\t' read -r src_name pkg_rel; do
+                [[ -n "${src_name}" && -n "${pkg_rel}" ]] || continue
+                echo "    copy -> ${pkg_rel}"
+                ossutil cp -f \
+                  --retry-times=10 \
+                  --meta "Cache-Control:public, max-age=2592000" \
+                  "oss://${BUCKET}/${RELEASE_PREFIX}/${src_name}" \
+                  "oss://${BUCKET}/${STAGING_PREFIX}/packages/${pkg_rel}"
+              done < server-copy-packages.tsv
+            fi
+
+            if [[ -s upload-packages.txt ]]; then
+              echo "==> Uploading remaining immutable packages/ to oss://${BUCKET}/${STAGING_PREFIX}/packages/..."
+              while IFS= read -r pkg_rel; do
+                [[ -n "${pkg_rel}" ]] || continue
+                echo "    upload -> ${pkg_rel}"
+                ossutil cp -f \
+                  "${OSSUTIL_UPLOAD_ARGS[@]}" \
+                  --meta "Cache-Control:public, max-age=2592000" \
+                  "staged/site-staging/packages/${pkg_rel}" \
+                  "oss://${BUCKET}/${STAGING_PREFIX}/packages/${pkg_rel}"
+              done < upload-packages.txt
+            fi
           else
             echo "==> No repository binaries under packages/; skipping packages/ upload."
           fi
 
           echo "==> Uploading mutable update metadata to oss://${BUCKET}/${STAGING_PREFIX}/meta/..."
           ossutil cp -r -f \
+            --jobs=8 \
+            --retry-times=10 \
             --meta "Cache-Control:public, max-age=300" \
             staged/site-staging/meta/ "oss://${BUCKET}/${STAGING_PREFIX}/meta/"
 
           # Written LAST: publish-release.yml refuses any staging prefix lacking this marker.
           echo "==> Writing staging-complete marker..."
           ossutil cp -f \
+            --retry-times=10 \
             staged/site-staging/staging-complete \
             "oss://${BUCKET}/${STAGING_PREFIX}/staging-complete"
 
