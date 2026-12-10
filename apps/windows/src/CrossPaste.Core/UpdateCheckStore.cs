@@ -311,7 +311,7 @@ public sealed class UpdateCheckStore : IDisposable
     {
         if (_latestEvaluation is not null)
         {
-            _dismissedVersion = _latestEvaluation.LatestVersion;
+            _dismissedVersion = ResolveEvaluationVersionKey(_latestEvaluation);
         }
 
         if (_showUpdateDialog)
@@ -320,6 +320,16 @@ public sealed class UpdateCheckStore : IDisposable
             StateChanged?.Invoke();
         }
     }
+
+    private static string ResolveEvaluationVersionKey(UpdateCheckEvaluation evaluation) =>
+        !string.IsNullOrWhiteSpace(evaluation.LatestTag)
+            ? evaluation.LatestTag.Trim()
+            : evaluation.LatestVersion.Trim();
+
+    private static string ResolveCandidateVersionKey(SparkleUpdateCandidate candidate) =>
+        !string.IsNullOrWhiteSpace(candidate.Tag)
+            ? candidate.Tag.Trim()
+            : candidate.Version.Trim();
 
     public void OpenReleasePage()
     {
@@ -560,12 +570,13 @@ public sealed class UpdateCheckStore : IDisposable
 
                 if (evaluation.HasUpdate)
                 {
+                    var evaluationVersionKey = ResolveEvaluationVersionKey(evaluation);
                     var canApply = _sparkleDriver.CanApplyUpdateWithSettings(settings);
                     _activeCandidate = canApply ? discoveredCandidate : null;
                     var alreadyReadyForThisVersion =
                         canApply
                         && _downloadedVersion is not null
-                        && string.Equals(_downloadedVersion, evaluation.LatestVersion, StringComparison.Ordinal)
+                        && string.Equals(_downloadedVersion, evaluationVersionKey, StringComparison.Ordinal)
                         && !string.IsNullOrWhiteSpace(_downloadedFilePath)
                         && File.Exists(_downloadedFilePath);
 
@@ -575,7 +586,7 @@ public sealed class UpdateCheckStore : IDisposable
                         _downloadProgressPercent = 100;
                         _failureReasonKey = null;
                         if (userInitiated
-                            || !string.Equals(_dismissedVersion, evaluation.LatestVersion, StringComparison.Ordinal))
+                            || !string.Equals(_dismissedVersion, evaluationVersionKey, StringComparison.Ordinal))
                         {
                             _showUpdateDialog = true;
                             StateChanged?.Invoke();
@@ -614,7 +625,7 @@ public sealed class UpdateCheckStore : IDisposable
                         _failureReasonKey = null;
                         _installPhase = UpdateInstallPhase.Available;
                         if (userInitiated
-                            || !string.Equals(_dismissedVersion, evaluation.LatestVersion, StringComparison.Ordinal))
+                            || !string.Equals(_dismissedVersion, evaluationVersionKey, StringComparison.Ordinal))
                         {
                             _showUpdateDialog = true;
                             StateChanged?.Invoke();
@@ -735,13 +746,14 @@ public sealed class UpdateCheckStore : IDisposable
             {
                 if (outcome.Succeeded && !string.IsNullOrWhiteSpace(outcome.DownloadedFilePath))
                 {
+                    var candidateVersionKey = ResolveCandidateVersionKey(candidate);
                     _downloadedFilePath = outcome.DownloadedFilePath;
-                    _downloadedVersion = candidate.Version;
+                    _downloadedVersion = candidateVersionKey;
                     _downloadProgressPercent = 100;
                     _failureReasonKey = null;
                     _installPhase = UpdateInstallPhase.ReadyToInstall;
 
-                    if (manual || !string.Equals(_dismissedVersion, candidate.Version, StringComparison.Ordinal))
+                    if (manual || !string.Equals(_dismissedVersion, candidateVersionKey, StringComparison.Ordinal))
                     {
                         _showUpdateDialog = true;
                         StateChanged?.Invoke();
