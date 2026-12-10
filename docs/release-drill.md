@@ -46,12 +46,15 @@ Configure secrets on `CrossPaste/crosspaste-native-desktop` in two tiers (verify
 | macOS | `MACOS_SPARKLE_PRIVATE_ED_KEY` | Sparkle 2 Ed25519 private key for signing `appcast-macos.xml` |
 | macOS | `MACOS_SPARKLE_PUBLIC_ED_KEY` | Optional override matching `MACOS_SPARKLE_PRIVATE_ED_KEY` |
 | macOS | `LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY` | Exported 96-byte Conveyor `sparkle.key` (`conveyor keys export`) so existing macOS `2.3.x` Conveyor installs accept `appcast-{aarch64,amd64}.rss` |
+| macOS | `LEGACY_CONVEYOR_SPARKLE_PUBLIC_ED_KEY` | Optional guard (Variable or Secret) pinned to production `2.3.x` `SUPublicEDKey` so CI fails fast if the legacy private key is misconfigured |
 | Windows | `WINDOWS_SPARKLE_PRIVATE_ED_KEY` | Ed25519 private key for `appcast-windows.xml` & `appcast-windows-portable.xml` |
 | Windows | `WINDOWS_SPARKLE_PUBLIC_ED_KEY` | Matching Ed25519 public key embedded into native binaries (`NetSparkle_Ed25519.pub`) |
 | Windows | `WINDOWS_SIGN_PFX_BASE64` | Authenticode `.pfx` certificate (Base64) for signing desktop EXE / DLL / Inno Setup installer (Store MSIX stays unsigned for Microsoft Store signing) |
 | Windows | `WINDOWS_SIGN_CERT_PASSWORD` | Password for `WINDOWS_SIGN_PFX_BASE64` |
 | Windows | `WINDOWS_TIMESTAMP_URL` | Optional RFC 3161 timestamp server URL override |
-| Linux | `APT_SIGNING_KEY` | ASCII-armored GPG private key for signing Debian/Ubuntu `InRelease` / `Release.gpg` |
+| Linux | `APT_SIGNING_KEY` | ASCII-armored GPG private key for signing Debian/Ubuntu `dists/stable/InRelease` / `Release.gpg` |
+| Linux | `LEGACY_CONVEYOR_APT_SIGNING_KEY` | Exported Conveyor `gpg.key` (ASCII-armored or Base64 binary from `conveyor keys export`) for signing the legacy flat APT migration bridge (`debian/InRelease`, `debian/Packages*`) so existing Debian/Ubuntu `2.3.x` installs upgrade seamlessly via `apt upgrade` |
+| Linux | `LEGACY_CONVEYOR_APT_KEY_FINGERPRINT` | Optional 40-hex GPG fingerprint guard (Variable or Secret) pinned to production `2.3.x` `/etc/apt/trusted.gpg.d/crosspaste.asc` so CI fails fast if the legacy APT key is misconfigured |
 | Linux | `RPM_SIGNING_KEY` | ASCII-armored GPG private key for signing `.rpm` packages and `repomd.xml.asc` (reused) |
 
 ### Tier B — Required for Stage 2 (Isolated `native-preview` OSS Upload & Publish)
@@ -282,15 +285,10 @@ Released Kotlin `2.3.2` (`PRODUCTION`) builds in `WindowsZipUpdater.kt` only acc
 
 ### 5.4 Linux APT & DNF — Kotlin `2.3.x -> 3.0.0.1`
 
-- [ ] **Debian / Ubuntu (`apt upgrade`)**: On a test machine with Kotlin `2.3.x` `.deb` installed, install the preview keyring (`https://oss.crosspaste.com/site-native/debian/crosspaste-archive-keyring.gpg` → `/usr/share/keyrings/crosspaste-archive-keyring.gpg`) and configure `/etc/apt/sources.list.d/crosspaste.sources`:
-  ```text
-  Types: deb
-  URIs: https://oss.crosspaste.com/site-native/debian
-  Suites: stable
-  Components: main
-  Signed-By: /usr/share/keyrings/crosspaste-archive-keyring.gpg
-  ```
-  Run `sudo apt update && sudo apt upgrade` and verify GPG signature verification, `secure.data` (`0600`) preservation, history, paired devices, and autostart.
+- [ ] **Debian / Ubuntu (`apt upgrade`)**: On a test machine with Kotlin `2.3.x` `.deb` installed (whose `/etc/apt/sources.list.d/crosspaste.sources` has `URIs: https://oss.crosspaste.com/site/`, `Suites: debian/`, `Signed-By: /etc/apt/trusted.gpg.d/crosspaste.asc`), temporarily switch ONLY `URIs:` to `https://oss.crosspaste.com/site-native/` (keeping `Suites: debian/` and `Signed-By: /etc/apt/trusted.gpg.d/crosspaste.asc` untouched when `LEGACY_CONVEYOR_APT_SIGNING_KEY` is configured). Run `sudo apt update && sudo apt upgrade` and verify:
+  - Legacy flat APT GPG signature verification succeeds against `/etc/apt/trusted.gpg.d/crosspaste.asc`;
+  - Upgrading replaces `/etc/apt/sources.list.d/crosspaste.sources` with the new `dists/stable` config (`Signed-By: /usr/share/keyrings/crosspaste-archive-keyring.gpg`) and removes obsolete `/etc/apt/trusted.gpg.d/crosspaste.asc`;
+  - History, paired devices, `secure.data` (`0600`) when present, and autostart are preserved.
 - [ ] **Fedora / EL9 (`dnf upgrade`)**: On a test machine with Kotlin `2.3.x` `.rpm` installed, point `/etc/yum.repos.d/crosspaste.repo` at `baseurl=https://oss.crosspaste.com/site-native/rpm/` with `gpgkey=https://oss.crosspaste.com/site-native/rpm/RPM-GPG-KEY-CrossPaste` (`gpgcheck=1`, `repo_gpgcheck=1`), run `sudo dnf upgrade crosspaste`, and verify RPM signature check, history, paired devices, and autostart.
 
 ---

@@ -292,6 +292,8 @@ jobs:
       - name: Build and verify signed APT repository (Debian 12)
         env:
           APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          LEGACY_CONVEYOR_APT_SIGNING_KEY: ${{ secrets.LEGACY_CONVEYOR_APT_SIGNING_KEY }}
+          LEGACY_CONVEYOR_APT_KEY_FINGERPRINT: ${{ vars.LEGACY_CONVEYOR_APT_KEY_FINGERPRINT || secrets.LEGACY_CONVEYOR_APT_KEY_FINGERPRINT }}
         run: |
           set -euo pipefail
           if [[ -z "${APT_SIGNING_KEY:-}" ]]; then
@@ -299,9 +301,27 @@ jobs:
             exit 0
           fi
 
-          python3 apps/linux/scripts/build_apt_repo.py \
-            --deb-dir dist-linux \
+          APT_REPO_ARGS=(
+            --deb-dir dist-linux
             --output-dir dist-linux/site/debian
+          )
+          LEGACY_KEYRING="${RUNNER_TEMP}/legacy-crosspaste.asc"
+          rm -f "${LEGACY_KEYRING}"
+          trap 'rm -f "${LEGACY_KEYRING}"' EXIT
+          if [[ -n "${LEGACY_CONVEYOR_APT_SIGNING_KEY:-}" ]]; then
+            APT_REPO_ARGS+=(
+              --emit-legacy-flat
+              --legacy-signing-key-env LEGACY_CONVEYOR_APT_SIGNING_KEY
+              --legacy-keyring-out "${LEGACY_KEYRING}"
+            )
+            if [[ -n "${LEGACY_CONVEYOR_APT_KEY_FINGERPRINT:-}" ]]; then
+              APT_REPO_ARGS+=(
+                --expected-legacy-fingerprint "${LEGACY_CONVEYOR_APT_KEY_FINGERPRINT}"
+              )
+            fi
+          fi
+
+          python3 apps/linux/scripts/build_apt_repo.py "${APT_REPO_ARGS[@]}"
 
           docker run --rm \
             -v "${GITHUB_WORKSPACE}:/workspace:ro" \
@@ -317,6 +337,38 @@ jobs:
                 --repo-dir dist-linux/site/debian \
                 dist-linux/crosspaste_*_amd64.deb
             '
+
+          if [[ -f "${LEGACY_KEYRING}" ]]; then
+            echo "==> Verifying legacy Conveyor flat APT repository bridge (Suites: debian/) on Debian 12..."
+            docker run --rm \
+              -v "${GITHUB_WORKSPACE}:/workspace:ro" \
+              -v "${LEGACY_KEYRING}:/tmp/legacy-crosspaste.asc:ro" \
+              -w /workspace \
+              debian:bookworm-slim \
+              bash -euo pipefail -c '
+                apt-get update
+                DEB_PATH="$(ls dist-linux/crosspaste_*_amd64.deb | head -n 1)"
+                DEB_VERSION="$(dpkg-deb -f "${DEB_PATH}" Version)"
+                mkdir -p /tmp/legacy-apt.d
+                cat > /etc/apt/sources.list.d/crosspaste-legacy-test.sources <<EOF
+                Types: deb
+                URIs: file:///workspace/dist-linux/site/
+                Suites: debian/
+                Signed-By: /tmp/legacy-crosspaste.asc
+                EOF
+                sed -i "s/^[[:space:]]*//" /etc/apt/sources.list.d/crosspaste-legacy-test.sources
+                cp /etc/apt/sources.list.d/crosspaste-legacy-test.sources /tmp/legacy-apt.d/
+                apt-get update \
+                  -o Dir::Etc::sourcelist="/dev/null" \
+                  -o Dir::Etc::sourceparts="/tmp/legacy-apt.d" \
+                  -o APT::Get::List-Cleanup="0"
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                  "crosspaste=${DEB_VERSION}"
+                grep -Fxq "Suites: stable" /etc/apt/sources.list.d/crosspaste.sources
+                grep -Fxq "Signed-By: /usr/share/keyrings/crosspaste-archive-keyring.gpg" /etc/apt/sources.list.d/crosspaste.sources
+                test -s /usr/share/keyrings/crosspaste-archive-keyring.gpg
+              '
+          fi
 
       - name: Generate and verify release metadata and checksums
         env:
