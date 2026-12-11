@@ -15,10 +15,12 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.Graphics;
 using Windows.System;
 using Windows.UI.Core;
+using Windows.UI.ViewManagement;
 using WinRT.Interop;
 
 namespace CrossPaste.Windows;
@@ -94,8 +96,9 @@ public sealed partial class MainWindow : Window
     private Grid? _loadingMoreSlot;
     private ProgressRing? _loadingMoreRing;
     private ulong _renderedGeneration;
-    private long? _lastScrolledSelectedPasteId;
-    private ulong _lastScrolledGeneration;
+    private int _lastScrolledSelectionToken;
+    private Storyboard? _cardRemovalSlideStoryboard;
+    private readonly List<PasteCardControl> _animatingSlideCards = new();
     private bool _isToStartHovered;
     private string? _syncUnavailableReason;
     private double _appliedWindowHeight = SearchWindowMetrics.DefaultHeight;
@@ -377,8 +380,8 @@ public sealed partial class MainWindow : Window
             _suppressSearchTextChanged = false;
         }
 
-        _lastScrolledSelectedPasteId = null;
-        _lastScrolledGeneration = 0;
+        StopCardRemovalSlideAnimation();
+        _lastScrolledSelectionToken = _historyStore.SelectionScrollToken;
         _isToStartHovered = false;
         UpdateToStartVisuals();
         ToStartButton.Visibility = Visibility.Collapsed;
@@ -1517,7 +1520,6 @@ public sealed partial class MainWindow : Window
     {
         var metrics = new SearchWindowMetrics(EffectiveSearchWindowHeight);
         var items = _historyStore.Items;
-        var scrollTargetId = _historyStore.PrimaryScrollTargetPasteId;
         var showTop9 = _historyStore.ShowTop9Badges;
         var fontUri = _settingsStore.Snapshot.Font;
         var showHasMoreSlot = items.Count > 0
@@ -1540,6 +1542,15 @@ public sealed partial class MainWindow : Window
             currentHorizontalOffset: CardStripScrollViewer.HorizontalOffset,
             cardSize: metrics.CardSize,
             spacing: SearchWindowMetrics.Padding);
+
+        var removalSlideShifts = adjustedScrollOffset.HasValue
+            ? null
+            : CardStripViewportAnchor.ComputeRemovalSlideShifts(
+                previousIds: _renderedCardIds,
+                nextIds: nextIds,
+                generationChanged: generationChanged,
+                cardSize: metrics.CardSize,
+                spacing: SearchWindowMetrics.Padding);
 
         var sameOrder = !forceRebind
             && items.Count == _renderedCardIds.Count
@@ -1698,17 +1709,24 @@ public sealed partial class MainWindow : Window
         }
 
         var viewportAnchored = adjustedScrollOffset.HasValue;
-        if (!viewportAnchored
-            && (scrollTargetId != _lastScrolledSelectedPasteId || currentGeneration != _lastScrolledGeneration))
+        var selectionScrollToken = _historyStore.SelectionScrollToken;
+        if (!viewportAnchored && selectionScrollToken != _lastScrolledSelectionToken)
         {
-            _lastScrolledSelectedPasteId = scrollTargetId;
-            _lastScrolledGeneration = currentGeneration;
+            _lastScrolledSelectionToken = selectionScrollToken;
             EnsureSelectedCardVisible(metrics);
         }
         else if (viewportAnchored)
         {
-            _lastScrolledSelectedPasteId = scrollTargetId;
-            _lastScrolledGeneration = currentGeneration;
+            _lastScrolledSelectionToken = selectionScrollToken;
+        }
+
+        if (!viewportAnchored && removalSlideShifts is { Count: > 0 })
+        {
+            AnimateCardRemovalSlide(removalSlideShifts, metrics);
+        }
+        else if (viewportAnchored || generationChanged)
+        {
+            StopCardRemovalSlideAnimation();
         }
 
         if (_bubbleWindow is { IsWindowVisible: true })
@@ -1718,6 +1736,96 @@ public sealed partial class MainWindow : Window
 
         CardStripScrollbar.SyncFromScrollViewer(revealIfOffsetChanged: false);
         CheckAutoPagination(metrics);
+    }
+
+    private void StopCardRemovalSlideAnimation()
+    {
+        if (_cardRemovalSlideStoryboard is not null)
+        {
+            var sb = _cardRemovalSlideStoryboard;
+            _cardRemovalSlideStoryboard = null;
+            sb.Stop();
+        }
+        foreach (var card in _animatingSlideCards)
+        {
+            if (card.RenderTransform is TranslateTransform tt)
+            {
+                tt.X = 0;
+            }
+            card.RenderTransform = null;
+        }
+        _animatingSlideCards.Clear();
+    }
+
+    private void AnimateCardRemovalSlide(
+        Dictionary<long, double> slideShiftsById,
+        SearchWindowMetrics metrics)
+    {
+        StopCardRemovalSlideAnimation();
+        if (slideShiftsById.Count == 0 || !new UISettings().AnimationsEnabled)
+        {
+            return;
+        }
+
+        var stride = Math.Max(1.0, metrics.CardSize + SearchWindowMetrics.Padding);
+        var viewportLeft = CardStripScrollViewer.HorizontalOffset;
+        var viewportWidth = CardStripScrollViewer.ViewportWidth;
+        var minVisibleIdx = viewportWidth > 0
+            ? Math.Max(0, (int)Math.Floor(viewportLeft / stride) - 1)
+            : 0;
+        var maxVisibleIdx = viewportWidth > 0
+            ? Math.Min(_renderedCardIds.Count - 1, (int)Math.Ceiling((viewportLeft + viewportWidth) / stride) + 2)
+            : Math.Min(_renderedCardIds.Count - 1, 12);
+
+        var storyboard = new Storyboard();
+        var duration = new Duration(TimeSpan.FromMilliseconds(220));
+        var animatedAny = false;
+
+        for (var idx = minVisibleIdx; idx <= maxVisibleIdx; idx++)
+        {
+            var id = _renderedCardIds[idx];
+            if (!slideShiftsById.TryGetValue(id, out var startOffsetX) || Math.Abs(startOffsetX) < 0.5)
+            {
+                continue;
+            }
+            if (!_cardControlsById.TryGetValue(id, out var control))
+            {
+                continue;
+            }
+
+            var transform = new TranslateTransform { X = startOffsetX };
+            control.RenderTransform = transform;
+            _animatingSlideCards.Add(control);
+
+            var anim = new DoubleAnimation
+            {
+                From = startOffsetX,
+                To = 0.0,
+                Duration = duration,
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                EnableDependentAnimation = true,
+            };
+            Storyboard.SetTarget(anim, transform);
+            Storyboard.SetTargetProperty(anim, "X");
+            storyboard.Children.Add(anim);
+            animatedAny = true;
+        }
+
+        if (!animatedAny)
+        {
+            _animatingSlideCards.Clear();
+            return;
+        }
+
+        storyboard.Completed += (_, _) =>
+        {
+            if (ReferenceEquals(_cardRemovalSlideStoryboard, storyboard))
+            {
+                StopCardRemovalSlideAnimation();
+            }
+        };
+        _cardRemovalSlideStoryboard = storyboard;
+        storyboard.Begin();
     }
 
     private void EnsureLoadingMoreSlot(SearchWindowMetrics metrics)

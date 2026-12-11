@@ -891,6 +891,7 @@ public struct HistoryPanelView: View {
     @State private var isToStartHovered: Bool = false
     @State private var searchFieldFrame: CGRect = .zero
     @StateObject private var cardStripScrollController = HorizontalScrollController()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var activeTheme: CrossPasteTheme {
         let isDark = CrossPasteFFI.resolveIsDark(
@@ -1569,6 +1570,7 @@ public struct HistoryPanelView: View {
                                             index == store.items.count - 1 ? SearchWindowMetrics.padding : 0
                                         )
                                         .id(card.id)
+                                        .transition(.asymmetric(insertion: .identity, removal: .opacity))
                                         .onAppear {
                                             visibleCardIndices.insert(index)
                                             store.loadPasteTagsIfNeeded(pasteId: card.id)
@@ -1602,19 +1604,33 @@ public struct HistoryPanelView: View {
                                         .padding(.trailing, SearchWindowMetrics.padding)
                                     }
                                 }
+                                .animation(
+                                    reduceMotion ? nil : .easeOut(duration: 0.22),
+                                    value: store.itemRemovalRevision
+                                )
                                 .padding(.bottom, SearchWindowMetrics.padding)
                                 .background(HorizontalScrollObserver(controller: cardStripScrollController))
                             }
-                            .onChange(of: store.selectedPasteId) { _, newValue in
-                                if let id = newValue {
-                                    withAnimation(.easeOut(duration: 0.12)) {
-                                        proxy.scrollTo(id)
-                                    }
+                            .onChange(of: store.scrollToSelectionRequest) { _, request in
+                                guard let request else { return }
+                                if localeStore.swiftUILayoutDirection == .leftToRight,
+                                   let index = store.items.firstIndex(where: { $0.id == request.pasteId }),
+                                   cardStripScrollController.ensureCardVisible(
+                                       at: index,
+                                       cardSize: metrics.cardSize,
+                                       spacing: SearchWindowMetrics.padding,
+                                       animated: !reduceMotion
+                                   )
+                                {
+                                    return
+                                }
+                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
+                                    proxy.scrollTo(request.pasteId)
                                 }
                             }
                             .onChange(of: store.scrollToTopToken) { _, _ in
                                 if let firstId = store.items.first?.id {
-                                    withAnimation(.easeOut(duration: 0.18)) {
+                                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
                                         proxy.scrollTo(firstId, anchor: .leading)
                                     }
                                 }

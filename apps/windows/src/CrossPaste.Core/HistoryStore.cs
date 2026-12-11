@@ -13,6 +13,17 @@ public readonly record struct DraftNewTag(string Name, long Color, long SortOrde
 public sealed class HistoryListenerBridge : HistoryListener
 {
     private readonly object _gate = new();
+    private sealed record TailRefreshRequest(
+        List<PasteCardViewModel> FirstPageItems,
+        HistoryCursor InitialCursor,
+        int TargetExtraCount,
+        ulong Generation,
+        ulong Revision,
+        string SearchText,
+        PasteKind? SelectedKind,
+        long? SelectedTagId,
+        ulong SubscriptionEpoch);
+
     private readonly IUiDispatcher _dispatcher;
     private readonly Action<HistorySnapshot> _onDeliver;
 
@@ -101,6 +112,17 @@ public sealed class HistoryListenerBridge : HistoryListener
 internal sealed class SettingsListenerBridge : SettingsListener
 {
     private readonly object _gate = new();
+    private sealed record TailRefreshRequest(
+        List<PasteCardViewModel> FirstPageItems,
+        HistoryCursor InitialCursor,
+        int TargetExtraCount,
+        ulong Generation,
+        ulong Revision,
+        string SearchText,
+        PasteKind? SelectedKind,
+        long? SelectedTagId,
+        ulong SubscriptionEpoch);
+
     private readonly IUiDispatcher _dispatcher;
     private readonly Action<SettingsSnapshot> _onDeliver;
     private bool _isActive = true;
@@ -154,6 +176,17 @@ public sealed class HistoryStore : IDisposable
     public const uint DefaultPageLimit = 50;
     public const long CutUndoDelayMs = 60_000;
 
+    private sealed record TailRefreshRequest(
+        List<PasteCardViewModel> FirstPageItems,
+        HistoryCursor InitialCursor,
+        int TargetExtraCount,
+        ulong Generation,
+        ulong Revision,
+        string SearchText,
+        PasteKind? SelectedKind,
+        long? SelectedTagId,
+        ulong SubscriptionEpoch);
+
     private readonly IUiDispatcher _dispatcher;
     private readonly uint _pageLimit;
     private readonly SerialClipboardWriteQueue _clipboardWriteQueue;
@@ -172,6 +205,7 @@ public sealed class HistoryStore : IDisposable
     private ulong _latestSyncProgressRevision;
     private Dictionary<long, PasteSyncProgressItem> _syncProgressByPasteId = new();
     private CancellationTokenSource? _loadMoreCts;
+    private CancellationTokenSource? _tailRefreshCts;
     private CancellationTokenSource? _pendingCutCts;
 
     private ulong _subscriptionEpoch;
@@ -183,6 +217,7 @@ public sealed class HistoryStore : IDisposable
     private PasteKind? _selectedKind;
     private long? _selectedTagId;
     private List<PasteCardViewModel> _items = new();
+    private List<PasteCardViewModel> _extraPagesItems = new();
     private List<PasteTagViewModel> _tags = new();
     private List<ConnectedDeviceViewModel> _connectedDevices = new();
     private Dictionary<long, string> _relativeTimeLabels = new();
@@ -193,8 +228,12 @@ public sealed class HistoryStore : IDisposable
     private HistoryCursor? _failedLoadMoreCursor;
     private bool _hasMore;
     private bool _isLoadingMore;
+    private bool _isRefreshingTail;
+    private bool _pendingLoadMore;
+    private TailRefreshRequest? _tailRefreshRetryRequest;
     private List<long> _selectedPasteIds = new();
     private long? _lastInteractedPasteId;
+    private int _selectionScrollToken;
     private long? _pendingCutPasteId;
     private string? _lastError;
 
@@ -248,8 +287,10 @@ public sealed class HistoryStore : IDisposable
     public HistoryCursor? NextCursor => _nextCursor;
     public bool HasMore => HasCurrentGenerationResults && _hasMore;
     public bool IsLoadingMore => _isLoadingMore;
+    public bool IsRefreshingTail => _isRefreshingTail;
     public bool IsAutoLoadMorePaused =>
-        _failedLoadMoreCursor is not null && Equals(_failedLoadMoreCursor, _nextCursor);
+        _tailRefreshRetryRequest is not null
+        || (_failedLoadMoreCursor is not null && Equals(_failedLoadMoreCursor, _nextCursor));
 
     /// <summary>
     /// Ordered IDs of currently selected cards (matching Kotlin <c>PasteSelectionViewModel</c>
@@ -299,6 +340,13 @@ public sealed class HistoryStore : IDisposable
             return SelectedPasteId;
         }
     }
+
+    /// <summary>
+    /// Monotonic token incremented only on explicit user selection changes (arrow navigation or
+    /// card clicks), never on passive snapshot reconciliation, so deleting a card does not force
+    /// the horizontal strip to jump back to the beginning.
+    /// </summary>
+    public int SelectionScrollToken => _selectionScrollToken;
 
     public bool IsCardSelected(long pasteId)
     {
@@ -551,6 +599,10 @@ public sealed class HistoryStore : IDisposable
     {
         _subscriptionEpoch++;
         CancelLoadMore();
+        CancelTailRefresh();
+        _extraPagesItems.Clear();
+        _pendingLoadMore = false;
+        _tailRefreshRetryRequest = null;
 
         _listenerBridge?.Invalidate();
         _listenerBridge = null;
@@ -807,6 +859,7 @@ public sealed class HistoryStore : IDisposable
             }
             _selectedPasteIds = [id];
             _lastInteractedPasteId = id;
+            _selectionScrollToken++;
         }
         else
         {
@@ -834,12 +887,14 @@ public sealed class HistoryStore : IDisposable
             return;
         }
 
+        var shouldScrollIntoView = true;
         if (isShiftPressed)
         {
             var effective = ResolveEffectiveSelectedIds();
             var existingIdx = effective.IndexOf(pasteId);
             if (existingIdx >= 0)
             {
+                shouldScrollIntoView = false;
                 if (effective.Count > 1)
                 {
                     effective.RemoveAt(existingIdx);
@@ -857,6 +912,10 @@ public sealed class HistoryStore : IDisposable
         }
 
         _lastInteractedPasteId = pasteId;
+        if (shouldScrollIntoView)
+        {
+            _selectionScrollToken++;
+        }
         _focusedZone = SearchFocusZone.PasteList;
         NotifyChanged();
     }
@@ -913,6 +972,7 @@ public sealed class HistoryStore : IDisposable
         var targetId = _items[nextIndex].Id;
         _selectedPasteIds = [targetId];
         _lastInteractedPasteId = targetId;
+        _selectionScrollToken++;
         NotifyChanged();
     }
 
@@ -1559,7 +1619,35 @@ public sealed class HistoryStore : IDisposable
 
     public Task LoadMoreAsync(bool allowRetryFailedCursor = true)
     {
-        if (!HasCurrentGenerationResults || _isLoadingMore || !_hasMore || _nextCursor is null || _host is null)
+        if (!HasCurrentGenerationResults || _isLoadingMore || _host is null)
+        {
+            return Task.CompletedTask;
+        }
+
+        if (_isRefreshingTail)
+        {
+            // Defer until the in-flight tail refresh reconciles _nextCursor and _hasMore.
+            _pendingLoadMore = true;
+            return Task.CompletedTask;
+        }
+
+        if (_tailRefreshRetryRequest is TailRefreshRequest retryRequest)
+        {
+            if (!allowRetryFailedCursor)
+            {
+                return Task.CompletedTask;
+            }
+            // Reconcile the previously failed tail refresh first; only chain an extra load-more
+            // page afterward if additional unloaded pages remain.
+            _tailRefreshRetryRequest = null;
+            _lastError = null;
+            _pendingLoadMore = _hasMore && _nextCursor is not null;
+            StartTailRefresh(retryRequest, _host);
+            NotifyChanged();
+            return Task.CompletedTask;
+        }
+
+        if (!_hasMore || _nextCursor is null)
         {
             return Task.CompletedTask;
         }
@@ -1627,6 +1715,10 @@ public sealed class HistoryStore : IDisposable
         _selectedPasteIds.Clear();
         _lastInteractedPasteId = null;
         CancelLoadMore();
+        CancelTailRefresh();
+        _extraPagesItems.Clear();
+        _pendingLoadMore = false;
+        _tailRefreshRetryRequest = null;
 
         if (_subscription is not null)
         {
@@ -1721,19 +1813,282 @@ public sealed class HistoryStore : IDisposable
         }
 
         var generationChanged = snapshot.QueryGeneration != _displayedGeneration;
+        int? previousPrimaryIndex = null;
+        if (!generationChanged && _selectedPasteIds.Count > 0)
+        {
+            var primaryId = _selectedPasteIds[0];
+            var idx = _items.FindIndex(item => item.Id == primaryId);
+            if (idx >= 0)
+            {
+                previousPrimaryIndex = idx;
+            }
+        }
+
         _displayedGeneration = snapshot.QueryGeneration;
         _latestRevision = snapshot.Revision;
         _failedLoadMoreCursor = null;
         _lastError = null;
-        CancelLoadMore();
+        _tailRefreshRetryRequest = null;
 
-        _items = snapshot.Items.ToList();
-        _nextCursor = snapshot.NextCursor;
-        _hasMore = snapshot.HasMore;
-        ReconcileSelection(resetToFirst: generationChanged);
+        if (_isLoadingMore)
+        {
+            if (!generationChanged)
+            {
+                _pendingLoadMore = true;
+            }
+            CancelLoadMore();
+        }
+
+        if (generationChanged || _extraPagesItems.Count == 0 || !snapshot.HasMore || snapshot.Items.Length == 0)
+        {
+            CancelTailRefresh();
+            _extraPagesItems.Clear();
+            _items = snapshot.Items.ToList();
+            _nextCursor = snapshot.NextCursor;
+            _hasMore = snapshot.HasMore;
+            ReconcileSelection(resetToFirst: generationChanged, previousPrimaryIndex: previousPrimaryIndex);
+            NotifyChanged();
+            RefreshRelativeTimes();
+            if (_pendingLoadMore)
+            {
+                _pendingLoadMore = false;
+                if (_hasMore)
+                {
+                    _ = LoadMoreAsync(allowRetryFailedCursor: false);
+                }
+            }
+            return;
+        }
+
+        // Preserve previously loaded extra pages strictly older than the refreshed first page's
+        // boundary in (CreatedAtMs DESC, Id DESC) keyset order so deleting or prepending items
+        // never truncates the card strip back to page 1 or forces the viewport back to the front.
+        var firstPage = snapshot.Items.ToList();
+        var boundary = firstPage[^1];
+        var seenIds = new HashSet<long>(firstPage.Count);
+        foreach (var item in firstPage)
+        {
+            seenIds.Add(item.Id);
+        }
+
+        var contiguousTail = new List<PasteCardViewModel>();
+        foreach (var candidate in _items)
+        {
+            if (IsStrictlyOlder(candidate, boundary) && seenIds.Add(candidate.Id))
+            {
+                contiguousTail.Add(candidate);
+            }
+        }
+
+        _extraPagesItems = contiguousTail;
+        _items = new List<PasteCardViewModel>(firstPage.Count + contiguousTail.Count);
+        _items.AddRange(firstPage);
+        _items.AddRange(contiguousTail);
+
+        if (contiguousTail.Count == 0)
+        {
+            CancelTailRefresh();
+            _nextCursor = snapshot.NextCursor;
+            _hasMore = snapshot.HasMore;
+            ReconcileSelection(resetToFirst: false, previousPrimaryIndex: previousPrimaryIndex);
+            NotifyChanged();
+            RefreshRelativeTimes();
+            if (_pendingLoadMore)
+            {
+                _pendingLoadMore = false;
+                if (_hasMore)
+                {
+                    _ = LoadMoreAsync(allowRetryFailedCursor: false);
+                }
+            }
+            return;
+        }
+
+        ReconcileSelection(resetToFirst: false, previousPrimaryIndex: previousPrimaryIndex);
+
+        if (snapshot.NextCursor is HistoryCursor firstPageCursor && _host is ICrossPasteHost activeHost)
+        {
+            var refreshRequest = new TailRefreshRequest(
+                FirstPageItems: firstPage,
+                InitialCursor: firstPageCursor,
+                TargetExtraCount: contiguousTail.Count,
+                Generation: _currentGeneration,
+                Revision: snapshot.Revision,
+                SearchText: _searchText,
+                SelectedKind: _selectedKind,
+                SelectedTagId: _selectedTagId,
+                SubscriptionEpoch: _subscriptionEpoch);
+            StartTailRefresh(refreshRequest, activeHost);
+        }
+        else
+        {
+            CancelTailRefresh();
+        }
+
         NotifyChanged();
         RefreshRelativeTimes();
     }
+
+    private void StartTailRefresh(TailRefreshRequest request, ICrossPasteHost host)
+    {
+        CancelTailRefresh();
+        var cts = new CancellationTokenSource();
+        var token = cts.Token;
+        _tailRefreshCts = cts;
+        _isRefreshingTail = true;
+        _tailRefreshRetryRequest = null;
+
+        _ = Task.Run(() =>
+        {
+            var collected = new List<PasteCardViewModel>(request.TargetExtraCount);
+            HistoryCursor? cursor = request.InitialCursor;
+            var more = true;
+            var succeeded = true;
+            string? errorMessage = null;
+
+            while (collected.Count < request.TargetExtraCount && cursor is not null)
+            {
+                if (token.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                var remaining = request.TargetExtraCount - collected.Count;
+                var limit = Math.Max(1u, Math.Min(_pageLimit, (uint)remaining));
+                var query = BuildQuery(
+                    request.Generation,
+                    request.SearchText,
+                    request.SelectedKind,
+                    request.SelectedTagId,
+                    after: cursor,
+                    limitOverride: limit);
+
+                try
+                {
+                    var page = host.QueryHistoryPage(query);
+                    if (token.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    collected.AddRange(page.Items);
+                    cursor = page.NextCursor;
+                    more = page.HasMore && page.NextCursor is not null;
+                    if (page.Items.Length == 0 || !more)
+                    {
+                        break;
+                    }
+                }
+                catch (CrossPasteException error)
+                {
+                    succeeded = false;
+                    errorMessage = FfiErrorFormatter.Describe(error);
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    succeeded = false;
+                    errorMessage = ex.Message;
+                    break;
+                }
+            }
+
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            _dispatcher.TryEnqueue(() =>
+                ApplyTailRefreshResult(request, cts, token, succeeded, errorMessage, collected, cursor, more));
+        });
+    }
+
+    private void ApplyTailRefreshResult(
+        TailRefreshRequest request,
+        CancellationTokenSource cts,
+        CancellationToken token,
+        bool succeeded,
+        string? errorMessage,
+        List<PasteCardViewModel> collected,
+        HistoryCursor? cursor,
+        bool more)
+    {
+        if (token.IsCancellationRequested
+            || !ReferenceEquals(_tailRefreshCts, cts)
+            || _subscriptionEpoch != request.SubscriptionEpoch
+            || _currentGeneration != request.Generation
+            || _latestRevision != request.Revision)
+        {
+            return;
+        }
+
+        _isRefreshingTail = false;
+        _tailRefreshCts = null;
+        cts.Dispose();
+
+        if (!succeeded)
+        {
+            _tailRefreshRetryRequest = request;
+            _pendingLoadMore = false;
+            _lastError = string.IsNullOrWhiteSpace(errorMessage)
+                ? "Failed to refresh clipboard history."
+                : errorMessage;
+            NotifyChanged();
+            return;
+        }
+
+        _tailRefreshRetryRequest = null;
+        _lastError = null;
+        int? previousPrimaryIndex = null;
+        if (_selectedPasteIds.Count > 0)
+        {
+            var primaryId = _selectedPasteIds[0];
+            var idx = _items.FindIndex(item => item.Id == primaryId);
+            if (idx >= 0)
+            {
+                previousPrimaryIndex = idx;
+            }
+        }
+
+        var seenIds = new HashSet<long>(request.FirstPageItems.Count + collected.Count);
+        foreach (var item in request.FirstPageItems)
+        {
+            seenIds.Add(item.Id);
+        }
+
+        var dedupedTail = new List<PasteCardViewModel>(collected.Count);
+        foreach (var item in collected)
+        {
+            if (seenIds.Add(item.Id))
+            {
+                dedupedTail.Add(item);
+            }
+        }
+
+        _extraPagesItems = dedupedTail;
+        _items = new List<PasteCardViewModel>(request.FirstPageItems.Count + dedupedTail.Count);
+        _items.AddRange(request.FirstPageItems);
+        _items.AddRange(dedupedTail);
+        _nextCursor = cursor;
+        _hasMore = more;
+        ReconcileSelection(resetToFirst: false, previousPrimaryIndex: previousPrimaryIndex);
+        NotifyChanged();
+        RefreshRelativeTimes();
+
+        if (_pendingLoadMore)
+        {
+            _pendingLoadMore = false;
+            if (_hasMore)
+            {
+                _ = LoadMoreAsync(allowRetryFailedCursor: false);
+            }
+        }
+    }
+
+    private static bool IsStrictlyOlder(PasteCardViewModel lhs, PasteCardViewModel rhs) =>
+        lhs.CreatedAtMs != rhs.CreatedAtMs
+            ? lhs.CreatedAtMs < rhs.CreatedAtMs
+            : lhs.Id < rhs.Id;
 
     private void ApplyLoadedPage(
         ulong epoch,
@@ -1741,8 +2096,16 @@ public sealed class HistoryStore : IDisposable
         CancellationTokenSource cts,
         HistorySnapshot page)
     {
-        if (epoch != _subscriptionEpoch || generation != _currentGeneration || !ReferenceEquals(_loadMoreCts, cts))
+        if (epoch != _subscriptionEpoch
+            || generation != _currentGeneration
+            || !ReferenceEquals(_loadMoreCts, cts)
+            || _isRefreshingTail
+            || _tailRefreshRetryRequest is not null)
         {
+            if (epoch == _subscriptionEpoch && generation == _currentGeneration && _isRefreshingTail)
+            {
+                _pendingLoadMore = true;
+            }
             return;
         }
 
@@ -1755,12 +2118,13 @@ public sealed class HistoryStore : IDisposable
         {
             if (seenIds.Add(item.Id))
             {
+                _extraPagesItems.Add(item);
                 _items.Add(item);
             }
         }
 
         _nextCursor = page.NextCursor;
-        _hasMore = page.HasMore;
+        _hasMore = page.HasMore && page.NextCursor is not null;
         ReconcileSelection();
         NotifyChanged();
         RefreshRelativeTimes();
@@ -1785,7 +2149,7 @@ public sealed class HistoryStore : IDisposable
         NotifyChanged();
     }
 
-    private void ReconcileSelection(bool resetToFirst = false)
+    private void ReconcileSelection(bool resetToFirst = false, int? previousPrimaryIndex = null)
     {
         if (_items.Count == 0)
         {
@@ -1815,7 +2179,10 @@ public sealed class HistoryStore : IDisposable
 
         if (preserved.Count == 0)
         {
-            preserved.Add(_items[0].Id);
+            var fallbackIndex = previousPrimaryIndex is int prevIdx
+                ? Math.Clamp(prevIdx, 0, _items.Count - 1)
+                : 0;
+            preserved.Add(_items[fallbackIndex].Id);
         }
 
         _selectedPasteIds = preserved;
@@ -1836,19 +2203,31 @@ public sealed class HistoryStore : IDisposable
         _isLoadingMore = false;
     }
 
+    private void CancelTailRefresh()
+    {
+        if (_tailRefreshCts is not null)
+        {
+            _tailRefreshCts.Cancel();
+            _tailRefreshCts.Dispose();
+            _tailRefreshCts = null;
+        }
+        _isRefreshingTail = false;
+    }
+
     private HistoryQuery BuildQuery(
         ulong generation,
         string searchText,
         PasteKind? kind,
         long? tagId,
-        HistoryCursor? after) =>
+        HistoryCursor? after,
+        uint? limitOverride = null) =>
         new(
             Generation: generation,
             SearchText: searchText,
             KindFilter: kind is PasteKind k ? [k] : Array.Empty<PasteKind>(),
             LocalOnly: null,
             TagId: tagId,
-            Limit: _pageLimit,
+            Limit: limitOverride ?? _pageLimit,
             After: after);
 
     private void NotifyChanged() => StateChanged?.Invoke();

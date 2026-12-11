@@ -144,15 +144,142 @@ final class MultiSelectGuideAndTutorialTests: XCTestCase {
         applyTestSnapshot(store, items: [prepended[0], prepended[2], prepended[3]], revision: 3)
         XCTAssertEqual(store.selectedPasteIds, [3])
 
-        // Remove last selected item (id 3) -> falls back to first row (id 100).
+        // Remove last selected item (id 3, at index 2) -> selects adjacent surviving item (id 2, now at index 1)
+        // instead of jumping selection back to index 0 (id 100).
         applyTestSnapshot(store, items: [prepended[0], prepended[2]], revision: 4)
-        XCTAssertEqual(store.selectedPasteIds, [100])
+        XCTAssertEqual(store.selectedPasteIds, [2])
 
         // Clearing selection after paste resets to first row.
-        store.select(pasteId: 2, isShiftPressed: true)
-        XCTAssertEqual(store.selectedPasteIds, [100, 2])
+        store.select(pasteId: 100, isShiftPressed: true)
+        XCTAssertEqual(store.selectedPasteIds, [2, 100])
         store.clearSelectionAfterPaste()
         XCTAssertEqual(store.selectedPasteIds, [100])
+    }
+
+    @MainActor
+    func testDeletingSelectedCardKeepsAdjacentSelectionAndDoesNotRequestScrollToStart() {
+        let store = HistoryStore()
+        let cards = (1...10).map { makeCard(id: Int64($0), createdAtMs: Int64(10_000 - $0 * 100)) }
+        applyTestSnapshot(store, items: cards, revision: 1)
+
+        // Select card at index 6 (id 7).
+        store.select(pasteId: 7, isShiftPressed: false)
+        let scrollReqBeforeDelete = store.scrollToSelectionRequest
+        let topTokenBeforeDelete = store.scrollToTopToken
+        let removalRevBeforeDelete = store.itemRemovalRevision
+
+        // Delete id 7 (index 6) -> id 8 shifts into index 6 and becomes selected;
+        // no scroll-to-top or selection-scroll jump is requested, and removal animation triggers.
+        let afterDeleteMiddle = cards.filter { $0.id != 7 }
+        applyTestSnapshot(store, items: afterDeleteMiddle, revision: 2)
+        XCTAssertEqual(store.selectedPasteIds, [8])
+        XCTAssertEqual(store.selectedPasteId, 8)
+        XCTAssertEqual(store.scrollToSelectionRequest, scrollReqBeforeDelete)
+        XCTAssertEqual(store.scrollToTopToken, topTokenBeforeDelete)
+        XCTAssertEqual(store.itemRemovalRevision, removalRevBeforeDelete + 1)
+
+        // Delete the very last card (id 10) while selected -> moves to new last card (id 9).
+        store.select(pasteId: 10, isShiftPressed: false)
+        let scrollReqBeforeLastDelete = store.scrollToSelectionRequest
+        let afterDeleteLast = afterDeleteMiddle.filter { $0.id != 10 }
+        applyTestSnapshot(store, items: afterDeleteLast, revision: 3)
+        XCTAssertEqual(store.selectedPasteIds, [9])
+        XCTAssertEqual(store.scrollToSelectionRequest, scrollReqBeforeLastDelete)
+        XCTAssertEqual(store.scrollToTopToken, topTokenBeforeDelete)
+        XCTAssertEqual(store.itemRemovalRevision, removalRevBeforeDelete + 2)
+
+        // Prepending a new item at index 0 is NOT an in-place removal and preserves selection by ID.
+        let withPrepended = [makeCard(id: 99, createdAtMs: 20_000)] + afterDeleteLast
+        applyTestSnapshot(store, items: withPrepended, revision: 4)
+        XCTAssertEqual(store.selectedPasteIds, [9])
+        XCTAssertEqual(store.itemRemovalRevision, removalRevBeforeDelete + 2)
+
+        // Submitting a brand-new search query DOES reset selection to index 0 and scrolls to start.
+        store.updateSearchText("Item")
+        applyTestSnapshot(store, items: withPrepended, revision: 1)
+        XCTAssertEqual(store.selectedPasteIds, [99])
+        XCTAssertEqual(store.scrollToTopToken, topTokenBeforeDelete + 1)
+        XCTAssertEqual(store.itemRemovalRevision, removalRevBeforeDelete + 2)
+    }
+
+    @MainActor
+    func testDeletingCardInScrolledHistoryPanelPreservesHorizontalScrollOffset() async throws {
+        let store = HistoryStore()
+        let cards = (1...20).map { makeCard(id: Int64($0), createdAtMs: Int64(20_000 - $0 * 100)) }
+        applyTestSnapshot(store, items: cards, revision: 1)
+
+        let view = HistoryPanelView(
+            store: store,
+            focusToken: 1,
+            onSelectPaste: { _, _ in },
+            onClose: {}
+        )
+        let hosting = NSHostingView(rootView: view)
+        let frame = NSRect(x: 0, y: 0, width: 1000, height: SearchWindowMetrics.defaultHeight)
+        hosting.frame = frame
+
+        let window = NSWindow(
+            contentRect: frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+
+        func findHorizontalCardScrollView(in root: NSView) -> NSScrollView? {
+            if let sv = root as? NSScrollView,
+               let doc = sv.documentView,
+               doc.bounds.width > sv.contentView.bounds.width + 500
+            {
+                return sv
+            }
+            for sub in root.subviews {
+                if let found = findHorizontalCardScrollView(in: sub) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        // Wait for SwiftUI layout to realize the horizontal NSScrollView.
+        var cardScrollView: NSScrollView?
+        for _ in 0..<40 {
+            hosting.layoutSubtreeIfNeeded()
+            if let found = findHorizontalCardScrollView(in: hosting) {
+                cardScrollView = found
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let scrollView = try XCTUnwrap(cardScrollView, "Expected horizontal card strip NSScrollView")
+
+        // Scroll right to x = 1400 (cards ~5..9 visible) and select card 8 (index 7).
+        let targetOffset: CGFloat = 1400
+        scrollView.contentView.scroll(to: NSPoint(x: targetOffset, y: 0))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(scrollView.contentView.bounds.origin.x, targetOffset, accuracy: 2.0)
+
+        store.select(pasteId: 8, isShiftPressed: false)
+        try await Task.sleep(for: .milliseconds(100))
+        let offsetBeforeDelete = scrollView.contentView.bounds.origin.x
+        XCTAssertGreaterThan(offsetBeforeDelete, 1000, "Scroll offset should remain scrolled right before deletion")
+
+        // Delete the selected card (id 8) and wait past the removal animation duration.
+        let afterDelete = cards.filter { $0.id != 8 }
+        applyTestSnapshot(store, items: afterDelete, revision: 2)
+        try await Task.sleep(for: .milliseconds(350))
+
+        let offsetAfterDelete = scrollView.contentView.bounds.origin.x
+        XCTAssertEqual(
+            offsetAfterDelete,
+            offsetBeforeDelete,
+            accuracy: 5.0,
+            "Deleting a card while scrolled right must NOT jump back to the start"
+        )
+        XCTAssertEqual(store.selectedPasteId, 9)
     }
 
     @MainActor

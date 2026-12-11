@@ -178,14 +178,61 @@ public final class HorizontalScrollController: ObservableObject {
         }
     }
 
-    public func scrollTo(offsetX: CGFloat) {
+    public func scrollTo(offsetX: CGFloat, animated: Bool = false) {
         guard let scrollView, let documentView = scrollView.documentView else { return }
         let clipView = scrollView.contentView
         let maxOffset = max(0, documentView.bounds.width - clipView.bounds.width)
         let targetX = min(max(0, offsetX), maxOffset)
-        clipView.scroll(to: NSPoint(x: targetX, y: clipView.bounds.origin.y))
-        scrollView.reflectScrolledClipView(clipView)
-        syncFromScrollView()
+        let targetPoint = NSPoint(x: targetX, y: clipView.bounds.origin.y)
+        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.12
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                clipView.animator().setBoundsOrigin(targetPoint)
+            } completionHandler: { [weak self, weak scrollView] in
+                Task { @MainActor [weak self, weak scrollView] in
+                    if let scrollView {
+                        scrollView.reflectScrolledClipView(scrollView.contentView)
+                    }
+                    self?.syncFromScrollView()
+                }
+            }
+        } else {
+            clipView.scroll(to: targetPoint)
+            scrollView.reflectScrolledClipView(clipView)
+            syncFromScrollView()
+        }
+    }
+
+    /// Ensures the card at `index` is fully visible inside the horizontal scroll viewport,
+    /// scrolling minimally only when clipped or off-screen so already-visible cards do not jump.
+    /// Returns `true` when an attached `NSScrollView` handled (or confirmed no-op for) the request.
+    @discardableResult
+    public func ensureCardVisible(
+        at index: Int,
+        cardSize: CGFloat,
+        spacing: CGFloat,
+        animated: Bool = true
+    ) -> Bool {
+        guard index >= 0, let scrollView, scrollView.documentView != nil else {
+            return false
+        }
+        let clipView = scrollView.contentView
+        let viewportWidth = clipView.bounds.width
+        guard viewportWidth > 0 else { return false }
+
+        let stride = max(1, cardSize + spacing)
+        let cardLeft = spacing + CGFloat(index) * stride
+        let cardRight = cardLeft + cardSize
+        let viewportLeft = max(0, clipView.bounds.origin.x)
+        let viewportRight = viewportLeft + viewportWidth
+
+        if cardLeft < viewportLeft + spacing {
+            scrollTo(offsetX: max(0, cardLeft - spacing), animated: animated)
+        } else if cardRight + spacing > viewportRight {
+            scrollTo(offsetX: max(0, cardRight + spacing - viewportWidth), animated: animated)
+        }
+        return true
     }
 
     public func scrollByAccessibilityStep(increment: Bool) {
