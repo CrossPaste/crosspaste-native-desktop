@@ -247,23 +247,18 @@ pub fn wait_until_x11_keys_released(keycodes: &[u8], timeout: Duration) -> bool 
 
 /// Injects a synthetic key chord (such as `Ctrl+V`) via the X11 `XTEST` extension.
 ///
-/// Presses each keycode in order, flushes, holds for [`X11_KEY_HOLD`] (100 ms), then releases
-/// all pressed keycodes in reverse order even if an intermediate press fails so no modifier stays
-/// stuck on the X server (matches Kotlin `X11Api.toPaste`).
+/// Presses each keycode in order, syncs with the X server, holds for [`X11_KEY_HOLD`] (100 ms),
+/// then releases all pressed keycodes in reverse order and syncs again before closing the
+/// connection so no modifier or key can remain stuck on the X server (matches Kotlin
+/// `X11Api.toPaste` + `XCloseDisplay`'s implicit `XSync`).
 pub fn inject_x11_paste_keycodes(keycodes: &[u8]) -> Result<(), String> {
     let valid: Vec<u8> = keycodes.iter().copied().filter(|&kc| kc != 0).collect();
     if valid.is_empty() {
         return Err("No valid X11 keycodes configured for paste shortcut.".into());
     }
 
-    let (conn, screen_num) =
+    let (conn, _screen_num) =
         RustConnection::connect(None).map_err(|e| format!("X11 display unreachable: {e}"))?;
-    let root = conn
-        .setup()
-        .roots
-        .get(screen_num)
-        .ok_or_else(|| "X11 default screen missing.".to_owned())?
-        .root;
 
     conn.xtest_get_version(2, 2)
         .map_err(|e| format!("XTEST extension unavailable: {e}"))?
@@ -274,7 +269,7 @@ pub fn inject_x11_paste_keycodes(keycodes: &[u8]) -> Result<(), String> {
     let mut press_err: Option<String> = None;
 
     for kc in valid {
-        match conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, root, 0, 0, 0) {
+        match conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, x11rb::NONE, 0, 0, 0) {
             Ok(_) => pressed.push(kc),
             Err(e) => {
                 press_err = Some(format!("XTEST key press failed for keycode {kc}: {e}"));
@@ -284,18 +279,21 @@ pub fn inject_x11_paste_keycodes(keycodes: &[u8]) -> Result<(), String> {
     }
 
     if press_err.is_none() {
-        if let Err(e) = conn.flush() {
-            press_err = Some(format!("X11 flush failed during paste press: {e}"));
+        if let Err(e) = conn.sync() {
+            press_err = Some(format!("X11 sync failed during paste press: {e}"));
         } else {
             std::thread::sleep(X11_KEY_HOLD);
         }
     }
 
-    // Always release in reverse order so no modifier can remain latched on the X server.
+    // Always release in reverse order and wait for an X11 round-trip (`sync`) before dropping
+    // `conn`. Unlike libX11's `XCloseDisplay`, `RustConnection::drop` closes the Unix socket
+    // immediately; closing right after `flush()` lets Xorg/Xwayland observe `POLLHUP` and tear
+    // down the client before dispatching the queued `KeyRelease` events, leaving Ctrl+V stuck.
     for kc in pressed.into_iter().rev() {
-        let _ = conn.xtest_fake_input(KEY_RELEASE_EVENT, kc, 0, root, 0, 0, 0);
+        let _ = conn.xtest_fake_input(KEY_RELEASE_EVENT, kc, 0, x11rb::NONE, 0, 0, 0);
     }
-    let _ = conn.flush();
+    let _ = conn.sync();
 
     match press_err {
         Some(err) => Err(err),
@@ -472,7 +470,7 @@ pub fn dock_x11_window(title: &str, pid: u32, bounds: WindowBounds) -> bool {
         let _ = conn.send_event(false, root, mask, msg);
     }
 
-    let _ = conn.flush();
+    let _ = conn.sync();
     true
 }
 
@@ -516,7 +514,7 @@ pub fn set_x11_always_on_top(title: &str, pid: u32, always_on_top: bool) -> bool
     let msg = ClientMessageEvent::new(32, win, net_wm_state, [action, net_wm_state_above, 0, 1, 0]);
     let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
     let _ = conn.send_event(false, root, mask, msg);
-    let _ = conn.flush();
+    let _ = conn.sync();
     true
 }
 
@@ -613,7 +611,7 @@ pub fn prepare_x11_non_activating_window(title: &str, pid: u32, bounds: WindowBo
         .width(width)
         .height(height);
     let _ = conn.configure_window(win, &aux);
-    let _ = conn.flush();
+    let _ = conn.sync();
     true
 }
 
@@ -692,7 +690,7 @@ pub fn configure_x11_floating_window(
         let _ = conn.send_event(false, root, mask, msg);
     }
 
-    let _ = conn.flush();
+    let _ = conn.sync();
     true
 }
 
@@ -729,7 +727,7 @@ pub fn raise_x11_window(title: &str, pid: u32, activate: bool) -> bool {
         let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
         let _ = conn.send_event(false, root, mask, msg);
     }
-    let _ = conn.flush();
+    let _ = conn.sync();
     true
 }
 
@@ -1057,5 +1055,31 @@ mod tests {
         assert!(any_keycode_pressed(&keymap, &[50, 37]));
         assert!(!any_keycode_pressed(&keymap, &[50, 64, 105]));
         assert!(!any_keycode_pressed(&keymap, &[]));
+    }
+
+    #[test]
+    #[ignore = "requires live X11 display with XTEST (run under Xvfb -noreset)"]
+    fn xvfb_live_inject_x11_paste_keycodes_syncs_and_leaves_no_stuck_keys() {
+        let (conn, _) = RustConnection::connect(None)
+            .expect("live X11 display required for Xvfb XTEST regression test");
+        conn.xtest_get_version(2, 2)
+            .expect("XTEST get_version request")
+            .reply()
+            .expect("XTEST extension must be available on test X11 server");
+        // Standard evdev keycodes: Control_L (37) + V (55).
+        let chord = [37u8, 55u8];
+        for iter in 0..3 {
+            inject_x11_paste_keycodes(&chord)
+                .unwrap_or_else(|e| panic!("inject_x11_paste_keycodes failed on iter {iter}: {e}"));
+            let reply = conn
+                .query_keymap()
+                .expect("query_keymap request")
+                .reply()
+                .expect("query_keymap reply");
+            assert!(
+                !any_keycode_pressed(&reply.keys, &chord),
+                "XTEST paste injection left keycodes stuck pressed on iter {iter}"
+            );
+        }
     }
 }
