@@ -977,4 +977,117 @@ public sealed class SearchWindowParityTests
         Assert.Equal(6L, store.SelectedPasteId);
         Assert.False(store.HasMore);
     }
+
+    [Fact]
+    public async Task HistoryStore_TailRefreshFailureOnLastPageSurfacesRetryableErrorAndRecoversOnManualRetry()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        // 6 descending rows with pageLimit = 3 -> page 1 = [6,5,4], last page 2 = [3,2,1] (HasMore = false).
+        var dbRows = Enumerable.Range(1, 6)
+            .Reverse()
+            .Select(id => MakeParityCard(id, $"item {id}"))
+            .ToList();
+        var failTailQuery = false;
+        var queryCalls = 0;
+
+        HistorySnapshot QueryRows(HistoryQuery query, ulong revision)
+        {
+            IEnumerable<PasteCardViewModel> filtered = dbRows;
+            if (query.After is HistoryCursor cursor)
+            {
+                filtered = filtered.Where(item =>
+                    item.CreatedAtMs < cursor.CreatedAtMs
+                    || (item.CreatedAtMs == cursor.CreatedAtMs && item.Id < cursor.Id));
+            }
+            var list = filtered.ToList();
+            var limit = (int)query.Limit;
+            var pageItems = list.Take(limit).ToArray();
+            var hasMore = list.Count > limit;
+            var nextCursor = hasMore && pageItems.Length > 0
+                ? new HistoryCursor(pageItems[^1].CreatedAtMs, pageItems[^1].Id)
+                : null;
+            return new HistorySnapshot(revision, query.Generation, pageItems, nextCursor, hasMore);
+        }
+
+        var host = new FakeHost
+        {
+            OnQueryPage = query =>
+            {
+                queryCalls++;
+                if (failTailQuery)
+                {
+                    throw new InvalidOperationException("simulated tail refresh failure");
+                }
+                return QueryRows(query, revision: 1);
+            },
+        };
+        using var store = new HistoryStore(dispatcher, pageLimit: 3);
+        store.Attach(host);
+        dispatcher.DrainAll();
+
+        // Load page 1 ([6, 5, 4]) and final page 2 ([3, 2, 1]) so HasMore becomes false and NextCursor is null.
+        host.LastListener!.OnSnapshot(QueryRows(
+            new HistoryQuery(store.CurrentGeneration, string.Empty, Array.Empty<PasteKind>(), null, null, 3, null),
+            revision: 1));
+        dispatcher.DrainAll();
+
+        await store.LoadMoreAsync();
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (store.IsLoadingMore && DateTime.UtcNow < deadline)
+        {
+            dispatcher.DrainAll();
+            await Task.Delay(10);
+        }
+        dispatcher.DrainAll();
+        Assert.Equal([6L, 5L, 4L, 3L, 2L, 1L], store.Items.Select(i => i.Id).ToArray());
+        Assert.False(store.HasMore);
+        Assert.Null(store.NextCursor);
+
+        // Select card 2 (index 4, on the exhausted last page), delete it, and simulate tail-refresh failure.
+        store.ClickCard(2, isShiftPressed: false);
+        var tokenBeforeDelete = store.SelectionScrollToken;
+        dbRows.RemoveAll(card => card.Id == 2);
+        failTailQuery = true;
+
+        host.LastListener.OnSnapshot(QueryRows(
+            new HistoryQuery(store.CurrentGeneration, string.Empty, Array.Empty<PasteKind>(), null, null, 3, null),
+            revision: 2));
+        deadline = DateTime.UtcNow.AddSeconds(5);
+        while ((store.IsRefreshingTail || string.IsNullOrEmpty(store.LastError)) && DateTime.UtcNow < deadline)
+        {
+            dispatcher.DrainAll();
+            await Task.Delay(10);
+        }
+        dispatcher.DrainAll();
+
+        // Failure must surface LastError and IsAutoLoadMorePaused so MainWindow displays the Retry banner.
+        Assert.Contains("simulated tail refresh failure", store.LastError);
+        Assert.True(store.IsAutoLoadMorePaused);
+        Assert.False(store.HasMore);
+
+        // Passive auto-pagination must NOT tight-loop retry the failed tail refresh.
+        var callsAfterFailure = queryCalls;
+        await store.LoadMoreAsync(allowRetryFailedCursor: false);
+        dispatcher.DrainAll();
+        Assert.Equal(callsAfterFailure, queryCalls);
+        Assert.True(store.IsAutoLoadMorePaused);
+
+        // Explicit Retry (even with HasMore == false and NextCursor == null) re-runs the tail refresh and recovers.
+        failTailQuery = false;
+        await store.LoadMoreAsync(allowRetryFailedCursor: true);
+        deadline = DateTime.UtcNow.AddSeconds(5);
+        while (store.IsRefreshingTail && DateTime.UtcNow < deadline)
+        {
+            dispatcher.DrainAll();
+            await Task.Delay(10);
+        }
+        dispatcher.DrainAll();
+
+        Assert.Null(store.LastError);
+        Assert.False(store.IsAutoLoadMorePaused);
+        Assert.Equal([6L, 5L, 4L, 3L, 1L], store.Items.Select(i => i.Id).ToArray());
+        Assert.Equal(1L, store.SelectedPasteId);
+        Assert.Equal(tokenBeforeDelete, store.SelectionScrollToken);
+        Assert.False(store.HasMore);
+    }
 }

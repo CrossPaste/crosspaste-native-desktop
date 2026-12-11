@@ -289,7 +289,8 @@ public sealed class HistoryStore : IDisposable
     public bool IsLoadingMore => _isLoadingMore;
     public bool IsRefreshingTail => _isRefreshingTail;
     public bool IsAutoLoadMorePaused =>
-        _failedLoadMoreCursor is not null && Equals(_failedLoadMoreCursor, _nextCursor);
+        _tailRefreshRetryRequest is not null
+        || (_failedLoadMoreCursor is not null && Equals(_failedLoadMoreCursor, _nextCursor));
 
     /// <summary>
     /// Ordered IDs of currently selected cards (matching Kotlin <c>PasteSelectionViewModel</c>
@@ -1632,10 +1633,17 @@ public sealed class HistoryStore : IDisposable
 
         if (_tailRefreshRetryRequest is TailRefreshRequest retryRequest)
         {
-            // Reconcile the previously failed tail refresh first, then automatically append the next page.
+            if (!allowRetryFailedCursor)
+            {
+                return Task.CompletedTask;
+            }
+            // Reconcile the previously failed tail refresh first; only chain an extra load-more
+            // page afterward if additional unloaded pages remain.
             _tailRefreshRetryRequest = null;
-            _pendingLoadMore = true;
+            _lastError = null;
+            _pendingLoadMore = _hasMore && _nextCursor is not null;
             StartTailRefresh(retryRequest, _host);
+            NotifyChanged();
             return Task.CompletedTask;
         }
 
@@ -1936,6 +1944,7 @@ public sealed class HistoryStore : IDisposable
             HistoryCursor? cursor = request.InitialCursor;
             var more = true;
             var succeeded = true;
+            string? errorMessage = null;
 
             while (collected.Count < request.TargetExtraCount && cursor is not null)
             {
@@ -1970,9 +1979,16 @@ public sealed class HistoryStore : IDisposable
                         break;
                     }
                 }
-                catch
+                catch (CrossPasteException error)
                 {
                     succeeded = false;
+                    errorMessage = FfiErrorFormatter.Describe(error);
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    succeeded = false;
+                    errorMessage = ex.Message;
                     break;
                 }
             }
@@ -1983,7 +1999,7 @@ public sealed class HistoryStore : IDisposable
             }
 
             _dispatcher.TryEnqueue(() =>
-                ApplyTailRefreshResult(request, cts, token, succeeded, collected, cursor, more));
+                ApplyTailRefreshResult(request, cts, token, succeeded, errorMessage, collected, cursor, more));
         });
     }
 
@@ -1992,6 +2008,7 @@ public sealed class HistoryStore : IDisposable
         CancellationTokenSource cts,
         CancellationToken token,
         bool succeeded,
+        string? errorMessage,
         List<PasteCardViewModel> collected,
         HistoryCursor? cursor,
         bool more)
@@ -2013,10 +2030,15 @@ public sealed class HistoryStore : IDisposable
         {
             _tailRefreshRetryRequest = request;
             _pendingLoadMore = false;
+            _lastError = string.IsNullOrWhiteSpace(errorMessage)
+                ? "Failed to refresh clipboard history."
+                : errorMessage;
+            NotifyChanged();
             return;
         }
 
         _tailRefreshRetryRequest = null;
+        _lastError = null;
         int? previousPrimaryIndex = null;
         if (_selectedPasteIds.Count > 0)
         {
