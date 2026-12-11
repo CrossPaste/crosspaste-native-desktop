@@ -310,6 +310,19 @@ public struct ColorEditTarget: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Explicit request to scroll a card into view following user keyboard/pointer navigation
+/// (kept separate from passive snapshot selection reconciliation so deleting a card never
+/// forces the horizontal strip to jump back to the beginning).
+public struct SelectionScrollRequest: Equatable, Sendable {
+    public let token: Int
+    public let pasteId: Int64
+
+    public init(token: Int, pasteId: Int64) {
+        self.token = token
+        self.pasteId = pasteId
+    }
+}
+
 /// Main-actor view model for the floating clipboard history panel.
 @MainActor
 public final class HistoryStore: ObservableObject {
@@ -374,6 +387,8 @@ public final class HistoryStore: ObservableObject {
     @Published public private(set) var pendingCutPasteId: Int64?
     @Published public private(set) var connectedDevices: [ConnectedDeviceViewModel] = []
     @Published public private(set) var scrollToTopToken: Int = 0
+    @Published public private(set) var scrollToSelectionRequest: SelectionScrollRequest?
+    @Published public private(set) var itemRemovalRevision: Int = 0
     @Published public var editingCardTitlePasteId: Int64?
     @Published public var draftNewTag: DraftNewTag?
     @Published public var editingTagId: Int64?
@@ -437,6 +452,7 @@ public final class HistoryStore: ObservableObject {
     private var committedTagToggleVersion: UInt64 = 0
     private var latestCommittedPasteTags: [Int64: (version: UInt64, tagIds: [Int64])] = [:]
     private var inFlightPasteTagLoads: Set<Int64> = []
+    private var nextSelectionScrollToken: Int = 0
 
     public init(
         pageSize: UInt32 = HistoryStore.defaultPageSize,
@@ -1679,6 +1695,9 @@ public final class HistoryStore: ObservableObject {
         if snapshot.revision < lastAppliedRevision {
             return
         }
+        let generationChanged = snapshot.queryGeneration != displayedGeneration
+        let previousItems = items
+        let previousPrimaryIndex: Int? = generationChanged ? nil : selectedIndex
         lastAppliedRevision = snapshot.revision
         displayedGeneration = snapshot.queryGeneration
         tailRefreshRetryRequest = nil
@@ -1697,7 +1716,13 @@ public final class HistoryStore: ObservableObject {
             items = snapshot.items
             nextCursor = snapshot.nextCursor
             hasMore = snapshot.hasMore
-            reconcileSelection()
+            if !generationChanged && Self.isInPlaceRemoval(previousItems: previousItems, nextItems: items) {
+                itemRemovalRevision &+= 1
+            }
+            reconcileSelection(previousPrimaryIndex: previousPrimaryIndex)
+            if generationChanged && !items.isEmpty {
+                scrollToTopToken &+= 1
+            }
             if pendingLoadMore {
                 pendingLoadMore = false
                 if hasMore {
@@ -1716,12 +1741,18 @@ public final class HistoryStore: ObservableObject {
             }
             extraPagesItems = contiguousTail
             items = snapshot.items + contiguousTail
+            if !generationChanged && Self.isInPlaceRemoval(previousItems: previousItems, nextItems: items) {
+                itemRemovalRevision &+= 1
+            }
             if contiguousTail.isEmpty {
                 tailRefreshExecutor.cancelAll()
                 isRefreshingTail = false
                 nextCursor = snapshot.nextCursor
                 hasMore = snapshot.hasMore
-                reconcileSelection()
+                reconcileSelection(previousPrimaryIndex: previousPrimaryIndex)
+                if generationChanged && !items.isEmpty {
+                    scrollToTopToken &+= 1
+                }
                 if pendingLoadMore {
                     pendingLoadMore = false
                     if hasMore {
@@ -1748,7 +1779,10 @@ public final class HistoryStore: ObservableObject {
             }
         }
 
-        reconcileSelection()
+        reconcileSelection(previousPrimaryIndex: previousPrimaryIndex)
+        if generationChanged && !items.isEmpty {
+            scrollToTopToken &+= 1
+        }
     }
 
     /// Requests the next page using `nextCursor` when scrolling to the bottom of the list.
@@ -1864,6 +1898,7 @@ public final class HistoryStore: ObservableObject {
         guard items.contains(where: { $0.id == pasteId }) else { return }
         if !isShiftPressed {
             applySelectedIds([pasteId])
+            requestScrollToSelection(pasteId)
             return
         }
 
@@ -1876,6 +1911,7 @@ public final class HistoryStore: ObservableObject {
             }
         } else {
             applySelectedIds(current + [pasteId])
+            requestScrollToSelection(pasteId)
         }
     }
 
@@ -1903,6 +1939,7 @@ public final class HistoryStore: ObservableObject {
             next = indices.first ?? 0
         }
         applySelectedIds([items[next].id])
+        requestScrollToSelection(items[next].id)
     }
 
     private func startTailRefresh(request: TailRefreshRequest, host: AppHostProtocol) {
@@ -1925,13 +1962,18 @@ public final class HistoryStore: ObservableObject {
             self.isRefreshingTail = false
             if succeeded {
                 self.tailRefreshRetryRequest = nil
+                let previousItems = self.items
+                let previousPrimaryIndex = self.selectedIndex
                 var seenIds = Set(req.firstPageItems.map(\.id))
                 let dedupedTail = collected.filter { seenIds.insert($0.id).inserted }
                 self.extraPagesItems = dedupedTail
                 self.items = req.firstPageItems + dedupedTail
                 self.nextCursor = cursor
                 self.hasMore = more
-                self.reconcileSelection()
+                if Self.isInPlaceRemoval(previousItems: previousItems, nextItems: self.items) {
+                    self.itemRemovalRevision &+= 1
+                }
+                self.reconcileSelection(previousPrimaryIndex: previousPrimaryIndex)
 
                 if self.pendingLoadMore {
                     self.pendingLoadMore = false
@@ -1946,6 +1988,32 @@ public final class HistoryStore: ObservableObject {
                 self.pendingLoadMore = false
             }
         }
+    }
+
+    /// Returns `true` when `nextItems` removes at least one item from `previousItems` without
+    /// prepending a brand-new item at index 0 (e.g., deleting a clipboard item in place).
+    static func isInPlaceRemoval(
+        previousItems: [PasteCardViewModel],
+        nextItems: [PasteCardViewModel]
+    ) -> Bool {
+        guard !previousItems.isEmpty, !nextItems.isEmpty else { return false }
+        let previousIds = Set(previousItems.map(\.id))
+        let nextIds = Set(nextItems.map(\.id))
+        guard previousIds.contains(where: { !nextIds.contains($0) }) else {
+            return false
+        }
+        if let nextFirst = nextItems.first, !previousIds.contains(nextFirst.id) {
+            return false
+        }
+        return true
+    }
+
+    private func requestScrollToSelection(_ pasteId: Int64) {
+        nextSelectionScrollToken &+= 1
+        scrollToSelectionRequest = SelectionScrollRequest(
+            token: nextSelectionScrollToken,
+            pasteId: pasteId
+        )
     }
 
     private static func isStrictlyOlder(_ lhs: PasteCardViewModel, than rhs: PasteCardViewModel) -> Bool {
@@ -1977,7 +2045,7 @@ public final class HistoryStore: ObservableObject {
         }
     }
 
-    private func reconcileSelection() {
+    private func reconcileSelection(previousPrimaryIndex: Int? = nil) {
         refreshRelativeTimes()
         guard !items.isEmpty else {
             applySelectedIds([])
@@ -1987,6 +2055,9 @@ public final class HistoryStore: ObservableObject {
         let preserved = selectedPasteIds.filter { validIds.contains($0) }
         if !preserved.isEmpty {
             applySelectedIds(preserved)
+        } else if let previousPrimaryIndex {
+            let fallbackIndex = min(max(previousPrimaryIndex, 0), items.count - 1)
+            applySelectedIds([items[fallbackIndex].id])
         } else {
             applySelectedIds([items[0].id])
         }

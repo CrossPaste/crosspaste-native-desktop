@@ -547,6 +547,73 @@ public static class CardStripViewportAnchor
         return currentHorizontalOffset + prependedCount * stride;
     }
 
+    /// <summary>
+    /// Computes per-card horizontal slide start offsets (in epx, positive = from trailing side)
+    /// for cards that shifted toward index 0 after a same-generation in-place removal (e.g.
+    /// deleting a clipboard card). Returns an empty dictionary on query/filter changes, live
+    /// prepends, or when no items were removed.
+    /// </summary>
+    public static Dictionary<long, double> ComputeRemovalSlideShifts(
+        IReadOnlyList<long> previousIds,
+        IReadOnlyList<long> nextIds,
+        bool generationChanged,
+        double cardSize,
+        double spacing = SearchWindowMetrics.Padding)
+    {
+        var result = new Dictionary<long, double>();
+        if (generationChanged || previousIds.Count == 0 || nextIds.Count == 0)
+        {
+            return result;
+        }
+
+        var prevIndexById = new Dictionary<long, int>(previousIds.Count);
+        for (var i = 0; i < previousIds.Count; i++)
+        {
+            prevIndexById.TryAdd(previousIds[i], i);
+        }
+
+        // If a brand-new card appeared at index 0 (live prepend), do not treat as an in-place removal.
+        if (!prevIndexById.ContainsKey(nextIds[0]))
+        {
+            return result;
+        }
+
+        var nextIdSet = new HashSet<long>(nextIds);
+        var removedCount = 0;
+        for (var i = 0; i < previousIds.Count; i++)
+        {
+            if (!nextIdSet.Contains(previousIds[i]))
+            {
+                removedCount++;
+            }
+        }
+
+        if (removedCount == 0)
+        {
+            return result;
+        }
+
+        var stride = Math.Max(1.0, cardSize + spacing);
+        for (var newIdx = 0; newIdx < nextIds.Count; newIdx++)
+        {
+            var id = nextIds[newIdx];
+            if (prevIndexById.TryGetValue(id, out var oldIdx))
+            {
+                if (oldIdx > newIdx)
+                {
+                    result[id] = (oldIdx - newIdx) * stride;
+                }
+            }
+            else if (newIdx > 0)
+            {
+                // Newly refilled trailing card entering from the right after a deletion on page 1.
+                result[id] = removedCount * stride;
+            }
+        }
+
+        return result;
+    }
+
     public static bool ShouldShowToStart(
         double horizontalOffset,
         double viewportWidth,

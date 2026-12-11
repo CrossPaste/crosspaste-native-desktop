@@ -763,4 +763,94 @@ public sealed class SearchWindowParityTests
         Assert.Equal(9, store.SelectedPasteId);
         Assert.Equal(9, store.PrimaryScrollTargetPasteId);
     }
+
+    [Fact]
+    public void HistoryStore_DeletingSelectedCardSelectsAdjacentNeighborWithoutRequestingScrollJump()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var host = new FakeHost();
+        using var store = new HistoryStore(dispatcher);
+        store.Attach(host);
+        dispatcher.DrainAll();
+
+        host.LastListener!.OnSnapshot(new HistorySnapshot(
+            Revision: 1,
+            QueryGeneration: store.CurrentGeneration,
+            Items: [MakeParityCard(10, "a"), MakeParityCard(9, "b"), MakeParityCard(8, "c"), MakeParityCard(7, "d")],
+            NextCursor: null,
+            HasMore: false));
+        dispatcher.DrainAll();
+
+        // Select card 8 (index 2).
+        store.ClickCard(8, isShiftPressed: false);
+        var tokenBeforeDelete = store.SelectionScrollToken;
+
+        // Delete card 8 -> card 7 slides into index 2 and becomes selected; SelectionScrollToken stays unchanged.
+        host.LastListener.OnSnapshot(new HistorySnapshot(
+            Revision: 2,
+            QueryGeneration: store.CurrentGeneration,
+            Items: [MakeParityCard(10, "a"), MakeParityCard(9, "b"), MakeParityCard(7, "d")],
+            NextCursor: null,
+            HasMore: false));
+        dispatcher.DrainAll();
+
+        Assert.Equal(7, store.SelectedPasteId);
+        Assert.Equal(tokenBeforeDelete, store.SelectionScrollToken);
+
+        // Delete the trailing selected card 7 (index 2) -> falls back to new last card 9 (index 1).
+        host.LastListener.OnSnapshot(new HistorySnapshot(
+            Revision: 3,
+            QueryGeneration: store.CurrentGeneration,
+            Items: [MakeParityCard(10, "a"), MakeParityCard(9, "b")],
+            NextCursor: null,
+            HasMore: false));
+        dispatcher.DrainAll();
+
+        Assert.Equal(9, store.SelectedPasteId);
+        Assert.Equal(tokenBeforeDelete, store.SelectionScrollToken);
+
+        // Explicit arrow navigation increments SelectionScrollToken so the strip scrolls if needed.
+        store.MoveSelection(-1);
+        Assert.Equal(10, store.SelectedPasteId);
+        Assert.Equal(tokenBeforeDelete + 1, store.SelectionScrollToken);
+    }
+
+    [Fact]
+    public void CardStripViewportAnchor_ComputeRemovalSlideShifts_OnlyShiftsCardsAfterDeletedSlot()
+    {
+        var stride = 252.0 + SearchWindowMetrics.Padding;
+
+        // Deleting card 30 (index 2) shifts only cards after index 2 (40, 50) by +1 stride.
+        var shifts = CardStripViewportAnchor.ComputeRemovalSlideShifts(
+            previousIds: [10, 20, 30, 40, 50],
+            nextIds: [10, 20, 40, 50],
+            generationChanged: false,
+            cardSize: 252);
+        Assert.False(shifts.ContainsKey(10));
+        Assert.False(shifts.ContainsKey(20));
+        Assert.Equal(stride, shifts[40]);
+        Assert.Equal(stride, shifts[50]);
+
+        // Newly refilled trailing card (60) entering from the right also slides by +1 stride.
+        var refilled = CardStripViewportAnchor.ComputeRemovalSlideShifts(
+            previousIds: [10, 20, 30],
+            nextIds: [10, 30, 60],
+            generationChanged: false,
+            cardSize: 252);
+        Assert.False(refilled.ContainsKey(10));
+        Assert.Equal(stride, refilled[30]);
+        Assert.Equal(stride, refilled[60]);
+
+        // Prepends and query/filter changes never produce removal slide shifts.
+        Assert.Empty(CardStripViewportAnchor.ComputeRemovalSlideShifts(
+            previousIds: [10, 20],
+            nextIds: [99, 10, 20],
+            generationChanged: false,
+            cardSize: 252));
+        Assert.Empty(CardStripViewportAnchor.ComputeRemovalSlideShifts(
+            previousIds: [10, 20, 30],
+            nextIds: [10, 30],
+            generationChanged: true,
+            cardSize: 252));
+    }
 }

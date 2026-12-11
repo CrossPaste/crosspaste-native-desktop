@@ -195,6 +195,7 @@ public sealed class HistoryStore : IDisposable
     private bool _isLoadingMore;
     private List<long> _selectedPasteIds = new();
     private long? _lastInteractedPasteId;
+    private int _selectionScrollToken;
     private long? _pendingCutPasteId;
     private string? _lastError;
 
@@ -299,6 +300,13 @@ public sealed class HistoryStore : IDisposable
             return SelectedPasteId;
         }
     }
+
+    /// <summary>
+    /// Monotonic token incremented only on explicit user selection changes (arrow navigation or
+    /// card clicks), never on passive snapshot reconciliation, so deleting a card does not force
+    /// the horizontal strip to jump back to the beginning.
+    /// </summary>
+    public int SelectionScrollToken => _selectionScrollToken;
 
     public bool IsCardSelected(long pasteId)
     {
@@ -807,6 +815,7 @@ public sealed class HistoryStore : IDisposable
             }
             _selectedPasteIds = [id];
             _lastInteractedPasteId = id;
+            _selectionScrollToken++;
         }
         else
         {
@@ -834,12 +843,14 @@ public sealed class HistoryStore : IDisposable
             return;
         }
 
+        var shouldScrollIntoView = true;
         if (isShiftPressed)
         {
             var effective = ResolveEffectiveSelectedIds();
             var existingIdx = effective.IndexOf(pasteId);
             if (existingIdx >= 0)
             {
+                shouldScrollIntoView = false;
                 if (effective.Count > 1)
                 {
                     effective.RemoveAt(existingIdx);
@@ -857,6 +868,10 @@ public sealed class HistoryStore : IDisposable
         }
 
         _lastInteractedPasteId = pasteId;
+        if (shouldScrollIntoView)
+        {
+            _selectionScrollToken++;
+        }
         _focusedZone = SearchFocusZone.PasteList;
         NotifyChanged();
     }
@@ -913,6 +928,7 @@ public sealed class HistoryStore : IDisposable
         var targetId = _items[nextIndex].Id;
         _selectedPasteIds = [targetId];
         _lastInteractedPasteId = targetId;
+        _selectionScrollToken++;
         NotifyChanged();
     }
 
@@ -1721,6 +1737,17 @@ public sealed class HistoryStore : IDisposable
         }
 
         var generationChanged = snapshot.QueryGeneration != _displayedGeneration;
+        int? previousPrimaryIndex = null;
+        if (!generationChanged && _selectedPasteIds.Count > 0)
+        {
+            var primaryId = _selectedPasteIds[0];
+            var idx = _items.FindIndex(item => item.Id == primaryId);
+            if (idx >= 0)
+            {
+                previousPrimaryIndex = idx;
+            }
+        }
+
         _displayedGeneration = snapshot.QueryGeneration;
         _latestRevision = snapshot.Revision;
         _failedLoadMoreCursor = null;
@@ -1730,7 +1757,7 @@ public sealed class HistoryStore : IDisposable
         _items = snapshot.Items.ToList();
         _nextCursor = snapshot.NextCursor;
         _hasMore = snapshot.HasMore;
-        ReconcileSelection(resetToFirst: generationChanged);
+        ReconcileSelection(resetToFirst: generationChanged, previousPrimaryIndex: previousPrimaryIndex);
         NotifyChanged();
         RefreshRelativeTimes();
     }
@@ -1785,7 +1812,7 @@ public sealed class HistoryStore : IDisposable
         NotifyChanged();
     }
 
-    private void ReconcileSelection(bool resetToFirst = false)
+    private void ReconcileSelection(bool resetToFirst = false, int? previousPrimaryIndex = null)
     {
         if (_items.Count == 0)
         {
@@ -1815,7 +1842,10 @@ public sealed class HistoryStore : IDisposable
 
         if (preserved.Count == 0)
         {
-            preserved.Add(_items[0].Id);
+            var fallbackIndex = previousPrimaryIndex is int prevIdx
+                ? Math.Clamp(prevIdx, 0, _items.Count - 1)
+                : 0;
+            preserved.Add(_items[fallbackIndex].Id);
         }
 
         _selectedPasteIds = preserved;

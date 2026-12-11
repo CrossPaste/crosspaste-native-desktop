@@ -42,6 +42,39 @@ struct PendingCardDrag {
     local_y: f64,
 }
 
+#[derive(Clone, Copy)]
+struct ScrollAnchor {
+    anchor_id: Option<i64>,
+    offset_within_card: f64,
+    fallback_view_left: f64,
+}
+
+const REMOVAL_SLIDE_DURATION_US: i64 = 220_000;
+
+/// Detects a same-query in-place card removal between `prev_ids` and `next_ids` (excluding live
+/// prepends at index 0) and returns `(first_shifted_index, removed_slots)` for the surviving card
+/// immediately following the removed slot(s).
+fn compute_removal_slide_target(prev_ids: &[i64], next_ids: &[i64]) -> Option<(usize, usize)> {
+    if prev_ids.is_empty() || next_ids.is_empty() {
+        return None;
+    }
+    if !prev_ids.contains(&next_ids[0]) {
+        return None;
+    }
+    let first_removed_idx = prev_ids.iter().position(|id| !next_ids.contains(id))?;
+    if first_removed_idx >= next_ids.len() {
+        return None;
+    }
+    let mut removed_slots = 0usize;
+    for id in &prev_ids[first_removed_idx..] {
+        if next_ids.contains(id) {
+            break;
+        }
+        removed_slots += 1;
+    }
+    (removed_slots > 0).then_some((first_removed_idx, removed_slots))
+}
+
 /// Horizontal card strip container with overlay empty state and `ToStartView` button.
 pub struct HorizontalCardStrip {
     pub root: gtk4::Overlay,
@@ -62,8 +95,10 @@ pub struct HorizontalCardStrip {
     pending_drag: RefCell<Option<PendingCardDrag>>,
     active_drag_widget: RefCell<Option<glib::WeakRef<gtk4::Box>>>,
     open_context_popover: RefCell<Option<glib::WeakRef<gtk4::Popover>>>,
-    pending_scroll_anchor: RefCell<Option<(i64, f64)>>,
+    pending_scroll_anchor: RefCell<Option<ScrollAnchor>>,
     scroll_restore_scheduled: Cell<bool>,
+    suppress_next_removal_animation: Cell<bool>,
+    removal_anim_epoch: Cell<u64>,
 }
 
 /// Pins a `gtk4::ScrolledWindow`'s min and max content height to `height` without
@@ -205,6 +240,8 @@ impl HorizontalCardStrip {
             open_context_popover: RefCell::new(None),
             pending_scroll_anchor: RefCell::new(None),
             scroll_restore_scheduled: Cell::new(false),
+            suppress_next_removal_animation: Cell::new(false),
+            removal_anim_epoch: Cell::new(0),
         });
 
         strip.wire_card_strip_interactions();
@@ -278,17 +315,20 @@ impl HorizontalCardStrip {
 
     pub fn scroll_to_start(&self) {
         self.pending_scroll_anchor.borrow_mut().take();
+        self.suppress_next_removal_animation.set(true);
         self.scrolled.hadjustment().set_value(0.0);
         self.to_start_button.set_visible(false);
     }
 
     pub fn clear_scroll_anchor(&self) {
         self.pending_scroll_anchor.borrow_mut().take();
+        self.suppress_next_removal_animation.set(true);
     }
 
-    /// Captures the currently anchored card `(paste_id, offset_within_card)` when scrolled away
-    /// from index 0, so prepending a newly copied item keeps the viewport steady (or stays pinned
-    /// to index 0 when already at the start).
+    /// Captures the currently anchored card `(paste_id, offset_within_card)` and raw scroll offset
+    /// when scrolled away from index 0, so prepending a newly copied item keeps the viewport steady
+    /// AND deleting even the leftmost visible card preserves the scroll offset instead of jumping
+    /// back to index 0.
     pub fn capture_scroll_anchor_if_scrolled(&self) {
         if self.pending_scroll_anchor.borrow().is_some() {
             return;
@@ -298,16 +338,22 @@ impl HorizontalCardStrip {
             return;
         }
         let handles = self.handles.borrow();
+        let mut anchor = ScrollAnchor {
+            anchor_id: None,
+            offset_within_card: 0.0,
+            fallback_view_left: view_left,
+        };
         for handle in handles.iter() {
             if let Some(bounds) = handle.root.compute_bounds(&self.cards_row) {
                 let card_right = f64::from(bounds.x() + bounds.width());
                 if card_right > view_left {
-                    let offset = view_left - f64::from(bounds.x());
-                    *self.pending_scroll_anchor.borrow_mut() = Some((handle.paste_id, offset));
-                    return;
+                    anchor.anchor_id = Some(handle.paste_id);
+                    anchor.offset_within_card = view_left - f64::from(bounds.x());
+                    break;
                 }
             }
         }
+        *self.pending_scroll_anchor.borrow_mut() = Some(anchor);
     }
 
     /// Replaces the rendered card widgets in the horizontal row and schedules scroll-anchor restore.
@@ -316,6 +362,17 @@ impl HorizontalCardStrip {
         new_handles: Vec<RenderedCardHandle>,
         card_callbacks: CardCallbacks,
     ) {
+        let suppress_anim = self.suppress_next_removal_animation.replace(false);
+        let prev_ids: Vec<i64> = self.handles.borrow().iter().map(|h| h.paste_id).collect();
+        let next_ids: Vec<i64> = new_handles.iter().map(|h| h.paste_id).collect();
+        let removal_slide = if suppress_anim {
+            None
+        } else {
+            compute_removal_slide_target(&prev_ids, &next_ids)
+        };
+
+        self.removal_anim_epoch
+            .set(self.removal_anim_epoch.get().wrapping_add(1));
         self.clear_dragging_visual();
         self.pending_drag.borrow_mut().take();
         *self.card_callbacks.borrow_mut() = Some(card_callbacks);
@@ -326,8 +383,58 @@ impl HorizontalCardStrip {
             self.cards_row.append(&handle.root);
         }
         *self.handles.borrow_mut() = new_handles;
+        if let Some((target_idx, removed_slots)) = removal_slide {
+            self.animate_removal_slide(target_idx, removed_slots);
+        }
         self.schedule_scroll_anchor_restore();
         self.on_scroll_changed();
+    }
+
+    /// Smoothly slides cards after a deleted slot left by `removed_slots * card_stride` using an
+    /// ease-out cubic margin animation on the first surviving card after the deletion point.
+    fn animate_removal_slide(self: &Rc<Self>, target_idx: usize, removed_slots: usize) {
+        let animations_enabled =
+            gtk4::Settings::default().is_none_or(|settings| settings.is_gtk_enable_animations());
+        if !animations_enabled {
+            return;
+        }
+        let target_widget = {
+            let handles = self.handles.borrow();
+            handles.get(target_idx).map(|h| h.root.clone())
+        };
+        let Some(target_widget) = target_widget else {
+            return;
+        };
+        let stride = i64::from(self.metrics.get().card_stride().max(1));
+        let start_margin =
+            (stride.saturating_mul(removed_slots as i64)).min(i64::from(i32::MAX)) as i32;
+        if start_margin <= 0 {
+            return;
+        }
+        let epoch = self.removal_anim_epoch.get();
+        let start_time = glib::monotonic_time();
+        target_widget.set_margin_start(start_margin);
+        let strip_weak = Rc::downgrade(self);
+        target_widget.add_tick_callback(move |widget, _| {
+            let Some(strip) = strip_weak.upgrade() else {
+                widget.set_margin_start(0);
+                return glib::ControlFlow::Break;
+            };
+            if strip.removal_anim_epoch.get() != epoch {
+                widget.set_margin_start(0);
+                return glib::ControlFlow::Break;
+            }
+            let elapsed = (glib::monotonic_time() - start_time).max(0);
+            if elapsed >= REMOVAL_SLIDE_DURATION_US {
+                widget.set_margin_start(0);
+                return glib::ControlFlow::Break;
+            }
+            let t = (elapsed as f64 / REMOVAL_SLIDE_DURATION_US as f64).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let current_margin = ((1.0 - eased) * f64::from(start_margin)).round() as i32;
+            widget.set_margin_start(current_margin.max(0));
+            glib::ControlFlow::Continue
+        });
     }
 
     /// Finds the card in `cards_row` whose allocated bounds contain `(x, y)` and returns
@@ -748,18 +855,23 @@ impl HorizontalCardStrip {
         let strip = self.clone();
         glib::idle_add_local_once(move || {
             strip.scroll_restore_scheduled.set(false);
-            let Some((anchor_id, offset)) = strip.pending_scroll_anchor.borrow_mut().take() else {
+            let Some(anchor) = strip.pending_scroll_anchor.borrow_mut().take() else {
                 return;
             };
-            let handles = strip.handles.borrow();
-            if let Some(handle) = handles.iter().find(|h| h.paste_id == anchor_id)
-                && let Some(bounds) = handle.root.compute_bounds(&strip.cards_row)
-            {
-                let hadj = strip.scrolled.hadjustment();
-                let max_val = (hadj.upper() - hadj.page_size()).max(0.0);
-                let target = (f64::from(bounds.x()) + offset).clamp(0.0, max_val);
-                hadj.set_value(target);
-            }
+            let hadj = strip.scrolled.hadjustment();
+            let max_val = (hadj.upper() - hadj.page_size()).max(0.0);
+            let target = anchor
+                .anchor_id
+                .and_then(|anchor_id| {
+                    let handles = strip.handles.borrow();
+                    handles
+                        .iter()
+                        .find(|h| h.paste_id == anchor_id)
+                        .and_then(|h| h.root.compute_bounds(&strip.cards_row))
+                        .map(|bounds| f64::from(bounds.x()) + anchor.offset_within_card)
+                })
+                .unwrap_or(anchor.fallback_view_left);
+            hadj.set_value(target.clamp(0.0, max_val));
         });
     }
 
@@ -1535,4 +1647,34 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
     window.close();
     gtk4::style_context_remove_provider_for_display(&display, &provider);
     while ctx.iteration(false) {}
+}
+
+#[cfg(test)]
+mod removal_slide_tests {
+    use super::compute_removal_slide_target;
+
+    #[test]
+    fn detects_only_in_place_removals_with_trailing_cards() {
+        // Middle card (30 at index 2) removed -> card 40 now at index 2 slides 1 slot.
+        assert_eq!(
+            compute_removal_slide_target(&[10, 20, 30, 40, 50], &[10, 20, 40, 50]),
+            Some((2, 1))
+        );
+        // First card (10) removed -> card 20 now at index 0 slides 1 slot.
+        assert_eq!(
+            compute_removal_slide_target(&[10, 20, 30], &[20, 30]),
+            Some((0, 1))
+        );
+        // Trailing card removed -> no cards after it to slide.
+        assert_eq!(compute_removal_slide_target(&[10, 20, 30], &[10, 20]), None);
+        // Middle card removed with trailing refill -> card 30 at index 1 slides 1 slot.
+        assert_eq!(
+            compute_removal_slide_target(&[10, 20, 30], &[10, 30, 40]),
+            Some((1, 1))
+        );
+        // Live prepend at index 0 is not an in-place removal.
+        assert_eq!(compute_removal_slide_target(&[10, 20], &[99, 10, 20]), None);
+        // Unchanged list produces no slide.
+        assert_eq!(compute_removal_slide_target(&[10, 20], &[10, 20]), None);
+    }
 }

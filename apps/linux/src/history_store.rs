@@ -642,12 +642,19 @@ impl HistoryStore {
             }
         }
 
+        let prev_primary_idx = if is_new_filter {
+            None
+        } else {
+            self.selected_ids
+                .first()
+                .and_then(|id| self.items.iter().position(|item| item.id == *id))
+        };
         self.is_loading = false;
         self.is_expanding_window = false;
         self.error_message = None;
         self.rebuild_combined_items();
         if self.active_tail_request_id.is_none() {
-            self.reconcile_selection();
+            self.reconcile_selection(prev_primary_idx);
         }
         true
     }
@@ -729,6 +736,11 @@ impl HistoryStore {
         let latest_head_cursor = self.head_next_cursor;
         let boundary_moved = fetched_boundary != latest_head_cursor;
 
+        let prev_primary_idx = self
+            .selected_ids
+            .first()
+            .and_then(|id| self.items.iter().position(|item| item.id == *id));
+
         match result {
             Ok(fetched) => {
                 // Always publish the fetched head and tail together whenever either the boundary
@@ -764,7 +776,7 @@ impl HistoryStore {
             return true;
         }
 
-        self.reconcile_selection();
+        self.reconcile_selection(prev_primary_idx);
         true
     }
 
@@ -875,13 +887,14 @@ impl HistoryStore {
         self.items = combined;
     }
 
-    fn reconcile_selection(&mut self) {
+    fn reconcile_selection(&mut self, prev_primary_idx: Option<usize>) {
         self.selected_ids
             .retain(|id| self.items.iter().any(|item| item.id == *id));
-        if self.selected_ids.is_empty()
-            && let Some(first) = self.items.first()
-        {
-            self.selected_ids.push(first.id);
+        if self.selected_ids.is_empty() && !self.items.is_empty() {
+            let idx = prev_primary_idx
+                .map(|i| i.min(self.items.len() - 1))
+                .unwrap_or(0);
+            self.selected_ids.push(self.items[idx].id);
         }
     }
 }
@@ -1875,5 +1888,65 @@ mod tests {
         // Committing query keeps actions blocked until matching generation snapshot arrives.
         store.set_search_text("nomatch".into());
         assert_eq!(store.paste_id_at_index_for_action(0), None);
+    }
+
+    #[test]
+    fn deleting_selected_card_selects_adjacent_neighbor_instead_of_jumping_to_first() {
+        let host = MockHost::new();
+        let mut store = HistoryStore::new(50);
+        store.attach(&host, || {}).unwrap();
+
+        host.emit(HistorySnapshot {
+            revision: 1,
+            query_generation: 1,
+            items: vec![
+                sample_card(10, "first"),
+                sample_card(20, "second"),
+                sample_card(30, "third"),
+                sample_card(40, "fourth"),
+            ],
+            next_cursor: None,
+            has_more: false,
+        });
+        assert!(store.drain_mailbox());
+        assert!(store.select_id(30));
+
+        // Delete selected middle card (30, index 2) -> next card (40) slides into index 2.
+        host.emit(HistorySnapshot {
+            revision: 2,
+            query_generation: 1,
+            items: vec![
+                sample_card(10, "first"),
+                sample_card(20, "second"),
+                sample_card(40, "fourth"),
+            ],
+            next_cursor: None,
+            has_more: false,
+        });
+        assert!(store.drain_mailbox());
+        assert_eq!(store.selected_id(), Some(40));
+
+        // Delete selected trailing card (40, index 2) -> selects new last card (20, index 1).
+        host.emit(HistorySnapshot {
+            revision: 3,
+            query_generation: 1,
+            items: vec![sample_card(10, "first"), sample_card(20, "second")],
+            next_cursor: None,
+            has_more: false,
+        });
+        assert!(store.drain_mailbox());
+        assert_eq!(store.selected_id(), Some(20));
+
+        // Changing query resets selection to index 0.
+        store.set_search_text("first".into());
+        host.emit(HistorySnapshot {
+            revision: 1,
+            query_generation: store.generation(),
+            items: vec![sample_card(10, "first")],
+            next_cursor: None,
+            has_more: false,
+        });
+        assert!(store.drain_mailbox());
+        assert_eq!(store.selected_id(), Some(10));
     }
 }
