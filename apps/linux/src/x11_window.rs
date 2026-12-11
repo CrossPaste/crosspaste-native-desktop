@@ -1058,18 +1058,14 @@ mod tests {
     }
 
     #[test]
-    fn inject_x11_paste_keycodes_syncs_and_leaves_no_stuck_keys() {
-        let Ok((conn, _)) = RustConnection::connect(None) else {
-            return;
-        };
-        if conn
-            .xtest_get_version(2, 2)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .is_none()
-        {
-            return;
-        }
+    #[ignore = "requires live X11 display with XTEST (run under Xvfb -noreset)"]
+    fn xvfb_live_inject_x11_paste_keycodes_syncs_and_leaves_no_stuck_keys() {
+        let (conn, _) = RustConnection::connect(None)
+            .expect("live X11 display required for Xvfb XTEST regression test");
+        conn.xtest_get_version(2, 2)
+            .expect("XTEST get_version request")
+            .reply()
+            .expect("XTEST extension must be available on test X11 server");
         // Standard evdev keycodes: Control_L (37) + V (55).
         let chord = [37u8, 55u8];
         for iter in 0..3 {
