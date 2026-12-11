@@ -853,4 +853,128 @@ public sealed class SearchWindowParityTests
             generationChanged: true,
             cardSize: 252));
     }
+
+    [Fact]
+    public async Task HistoryStore_DeletingSelectedCardOnSecondPagePreservesLoadedPagesAndSelectsAdjacentNeighbor()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        // 8 descending rows: IDs 8 down to 1 with pageLimit = 3 (page 1 = [8,7,6], page 2 = [5,4,3], page 3 = [2,1]).
+        var dbRows = Enumerable.Range(1, 8)
+            .Reverse()
+            .Select(id => MakeParityCard(id, $"item {id}"))
+            .ToList();
+
+        HistorySnapshot QueryRows(HistoryQuery query, ulong revision)
+        {
+            IEnumerable<PasteCardViewModel> filtered = dbRows;
+            if (query.After is HistoryCursor cursor)
+            {
+                filtered = filtered.Where(item =>
+                    item.CreatedAtMs < cursor.CreatedAtMs
+                    || (item.CreatedAtMs == cursor.CreatedAtMs && item.Id < cursor.Id));
+            }
+            var list = filtered.ToList();
+            var limit = (int)query.Limit;
+            var pageItems = list.Take(limit).ToArray();
+            var hasMore = list.Count > limit;
+            var nextCursor = hasMore && pageItems.Length > 0
+                ? new HistoryCursor(pageItems[^1].CreatedAtMs, pageItems[^1].Id)
+                : null;
+            return new HistorySnapshot(revision, query.Generation, pageItems, nextCursor, hasMore);
+        }
+
+        var host = new FakeHost
+        {
+            OnQueryPage = query => QueryRows(query, revision: 1),
+        };
+        using var store = new HistoryStore(dispatcher, pageLimit: 3);
+        store.Attach(host);
+        dispatcher.DrainAll();
+
+        // Deliver initial page 1 ([8, 7, 6]).
+        host.LastListener!.OnSnapshot(QueryRows(
+            new HistoryQuery(store.CurrentGeneration, string.Empty, Array.Empty<PasteKind>(), null, null, 3, null),
+            revision: 1));
+        dispatcher.DrainAll();
+        Assert.Equal([8L, 7L, 6L], store.Items.Select(i => i.Id).ToArray());
+
+        // Load page 2 ([5, 4, 3]) -> total [8, 7, 6, 5, 4, 3].
+        await store.LoadMoreAsync();
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (store.IsLoadingMore && DateTime.UtcNow < deadline)
+        {
+            dispatcher.DrainAll();
+            await Task.Delay(10);
+        }
+        dispatcher.DrainAll();
+        Assert.Equal([8L, 7L, 6L, 5L, 4L, 3L], store.Items.Select(i => i.Id).ToArray());
+
+        // Select card 4 (index 4, on page 2) and delete it.
+        store.ClickCard(4, isShiftPressed: false);
+        var tokenBeforeDelete = store.SelectionScrollToken;
+        dbRows.RemoveAll(card => card.Id == 4);
+
+        // Live subscription emits page 1 ([8, 7, 6]); extra pages must NOT be truncated back to page 1.
+        host.LastListener.OnSnapshot(QueryRows(
+            new HistoryQuery(store.CurrentGeneration, string.Empty, Array.Empty<PasteKind>(), null, null, 3, null),
+            revision: 2));
+        dispatcher.DrainAll();
+        Assert.Equal(6, store.Items.Count);
+
+        // Wait for the background tail refresh to reconcile page 2 -> [8, 7, 6, 5, 3, 2].
+        deadline = DateTime.UtcNow.AddSeconds(5);
+        while (store.IsRefreshingTail && DateTime.UtcNow < deadline)
+        {
+            dispatcher.DrainAll();
+            await Task.Delay(10);
+        }
+        dispatcher.DrainAll();
+
+        Assert.Equal([8L, 7L, 6L, 5L, 3L, 2L], store.Items.Select(i => i.Id).ToArray());
+        Assert.Equal(3L, store.SelectedPasteId);
+        Assert.Equal(tokenBeforeDelete, store.SelectionScrollToken);
+        Assert.True(store.HasMore);
+
+        // Now delete card 7 (index 1, on page 1) while page 2 is loaded -> contiguous [8, 6, 5, 3, 2, 1].
+        store.ClickCard(7, isShiftPressed: false);
+        var tokenBeforePage1Delete = store.SelectionScrollToken;
+        dbRows.RemoveAll(card => card.Id == 7);
+
+        host.LastListener.OnSnapshot(QueryRows(
+            new HistoryQuery(store.CurrentGeneration, string.Empty, Array.Empty<PasteKind>(), null, null, 3, null),
+            revision: 3));
+        dispatcher.DrainAll();
+
+        // Adjacent neighbor 6 is selected immediately and extra pages remain contiguous.
+        Assert.Equal(6L, store.SelectedPasteId);
+        Assert.Equal(tokenBeforePage1Delete, store.SelectionScrollToken);
+        Assert.Equal([8L, 6L, 5L, 3L, 2L], store.Items.Select(i => i.Id).ToArray());
+
+        deadline = DateTime.UtcNow.AddSeconds(5);
+        while (store.IsRefreshingTail && DateTime.UtcNow < deadline)
+        {
+            dispatcher.DrainAll();
+            await Task.Delay(10);
+        }
+        dispatcher.DrainAll();
+
+        Assert.Equal([8L, 6L, 5L, 3L, 2L], store.Items.Select(i => i.Id).ToArray());
+        Assert.Equal(6L, store.SelectedPasteId);
+        Assert.Equal(tokenBeforePage1Delete, store.SelectionScrollToken);
+        Assert.True(store.HasMore);
+
+        // Subsequent LoadMoreAsync uses the reconciled cursor after ID 2 and appends remaining ID 1.
+        await store.LoadMoreAsync();
+        deadline = DateTime.UtcNow.AddSeconds(5);
+        while (store.IsLoadingMore && DateTime.UtcNow < deadline)
+        {
+            dispatcher.DrainAll();
+            await Task.Delay(10);
+        }
+        dispatcher.DrainAll();
+
+        Assert.Equal([8L, 6L, 5L, 3L, 2L, 1L], store.Items.Select(i => i.Id).ToArray());
+        Assert.Equal(6L, store.SelectedPasteId);
+        Assert.False(store.HasMore);
+    }
 }

@@ -206,6 +206,10 @@ pub struct HistoryStore {
     items: Vec<PasteCardViewModel>,
     /// Ordered selection (supports Shift+click multi-selection; first/primary item is anchor).
     selected_ids: Vec<i64>,
+    /// Remembers the primary selected item's pre-removal index across deferred tail refreshes
+    /// (including catch-up fetches) so deleting a selected card while paged past
+    /// `MAX_HISTORY_LIMIT` still selects the adjacent neighbor instead of jumping to index 0.
+    pending_reconcile_primary_idx: Option<usize>,
     is_loading: bool,
     is_expanding_window: bool,
     next_tail_request_id: u64,
@@ -260,6 +264,7 @@ impl HistoryStore {
             tail_target_pages: 0,
             items: Vec::new(),
             selected_ids: Vec::new(),
+            pending_reconcile_primary_idx: None,
             is_loading: false,
             is_expanding_window: false,
             next_tail_request_id: 0,
@@ -481,6 +486,7 @@ impl HistoryStore {
         self.pending_load_more_queued = false;
         self.tail_dirty = false;
         self.pending_tail_fetch = None;
+        self.pending_reconcile_primary_idx = None;
     }
 
     /// Drains the latest coalesced snapshot from the active mailbox and applies it if fresh.
@@ -549,6 +555,7 @@ impl HistoryStore {
     /// Selects the first card if available.
     pub fn select_first(&mut self) {
         self.selected_ids.clear();
+        self.pending_reconcile_primary_idx = None;
         if let Some(first) = self.items.first() {
             self.selected_ids.push(first.id);
         }
@@ -569,6 +576,7 @@ impl HistoryStore {
         self.pending_load_more_queued = false;
         self.tail_dirty = false;
         self.pending_tail_fetch = None;
+        self.pending_reconcile_primary_idx = None;
     }
 
     fn submit_updated_query(&mut self) {
@@ -643,18 +651,23 @@ impl HistoryStore {
         }
 
         let prev_primary_idx = if is_new_filter {
+            self.pending_reconcile_primary_idx = None;
             None
         } else {
             self.selected_ids
                 .first()
                 .and_then(|id| self.items.iter().position(|item| item.id == *id))
+                .or(self.pending_reconcile_primary_idx)
         };
         self.is_loading = false;
         self.is_expanding_window = false;
         self.error_message = None;
         self.rebuild_combined_items();
         if self.active_tail_request_id.is_none() {
+            self.pending_reconcile_primary_idx = None;
             self.reconcile_selection(prev_primary_idx);
+        } else {
+            self.pending_reconcile_primary_idx = prev_primary_idx;
         }
         true
     }
@@ -739,7 +752,8 @@ impl HistoryStore {
         let prev_primary_idx = self
             .selected_ids
             .first()
-            .and_then(|id| self.items.iter().position(|item| item.id == *id));
+            .and_then(|id| self.items.iter().position(|item| item.id == *id))
+            .or(self.pending_reconcile_primary_idx);
 
         match result {
             Ok(fetched) => {
@@ -768,14 +782,16 @@ impl HistoryStore {
             && self.tail_target_pages > 0
             && let Some(cursor) = latest_head_cursor.or(self.head_next_cursor)
         {
-            // Keep `selected_id` intact while a catch-up fetch is pending (so a newly selected
-            // row temporarily absent from an older worker head is restored once catch-up lands;
-            // `selected_paste_id_for_action()` already blocks Enter while the row is absent).
+            // Keep `selected_id` and its pre-removal index intact while a catch-up fetch is
+            // pending (so a newly selected row temporarily absent from an older worker head is
+            // restored once catch-up lands, and a deleted row falls back to its adjacent neighbor).
+            self.pending_reconcile_primary_idx = prev_primary_idx;
             let follow_up = self.issue_tail_fetch(cursor, queued_load_more);
             self.pending_tail_fetch = Some(follow_up);
             return true;
         }
 
+        self.pending_reconcile_primary_idx = None;
         self.reconcile_selection(prev_primary_idx);
         true
     }
@@ -787,6 +803,7 @@ impl HistoryStore {
         {
             self.selected_ids.clear();
             self.selected_ids.push(paste_id);
+            self.pending_reconcile_primary_idx = None;
             true
         } else {
             false
@@ -805,12 +822,14 @@ impl HistoryStore {
         if let Some(pos) = self.selected_ids.iter().position(|&id| id == paste_id) {
             if self.selected_ids.len() > 1 {
                 self.selected_ids.remove(pos);
+                self.pending_reconcile_primary_idx = None;
                 true
             } else {
                 false
             }
         } else {
             self.selected_ids.push(paste_id);
+            self.pending_reconcile_primary_idx = None;
             true
         }
     }
@@ -818,6 +837,7 @@ impl HistoryStore {
     /// Moves selection backward (`delta < 0`) or forward (`delta > 0`) within the current list bounds,
     /// collapsing any multi-selection to the newly highlighted card.
     pub fn move_selection(&mut self, delta: isize) -> bool {
+        self.pending_reconcile_primary_idx = None;
         if self.items.is_empty() {
             self.selected_ids.clear();
             return false;
@@ -1948,5 +1968,123 @@ mod tests {
         });
         assert!(store.drain_mailbox());
         assert_eq!(store.selected_id(), Some(10));
+    }
+
+    #[test]
+    fn deleting_selected_card_preserves_adjacent_neighbor_across_deferred_tail_refresh() {
+        let host = MockHost::new();
+        // 350 descending rows: IDs 350 down to 1 (exceeds MAX_HISTORY_LIMIT = 200).
+        let mut rows: Vec<PasteCardViewModel> = (1..=350)
+            .rev()
+            .map(|id| sample_card(id, &format!("item {id}")))
+            .collect();
+        host.set_rows(rows.clone());
+
+        let mut store = HistoryStore::new(MAX_HISTORY_LIMIT);
+        store.attach(&host, || {}).unwrap();
+
+        let head_snap = host
+            .query_history_page(HistoryQuery {
+                generation: store.generation(),
+                limit: MAX_HISTORY_LIMIT,
+                ..Default::default()
+            })
+            .unwrap();
+        host.emit(head_snap);
+        assert!(store.drain_mailbox());
+        assert_eq!(store.items().len(), MAX_HISTORY_LIMIT as usize);
+
+        // Load one tail page beyond MAX_HISTORY_LIMIT so `tail_target_pages == 1`.
+        let req = match store.request_load_more() {
+            LoadMoreAction::FetchTail(req) => req,
+            other => panic!("expected FetchTail, got {other:?}"),
+        };
+        let tail_res = execute_tail_fetch(&host, &req);
+        assert!(store.apply_tail_fetch(req.request_id, tail_res, req.generation));
+        assert_eq!(store.items().len(), 350);
+
+        // Select ID 250 (index 100, inside the live head window) and delete it.
+        assert!(store.select_id(250));
+        rows.retain(|card| card.id != 250);
+        host.set_rows(rows.clone());
+
+        // Head snapshot arrives without ID 250 and triggers a deferred tail refresh.
+        let mut updated_head = host
+            .query_history_page(HistoryQuery {
+                generation: store.generation(),
+                limit: MAX_HISTORY_LIMIT,
+                ..Default::default()
+            })
+            .unwrap();
+        updated_head.revision = 2;
+        host.emit(updated_head);
+        assert!(store.drain_mailbox());
+
+        let refresh_req = store
+            .take_tail_fetch_request()
+            .expect("expected deferred tail refresh after head deletion");
+        let refresh_res = execute_tail_fetch(&host, &refresh_req);
+        assert!(store.apply_tail_fetch(
+            refresh_req.request_id,
+            refresh_res,
+            refresh_req.generation
+        ));
+
+        // After the deferred tail refresh settles, selection must land on adjacent ID 249 (index 100),
+        // NOT jump back to index 0 (ID 350).
+        assert_eq!(store.selected_id(), Some(249));
+        assert_eq!(store.items()[100].id, 249);
+
+        // Now select ID 100 (inside the tail page) and delete it while triggering a catch-up refresh.
+        assert!(store.select_id(100));
+        let idx_before = store
+            .items()
+            .iter()
+            .position(|c| c.id == 100)
+            .expect("ID 100 present in tail");
+        rows.retain(|card| card.id != 100);
+        host.set_rows(rows.clone());
+
+        let mut head_snap_3 = host
+            .query_history_page(HistoryQuery {
+                generation: store.generation(),
+                limit: MAX_HISTORY_LIMIT,
+                ..Default::default()
+            })
+            .unwrap();
+        head_snap_3.revision = 3;
+        host.emit(head_snap_3);
+        assert!(store.drain_mailbox());
+
+        let tail_req = store
+            .take_tail_fetch_request()
+            .expect("expected tail refresh after tail deletion");
+        // Simulate another live DB invalidation arriving while the tail refresh is in flight
+        // so `apply_tail_fetch` must chain a catch-up fetch before reconciling selection.
+        let mut head_snap_4 = host
+            .query_history_page(HistoryQuery {
+                generation: store.generation(),
+                limit: MAX_HISTORY_LIMIT,
+                ..Default::default()
+            })
+            .unwrap();
+        head_snap_4.revision = 4;
+        host.emit(head_snap_4);
+        assert!(store.drain_mailbox());
+
+        let first_res = execute_tail_fetch(&host, &tail_req);
+        assert!(store.apply_tail_fetch(tail_req.request_id, first_res, tail_req.generation));
+        let catchup_req = store
+            .take_tail_fetch_request()
+            .expect("expected catch-up tail fetch");
+        let catchup_res = execute_tail_fetch(&host, &catchup_req);
+        assert!(store.apply_tail_fetch(
+            catchup_req.request_id,
+            catchup_res,
+            catchup_req.generation
+        ));
+
+        assert_eq!(store.selected_id(), Some(99));
+        assert_eq!(store.items()[idx_before].id, 99);
     }
 }
