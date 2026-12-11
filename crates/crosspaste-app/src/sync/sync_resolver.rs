@@ -15,6 +15,7 @@ use crosspaste_core::dto::sync::{HostInfo, SyncInfo};
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, SyncRuntimeInfo, sync_state};
 
+use crate::device::{is_same_app_instance_id, is_self_runtime_info};
 use crate::net::HostAndPort;
 use crate::net::client_api::ClientApiError;
 use crate::net::client_api::sync::SyncClientApi;
@@ -22,7 +23,7 @@ use crate::net::mdns::MdnsDiscovery;
 use crate::net::network_interface::{NetworkInterfaceInfo, NetworkInterfaceService};
 use crate::net::sync_api::VersionRelation;
 use crate::net::sync_info_factory::SyncInfoFactory;
-use crate::net::telnet_helper::{FAST_TIMEOUT, SLOW_TIMEOUT, TelnetHelper};
+use crate::net::telnet_helper::{FAST_TIMEOUT, SLOW_TIMEOUT, TelnetHelper, TelnetResult};
 use crate::net::ws::{WsClientConnector, WsSessionManager};
 use crate::pairing::protocol_service::PairingProtocolV3Service;
 use crate::secure::SecureStore;
@@ -100,9 +101,58 @@ impl SyncResolver {
         self.ws_connector.sessions()
     }
 
+    pub fn local_app_instance_id(&self) -> &str {
+        self.sync_info_factory.app_instance_id()
+    }
+
+    pub fn local_device_id(&self) -> String {
+        self.sync_info_factory.device_id()
+    }
+
+    fn is_self_id(&self, app_instance_id: &str) -> bool {
+        is_same_app_instance_id(self.local_app_instance_id(), app_instance_id)
+    }
+
+    fn is_self_runtime(&self, info: &SyncRuntimeInfo) -> bool {
+        is_self_runtime_info(self.local_app_instance_id(), &self.local_device_id(), info)
+    }
+
+    fn is_self_endpoint(&self, host: &str, port: u16) -> bool {
+        let local_port = self.sync_info_factory.current_port();
+        if local_port == 0 || port != local_port {
+            return false;
+        }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>()
+            && ip.is_loopback()
+        {
+            return true;
+        }
+        self.network_interface_service
+            .get_all_network_interface_info()
+            .iter()
+            .any(|iface| iface.host_address == host)
+    }
+
+    fn telnet_identity_accepted(&self, result: &TelnetResult, expected_peer_id: &str) -> bool {
+        if result
+            .peer_app_instance_id
+            .as_deref()
+            .is_some_and(|peer| self.is_self_id(peer))
+        {
+            return false;
+        }
+        result.identity_accepted(Some(expected_peer_id))
+    }
+
     /// Whether this device holds a trusted pairing key for `app_instance_id`.
     pub fn is_paired(&self, app_instance_id: &str) -> Result<bool> {
         self.secure_store.exist_crypt_public_key(app_instance_id)
+    }
+
+    /// Revokes any persisted pairing key and cached cipher for `app_instance_id` without
+    /// sending a removal notice to the peer.
+    pub fn revoke_peer_key(&self, app_instance_id: &str) -> Result<()> {
+        self.secure_store.delete_crypt_public_key(app_instance_id)
     }
 
     /// Acquires the per-peer mutex that serializes resolve passes and endpoint writes
@@ -145,6 +195,16 @@ impl SyncResolver {
     /// Handles `event` under the device's lock, so events for that device run serially. The
     /// event's callback is dropped (completing its waiter) when this returns.
     pub async fn emit_event(&self, event: SyncEvent) {
+        if self.is_self_id(event.app_instance_id())
+            && !matches!(event, SyncEvent::RemoveDevice { .. })
+        {
+            tracing::warn!(
+                "Ignoring sync event {} for self {}",
+                event.name(),
+                event.app_instance_id()
+            );
+            return;
+        }
         tracing::debug!("Event: {} {}", event.name(), event.app_instance_id());
         let _guard = self.device_mutex.lock(event.app_instance_id()).await;
         if let Err(e) = self.process_event(&event).await {
@@ -158,6 +218,9 @@ impl SyncResolver {
 
     pub async fn refresh_discovered_peer(&self, hint: DiscoveryHint) {
         let peer = &hint.peer;
+        if self.is_self_id(peer) {
+            return;
+        }
         // Drop overlapping hints for this peer instead of occupying more probe slots.
         if !crate::pairing::lock(&self.discovery_in_flight).insert(peer.clone()) {
             return;
@@ -177,7 +240,8 @@ impl SyncResolver {
         let Some(info) = self.sync_runtime_info_dao.get_sync_runtime_info(peer)? else {
             return Ok(());
         };
-        if info.platform.is_extension()
+        if self.is_self_runtime(&info)
+            || info.platform.is_extension()
             || !matches!(
                 info.connect_state,
                 sync_state::DISCONNECTED | sync_state::CONNECTED
@@ -206,7 +270,11 @@ impl SyncResolver {
         let deadline = tokio::time::Instant::now() + DISCOVERY_PROBE_TIMEOUT;
         let mut current_checked = false;
         for ip in &hint.addresses {
-            let address = HostAndPort::new(ip.to_string(), hint.port);
+            let ip_str = ip.to_string();
+            if self.is_self_endpoint(&ip_str, hint.port) {
+                continue;
+            }
+            let address = HostAndPort::new(ip_str, hint.port);
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 break;
@@ -218,6 +286,7 @@ impl SyncResolver {
                 current_checked = true;
                 if info.connect_state == sync_state::CONNECTED
                     && let Some(host) = &info.connect_host_address
+                    && !self.is_self_endpoint(host, port(&info))
                     && let Ok(Ok(Some(VersionRelation::EqualTo))) = tokio::time::timeout(
                         FAST_TIMEOUT,
                         self.sync_client_api.heartbeat(
@@ -238,7 +307,7 @@ impl SyncResolver {
                 continue;
             };
             if version.version_relation != VersionRelation::EqualTo
-                || !version.identity_accepted(Some(peer))
+                || !self.telnet_identity_accepted(&version, peer)
             {
                 continue;
             }
@@ -322,6 +391,14 @@ impl SyncResolver {
         else {
             return Ok(());
         };
+        if self.is_self_runtime(&info) && !matches!(event, SyncEvent::RemoveDevice { .. }) {
+            tracing::warn!(
+                "Skipping sync event {} for self device {}",
+                event.name(),
+                info.app_instance_id
+            );
+            return Ok(());
+        }
         match event {
             SyncEvent::Resolve { callback, .. } => {
                 // The backoff is settled once per pass, from where it landed: an unreachable
@@ -530,12 +607,24 @@ impl SyncResolver {
         host: &str,
         prefix: Option<i16>,
     ) -> Result<i32> {
+        let target_port = port(info);
+        if self.is_self_endpoint(host, target_port) {
+            return self.update_connect_state(info, sync_state::DISCONNECTED);
+        }
         let telnet = self
             .telnet_helper
-            .telnet(host, port(info), FAST_TIMEOUT)
+            .telnet(host, target_port, FAST_TIMEOUT)
             .await;
-        match telnet.map(|result| result.version_relation) {
-            Some(VersionRelation::EqualTo) => {
+        match telnet {
+            Some(result) if !self.telnet_identity_accepted(&result, &info.app_instance_id) => {
+                tracing::info!(
+                    "{} to_unverified identity mismatch ({:?}), disconnecting from {host}",
+                    info.app_instance_id,
+                    result.peer_app_instance_id,
+                );
+                self.update_connect_state(info, sync_state::DISCONNECTED)
+            }
+            Some(result) if result.version_relation == VersionRelation::EqualTo => {
                 tracing::info!(
                     "{} to unverified {host} {}",
                     info.app_instance_id,
@@ -558,6 +647,10 @@ impl SyncResolver {
         let Some(host) = &info.connect_host_address else {
             return self.update_connect_state(info, sync_state::DISCONNECTED);
         };
+        let target_port = port(info);
+        if self.is_self_endpoint(host, target_port) {
+            return self.update_connect_state(info, sync_state::DISCONNECTED);
+        }
         let prefix = info.connect_network_prefix_length;
         // Pairing v3 saves the peer's key outside the resolver; the refresh that follows
         // finds the device still UNVERIFIED.
@@ -569,12 +662,20 @@ impl SyncResolver {
         }
         let telnet = self
             .telnet_helper
-            .telnet(host, port(info), FAST_TIMEOUT)
+            .telnet(host, target_port, FAST_TIMEOUT)
             .await;
-        match telnet.map(|result| result.version_relation) {
-            Some(version_relation) => {
-                callback.update_version_relation(version_relation);
-                if version_relation == VersionRelation::EqualTo {
+        match telnet {
+            Some(result) if !self.telnet_identity_accepted(&result, &info.app_instance_id) => {
+                tracing::info!(
+                    "{} resolve_unverified identity mismatch ({:?}), disconnecting from {host}",
+                    info.app_instance_id,
+                    result.peer_app_instance_id,
+                );
+                self.update_connect_state(info, sync_state::DISCONNECTED)
+            }
+            Some(result) => {
+                callback.update_version_relation(result.version_relation);
+                if result.version_relation == VersionRelation::EqualTo {
                     // Still UNVERIFIED: nothing to write
                     Ok(info.connect_state)
                 } else {
@@ -609,6 +710,9 @@ impl SyncResolver {
         let Some(host) = &info.connect_host_address else {
             return self.discover_and_connect(info, callback).await;
         };
+        if self.is_self_endpoint(host, port(info)) {
+            return self.discover_and_connect(info, callback).await;
+        }
         let prefix = info.connect_network_prefix_length;
         let app_instance_id = &info.app_instance_id;
         // The address itself, whether or not it is still in the host list: with the list
@@ -694,6 +798,7 @@ impl SyncResolver {
             ))
         });
         let port = port(info);
+        ordered.retain(|host_info| !self.is_self_endpoint(&host_info.host_address, port));
 
         if let Some(freshest) = ordered.first() {
             tracing::debug!(
@@ -706,7 +811,7 @@ impl SyncResolver {
                 .telnet(&freshest.host_address, port, FAST_TIMEOUT)
                 .await
             {
-                if result.identity_accepted(Some(app_instance_id)) {
+                if self.telnet_identity_accepted(&result, app_instance_id) {
                     return Some((freshest.clone(), result.version_relation));
                 }
                 // The only sign that tells "reached the wrong device" from "unreachable"
@@ -2220,5 +2325,50 @@ mod tests {
             sync_state::UNVERIFIED
         );
         assert!(!desktop.trusts("phone"));
+    }
+
+    #[tokio::test]
+    async fn refuses_to_connect_to_local_endpoint_or_mismatched_unverified_identity() {
+        let local = Device::new("local");
+        let own_server = local.serve().await;
+        let resolver = local.resolver();
+
+        // 1. A peer row pointing at this device's own listening (LOOPBACK, own_server.port) must
+        //    never enter UNVERIFIED.
+        local.know_as(
+            "stale-peer",
+            own_server.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::DISCONNECTED,
+            None,
+        );
+        let info = local.stored("stale-peer");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::DISCONNECTED
+        );
+
+        // 2. An already-UNVERIFIED peer whose cached address now answers with a different
+        //    peer's identity must drop to DISCONNECTED on resolve_unverified.
+        let other = Device::new("other-peer");
+        let other_server = other.serve().await;
+        local.know_as(
+            "expected-peer",
+            other_server.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::UNVERIFIED,
+            Some(LOOPBACK),
+        );
+        let info = local.stored("expected-peer");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::DISCONNECTED
+        );
     }
 }

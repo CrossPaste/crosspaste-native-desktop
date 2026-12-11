@@ -25,6 +25,7 @@ use crosspaste_crypto::key_pair::decode_public_key;
 use crosspaste_crypto::signature::{sign_pairing_response, verify_pairing_request};
 use tokio::sync::watch;
 
+use crate::device::{is_same_app_instance_id, is_self_sync_info};
 use crate::net::network_interface::NetworkInterfaceService;
 use crate::net::paste_client::{
     HEADER_APP_INSTANCE_ID, HEADER_SECURE, HEADER_TARGET_APP_INSTANCE_ID,
@@ -85,6 +86,37 @@ impl SyncRouting {
             })
     }
 
+    /// Returns whether `app_instance_id` (combined with any known `SyncInfo` from nearby mDNS
+    /// records or a client-supplied header) identifies this device or another non-extension
+    /// instance on the same physical machine.
+    pub fn is_self_pairing_peer(
+        &self,
+        app_instance_id: &str,
+        pre_registered: Option<&SyncInfo>,
+    ) -> bool {
+        if is_same_app_instance_id(&self.app_info.app_instance_id, app_instance_id) {
+            return true;
+        }
+        let local_device_id = self.sync_info_factory.device_id();
+        let nearby_info = self.nearby_devices.as_ref().and_then(|rx| {
+            let snapshot = rx.borrow();
+            snapshot.get(app_instance_id).cloned().or_else(|| {
+                snapshot
+                    .iter()
+                    .find(|(id, _)| is_same_app_instance_id(id, app_instance_id))
+                    .map(|(_, info)| info.clone())
+            })
+        });
+        if nearby_info.as_ref().is_some_and(|info| {
+            is_self_sync_info(&self.app_info.app_instance_id, &local_device_id, info)
+        }) {
+            return true;
+        }
+        pre_registered.is_some_and(|info| {
+            is_self_sync_info(&self.app_info.app_instance_id, &local_device_id, info)
+        })
+    }
+
     /// Registers a freshly paired peer's `SyncInfo` from nearby mDNS records or a verified
     /// client-supplied header (`crosspaste-sync-info`), forwarding the observed TCP source IP.
     /// Port of Kotlin `DefaultServerModule.trustSyncInfo`.
@@ -95,6 +127,10 @@ impl SyncRouting {
         pre_registered: Option<SyncInfo>,
         observed_remote_address: Option<&str>,
     ) {
+        if is_same_app_instance_id(&self.app_info.app_instance_id, app_instance_id) {
+            tracing::warn!("Ignoring trustSyncInfo for self {app_instance_id}");
+            return;
+        }
         let verified_pre_registered = pre_registered.filter(|info| {
             if info.app_info.app_instance_id != app_instance_id {
                 tracing::warn!(
@@ -111,6 +147,18 @@ impl SyncRouting {
             .as_ref()
             .and_then(|rx| rx.borrow().get(app_instance_id).cloned());
         if let Some(sync_info) = nearby_info.or(verified_pre_registered) {
+            if is_self_sync_info(
+                &self.app_info.app_instance_id,
+                &self.sync_info_factory.device_id(),
+                &sync_info,
+            ) {
+                tracing::warn!(
+                    peer = %app_instance_id,
+                    device_id = %sync_info.endpoint_info.device_id,
+                    "Ignoring trustSyncInfo for same-machine peer"
+                );
+                return;
+            }
             self.sync_manager
                 .trust_sync_info(&sync_info, host, observed_remote_address);
         } else {
@@ -157,6 +205,10 @@ impl SyncRouting {
         app_instance_id: &str,
         headers: &HeaderMap,
     ) -> Result<(), StandardErrorCode> {
+        if is_same_app_instance_id(&self.app_info.app_instance_id, app_instance_id) {
+            tracing::warn!("Rejecting self heartbeat from {app_instance_id}");
+            return Err(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID);
+        }
         let target = headers
             .get(HEADER_TARGET_APP_INSTANCE_ID)
             .and_then(|value| value.to_str().ok());
@@ -387,6 +439,14 @@ async fn authenticated_control(
 /// there is no UI yet, so the headless service shows a session's PIN once its intent arrives
 /// (see `pin_display`).
 async fn show_pairing_code(State(routing): Routing, headers: HeaderMap) -> Response {
+    if headers
+        .get(HEADER_APP_INSTANCE_ID)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|caller| is_same_app_instance_id(&routing.app_info.app_instance_id, caller))
+    {
+        tracing::warn!("Rejecting self showPairingCode request");
+        return fail_response(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID);
+    }
     let host = request_host(&headers).unwrap_or_default();
     if !routing.allow_remote_show_pairing_code() {
         tracing::info!("show pairing code rejected (disabled) from {host}");
@@ -417,6 +477,10 @@ async fn trust(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if is_same_app_instance_id(&routing.app_info.app_instance_id, &app_instance_id) {
+        tracing::warn!("Rejecting self QR trust request from {app_instance_id}");
+        return fail_response(StandardErrorCode::TRUST_FAIL);
+    }
     let remote_address = extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|peer| peer.0.ip().to_string());
@@ -484,6 +548,16 @@ async fn trust(
         return fail_response(StandardErrorCode::TRUST_FAIL);
     }
 
+    let pre_registered = headers
+        .get(sync_info_header::HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|encoded| encoded.len() <= MAX_DISCOVERY_HEADER_BYTES)
+        .and_then(|encoded| sync_info_header::decode(encoded).ok());
+    if routing.is_self_pairing_peer(&app_instance_id, pre_registered.as_ref()) {
+        tracing::warn!("Rejecting QR trust request from same-machine peer {app_instance_id}");
+        return fail_response(StandardErrorCode::TRUST_FAIL);
+    }
+
     if let Err(e) = routing.secure_store.save_crypt_public_key(
         &app_instance_id,
         &trust_request.pairing_request.crypt_public_key,
@@ -508,11 +582,6 @@ async fn trust(
     let host = headers
         .get("crosspaste-host")
         .and_then(|value| value.to_str().ok());
-    let pre_registered = headers
-        .get(sync_info_header::HEADER)
-        .and_then(|value| value.to_str().ok())
-        .filter(|encoded| encoded.len() <= MAX_DISCOVERY_HEADER_BYTES)
-        .and_then(|encoded| sync_info_header::decode(encoded).ok());
     routing.trust_peer_from_pairing(
         &app_instance_id,
         host,
@@ -551,7 +620,11 @@ async fn telnet(State(routing): Routing, request: Request) -> Response {
             .get(HEADER_APP_INSTANCE_ID)
             .and_then(|id| id.to_str().ok())
             == Some(info.app_info.app_instance_id.as_str())
-        && info.app_info.app_instance_id != routing.app_info.app_instance_id
+        && !is_self_sync_info(
+            &routing.app_info.app_instance_id,
+            &routing.sync_info_factory.device_id(),
+            &info,
+        )
         && routing
             .secure_store
             .exist_crypt_public_key(&info.app_info.app_instance_id)
@@ -653,7 +726,8 @@ pub(crate) mod test_support {
             Box::new(move || interfaces.clone()),
         );
         let endpoint_info_factory =
-            EndpointInfoFactory::new(port_receiver, crate::platform_utils::platform().clone());
+            EndpointInfoFactory::new(port_receiver, crate::platform_utils::platform().clone())
+                .with_device_id(format!("device-{app_instance_id}"));
         let network_interface_service = Arc::new(network_interface_service);
         let sync_info_factory = Arc::new(SyncInfoFactory::new(
             app_info.clone(),
@@ -1622,5 +1696,226 @@ mod tests {
         );
 
         qr_service.stop();
+    }
+
+    #[tokio::test]
+    async fn rejects_self_heartbeat_show_pairing_code_and_qr_trust() {
+        let s = server().await;
+        let router = app(&s.fixture, &s.server_store);
+
+        let hb_req = axum::http::Request::get("/sync/heartbeat")
+            .header(HEADER_APP_INSTANCE_ID, SERVER_ID)
+            .header(HEADER_TARGET_APP_INSTANCE_ID, SERVER_ID)
+            .body(Body::empty())
+            .unwrap();
+        let hb_resp = router.clone().oneshot(hb_req).await.unwrap();
+        assert_eq!(hb_resp.status(), 400);
+        let hb_body = axum::body::to_bytes(hb_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let hb_fail: FailResponse = serde_json::from_slice(&hb_body).unwrap();
+        assert_eq!(
+            hb_fail.error_code,
+            StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID.code()
+        );
+
+        let show_req = axum::http::Request::get("/sync/showPairingCode")
+            .header(HEADER_APP_INSTANCE_ID, SERVER_ID)
+            .body(Body::empty())
+            .unwrap();
+        let show_resp = router.clone().oneshot(show_req).await.unwrap();
+        assert_eq!(show_resp.status(), 400);
+        let show_body = axum::body::to_bytes(show_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let show_fail: FailResponse = serde_json::from_slice(&show_body).unwrap();
+        assert_eq!(
+            show_fail.error_code,
+            StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID.code()
+        );
+
+        let trust_req = axum::http::Request::post("/sync/trust")
+            .header(HEADER_APP_INSTANCE_ID, SERVER_ID)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let trust_resp = router.oneshot(trust_req).await.unwrap();
+        assert_eq!(trust_resp.status(), 400);
+        let trust_body = axum::body::to_bytes(trust_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let trust_fail: FailResponse = serde_json::from_slice(&trust_body).unwrap();
+        assert_eq!(trust_fail.error_code, StandardErrorCode::TRUST_FAIL.code());
+    }
+
+    #[tokio::test]
+    async fn pairing_v3_commit_rejects_same_machine_peer_before_saving_key_but_allows_extension() {
+        use crosspaste_core::dto::pairing_v3::{PairingOfferV3, PairingProofResponseV3};
+        use crosspaste_core::dto::sync::EndpointInfo;
+        use crosspaste_core::platform::Platform;
+        use crosspaste_crypto::pairing::{PairingV3InitiatorEngine, Spake2PakeProvider};
+
+        use crate::net::client_api::pairing_v3::PairingV3ClientApi;
+        use crate::net::paste_client::PasteClient;
+        use crate::net::routing::pairing_v3::pairing_v3_routing_with_sync;
+        use crate::pairing::test_support::{Options, service as v3_service};
+
+        const LOCAL_ID: &str = "local-v3-acceptor";
+
+        let transport = Arc::new(PairingV3ClientApi::new(Arc::new(PasteClient::new(
+            LOCAL_ID.into(),
+            Arc::new(SecureStore::in_memory()),
+        ))));
+        let (pairing_v3, secure_io, key_pair) = v3_service(LOCAL_ID, Options::default(), transport);
+        let secure_store = Arc::new(SecureStore::new(key_pair, secure_io));
+        let fixture = test_support::fixture(LOCAL_ID, secure_store.clone());
+        let local_device_id = fixture.routing.sync_info_factory.device_id();
+        fixture.port.send_replace(13129);
+
+        let coordinator = Arc::new(PairingVersionCoordinator::new());
+        let routing = Arc::new(SyncRouting {
+            app_info: fixture.routing.app_info.clone(),
+            network_interface_service: fixture.routing.network_interface_service.clone(),
+            secure_store: fixture.routing.secure_store.clone(),
+            sync_info_factory: fixture.routing.sync_info_factory.clone(),
+            sync_manager: fixture.routing.sync_manager.clone(),
+            control_challenge_store: ControlChallengeStore::default(),
+            enable_remote_show_pairing_code: true,
+            config_manager: None,
+            acceptance_window: pairing_v3.acceptance_window().clone(),
+            show_pairing_code_tx: None,
+            qr_token_service: None,
+            qr_rate_limiter: None,
+            version_coordinator: Some(coordinator.clone()),
+            pairing_v3_service: Some(pairing_v3.clone()),
+            nearby_devices: None,
+        });
+        let router = pairing_v3_routing_with_sync(pairing_v3.clone(), coordinator, Some(routing));
+
+        let run_handshake = |router: Router,
+                             pairing_v3: Arc<PairingProtocolV3Service>,
+                             peer_id: String,
+                             peer_sync_info: SyncInfo| async move {
+            let peer_keys = Arc::new(SecureKeyPair::generate());
+            let mut initiator = PairingV3InitiatorEngine::new(
+                peer_id.clone(),
+                peer_keys,
+                Arc::new(Spake2PakeProvider::new()),
+            );
+            let intent = initiator.create_intent(LOCAL_ID, "Peer").unwrap();
+            let mut intent_req = axum::http::Request::post("/sync/pairing/v3/intent")
+                .header(HEADER_APP_INSTANCE_ID, &peer_id)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&intent).unwrap()))
+                .unwrap();
+            intent_req
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41001))));
+            let intent_resp = router.clone().oneshot(intent_req).await.unwrap();
+            assert_eq!(intent_resp.status(), 200);
+            let offer: PairingOfferV3 = serde_json::from_slice(
+                &axum::body::to_bytes(intent_resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            initiator.accept_offer(offer).unwrap();
+
+            let pin = pairing_v3
+                .session_store()
+                .subscribe_ui_sessions()
+                .borrow()
+                .iter()
+                .find(|s| s.peer_app_instance_id == peer_id)
+                .and_then(|s| s.pin.clone())
+                .expect("acceptor should display a PIN");
+            let proof = initiator.build_proof(&pin).unwrap();
+            let mut proof_req = axum::http::Request::post("/sync/pairing/v3/proof")
+                .header(HEADER_APP_INSTANCE_ID, &peer_id)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&proof).unwrap()))
+                .unwrap();
+            proof_req
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41002))));
+            let proof_resp = router.clone().oneshot(proof_req).await.unwrap();
+            assert_eq!(proof_resp.status(), 200);
+            let proof_reply: PairingProofResponseV3 = serde_json::from_slice(
+                &axum::body::to_bytes(proof_resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(initiator.verify_proof_response(&proof_reply).unwrap());
+
+            let commit = initiator.build_commit().unwrap();
+            let encoded_sync_info = sync_info_header::encode(&peer_sync_info).unwrap();
+            let mut commit_req = axum::http::Request::post("/sync/pairing/v3/commit")
+                .header(HEADER_APP_INSTANCE_ID, &peer_id)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(sync_info_header::HEADER, encoded_sync_info)
+                .body(Body::from(serde_json::to_vec(&commit).unwrap()))
+                .unwrap();
+            commit_req
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41003))));
+            router.oneshot(commit_req).await.unwrap()
+        };
+
+        let make_sync_info = |peer_id: &str, platform_name: &str| SyncInfo {
+            app_info: AppInfo {
+                app_instance_id: peer_id.into(),
+                app_version: "3.0.0".into(),
+                app_revision: "Unknown".into(),
+                user_name: "user".into(),
+                pairing_version: Some(3),
+            },
+            endpoint_info: EndpointInfo {
+                device_id: local_device_id.clone(),
+                device_name: "MacBook Pro".into(),
+                platform: Platform {
+                    name: platform_name.into(),
+                    arch: "aarch64".into(),
+                    bit_mode: 64,
+                    version: "27.2.1".into(),
+                },
+                port: 24188,
+                host_info_list: Vec::new(),
+            },
+        };
+
+        // 1. Same-machine desktop instance (different appInstanceId, identical deviceId) is
+        //    rejected BEFORE persisting any trusted key and cancels the active session.
+        let same_machine_id = "second-desktop-instance";
+        let resp = run_handshake(
+            router.clone(),
+            pairing_v3.clone(),
+            same_machine_id.into(),
+            make_sync_info(same_machine_id, Platform::MACOS),
+        )
+        .await;
+        assert_eq!(resp.status(), 400);
+        assert_eq!(
+            error_code(resp).await,
+            StandardErrorCode::PAIRING_IDENTITY_INVALID.code()
+        );
+        assert!(
+            !secure_store
+                .exist_crypt_public_key(same_machine_id)
+                .unwrap()
+        );
+        assert!(!pairing_v3.has_active_session(same_machine_id));
+
+        // 2. Same-machine browser extension remains exempt and commits successfully.
+        let extension_id = "same-machine-extension";
+        let ext_resp = run_handshake(
+            router,
+            pairing_v3,
+            extension_id.into(),
+            make_sync_info(extension_id, Platform::CHROME_EXTENSION),
+        )
+        .await;
+        assert_eq!(ext_resp.status(), 200);
+        assert!(secure_store.exist_crypt_public_key(extension_id).unwrap());
     }
 }

@@ -9,11 +9,13 @@
 use std::io::{self, BufRead, Write};
 
 use crosspaste_core::dto::pairing_v3::PairingV3ErrorCode::*;
+use crosspaste_core::dto::sync::SyncInfo;
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_crypto::pairing::PROTOCOL_VERSION;
 
 use crate::app_module::AppModule;
 use crate::config::DEFAULT_PORT;
+use crate::device::is_self_sync_info;
 use crate::net::HostAndPort;
 use crate::net::client_api::ClientApiError;
 use crate::pairing::protocol_service::{
@@ -64,6 +66,11 @@ pub async fn run_pair(app: &AppModule, to: &HostAndPort) -> Result<(), String> {
         .sync_info(to)
         .await
         .map_err(|e| format!("cannot reach {to}: {e:?}"))?;
+    validate_pair_target(
+        &app.app_info().app_instance_id,
+        &app.sync_manager().local_device_id(),
+        &peer,
+    )?;
     let peer_id = peer.app_info.app_instance_id;
     let device_name = peer.endpoint_info.device_name;
     // The peer's own claims, printed terminal-safe; the pairing itself uses them as sent.
@@ -102,6 +109,17 @@ pub async fn run_pair(app: &AppModule, to: &HostAndPort) -> Result<(), String> {
         }
     };
     pair_session(service, &session_id, &peer_name, to, read_pin).await
+}
+
+fn validate_pair_target(
+    local_app_instance_id: &str,
+    local_device_id: &str,
+    peer: &SyncInfo,
+) -> Result<(), String> {
+    if is_self_sync_info(local_app_instance_id, local_device_id, peer) {
+        return Err("cannot pair with this device".to_owned());
+    }
+    Ok(())
 }
 
 /// Kotlin `ShowPairingCodeResult`: a peer that refuses to show its code is not accepting
@@ -434,6 +452,68 @@ mod tests {
         assert!(error.contains("did not answer"), "{error}");
         assert_eq!(p.initiator_state(&session_id), Cancelled);
         assert_eq!(p.acceptor_card().unwrap().state, Cancelled);
+    }
+
+    #[test]
+    fn validate_pair_target_rejects_self_and_same_machine_but_allows_extension_and_remote() {
+        use crosspaste_core::app_info::AppInfo;
+        use crosspaste_core::dto::sync::EndpointInfo;
+        use crosspaste_core::platform::Platform;
+
+        let make_peer = |app_instance_id: &str, device_id: &str, platform_name: &str| SyncInfo {
+            app_info: AppInfo {
+                app_instance_id: app_instance_id.into(),
+                app_version: "3.0.0".into(),
+                app_revision: "Unknown".into(),
+                user_name: "user".into(),
+                pairing_version: Some(PROTOCOL_VERSION),
+            },
+            endpoint_info: EndpointInfo {
+                device_id: device_id.into(),
+                device_name: "MacBook Pro".into(),
+                platform: Platform {
+                    name: platform_name.into(),
+                    arch: "aarch64".into(),
+                    bit_mode: 64,
+                    version: "27.2.1".into(),
+                },
+                port: 13129,
+                host_info_list: Vec::new(),
+            },
+        };
+
+        assert!(
+            validate_pair_target(
+                "LOCAL-ID",
+                "HW-UUID",
+                &make_peer("local-id", "OTHER-HW", Platform::MACOS),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_pair_target(
+                "LOCAL-ID",
+                "HW-UUID",
+                &make_peer("SECOND-INSTANCE", "hw-uuid", Platform::MACOS),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_pair_target(
+                "LOCAL-ID",
+                "HW-UUID",
+                &make_peer("EXT-ID", "HW-UUID", Platform::CHROME_EXTENSION),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_pair_target(
+                "LOCAL-ID",
+                "HW-UUID",
+                &make_peer("REMOTE-ID", "REMOTE-HW", Platform::MACOS),
+            )
+            .is_ok()
+        );
     }
 
     #[tokio::test]

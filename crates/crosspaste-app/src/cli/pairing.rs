@@ -15,6 +15,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::config::{ConfigManager, ConfigValue};
+use crate::device::{is_same_app_instance_id, is_self_sync_info};
 use crate::net::HostAndPort;
 use crate::net::client_api::sync::SyncClientApi;
 use crate::net::mdns::MdnsDiscovery;
@@ -124,6 +125,11 @@ impl CliPairingService {
     }
 
     pub fn block_device(&self, app_instance_id: &str) -> BlockOutcome {
+        if is_same_app_instance_id(&self.local_app_instance_id, app_instance_id) {
+            return BlockOutcome::NotFound(format!(
+                "Device {app_instance_id} is this device and cannot be blocked."
+            ));
+        }
         if self.find_runtime_info(app_instance_id).is_some() {
             return BlockOutcome::AlreadyPaired(format!(
                 "Device {app_instance_id} is paired; remove it before blocking."
@@ -223,6 +229,9 @@ impl CliPairingService {
     }
 
     pub async fn initiate(&self, app_instance_id: &str) -> InitiateOutcome {
+        if is_same_app_instance_id(&self.local_app_instance_id, app_instance_id) {
+            return InitiateOutcome::DeviceNotFound("Cannot pair with this device itself.".into());
+        }
         let _guard = self.initiate_lock.lock().await;
         self.evict_expired_sessions();
 
@@ -824,11 +833,12 @@ impl CliPairingService {
                 .map(|info| info.app_info.app_instance_id)
                 .collect();
 
+        let local_device_id = self.sync_manager.local_device_id();
         let mut list: Vec<SyncInfo> = discovered
             .into_values()
             .filter(|info| {
                 let id = &info.app_info.app_instance_id;
-                id != &self.local_app_instance_id
+                !is_self_sync_info(&self.local_app_instance_id, &local_device_id, info)
                     && !paired_ids.contains(id)
                     && !blacklisted_ids.contains(id)
             })

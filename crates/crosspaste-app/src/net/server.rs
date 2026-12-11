@@ -532,7 +532,8 @@ mod tests {
             interfaces,
             Arc::new(SyncInfoFactory::new(
                 create_app_info(INITIATOR_ID.into()),
-                EndpointInfoFactory::new(port_rx, platform().clone()),
+                EndpointInfoFactory::new(port_rx, platform().clone())
+                    .with_device_id(format!("device-{INITIATOR_ID}")),
             )),
         ));
         let transport = Arc::new(
