@@ -388,10 +388,10 @@ These items from `#163` are independent of OSS/signing and can be executed at an
 
 ### 7.2 Linux GNOME Wayland & Pure X11 Sessions
 
-KDE Plasma Wayland + XWayland has already been verified on physical Ubuntu 24.04 (`docs/rewrite/verification.md`). Remaining session matrix:
+KDE Plasma Wayland + XWayland (2026-12-08) and GNOME Wayland + Pure X11 (2026-12-11) have all been verified on physical Ubuntu 24.04 (`docs/rewrite/verification.md`):
 
-- [ ] **GNOME Wayland**: Clipboard capture/write (`zwlr-data-control-v1` / GTK fallback), Search & Main window focus/dismiss, AppIndicator tray menu, global shortcuts (`xdg-desktop-portal` GlobalShortcuts), paste simulation / clipboard fallback, HiDPI scaling, CJK IME.
-- [ ] **Pure X11**: Clipboard capture/write (`x11rb`), `XTEST` auto-paste with focus restoration, global hotkey grabs & conflict detection, tray menu, HiDPI scaling, CJK IME.
+- [x] **GNOME Wayland**: Clipboard capture/write (`zwlr-data-control-v1` → XWayland X11 `XFixes` fallback, including native Wayland GTK4 copies via Mutter bridge), Search & Main window focus/dismiss, AppIndicator tray menu, global shortcuts (`xdg-desktop-portal` GlobalShortcuts graceful degradation on GNOME 46), paste simulation / clipboard fallback, HiDPI scaling (`1.0 → 2.0 → 1.0`), CJK IME (`ibus-libpinyin`).
+- [x] **Pure X11**: Clipboard capture/write (`x11rb` XFixes), `XTEST` auto-paste with `_NET_ACTIVE_WINDOW` focus restoration (and `conn.sync()` fix preventing stuck `Ctrl+V` keys), global hotkey grabs & `BadAccess` conflict detection, AppIndicator tray menu, HiDPI scaling (`1.0 → 2.0 → 1.0`), CJK IME (`ibus-libpinyin`).
 
 ### 7.3 Explicit Scope Exclusion: Chrome / Browser Extension
 
