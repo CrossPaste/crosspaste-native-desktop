@@ -1262,7 +1262,10 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> gtk4::Box {
     );
 
     // Left column: inline-editable Title + Relative Time
-    let left_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    let left_col = gtk4::Box::new(
+        gtk4::Orientation::Vertical,
+        ctx.metrics.card_title_spacing(),
+    );
     left_col.set_hexpand(true);
     left_col.set_valign(gtk4::Align::Center);
 

@@ -42,8 +42,8 @@ Every item in the bottom horizontal search strip renders as a square card (`card
 - **Foreground text color**: Computed automatically for contrast against the header background (`ColorAccessibility.getBestTextColor()`).
 - **Layout (`padding(start = 16)`)**:
   - Left column (`weight(1f)`, vertically centered):
-    - **Title**: `userEditName ?: localizedTypeName` (`sidePasteTitleTextStyle`, 1 line, ellipsis, tooltip on overflow). Clicking enters **inline single-line text editing** (auto-focused, select-all; `Enter` or blur commits via CAS `TitleEditCommitter`; blank reverts).
-    - **Relative time**: `DateUtils.getRelativeTime(createTime)` (`sidePasteTimeTextStyle`, `12 pt` light), refreshed on window show without republishing history.
+    - **Title**: `userEditName ?: localizedTypeName` (`sidePasteTitleTextStyle`, `15 pt` medium at default `60 pt` header height, scaled proportionally with `cardTitleHeight`; 1 line, ellipsis, tooltip on overflow). Clicking enters **inline single-line text editing** (auto-focused, select-all; `Enter` or blur commits via CAS `TitleEditCommitter`; blank reverts).
+    - **Relative time**: `DateUtils.getRelativeTime(createTime)` (`sidePasteTimeTextStyle`, `12 pt` light at default `60 pt` header height, scaled proportionally with `cardTitleHeight`), refreshed on window show without republishing history.
   - Right (`SidePasteTypeIconView`): cached source app icon, falling back to the paste type icon.
 
 ## Content Area (`SidePreviewView.kt`, Height = `cardSize - cardTitleHeight`, Default `192`)

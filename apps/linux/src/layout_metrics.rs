@@ -17,6 +17,15 @@ pub const TAG_CHIP_HEIGHT: i32 = 32;
 pub const TAG_ADD_CHIP_MIN_WIDTH: i32 = 44;
 /// Standard outer/inter-card spacing (`AppUISize.medium` = 16 dp).
 pub const SEARCH_WINDOW_PADDING: i32 = 16;
+/// Default square card size at `DEFAULT_SEARCH_WINDOW_HEIGHT` (`332 - 64 - 16 = 252`).
+pub const DEFAULT_CARD_SIZE: f32 =
+    (DEFAULT_SEARCH_WINDOW_HEIGHT as i32 - TOP_BAR_HEIGHT - SEARCH_WINDOW_PADDING) as f32;
+/// Default card header title font size at `DEFAULT_SEARCH_WINDOW_HEIGHT` (`15 px`).
+pub const DEFAULT_CARD_TITLE_FONT_SIZE: f32 = 15.0;
+/// Default card header relative-time font size at `DEFAULT_SEARCH_WINDOW_HEIGHT` (`12 px`).
+pub const DEFAULT_CARD_TIME_FONT_SIZE: f32 = 12.0;
+/// Default vertical spacing between card title and relative time (`2 px`).
+pub const DEFAULT_CARD_TITLE_SPACING: f32 = 2.0;
 /// Kotlin `DesktopAppSize.SIDE_TITLE_HEIGHT_RATIO` (60 / 252).
 const SIDE_TITLE_HEIGHT_RATIO: f32 = 60.0 / 252.0;
 /// Maximum fraction of `card_size` a top-right source icon may occupy so wide/panoramic icons
@@ -72,6 +81,33 @@ impl SearchWindowMetrics {
     /// Horizontal stride between consecutive cards (`card_size + padding`).
     pub fn card_stride(&self) -> i32 {
         self.card_size + self.padding
+    }
+
+    /// Proportional scale factor for card header typography relative to the default `252 px` card.
+    pub fn card_title_scale(&self) -> f32 {
+        (self.card_size as f32) / DEFAULT_CARD_SIZE
+    }
+
+    /// Card header title font size in logical pixels, scaled proportionally with `card_title_height`.
+    pub fn card_title_font_size(&self) -> f32 {
+        DEFAULT_CARD_TITLE_FONT_SIZE * self.card_title_scale()
+    }
+
+    /// Card header relative-time font size in logical pixels, scaled proportionally with `card_title_height`.
+    pub fn card_time_font_size(&self) -> f32 {
+        DEFAULT_CARD_TIME_FONT_SIZE * self.card_title_scale()
+    }
+
+    /// Vertical spacing between card header title and relative time in logical pixels.
+    pub fn card_title_spacing(&self) -> i32 {
+        (DEFAULT_CARD_TITLE_SPACING * self.card_title_scale())
+            .round()
+            .max(1.0) as i32
+    }
+
+    /// Minimum height for the inline card-title `GtkEntry` so scaled text never clips.
+    pub fn card_title_entry_min_height(&self) -> i32 {
+        (self.card_title_font_size() * 1.6).round().max(16.0) as i32
     }
 
     /// Number of cards visible in a viewport of `viewport_width` logical pixels.
@@ -381,6 +417,29 @@ mod tests {
         assert_eq!(max_m.window_height, 420);
         assert_eq!(max_m.card_size, 340);
         assert_eq!(max_m.card_title_height + max_m.card_content_height, 340);
+    }
+
+    #[test]
+    fn card_title_typography_scales_proportionally_with_search_height() {
+        let def = SearchWindowMetrics::default();
+        assert!((def.card_title_font_size() - 15.0).abs() < 1e-4);
+        assert!((def.card_time_font_size() - 12.0).abs() < 1e-4);
+        assert_eq!(def.card_title_spacing(), 2);
+        assert_eq!(def.card_title_entry_min_height(), 24);
+
+        let min_m = SearchWindowMetrics::from_height(MIN_SEARCH_WINDOW_HEIGHT);
+        let min_scale = 170.0_f32 / 252.0_f32;
+        assert!((min_m.card_title_font_size() - 15.0 * min_scale).abs() < 1e-4);
+        assert!((min_m.card_time_font_size() - 12.0 * min_scale).abs() < 1e-4);
+        assert_eq!(min_m.card_title_spacing(), 1);
+        assert_eq!(min_m.card_title_entry_min_height(), 16);
+
+        let max_m = SearchWindowMetrics::from_height(MAX_SEARCH_WINDOW_HEIGHT);
+        let max_scale = 340.0_f32 / 252.0_f32;
+        assert!((max_m.card_title_font_size() - 15.0 * max_scale).abs() < 1e-4);
+        assert!((max_m.card_time_font_size() - 12.0 * max_scale).abs() < 1e-4);
+        assert_eq!(max_m.card_title_spacing(), 3);
+        assert_eq!(max_m.card_title_entry_min_height(), 32);
     }
 
     #[test]

@@ -2294,6 +2294,31 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(frame, NSRect(x: 1440, y: 0, width: 1920, height: 332))
     }
 
+    func testSearchWindowMetricsScaleCardTitleAndTimeTypographyProportionally() {
+        let defaults = SearchWindowMetrics()
+        XCTAssertEqual(defaults.cardTitleFontSize, 15, accuracy: 0.01)
+        XCTAssertEqual(defaults.cardTimeFontSize, 12, accuracy: 0.01)
+        XCTAssertEqual(defaults.cardTitleSpacing, 2, accuracy: 0.01)
+        XCTAssertEqual(defaults.cardTitleEditorHeight, 21, accuracy: 0.01)
+
+        for height in [SearchWindowMetrics.minHeight, 290, SearchWindowMetrics.defaultHeight, 380, SearchWindowMetrics.maxHeight] {
+            let m = SearchWindowMetrics(searchWindowHeight: height)
+            let expectedScale = m.cardTitleHeight / SearchWindowMetrics.defaultCardTitleHeight
+            XCTAssertEqual(m.cardTitleFontSize, 15 * expectedScale, accuracy: 0.01)
+            XCTAssertEqual(m.cardTimeFontSize, 12 * expectedScale, accuracy: 0.01)
+            XCTAssertEqual(m.cardTitleSpacing, 2 * expectedScale, accuracy: 0.01)
+            XCTAssertGreaterThan(m.cardTitleEditorHeight, m.cardTitleFontSize)
+            XCTAssertLessThan(m.cardTitleEditorHeight + m.cardTimeFontSize, m.cardTitleHeight)
+        }
+
+        let tall = SearchWindowMetrics(searchWindowHeight: SearchWindowMetrics.maxHeight)
+        XCTAssertEqual(tall.cardTitleFontSize, 15 * (340.0 / 252.0), accuracy: 0.01)
+        XCTAssertEqual(tall.cardTimeFontSize, 12 * (340.0 / 252.0), accuracy: 0.01)
+        XCTAssertGreaterThan(tall.cardTitleFontSize, defaults.cardTitleFontSize)
+        XCTAssertGreaterThan(tall.cardTimeFontSize, defaults.cardTimeFontSize)
+        XCTAssertGreaterThan(tall.cardTitleEditorHeight, defaults.cardTitleEditorHeight)
+    }
+
     @MainActor
     func testHistoryStoreFiltersByKindAndTagOpensDetailAndDeletesPaste() async throws {
         let host = FakeAppHost()
@@ -4012,6 +4037,95 @@ final class CrossPasteTests: XCTestCase {
 
         let centerAlpha: CGFloat = rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2)?.alphaComponent ?? 0.0
         XCTAssertGreaterThan(centerAlpha, 0.9)
+    }
+
+    @MainActor
+    func testPasteCardRowViewScalesTitleAndTimeInkHeightWithSearchWindowHeight() throws {
+        _ = NSApplication.shared
+
+        func measureHeaderTextInkSpanPt(searchWindowHeight: CGFloat) -> CGFloat? {
+            let metrics = SearchWindowMetrics(searchWindowHeight: searchWindowHeight)
+            var card = makeCard(id: 99, preview: "#112233")
+            card.kind = .color
+            card.colorArgb = Int32(bitPattern: 0xFF11_2233)
+            card.title = "MMMM"
+
+            let view = PasteCardRowView(
+                card: card,
+                index: 0,
+                metrics: metrics,
+                isSelected: false,
+                showTop9: false,
+                relativeTime: "88m ago",
+                tags: [],
+                onSelect: {},
+                onDoubleTap: {},
+                onCopy: {},
+                onPaste: { _ in },
+                onOpenDetail: {},
+                onToggleTag: { _ in },
+                onDelete: {}
+            )
+
+            let size = NSSize(width: metrics.cardSize, height: metrics.cardSize)
+            let window = NSWindow(
+                contentRect: NSRect(origin: NSPoint(x: -2000, y: -2000), size: size),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.appearance = NSAppearance(named: .aqua)
+            window.isOpaque = false
+            window.backgroundColor = .clear
+
+            let hosting = NSHostingView(rootView: view)
+            hosting.frame = NSRect(origin: .zero, size: size)
+            window.contentView = hosting
+            window.layoutIfNeeded()
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+            guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+                return nil
+            }
+            hosting.cacheDisplay(in: hosting.bounds, to: rep)
+
+            let scaleX = CGFloat(rep.pixelsWide) / size.width
+            let scaleY = CGFloat(rep.pixelsHigh) / size.height
+            let headerMaxPy = min(rep.pixelsHigh - 1, Int((metrics.cardTitleHeight * scaleY).rounded(.down)))
+            let bgX = Int((12.0 * scaleX).rounded())
+            let bgY = max(2, Int((4.0 * scaleY).rounded()))
+            guard let bg = rep.colorAt(x: bgX, y: bgY)?.usingColorSpace(.sRGB) else {
+                return nil
+            }
+
+            let minScanX = Int((16.0 * scaleX).rounded())
+            let maxScanX = min(rep.pixelsWide - 1, Int((metrics.cardSize * 0.50 * scaleX).rounded()))
+            var minInkY = Int.max
+            var maxInkY = Int.min
+            for y in 2..<headerMaxPy {
+                for x in minScanX..<maxScanX {
+                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    let diff = abs(c.redComponent - bg.redComponent)
+                        + abs(c.greenComponent - bg.greenComponent)
+                        + abs(c.blueComponent - bg.blueComponent)
+                    if diff > 0.25 {
+                        minInkY = min(minInkY, y)
+                        maxInkY = max(maxInkY, y)
+                    }
+                }
+            }
+            guard maxInkY > minInkY else { return nil }
+            return CGFloat(maxInkY - minInkY + 1) / scaleY
+        }
+
+        let defaultSpan = try XCTUnwrap(measureHeaderTextInkSpanPt(searchWindowHeight: SearchWindowMetrics.defaultHeight))
+        let tallSpan = try XCTUnwrap(measureHeaderTextInkSpanPt(searchWindowHeight: SearchWindowMetrics.maxHeight))
+        XCTAssertGreaterThan(
+            tallSpan,
+            defaultSpan * 1.25,
+            "Tall search window (\(tallSpan)pt) should render title+time ink proportionally larger than default (\(defaultSpan)pt)"
+        )
     }
 
     // MARK: - SourceIconCropper (Kotlin AppSourceIconAlphaTrim / Crop / Trim parity)

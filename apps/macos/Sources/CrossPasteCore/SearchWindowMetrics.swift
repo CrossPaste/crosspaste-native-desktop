@@ -13,6 +13,11 @@ public struct SearchWindowMetrics: Equatable, Sendable {
     public static let topBarHeight: CGFloat = 64
     public static let padding: CGFloat = 16
     public static let sideTitleHeightRatio: CGFloat = 60.0 / 252.0
+    public static let defaultCardSize: CGFloat = defaultHeight - topBarHeight - padding
+    public static let defaultCardTitleHeight: CGFloat = defaultCardSize * sideTitleHeightRatio
+    public static let defaultCardTitleFontSize: CGFloat = 15
+    public static let defaultCardTimeFontSize: CGFloat = 12
+    public static let defaultCardTitleSpacing: CGFloat = 2
     public static let cardCornerRadius: CGFloat = 10
     public static let selectionBorderWidth: CGFloat = 3
     public static let bottomBarHeight: CGFloat = 60
@@ -30,6 +35,10 @@ public struct SearchWindowMetrics: Equatable, Sendable {
     public let cardSize: CGFloat
     public let cardTitleHeight: CGFloat
     public let cardContentHeight: CGFloat
+    public let cardTitleFontSize: CGFloat
+    public let cardTimeFontSize: CGFloat
+    public let cardTitleSpacing: CGFloat
+    public let cardTitleEditorHeight: CGFloat
 
     public static func clampHeight(_ height: CGFloat) -> CGFloat {
         min(max(height, Self.minHeight), Self.maxHeight)
@@ -41,6 +50,11 @@ public struct SearchWindowMetrics: Equatable, Sendable {
         self.cardSize = clamped - Self.topBarHeight - Self.padding
         self.cardTitleHeight = self.cardSize * Self.sideTitleHeightRatio
         self.cardContentHeight = self.cardSize - self.cardTitleHeight
+        let titleScale = self.cardTitleHeight / Self.defaultCardTitleHeight
+        self.cardTitleFontSize = Self.defaultCardTitleFontSize * titleScale
+        self.cardTimeFontSize = Self.defaultCardTimeFontSize * titleScale
+        self.cardTitleSpacing = Self.defaultCardTitleSpacing * titleScale
+        self.cardTitleEditorHeight = (self.cardTitleFontSize * 1.4).rounded(.up)
     }
 
     /// Computes the bottom-docked, full-width frame on the active screen in AppKit coordinates
