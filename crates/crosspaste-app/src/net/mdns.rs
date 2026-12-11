@@ -658,19 +658,47 @@ impl Presence {
         self.local_addresses = local_addresses;
     }
 
-    fn is_local_endpoint(&self, info: &SyncInfo, addresses: &[IpAddr]) -> bool {
+    /// Filters out any candidate IP that collides with this instance's own `(ip, port)` listener
+    /// (for example, an overlapping container/VM bridge IP like `docker0` `172.17.0.1` on the
+    /// default port). Returns `None` only when the record has no remaining non-local candidate.
+    fn strip_local_endpoints(
+        &self,
+        info: &SyncInfo,
+        addresses: Vec<IpAddr>,
+    ) -> Option<(SyncInfo, Vec<IpAddr>)> {
         if self.local_port == 0 || info.endpoint_info.port != i32::from(self.local_port) {
-            return false;
+            return Some((info.clone(), addresses));
         }
-        let is_local_ip = |ip: IpAddr| ip.is_loopback() || self.local_addresses.contains(&ip);
-        let resolved_matches = addresses.iter().copied().any(is_local_ip);
-        let advertised_matches = info
+        let is_local_ip = |ip: IpAddr| {
+            let canonical = ip.to_canonical();
+            canonical.is_loopback() || self.local_addresses.contains(&canonical)
+        };
+        let had_resolved_addresses = !addresses.is_empty();
+        let filtered_addresses: Vec<IpAddr> = addresses
+            .into_iter()
+            .filter(|ip| !is_local_ip(*ip))
+            .collect();
+        if had_resolved_addresses && filtered_addresses.is_empty() {
+            return None;
+        }
+        let had_advertised_hosts = !info.endpoint_info.host_info_list.is_empty();
+        let filtered_hosts: Vec<_> = info
             .endpoint_info
             .host_info_list
             .iter()
-            .filter_map(|host| host.host_address.parse::<IpAddr>().ok())
-            .any(is_local_ip);
-        resolved_matches || advertised_matches
+            .filter(|host| {
+                host.host_address
+                    .parse::<IpAddr>()
+                    .map_or(true, |ip| !is_local_ip(ip))
+            })
+            .cloned()
+            .collect();
+        if !had_resolved_addresses && had_advertised_hosts && filtered_hosts.is_empty() {
+            return None;
+        }
+        let mut filtered_info = info.clone();
+        filtered_info.endpoint_info.host_info_list = filtered_hosts;
+        Some((filtered_info, filtered_addresses))
     }
 
     fn handle(&mut self, event: ServiceEvent) {
@@ -692,9 +720,7 @@ impl Presence {
         info: &SyncInfo,
         addresses: Vec<IpAddr>,
     ) -> bool {
-        if is_self_sync_info(&self.local_id, &self.local_device_id, info)
-            || self.is_local_endpoint(info, &addresses)
-        {
+        if is_self_sync_info(&self.local_id, &self.local_device_id, info) {
             tracing::debug!(
                 peer = ?info.app_info.app_instance_id,
                 device_id = ?info.endpoint_info.device_id,
@@ -703,7 +729,17 @@ impl Presence {
             );
             return false;
         }
-        let peer = &info.app_info.app_instance_id;
+        let Some((filtered_info, filtered_addresses)) = self.strip_local_endpoints(info, addresses)
+        else {
+            tracing::debug!(
+                peer = ?info.app_info.app_instance_id,
+                device_id = ?info.endpoint_info.device_id,
+                port = info.endpoint_info.port,
+                "Ignoring CrossPaste mDNS advertisement pointing only to local endpoint",
+            );
+            return false;
+        };
+        let peer = &filtered_info.app_info.app_instance_id;
         let key = name.to_ascii_lowercase();
         let previous = self.by_service.shift_remove(&key);
         let peer = peer.clone();
@@ -711,8 +747,8 @@ impl Presence {
             key,
             ServiceRecord {
                 fullname: name.to_owned(),
-                sync_info: info.clone(),
-                addresses,
+                sync_info: filtered_info,
+                addresses: filtered_addresses,
             },
         );
         if let Some(previous) =
@@ -1239,5 +1275,64 @@ mod tests {
             vec!["192.168.0.121".parse().unwrap()],
         ));
         assert!(snapshot.borrow().contains_key("remote-peer"));
+    }
+
+    #[test]
+    fn preserves_remote_peer_with_overlapping_local_bridge_ip_on_same_port() {
+        let (_, base) = kotlin_advertisement();
+        let (nearby, snapshot) = watch::channel(BTreeMap::new());
+        let mut presence = Presence::new("local-instance".into(), "local-device".into(), nearby);
+        presence.set_local_endpoint(
+            13129,
+            [
+                "192.168.0.106".parse().unwrap(),
+                "172.17.0.1".parse().unwrap(),
+            ]
+            .into_iter()
+            .collect(),
+        );
+
+        let mut remote = base;
+        remote.app_info.app_instance_id = "remote-peer".into();
+        remote.endpoint_info.device_id = "remote-device".into();
+        remote.endpoint_info.port = 13129;
+        remote.endpoint_info.host_info_list = vec![
+            HostInfo {
+                network_prefix_length: 24,
+                host_address: "192.168.0.121".into(),
+                last_seen: 0,
+            },
+            HostInfo {
+                network_prefix_length: 16,
+                host_address: "172.17.0.1".into(),
+                last_seen: 0,
+            },
+        ];
+
+        assert!(presence.resolved_with_addresses(
+            "svc-remote-lan",
+            &remote,
+            vec![
+                "192.168.0.121".parse().unwrap(),
+                "172.17.0.1".parse().unwrap(),
+            ],
+        ));
+        let discovered = snapshot.borrow().get("remote-peer").unwrap().clone();
+        let hosts: Vec<&str> = discovered
+            .endpoint_info
+            .host_info_list
+            .iter()
+            .map(|h| h.host_address.as_str())
+            .collect();
+        assert_eq!(hosts, vec!["192.168.0.121"]);
+        let (_, addrs) = presence.refresh_payload("remote-peer").unwrap();
+        assert_eq!(addrs, vec!["192.168.0.121".parse::<IpAddr>().unwrap()]);
+
+        // A record whose resolved addresses are exclusively local on our listening port is dropped.
+        assert!(!presence.resolved_with_addresses(
+            "svc-remote-bridge-only",
+            &remote,
+            vec!["172.17.0.1".parse().unwrap()],
+        ));
     }
 }

@@ -149,6 +149,12 @@ impl SyncResolver {
         self.secure_store.exist_crypt_public_key(app_instance_id)
     }
 
+    /// Revokes any persisted pairing key and cached cipher for `app_instance_id` without
+    /// sending a removal notice to the peer.
+    pub fn revoke_peer_key(&self, app_instance_id: &str) -> Result<()> {
+        self.secure_store.delete_crypt_public_key(app_instance_id)
+    }
+
     /// Acquires the per-peer mutex that serializes resolve passes and endpoint writes
     /// for `app_instance_id`.
     pub async fn lock_device(&self, app_instance_id: &str) -> tokio::sync::MutexGuard<'_, ()> {

@@ -324,6 +324,15 @@ impl SyncManager {
                             self.sync_resolver
                                 .ws_sessions()
                                 .close_peer(&info.app_instance_id);
+                            if let Err(e) =
+                                self.sync_resolver.revoke_peer_key(&info.app_instance_id)
+                            {
+                                tracing::error!(
+                                    peer = %info.app_instance_id,
+                                    "failed to revoke stale self-device trust key: {e}"
+                                );
+                                continue;
+                            }
                             if let Err(e) = self
                                 .sync_runtime_info_dao
                                 .delete_sync_runtime_info(&info.app_instance_id)
@@ -1630,8 +1639,29 @@ mod tests {
                     .is_none()
             );
 
-            // 3. Stale self rows already present in SQLite are purged on start and never get
-            //    handlers or appear in real_time_sync_runtime_infos.
+            // 3. Stale self rows already present in SQLite (including any persisted trust key and
+            //    cached cipher for a same-machine instance) are purged on start, never get
+            //    handlers, and never appear in real_time_sync_runtime_infos.
+            let same_machine_keys = crosspaste_crypto::SecureKeyPair::generate();
+            desktop
+                .secure_store
+                .save_crypt_public_key(
+                    "other-instance",
+                    &same_machine_keys.crypt_public_key_bytes(),
+                )
+                .unwrap();
+            assert!(
+                desktop
+                    .secure_store
+                    .get_message_processor("other-instance")
+                    .is_ok()
+            );
+            let remote_keys = crosspaste_crypto::SecureKeyPair::generate();
+            desktop
+                .secure_store
+                .save_crypt_public_key("remote-peer", &remote_keys.crypt_public_key_bytes())
+                .unwrap();
+
             desktop
                 .dao
                 .insert_or_update_sync_info(&self_by_id, None)
@@ -1658,10 +1688,26 @@ mod tests {
                         .get_sync_runtime_info("other-instance")
                         .unwrap()
                         .is_none()
+                    && !desktop
+                        .secure_store
+                        .exist_crypt_public_key("other-instance")
+                        .unwrap()
                     && manager.get_sync_handler("remote-peer").is_some()
             })
             .await;
 
+            assert!(
+                desktop
+                    .secure_store
+                    .get_message_processor("other-instance")
+                    .is_err()
+            );
+            assert!(
+                desktop
+                    .secure_store
+                    .exist_crypt_public_key("remote-peer")
+                    .unwrap()
+            );
             assert!(manager.get_sync_handler("desktop").is_none());
             assert!(manager.get_sync_handler("other-instance").is_none());
             let published_ids: Vec<String> = manager

@@ -72,6 +72,14 @@ async fn intent(
     let Some(intent) = receive_json::<PairingIntentV3>(&headers, &body) else {
         return refused(PairingV3ErrorCode::PairingIdentityInvalid);
     };
+    if state
+        .sync_routing
+        .as_ref()
+        .is_some_and(|sync_routing| sync_routing.is_self_pairing_peer(&caller, None))
+    {
+        tracing::warn!("Rejecting pairing v3 intent from same-machine peer {caller}");
+        return refused(PairingV3ErrorCode::PairingIdentityInvalid);
+    }
     // The IP only: Kotlin uses `origin.remoteAddress`, never a reverse lookup.
     let remote_address = peer.ip().to_string();
     let _peer_guard = state.version_coordinator.lock_peer(&caller).await;
@@ -112,6 +120,32 @@ async fn commit(
     let Some(commit) = receive_json::<PairingCommitV3>(&headers, &body) else {
         return refused(PairingV3ErrorCode::PairingProofInvalid);
     };
+    let client_sync_info = headers
+        .get(sync_info_header::HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|encoded| encoded.len() <= MAX_SYNC_INFO_HEADER_BYTES)
+        .and_then(|encoded| match sync_info_header::decode(encoded) {
+            Ok(info) => Some(info),
+            Err(e) => {
+                tracing::warn!("Failed to parse {} header: {e:?}", sync_info_header::HEADER);
+                None
+            }
+        });
+    if state.sync_routing.as_ref().is_some_and(|sync_routing| {
+        sync_routing.is_self_pairing_peer(&caller, client_sync_info.as_ref())
+    }) {
+        tracing::warn!("Rejecting pairing v3 commit from same-machine peer {caller}");
+        let _ = state
+            .service
+            .handle_cancel(
+                &PairingCancelV3 {
+                    session_id: commit.session_id.clone(),
+                },
+                &caller,
+            )
+            .await;
+        return refused(PairingV3ErrorCode::PairingIdentityInvalid);
+    }
     let result = state.service.handle_commit(&commit, &caller).await;
     if result.is_ok() {
         tracing::info!("pairing v3 commit accepted, trusting {caller}");
@@ -119,20 +153,6 @@ async fn commit(
             let remote_address = extensions
                 .get::<ConnectInfo<SocketAddr>>()
                 .map(|peer| peer.0.ip().to_string());
-            let client_sync_info = headers
-                .get(sync_info_header::HEADER)
-                .and_then(|value| value.to_str().ok())
-                .filter(|encoded| encoded.len() <= MAX_SYNC_INFO_HEADER_BYTES)
-                .and_then(|encoded| match sync_info_header::decode(encoded) {
-                    Ok(info) => Some(info),
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to parse {} header: {e:?}",
-                            sync_info_header::HEADER
-                        );
-                        None
-                    }
-                });
             sync_routing.trust_peer_from_pairing(
                 &caller,
                 remote_address.as_deref(),
