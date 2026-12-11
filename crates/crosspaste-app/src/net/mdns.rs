@@ -17,6 +17,7 @@ use tokio::task::JoinHandle;
 use super::network_interface::{NetworkInterfaceInfo, NetworkInterfaceService};
 use super::sync_info_factory::SyncInfoFactory;
 use crate::config::{AppConfig, ConfigManager};
+use crate::device::{is_same_app_instance_id, is_self_sync_info};
 use crate::sync::sync_manager::SyncManager;
 
 const SERVICE_TYPE: &str = "_crosspasteService._tcp.local.";
@@ -125,7 +126,7 @@ impl MdnsDiscovery {
     /// (matching Kotlin `DesktopPasteBonjourService.refreshTarget`). Throttled inside the
     /// discovery loop so bursts do not flood the LAN.
     pub fn refresh_target(&self, app_instance_id: &str, _host_info_list: &[HostInfo]) {
-        if app_instance_id.is_empty() || app_instance_id == self.local_id {
+        if app_instance_id.is_empty() || is_same_app_instance_id(&self.local_id, app_instance_id) {
             return;
         }
         if let Some(tx) = self
@@ -221,7 +222,7 @@ async fn run(
     network_rx.borrow_and_update();
     let mut network_rx_open = true;
     let mut network_debounce_deadline: Option<tokio::time::Instant> = None;
-    let mut presence = Presence::new(local_id, nearby);
+    let mut presence = Presence::new(local_id, sync_info.device_id(), nearby);
     let mut active: Option<ActiveDiscovery> = None;
     let mut search_deadline: Option<tokio::time::Instant> = None;
     let mut device_resolve_throttle: HashMap<String, tokio::time::Instant> = HashMap::new();
@@ -474,6 +475,13 @@ async fn reconcile_discovery(
             .await;
         match ActiveDiscovery::start(selected, &local) {
             Ok(started) => {
+                let local_port = u16::try_from(local.endpoint_info.port).unwrap_or(0);
+                let local_addresses = started
+                    .interfaces
+                    .iter()
+                    .filter_map(|iface| iface.host_address.parse::<IpAddr>().ok())
+                    .collect();
+                presence.set_local_endpoint(local_port, local_addresses);
                 *active = Some(started);
                 active_tx.send_replace(true);
                 generation_tx.send_modify(|g| *g = g.wrapping_add(1));
@@ -602,6 +610,9 @@ struct ServiceRecord {
 
 struct Presence {
     local_id: String,
+    local_device_id: String,
+    local_port: u16,
+    local_addresses: HashSet<IpAddr>,
     // In resolution order, so the newest active service supplies metadata while older active
     // records for the same peer still contribute their distinct IPv4 host addresses.
     by_service: IndexMap<String, ServiceRecord>,
@@ -627,12 +638,39 @@ impl Presence {
         }
     }
 
-    fn new(local_id: String, nearby: watch::Sender<NearbySnapshot>) -> Self {
+    fn new(
+        local_id: String,
+        local_device_id: String,
+        nearby: watch::Sender<NearbySnapshot>,
+    ) -> Self {
         Self {
             local_id,
+            local_device_id,
+            local_port: 0,
+            local_addresses: HashSet::new(),
             by_service: IndexMap::new(),
             nearby,
         }
+    }
+
+    fn set_local_endpoint(&mut self, local_port: u16, local_addresses: HashSet<IpAddr>) {
+        self.local_port = local_port;
+        self.local_addresses = local_addresses;
+    }
+
+    fn is_local_endpoint(&self, info: &SyncInfo, addresses: &[IpAddr]) -> bool {
+        if self.local_port == 0 || info.endpoint_info.port != i32::from(self.local_port) {
+            return false;
+        }
+        let is_local_ip = |ip: IpAddr| ip.is_loopback() || self.local_addresses.contains(&ip);
+        let resolved_matches = addresses.iter().copied().any(is_local_ip);
+        let advertised_matches = info
+            .endpoint_info
+            .host_info_list
+            .iter()
+            .filter_map(|host| host.host_address.parse::<IpAddr>().ok())
+            .any(is_local_ip);
+        resolved_matches || advertised_matches
     }
 
     fn handle(&mut self, event: ServiceEvent) {
@@ -654,10 +692,18 @@ impl Presence {
         info: &SyncInfo,
         addresses: Vec<IpAddr>,
     ) -> bool {
-        let peer = &info.app_info.app_instance_id;
-        if peer == &self.local_id {
+        if is_self_sync_info(&self.local_id, &self.local_device_id, info)
+            || self.is_local_endpoint(info, &addresses)
+        {
+            tracing::debug!(
+                peer = ?info.app_info.app_instance_id,
+                device_id = ?info.endpoint_info.device_id,
+                port = info.endpoint_info.port,
+                "Ignoring self CrossPaste mDNS advertisement",
+            );
             return false;
         }
+        let peer = &info.app_info.app_instance_id;
         let key = name.to_ascii_lowercase();
         let previous = self.by_service.shift_remove(&key);
         let peer = peer.clone();
@@ -756,6 +802,8 @@ impl Presence {
     }
 
     fn clear(&mut self) {
+        self.local_port = 0;
+        self.local_addresses.clear();
         self.by_service.clear();
         self.nearby.send_if_modified(|nearby| {
             let changed = !nearby.is_empty();
@@ -861,7 +909,12 @@ mod tests {
         )
         .unwrap();
         let (nearby, snapshot) = watch::channel(BTreeMap::new());
-        Presence::new(local.id().into(), nearby).advertised(
+        Presence::new(
+            local.id().into(),
+            local.sync_info_factory.device_id(),
+            nearby,
+        )
+        .advertised(
             &manager,
             service.get_fullname(),
             service.get_port(),
@@ -883,7 +936,7 @@ mod tests {
         let (first, info) = kotlin_advertisement();
         let second = format!("crosspaste@app-1@192_168_1_10.{SERVICE_TYPE}");
         let (nearby, mut snapshot) = watch::channel(BTreeMap::new());
-        let mut presence = Presence::new("self".into(), nearby);
+        let mut presence = Presence::new("self".into(), "device-self".into(), nearby);
         let first_name = first.get_fullname();
         presence.resolved(first_name, &info);
         assert_eq!(snapshot.borrow_and_update().get("app-1"), Some(&info));
@@ -903,7 +956,7 @@ mod tests {
     fn skips_self_and_clears_presence_when_interfaces_change() {
         let (advertisement, mut info) = kotlin_advertisement();
         let (nearby, snapshot) = watch::channel(BTreeMap::new());
-        let mut presence = Presence::new("app-1".into(), nearby);
+        let mut presence = Presence::new("app-1".into(), "device-self".into(), nearby);
         assert!(!presence.resolved(advertisement.get_fullname(), &info));
         assert!(!snapshot.has_changed().unwrap());
 
@@ -1093,7 +1146,7 @@ mod tests {
         let rec_a = format!("crosspaste@app-1@192_168_0_10.{SERVICE_TYPE}");
         let rec_b = format!("crosspaste@app-1@192_168_1_10.{SERVICE_TYPE}");
         let (nearby, snapshot) = watch::channel(BTreeMap::new());
-        let mut presence = Presence::new("self".into(), nearby);
+        let mut presence = Presence::new("self".into(), "device-self".into(), nearby);
 
         presence.resolved_with_addresses(&rec_a, &info_a, vec!["192.168.0.10".parse().unwrap()]);
         presence.resolved_with_addresses(&rec_b, &info_b, vec!["192.168.1.10".parse().unwrap()]);
@@ -1119,5 +1172,72 @@ mod tests {
             .map(|h| h.host_address.as_str())
             .collect();
         assert_eq!(hosts, vec!["192.168.0.10"]);
+    }
+
+    #[test]
+    fn skips_same_device_id_case_insensitive_id_and_local_endpoint() {
+        let (_, base) = kotlin_advertisement();
+        let (nearby, snapshot) = watch::channel(BTreeMap::new());
+        let mut presence = Presence::new(
+            "C781ED07-50C6-566C-B346-AA02ABE076F3".into(),
+            "C781ED07-50C6-566C-B346-AA02ABE076F3".into(),
+            nearby,
+        );
+        presence.set_local_endpoint(
+            59395,
+            ["192.168.0.106".parse().unwrap()].into_iter().collect(),
+        );
+
+        // 1. Same appInstanceId differing only in ASCII case.
+        let mut same_id_lower = base.clone();
+        same_id_lower.app_info.app_instance_id = "c781ed07-50c6-566c-b346-aa02abe076f3".into();
+        same_id_lower.endpoint_info.device_id = "other-device".into();
+        assert!(!presence.resolved("svc-lower", &same_id_lower));
+
+        // 2. Different appInstanceId but identical hardware deviceId (another instance on the
+        //    same physical machine).
+        let mut same_machine = base.clone();
+        same_machine.app_info.app_instance_id = "A105B202-6121-4C0E-9F01-30001057E571".into();
+        same_machine.endpoint_info.device_id = "C781ED07-50C6-566C-B346-AA02ABE076F3".into();
+        same_machine.endpoint_info.port = 24188;
+        assert!(!presence.resolved_with_addresses(
+            "svc-same-machine",
+            &same_machine,
+            vec!["192.168.0.106".parse().unwrap()],
+        ));
+
+        // 3. Different appInstanceId and deviceId, but advertising our own listening (ip, port).
+        let mut same_endpoint = base.clone();
+        same_endpoint.app_info.app_instance_id = "spoofed-peer".into();
+        same_endpoint.endpoint_info.device_id = "other-device".into();
+        same_endpoint.endpoint_info.port = 59395;
+        same_endpoint.endpoint_info.host_info_list = vec![HostInfo {
+            network_prefix_length: 24,
+            host_address: "192.168.0.106".into(),
+            last_seen: 0,
+        }];
+        assert!(!presence.resolved_with_addresses(
+            "svc-same-endpoint",
+            &same_endpoint,
+            vec!["192.168.0.106".parse().unwrap()],
+        ));
+        assert!(snapshot.borrow().is_empty());
+
+        // 4. Genuine remote peer on another IP and deviceId is accepted.
+        let mut remote = base;
+        remote.app_info.app_instance_id = "remote-peer".into();
+        remote.endpoint_info.device_id = "remote-device".into();
+        remote.endpoint_info.port = 59395;
+        remote.endpoint_info.host_info_list = vec![HostInfo {
+            network_prefix_length: 24,
+            host_address: "192.168.0.121".into(),
+            last_seen: 0,
+        }];
+        assert!(presence.resolved_with_addresses(
+            "svc-remote",
+            &remote,
+            vec!["192.168.0.121".parse().unwrap()],
+        ));
+        assert!(snapshot.borrow().contains_key("remote-peer"));
     }
 }

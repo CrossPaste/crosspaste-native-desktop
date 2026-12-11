@@ -59,6 +59,7 @@ use super::{
     Clock, DEFAULT_GENERATION_GRACE_MILLIS, DEFAULT_PIN_LIFETIME_MILLIS,
     DEFAULT_SESSION_TTL_MILLIS, lock,
 };
+use crate::device::is_same_app_instance_id;
 use crate::net::HostAndPort;
 use crate::net::client_api::pairing_v3::PairingV3Transport;
 use crate::net::client_api::{ClientApiError, ClientApiResult};
@@ -730,7 +731,7 @@ impl PairingProtocolV3Service {
             return PairingV3StartResult::Refused(PairingVersionUnsupported);
         }
         if target_app_instance_id.is_empty()
-            || target_app_instance_id == self.app_info.app_instance_id
+            || is_same_app_instance_id(&self.app_info.app_instance_id, target_app_instance_id)
         {
             return PairingV3StartResult::Refused(PairingIdentityInvalid);
         }
@@ -1455,7 +1456,10 @@ impl PairingProtocolV3Service {
             || intent.initiator_app_instance_id != caller_app_instance_id
             || initiator_id_len == 0
             || initiator_id_len > MAX_APP_INSTANCE_ID_LENGTH
-            || intent.initiator_app_instance_id == self.app_info.app_instance_id
+            || is_same_app_instance_id(
+                &self.app_info.app_instance_id,
+                &intent.initiator_app_instance_id,
+            )
             || intent.request_id.len() != REQUEST_ID_SIZE
             || intent.initiator_nonce.len() != NONCE_SIZE
             || utf16_len(&intent.initiator_display_name) > MAX_DISPLAY_NAME_LENGTH

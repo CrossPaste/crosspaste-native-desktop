@@ -80,7 +80,8 @@ impl Device {
         let database = Arc::new(Database::open_in_memory().unwrap());
         let sync_info_factory = Arc::new(SyncInfoFactory::new(
             app_info.clone(),
-            EndpointInfoFactory::new(port_receiver, crate::platform_utils::platform().clone()),
+            EndpointInfoFactory::new(port_receiver, crate::platform_utils::platform().clone())
+                .with_device_id(format!("device-{app_instance_id}")),
         ));
         Self {
             app_info,

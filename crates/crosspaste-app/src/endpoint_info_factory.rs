@@ -26,6 +26,20 @@ impl EndpointInfoFactory {
         }
     }
 
+    #[cfg(test)]
+    pub fn with_device_id(self, device_id: impl Into<String>) -> Self {
+        let _ = self.device_id.set(device_id.into());
+        self
+    }
+
+    pub fn device_id(&self) -> String {
+        self.device_id.get_or_init(device::device_id).clone()
+    }
+
+    pub fn current_port(&self) -> u16 {
+        *self.server_port.borrow()
+    }
+
     /// Waits for the paste server to be listening, as Kotlin does.
     pub async fn create_endpoint_info(&self, host_info_list: Vec<HostInfo>) -> EndpointInfo {
         let mut server_port = self.server_port.clone();

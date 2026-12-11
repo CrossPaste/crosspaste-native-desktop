@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crosspaste_app::config::{ConfigManager, ConfigValue};
-use crosspaste_app::device::{device_id, device_name};
+use crosspaste_app::device::{
+    device_id, device_name, is_same_app_instance_id, is_self_runtime_info, is_self_sync_info,
+};
 use crosspaste_app::net::HostAndPort;
 use crosspaste_app::net::client_api::sync::SyncClientApi;
 use crosspaste_app::net::mdns::MdnsDiscovery;
@@ -450,18 +452,22 @@ pub fn parse_blacklist(raw: &str) -> Vec<SyncInfo> {
 }
 
 /// Filters mDNS-discovered devices into the visible "Nearby Devices" list, matching
-/// Kotlin `GeneralNearbyDeviceManager.nearbySyncInfos`.
+/// Kotlin `GeneralNearbyDeviceManager.nearbySyncInfos`, while also excluding any non-extension
+/// peer advertising the same hardware `device_id`.
 pub fn filter_nearby_devices(
     discovered: &BTreeMap<String, SyncInfo>,
     paired_ids: &HashSet<String>,
     blacklisted_ids: &HashSet<String>,
     local_app_instance_id: &str,
+    local_device_id: &str,
 ) -> Vec<NearbyDeviceViewModel> {
     let mut list: Vec<NearbyDeviceViewModel> = discovered
         .values()
         .filter(|info| {
             let id = &info.app_info.app_instance_id;
-            id != local_app_instance_id && !paired_ids.contains(id) && !blacklisted_ids.contains(id)
+            !is_self_sync_info(local_app_instance_id, local_device_id, info)
+                && !paired_ids.contains(id)
+                && !blacklisted_ids.contains(id)
         })
         .map(sync_info_to_nearby_vm)
         .collect();
@@ -724,12 +730,16 @@ impl DevicesService {
         let port = *self.server_port.borrow();
         let local_device = Self::build_local_device(&self.app_info, &self.app_version, port);
 
+        let local_device_id = self.sync_manager.local_device_id();
         let runtime_infos = self.sync_manager.current_real_time_sync_runtime_infos();
         let ignore_verify = self.sync_manager.current_ignore_verify();
         let handlers = self.sync_manager.get_sync_handlers();
 
         let paired_vms: Vec<PairedDeviceViewModel> = runtime_infos
             .iter()
+            .filter(|info| {
+                !is_self_runtime_info(&self.app_info.app_instance_id, &local_device_id, info)
+            })
             .map(|info| {
                 let version_relation = handlers
                     .get(&info.app_instance_id)
@@ -776,6 +786,7 @@ impl DevicesService {
                 &paired_ids,
                 &blacklisted_ids,
                 &self.app_info.app_instance_id,
+                &local_device_id,
             )
         } else {
             Vec::new()
@@ -897,6 +908,9 @@ impl DevicesService {
     /// Pairs a discovered nearby device by inserting/replacing its unpaired `SyncInfo`
     /// without overwriting an already-paired device's endpoint.
     pub fn pair_nearby_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        if is_same_app_instance_id(&self.app_info.app_instance_id, app_instance_id) {
+            return Err(UiError::InvalidInput("cannot pair with this device".into()));
+        }
         let Some(discovery) = &self.discovery else {
             return Err(UiError::InvalidInput(
                 "mDNS discovery is unavailable".into(),
@@ -908,6 +922,10 @@ impl DevicesService {
                 "nearby device not found: {app_instance_id}"
             )));
         };
+        let local_device_id = self.sync_manager.local_device_id();
+        if is_self_sync_info(&self.app_info.app_instance_id, &local_device_id, sync_info) {
+            return Err(UiError::InvalidInput("cannot pair with this device".into()));
+        }
         let outcome = self
             .runtime
             .block_on(self.sync_manager.upsert_unpaired_sync_info(sync_info));
@@ -945,6 +963,9 @@ impl DevicesService {
     /// Blocks a discovered nearby device by adding it to `config.blacklist` and emitting
     /// the localized info toast (matching Kotlin `NearbyDeviceActions.blockNearbyDevice`).
     pub fn block_nearby_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        if is_same_app_instance_id(&self.app_info.app_instance_id, app_instance_id) {
+            return Err(UiError::InvalidInput("cannot block this device".into()));
+        }
         let Some(discovery) = &self.discovery else {
             return Err(UiError::InvalidInput(
                 "mDNS discovery is unavailable".into(),
@@ -956,6 +977,10 @@ impl DevicesService {
                 "nearby device not found: {app_instance_id}"
             )));
         };
+        let local_device_id = self.sync_manager.local_device_id();
+        if is_self_sync_info(&self.app_info.app_instance_id, &local_device_id, sync_info) {
+            return Err(UiError::InvalidInput("cannot block this device".into()));
+        }
 
         let target = sync_info.clone();
         self.mutate_blacklist(|list| {
@@ -1021,11 +1046,24 @@ impl DevicesService {
             .block_on(async move { api.sync_info(&target).await });
 
         match fetched {
+            Ok(sync_info)
+                if is_self_sync_info(
+                    &self.app_info.app_instance_id,
+                    &self.sync_manager.local_device_id(),
+                    &sync_info,
+                ) =>
+            {
+                let title = self.localization.translate("add_device_failed", &[]);
+                self.notifications.send(
+                    title,
+                    None,
+                    NotificationMessageType::Error,
+                    Some(DEFAULT_NOTIFICATION_DURATION_MS),
+                );
+                Err(UiError::InvalidInput("cannot add this device".to_owned()))
+            }
             Ok(sync_info) if !sync_info.endpoint_info.host_info_list.is_empty() => {
                 let peer_id = sync_info.app_info.app_instance_id.clone();
-                if peer_id == self.app_info.app_instance_id {
-                    return Ok(AddDeviceOutcome::Added);
-                }
                 let outcome = self
                     .runtime
                     .block_on(self.sync_manager.upsert_unpaired_sync_info(&sync_info));
@@ -1521,13 +1559,48 @@ mod tests {
         let paired: HashSet<String> = ["paired-id".into()].into_iter().collect();
         let blocked: HashSet<String> = ["blocked-id".into()].into_iter().collect();
 
-        let visible = filter_nearby_devices(&discovered, &paired, &blocked, "self-id");
+        let visible =
+            filter_nearby_devices(&discovered, &paired, &blocked, "self-id", "dev-self-id");
         assert_eq!(
             visible
                 .iter()
                 .map(|d| d.app_instance_id.as_str())
                 .collect::<Vec<_>>(),
             vec!["a-peer", "z-peer"]
+        );
+    }
+
+    #[test]
+    fn filter_nearby_excludes_same_device_id_and_case_insensitive_self() {
+        let mut discovered = BTreeMap::new();
+        discovered.insert("SELF-ID".into(), make_sync_info("SELF-ID", "Self Upper"));
+
+        let mut same_machine = make_sync_info("other-instance", "MacBook Pro");
+        same_machine.endpoint_info.device_id = "DEV-SELF-ID".into();
+        discovered.insert("other-instance".into(), same_machine);
+
+        let mut unknown_dev = make_sync_info("unknown-peer", "Linux Peer");
+        unknown_dev.endpoint_info.device_id = "Unknown".into();
+        discovered.insert("unknown-peer".into(), unknown_dev);
+
+        let mut ext = make_sync_info("ext-peer", "Chrome");
+        ext.endpoint_info.device_id = "dev-self-id".into();
+        ext.endpoint_info.platform.name = Platform::CHROME_EXTENSION.into();
+        discovered.insert("ext-peer".into(), ext);
+
+        let visible = filter_nearby_devices(
+            &discovered,
+            &HashSet::new(),
+            &HashSet::new(),
+            "self-id",
+            "dev-self-id",
+        );
+        assert_eq!(
+            visible
+                .iter()
+                .map(|d| d.app_instance_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ext-peer", "unknown-peer"]
         );
     }
 

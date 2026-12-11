@@ -4359,4 +4359,23 @@ mod tests {
 
         restarted.shutdown();
     }
+
+    #[test]
+    fn add_device_manually_rejects_self_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = start_test_host(dir.path(), 0);
+        let own_port = host.current_devices().unwrap().local_device.port;
+        assert_ne!(own_port, 0);
+
+        let err = host
+            .add_device_manually("127.0.0.1", own_port)
+            .expect_err("adding local device manually must be rejected");
+        assert!(matches!(err, UiError::InvalidInput(_)));
+
+        let snap = host.current_devices().unwrap();
+        assert!(snap.online_devices.is_empty());
+        assert!(snap.offline_devices.is_empty());
+
+        host.shutdown();
+    }
 }

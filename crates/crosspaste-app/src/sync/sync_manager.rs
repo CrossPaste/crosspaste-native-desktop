@@ -17,6 +17,7 @@ use crosspaste_storage::sync::{ConnectInfo, SqlSyncRuntimeInfoDao, SyncRuntimeIn
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::device::{is_self_runtime_info, is_self_sync_info};
 use crate::net::normalize_routable_ipv4;
 use crate::sync::sync_event::{DiscoveryHint, SyncEvent};
 use crate::sync::sync_handler::{EventSender, SyncHandler};
@@ -217,6 +218,22 @@ impl SyncManager {
         }
     }
 
+    pub fn local_app_instance_id(&self) -> &str {
+        self.sync_resolver.local_app_instance_id()
+    }
+
+    pub fn local_device_id(&self) -> String {
+        self.sync_resolver.local_device_id()
+    }
+
+    fn is_self_sync_info(&self, info: &SyncInfo) -> bool {
+        is_self_sync_info(self.local_app_instance_id(), &self.local_device_id(), info)
+    }
+
+    fn is_self_runtime_info(&self, info: &SyncRuntimeInfo) -> bool {
+        is_self_runtime_info(self.local_app_instance_id(), &self.local_device_id(), info)
+    }
+
     /// Queue a discovery hint. Telnet supplies the request IP and Bonjour supplies resolved
     /// addresses, so the untrusted payload cannot nominate unrelated hosts for probing.
     pub fn refresh_from_discovery(&self, info: SyncInfo, source_addresses: &[IpAddr]) {
@@ -225,6 +242,7 @@ impl SyncManager {
         };
         if port == 0
             || info.app_info.app_instance_id.is_empty()
+            || self.is_self_sync_info(&info)
             || !self.started.load(Ordering::SeqCst)
         {
             return;
@@ -294,7 +312,33 @@ impl SyncManager {
         let mut changes = self.sync_runtime_info_dao.subscribe();
         loop {
             match self.sync_runtime_info_dao.get_all_sync_runtime_infos() {
-                Ok(list) => self.apply_sync_runtime_infos(list),
+                Ok(list) => {
+                    let mut peers = Vec::with_capacity(list.len());
+                    for info in list {
+                        if self.is_self_runtime_info(&info) {
+                            tracing::warn!(
+                                peer = %info.app_instance_id,
+                                device_id = %info.device_id,
+                                "Removing stale self-device row from SyncRuntimeInfoEntity"
+                            );
+                            self.sync_resolver
+                                .ws_sessions()
+                                .close_peer(&info.app_instance_id);
+                            if let Err(e) = self
+                                .sync_runtime_info_dao
+                                .delete_sync_runtime_info(&info.app_instance_id)
+                            {
+                                tracing::error!(
+                                    peer = %info.app_instance_id,
+                                    "failed to remove stale self-device row: {e}"
+                                );
+                            }
+                        } else {
+                            peers.push(info);
+                        }
+                    }
+                    self.apply_sync_runtime_infos(peers);
+                }
                 Err(e) => tracing::error!("failed to read the devices: {e}"),
             }
             if changes.changed().await.is_err() {
@@ -304,6 +348,10 @@ impl SyncManager {
     }
 
     fn apply_sync_runtime_infos(&self, list: Vec<SyncRuntimeInfo>) {
+        let list: Vec<SyncRuntimeInfo> = list
+            .into_iter()
+            .filter(|info| !self.is_self_runtime_info(info))
+            .collect();
         let current: HashSet<String> = list
             .iter()
             .map(|info| info.app_instance_id.clone())
@@ -380,6 +428,14 @@ impl SyncManager {
     /// with unauthenticated payloads; they must update endpoints via the authenticated
     /// `refresh_endpoint` / heartbeat paths.
     pub async fn upsert_unpaired_sync_info(&self, sync_info: &SyncInfo) -> UpsertUnpairedOutcome {
+        if self.is_self_sync_info(sync_info) {
+            tracing::warn!(
+                peer = %sync_info.app_info.app_instance_id,
+                device_id = %sync_info.endpoint_info.device_id,
+                "Refusing to upsert self SyncInfo"
+            );
+            return UpsertUnpairedOutcome::Skipped;
+        }
         let app_instance_id = &sync_info.app_info.app_instance_id;
         // Serialize with in-flight resolver passes for this peer so a stale probe finishing
         // against the old port cannot overwrite the newly committed endpoint.
@@ -542,6 +598,14 @@ impl SyncManager {
     /// and immediately triggers `fast_reconnect()` if the peer already has a `DISCONNECTED`
     /// handler (Kotlin `GeneralSyncManager.updateSyncInfoAndReconnect`, used by Add Device).
     pub fn update_sync_info_and_reconnect(&self, sync_info: &SyncInfo) {
+        if self.is_self_sync_info(sync_info) {
+            tracing::warn!(
+                peer = %sync_info.app_info.app_instance_id,
+                device_id = %sync_info.endpoint_info.device_id,
+                "Refusing to update self SyncInfo"
+            );
+            return;
+        }
         let app_instance_id = &sync_info.app_info.app_instance_id;
         let written = {
             let removing = lock(&self.removing_devices);
@@ -583,6 +647,14 @@ impl SyncManager {
         host: Option<&str>,
         observed_remote_address: Option<&str>,
     ) {
+        if self.is_self_sync_info(sync_info) {
+            tracing::warn!(
+                peer = %sync_info.app_info.app_instance_id,
+                device_id = %sync_info.endpoint_info.device_id,
+                "Refusing to trust self SyncInfo"
+            );
+            return;
+        }
         let connect_info = host.and_then(|host| {
             sync_info
                 .endpoint_info
@@ -1515,6 +1587,89 @@ mod tests {
             manager.update_sync_info_and_reconnect(&updated);
 
             wait_until(|| desktop.state_of("phone") == sync_state::CONNECTED).await;
+            manager.stop();
+        }
+
+        #[tokio::test]
+        async fn rejects_self_sync_info_writes_and_purges_stale_self_rows() {
+            let desktop = Device::new("desktop");
+            let local_device_id = desktop.sync_info_factory.device_id();
+            let manager = desktop.sync_manager();
+
+            // 1. Same appInstanceId is rejected by all write paths.
+            let self_by_id = sync_info("desktop", vec![host_at("192.168.0.106", 24)]);
+            assert_eq!(
+                manager.upsert_unpaired_sync_info(&self_by_id).await,
+                UpsertUnpairedOutcome::Skipped
+            );
+            manager.update_sync_info_and_reconnect(&self_by_id);
+            manager.trust_sync_info(&self_by_id, Some("192.168.0.106"), None);
+            assert!(
+                desktop
+                    .dao
+                    .get_sync_runtime_info("desktop")
+                    .unwrap()
+                    .is_none()
+            );
+
+            // 2. Different appInstanceId with identical hardware deviceId is also rejected.
+            let mut self_by_device =
+                sync_info("other-instance", vec![host_at("192.168.0.106", 24)]);
+            self_by_device.endpoint_info.device_id = local_device_id.clone();
+            assert_eq!(
+                manager.upsert_unpaired_sync_info(&self_by_device).await,
+                UpsertUnpairedOutcome::Skipped
+            );
+            manager.update_sync_info_and_reconnect(&self_by_device);
+            manager.trust_sync_info(&self_by_device, Some("192.168.0.106"), None);
+            assert!(
+                desktop
+                    .dao
+                    .get_sync_runtime_info("other-instance")
+                    .unwrap()
+                    .is_none()
+            );
+
+            // 3. Stale self rows already present in SQLite are purged on start and never get
+            //    handlers or appear in real_time_sync_runtime_infos.
+            desktop
+                .dao
+                .insert_or_update_sync_info(&self_by_id, None)
+                .unwrap();
+            desktop
+                .dao
+                .insert_or_update_sync_info(&self_by_device, None)
+                .unwrap();
+            let remote = sync_info("remote-peer", vec![host_at("192.168.0.121", 24)]);
+            desktop
+                .dao
+                .insert_or_update_sync_info(&remote, None)
+                .unwrap();
+
+            manager.start();
+            wait_until(|| {
+                desktop
+                    .dao
+                    .get_sync_runtime_info("desktop")
+                    .unwrap()
+                    .is_none()
+                    && desktop
+                        .dao
+                        .get_sync_runtime_info("other-instance")
+                        .unwrap()
+                        .is_none()
+                    && manager.get_sync_handler("remote-peer").is_some()
+            })
+            .await;
+
+            assert!(manager.get_sync_handler("desktop").is_none());
+            assert!(manager.get_sync_handler("other-instance").is_none());
+            let published_ids: Vec<String> = manager
+                .current_real_time_sync_runtime_infos()
+                .into_iter()
+                .map(|info| info.app_instance_id)
+                .collect();
+            assert_eq!(published_ids, vec!["remote-peer".to_owned()]);
             manager.stop();
         }
     }

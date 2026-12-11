@@ -27,6 +27,53 @@ pub fn device_id() -> String {
     }
 }
 
+/// Returns whether `device_id` is a usable machine hardware identifier (non-empty and not the
+/// `"Unknown"` fallback).
+pub fn is_valid_device_id(device_id: &str) -> bool {
+    let trimmed = device_id.trim();
+    !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("Unknown")
+}
+
+/// Case-insensitive check for whether two `appInstanceId` values refer to the same instance.
+pub fn is_same_app_instance_id(local_app_instance_id: &str, peer_app_instance_id: &str) -> bool {
+    let local = local_app_instance_id.trim();
+    let peer = peer_app_instance_id.trim();
+    !local.is_empty() && local.eq_ignore_ascii_case(peer)
+}
+
+/// Case-insensitive check for whether two valid hardware `deviceId` values refer to the same
+/// physical machine.
+pub fn is_same_device_id(local_device_id: &str, peer_device_id: &str) -> bool {
+    is_valid_device_id(local_device_id)
+        && is_valid_device_id(peer_device_id)
+        && local_device_id
+            .trim()
+            .eq_ignore_ascii_case(peer_device_id.trim())
+}
+
+/// Returns whether a peer `SyncInfo` describes this own instance or another non-extension
+/// instance running on the same physical machine.
+pub fn is_self_sync_info(
+    local_app_instance_id: &str,
+    local_device_id: &str,
+    info: &crosspaste_core::dto::sync::SyncInfo,
+) -> bool {
+    is_same_app_instance_id(local_app_instance_id, &info.app_info.app_instance_id)
+        || (!info.endpoint_info.platform.is_extension()
+            && is_same_device_id(local_device_id, &info.endpoint_info.device_id))
+}
+
+/// Returns whether a persisted `SyncRuntimeInfo` row describes this own instance or another
+/// non-extension instance running on the same physical machine.
+pub fn is_self_runtime_info(
+    local_app_instance_id: &str,
+    local_device_id: &str,
+    info: &crosspaste_storage::sync::SyncRuntimeInfo,
+) -> bool {
+    is_same_app_instance_id(local_app_instance_id, &info.app_instance_id)
+        || (!info.platform.is_extension() && is_same_device_id(local_device_id, &info.device_id))
+}
+
 /// Kotlin `getDeviceName`, which peers show for this device: the macOS computer name
 /// (`Host.current().localizedName`, which is what `scutil` reports).
 #[cfg(target_os = "macos")]
@@ -431,5 +478,95 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         assert_eq!(id.len(), 36);
         assert_eq!(id, id.to_lowercase());
+    }
+
+    #[test]
+    fn self_identity_helpers_match_app_instance_id_and_device_id_safely() {
+        use crosspaste_core::app_info::AppInfo;
+        use crosspaste_core::dto::sync::{EndpointInfo, SyncInfo};
+        use crosspaste_core::platform::Platform;
+
+        let make_info = |app_id: &str, dev_id: &str, platform_name: &str| SyncInfo {
+            app_info: AppInfo {
+                app_instance_id: app_id.into(),
+                app_version: "3.0.0".into(),
+                app_revision: "Unknown".into(),
+                user_name: "user".into(),
+                pairing_version: Some(3),
+            },
+            endpoint_info: EndpointInfo {
+                device_id: dev_id.into(),
+                device_name: "MacBook Pro".into(),
+                platform: Platform {
+                    name: platform_name.into(),
+                    arch: "aarch64".into(),
+                    bit_mode: 64,
+                    version: "27.2.1".into(),
+                },
+                host_info_list: Vec::new(),
+                port: 59395,
+            },
+        };
+
+        let local_id = "C781ED07-50C6-566C-B346-AA02ABE076F3";
+        let local_dev = "C781ED07-50C6-566C-B346-AA02ABE076F3";
+
+        // Exact and case-insensitive appInstanceId matches.
+        assert!(is_self_sync_info(
+            local_id,
+            local_dev,
+            &make_info(local_id, "other-dev", Platform::MACOS),
+        ));
+        assert!(is_self_sync_info(
+            local_id,
+            local_dev,
+            &make_info(&local_id.to_lowercase(), "other-dev", Platform::MACOS),
+        ));
+
+        // Different appInstanceId on the same physical machine (same hardware deviceId).
+        assert!(is_self_sync_info(
+            local_id,
+            local_dev,
+            &make_info(
+                "A105B202-6121-4C0E-9F01-30001057E571",
+                local_dev,
+                Platform::MACOS
+            ),
+        ));
+        assert!(is_self_sync_info(
+            local_id,
+            local_dev,
+            &make_info(
+                "A105B202-6121-4C0E-9F01-30001057E571",
+                &local_dev.to_lowercase(),
+                Platform::MACOS,
+            ),
+        ));
+
+        // "Unknown" or empty deviceId must never trigger a false positive.
+        assert!(!is_self_sync_info(
+            local_id,
+            "Unknown",
+            &make_info("peer-id", "Unknown", Platform::MACOS),
+        ));
+        assert!(!is_self_sync_info(
+            local_id,
+            "",
+            &make_info("peer-id", "", Platform::MACOS),
+        ));
+
+        // Browser extensions on the same host are allowed to connect.
+        assert!(!is_self_sync_info(
+            local_id,
+            local_dev,
+            &make_info("ext-id", local_dev, Platform::CHROME_EXTENSION),
+        ));
+
+        // Distinct peer on a different machine is accepted.
+        assert!(!is_self_sync_info(
+            local_id,
+            local_dev,
+            &make_info("peer-id", "peer-dev", Platform::LINUX),
+        ));
     }
 }

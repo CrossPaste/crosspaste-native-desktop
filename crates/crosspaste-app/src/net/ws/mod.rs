@@ -36,6 +36,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
+use crate::device::is_same_app_instance_id;
 use crate::net::HostAndPort;
 use crate::secure::SecureStore;
 use crate::sync::paste_pull_service::PastePullService;
@@ -280,6 +281,9 @@ impl WsClientConnector {
 
     pub fn connect_after_heartbeat(&self, peer: &str, platform: &Platform, address: HostAndPort) {
         let local = &self.app.app_instance_id;
+        if is_same_app_instance_id(local, peer) {
+            return;
+        }
         let local_weight = platform_weight(crate::platform_utils::platform());
         let remote_weight = platform_weight(platform);
         if local_weight > remote_weight || (local_weight == remote_weight && local.as_str() < peer)
@@ -295,6 +299,9 @@ impl WsClientConnector {
         address: &HostAndPort,
         processor: Arc<SecureMessageProcessor>,
     ) -> Option<VerifiedEndpoint> {
+        if is_same_app_instance_id(&self.app.app_instance_id, peer) {
+            return None;
+        }
         let (connection, mut stopped) = self.sessions.reserve(peer.to_owned(), false)?;
         let proof = async {
             let mut socket = self.open_socket(peer, address).await?;
@@ -962,7 +969,7 @@ async fn upgrade(
             }
             let accepted = query.app_instance_id.and_then(|peer| {
                 if query.target_app_instance_id.as_deref() != Some(&connector.app.app_instance_id)
-                    || peer == connector.app.app_instance_id
+                    || is_same_app_instance_id(&connector.app.app_instance_id, &peer)
                     || query.auth_version.as_deref() != Some(VERSION)
                 {
                     return None;

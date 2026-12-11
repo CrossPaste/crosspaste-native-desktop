@@ -18,6 +18,18 @@ impl SyncInfoFactory {
         }
     }
 
+    pub fn app_instance_id(&self) -> &str {
+        &self.app_info.app_instance_id
+    }
+
+    pub fn device_id(&self) -> String {
+        self.endpoint_info_factory.device_id()
+    }
+
+    pub fn current_port(&self) -> u16 {
+        self.endpoint_info_factory.current_port()
+    }
+
     pub async fn create_sync_info(&self, host_info_list: Vec<HostInfo>) -> SyncInfo {
         SyncInfo {
             app_info: self.app_info.clone(),
