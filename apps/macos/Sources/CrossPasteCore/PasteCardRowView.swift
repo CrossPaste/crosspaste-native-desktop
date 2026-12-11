@@ -7,6 +7,7 @@ import SwiftUI
 private struct InlineTitleTextField: NSViewRepresentable {
     @Binding var text: String
     let textColor: NSColor
+    let fontSize: CGFloat
     let onCommit: () -> Void
     let onCancel: () -> Void
 
@@ -22,7 +23,7 @@ private struct InlineTitleTextField: NSViewRepresentable {
         field.isBezeled = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: 14, weight: .semibold)
+        field.font = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: fontSize, weight: .medium)
         field.textColor = textColor
         field.usesSingleLineMode = true
         field.lineBreakMode = .byTruncatingTail
@@ -34,7 +35,7 @@ private struct InlineTitleTextField: NSViewRepresentable {
     func updateNSView(_ nsView: NSTextField, context: Context) {
         context.coordinator.parent = self
         nsView.textColor = textColor
-        let desiredFont = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: 14, weight: .semibold)
+        let desiredFont = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: fontSize, weight: .medium)
         if nsView.font != desiredFont {
             nsView.font = desiredFont
         }
@@ -1041,11 +1042,12 @@ public struct PasteCardRowView: View {
         let nsFg = CardColorAccessibility.bestNSColor(forBackgroundArgb: bgArgb)
 
         return HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: metrics.cardTitleSpacing) {
                 if isEditingTitle && !forDragSnapshot {
                     InlineTitleTextField(
                         text: $editedTitleText,
                         textColor: nsFg,
+                        fontSize: metrics.cardTitleFontSize,
                         onCommit: {
                             titleCommitter.commit(
                                 text: editedTitleText,
@@ -1069,16 +1071,16 @@ public struct PasteCardRowView: View {
                             onEndTitleEdit()
                         }
                     )
-                    .frame(height: 20)
+                    .frame(height: metrics.cardTitleEditorHeight)
                 } else if forDragSnapshot {
                     Text(displayTitle)
-                        .crossPasteFont(size: 15, weight: .medium)
+                        .crossPasteFont(size: metrics.cardTitleFontSize, weight: .medium)
                         .foregroundStyle(fg)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 } else {
                     Text(displayTitle)
-                        .crossPasteFont(size: 15, weight: .medium)
+                        .crossPasteFont(size: metrics.cardTitleFontSize, weight: .medium)
                         .foregroundStyle(fg)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -1100,7 +1102,7 @@ public struct PasteCardRowView: View {
 
                 if !relativeTime.isEmpty {
                     Text(relativeTime)
-                        .crossPasteFont(size: 12, weight: .light)
+                        .crossPasteFont(size: metrics.cardTimeFontSize, weight: .light)
                         .foregroundStyle(fg)
                         .lineLimit(1)
                         .truncationMode(.tail)

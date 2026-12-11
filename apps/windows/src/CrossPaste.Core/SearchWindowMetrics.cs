@@ -18,6 +18,11 @@ public readonly record struct SearchWindowMetrics
     public const double TopBarHeight = 64.0;
     public const double Padding = 16.0;
     public const double SideTitleHeightRatio = 60.0 / 252.0;
+    public const double DefaultCardSize = DefaultHeight - TopBarHeight - Padding;
+    public const double DefaultCardTitleHeight = DefaultCardSize * SideTitleHeightRatio;
+    public const double DefaultCardTitleFontSize = 15.0;
+    public const double DefaultCardTimeFontSize = 12.0;
+    public const double DefaultCardTitleSpacing = 2.0;
     public const double CardCornerRadius = 10.0;
     public const double SelectionBorderWidth = 3.0;
     public const double BottomBarHeight = 60.0;
@@ -90,12 +95,19 @@ public readonly record struct SearchWindowMetrics
         CardSize = clamped - TopBarHeight - Padding;
         CardTitleHeight = CardSize * SideTitleHeightRatio;
         CardContentHeight = CardSize - CardTitleHeight;
+        var titleScale = CardTitleHeight / DefaultCardTitleHeight;
+        CardTitleFontSize = DefaultCardTitleFontSize * titleScale;
+        CardTimeFontSize = DefaultCardTimeFontSize * titleScale;
+        CardTitleSpacing = DefaultCardTitleSpacing * titleScale;
     }
 
     public double WindowHeight { get; }
     public double CardSize { get; }
     public double CardTitleHeight { get; }
     public double CardContentHeight { get; }
+    public double CardTitleFontSize { get; }
+    public double CardTimeFontSize { get; }
+    public double CardTitleSpacing { get; }
 
     public static double ClampHeight(double height) =>
         Math.Clamp(height, MinHeight, MaxHeight);

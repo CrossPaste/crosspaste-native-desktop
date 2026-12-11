@@ -243,6 +243,9 @@ pub fn build_search_window_css(
         .unwrap_or_default();
     let card_size = metrics.card_size;
     let card_title_h = metrics.card_title_height;
+    let card_title_font_px = metrics.card_title_font_size();
+    let card_time_font_px = metrics.card_time_font_size();
+    let card_title_entry_min_h = metrics.card_title_entry_min_height();
 
     format!(
         r#"
@@ -658,12 +661,12 @@ scrollbar.horizontal.cp-strip-scrollbar > range > trough > slider:active {{
 }}
 
 .cp-card-header-title {{
-    font-size: 15px;
+    font-size: {card_title_font_px:.2}px;
     font-weight: 600;
 }}
 
 .cp-card-header-time {{
-    font-size: 12px;
+    font-size: {card_time_font_px:.2}px;
     font-weight: 300;
     opacity: 0.9;
 }}
@@ -673,8 +676,8 @@ entry.cp-card-title-entry {{
     border: 1px solid rgba(255, 255, 255, 0.4);
     border-radius: 4px;
     padding: 0 4px;
-    min-height: 24px;
-    font-size: 15px;
+    min-height: {card_title_entry_min_h}px;
+    font-size: {card_title_font_px:.2}px;
     font-weight: 600;
 }}
 
@@ -3858,6 +3861,24 @@ mod tests {
         );
         assert!(dark_css.contains("min-width: 320px;"));
         assert!(dark_css.contains("font-family: \"Inter\", sans-serif;"));
+    }
+
+    #[test]
+    fn card_header_css_scales_title_and_time_font_sizes_with_search_height() {
+        let default_css =
+            build_search_window_css(&theme_palette(false), SearchWindowMetrics::default(), "");
+        assert!(default_css.contains(".cp-card-header-title {\n    font-size: 15.00px;"));
+        assert!(default_css.contains(".cp-card-header-time {\n    font-size: 12.00px;"));
+        assert!(default_css.contains("min-height: 24px;\n    font-size: 15.00px;"));
+
+        let tall_css = build_search_window_css(
+            &theme_palette(false),
+            SearchWindowMetrics::from_height(420),
+            "",
+        );
+        assert!(tall_css.contains(".cp-card-header-title {\n    font-size: 20.24px;"));
+        assert!(tall_css.contains(".cp-card-header-time {\n    font-size: 16.19px;"));
+        assert!(tall_css.contains("min-height: 32px;\n    font-size: 20.24px;"));
     }
 
     #[test]

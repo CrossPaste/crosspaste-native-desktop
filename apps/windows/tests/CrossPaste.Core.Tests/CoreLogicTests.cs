@@ -1072,6 +1072,30 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    public void SearchWindowMetrics_ScalesCardTitleAndTimeTypographyProportionally()
+    {
+        var defaultMetrics = new SearchWindowMetrics();
+        Assert.Equal(15.0, defaultMetrics.CardTitleFontSize, precision: 4);
+        Assert.Equal(12.0, defaultMetrics.CardTimeFontSize, precision: 4);
+        Assert.Equal(2.0, defaultMetrics.CardTitleSpacing, precision: 4);
+
+        foreach (var height in new[] { SearchWindowMetrics.MinHeight, 290.0, SearchWindowMetrics.DefaultHeight, 380.0, SearchWindowMetrics.MaxHeight })
+        {
+            var m = new SearchWindowMetrics(height);
+            var expectedScale = m.CardTitleHeight / SearchWindowMetrics.DefaultCardTitleHeight;
+            Assert.Equal(15.0 * expectedScale, m.CardTitleFontSize, precision: 4);
+            Assert.Equal(12.0 * expectedScale, m.CardTimeFontSize, precision: 4);
+            Assert.Equal(2.0 * expectedScale, m.CardTitleSpacing, precision: 4);
+        }
+
+        var tallMetrics = new SearchWindowMetrics(SearchWindowMetrics.MaxHeight);
+        Assert.Equal(15.0 * (340.0 / 252.0), tallMetrics.CardTitleFontSize, precision: 4);
+        Assert.Equal(12.0 * (340.0 / 252.0), tallMetrics.CardTimeFontSize, precision: 4);
+        Assert.True(tallMetrics.CardTitleFontSize > defaultMetrics.CardTitleFontSize);
+        Assert.True(tallMetrics.CardTimeFontSize > defaultMetrics.CardTimeFontSize);
+    }
+
+    [Fact]
     public void TagChipPalette_FlattensPastelContainersOpaqueOverSurface()
     {
         var light = TagChipPalette.Resolve(0xFF00_7AFF, isDark: false, surfaceArgb: 0xFFFD_FCFFu);

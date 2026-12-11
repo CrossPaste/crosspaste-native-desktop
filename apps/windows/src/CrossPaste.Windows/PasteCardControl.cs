@@ -56,6 +56,7 @@ internal sealed partial class PasteCardControl : UserControl
     private readonly Border _selectionOverlay;
     private readonly Grid _rootGrid;
     private readonly Border _headerBorder;
+    private readonly StackPanel _titleColumn;
     private readonly TextBlock _titleText;
     private readonly TextBox _titleEditBox;
     private readonly TextBlock _relativeTimeText;
@@ -167,7 +168,7 @@ internal sealed partial class PasteCardControl : UserControl
 
         _titleText = new TextBlock
         {
-            FontSize = 15,
+            FontSize = metrics.CardTitleFontSize,
             FontWeight = FontWeights.Medium,
             TextTrimming = TextTrimming.CharacterEllipsis,
             MaxLines = 1,
@@ -180,7 +181,7 @@ internal sealed partial class PasteCardControl : UserControl
         _titleEditBox = new TextBox
         {
             Style = Application.Current.Resources["CrossPasteInlineTagTextBoxStyle"] as Style,
-            FontSize = 15,
+            FontSize = metrics.CardTitleFontSize,
             FontWeight = FontWeights.Medium,
             Padding = new Thickness(0),
             Margin = new Thickness(0),
@@ -198,22 +199,22 @@ internal sealed partial class PasteCardControl : UserControl
 
         _relativeTimeText = new TextBlock
         {
-            FontSize = 12,
+            FontSize = metrics.CardTimeFontSize,
             FontWeight = FontWeights.Light,
             TextTrimming = TextTrimming.CharacterEllipsis,
             MaxLines = 1,
             Visibility = Visibility.Collapsed,
         };
 
-        var titleColumn = new StackPanel
+        _titleColumn = new StackPanel
         {
             VerticalAlignment = VerticalAlignment.Center,
-            Spacing = 2,
+            Spacing = metrics.CardTitleSpacing,
             Margin = new Thickness(0, 0, 8, 0),
         };
-        titleColumn.Children.Add(_titleText);
-        titleColumn.Children.Add(_titleEditBox);
-        titleColumn.Children.Add(_relativeTimeText);
+        _titleColumn.Children.Add(_titleText);
+        _titleColumn.Children.Add(_titleEditBox);
+        _titleColumn.Children.Add(_relativeTimeText);
 
         _headerIconHost = new ContentPresenter
         {
@@ -229,9 +230,9 @@ internal sealed partial class PasteCardControl : UserControl
         };
         headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        Grid.SetColumn(titleColumn, 0);
+        Grid.SetColumn(_titleColumn, 0);
         Grid.SetColumn(_headerIconHost, 1);
-        headerGrid.Children.Add(titleColumn);
+        headerGrid.Children.Add(_titleColumn);
         headerGrid.Children.Add(_headerIconHost);
 
         _headerBorder = new Border
@@ -404,6 +405,10 @@ internal sealed partial class PasteCardControl : UserControl
                 _cardLayout.RowDefinitions[0].Height = new GridLength(metrics.CardTitleHeight);
             }
             _headerIconHost.Height = metrics.CardTitleHeight;
+            _titleText.FontSize = metrics.CardTitleFontSize;
+            _titleEditBox.FontSize = metrics.CardTitleFontSize;
+            _relativeTimeText.FontSize = metrics.CardTimeFontSize;
+            _titleColumn.Spacing = metrics.CardTitleSpacing;
         }
 
         if (forceRebind || _appliedThemeIsDark != palette.IsDark)
