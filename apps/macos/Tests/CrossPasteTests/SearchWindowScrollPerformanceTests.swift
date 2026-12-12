@@ -477,12 +477,18 @@ final class SearchWindowScrollPerformanceTests: XCTestCase {
         let rep = try XCTUnwrap(hostingView.bitmapImageRepForCachingDisplay(in: hostingView.bounds))
         hostingView.cacheDisplay(in: hostingView.bounds, to: rep)
 
-        // Sample the upper content body below the 60 pt header and verify bright (light-ink) text pixels exist.
+        // Convert the content-body sample rect from view points into bitmap pixels so 2x/3x Retina
+        // displays sample strictly below the 60 pt header (`metrics.cardTitleHeight * scaleY`).
+        let scaleX = CGFloat(rep.pixelsWide) / max(1, hostingView.bounds.width)
+        let scaleY = CGFloat(rep.pixelsHigh) / max(1, hostingView.bounds.height)
+        let startY = Int(((metrics.cardTitleHeight + 8) * scaleY).rounded(.up))
+        let endY = min(rep.pixelsHigh, Int(((metrics.cardTitleHeight + 68) * scaleY).rounded(.down)))
+        let startX = Int((12 * scaleX).rounded(.up))
+        let endX = min(rep.pixelsWide, Int((180 * scaleX).rounded(.down)))
+        XCTAssertLessThan(startY, endY)
+        XCTAssertLessThan(startX, endX)
+
         var brightTextPixels = 0
-        let startY = Int(metrics.cardTitleHeight) + 8
-        let endY = min(rep.pixelsHigh - 1, startY + 60)
-        let startX = 12
-        let endX = min(rep.pixelsWide - 1, 180)
         for y in startY ..< endY {
             for x in startX ..< endX {
                 if let color = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
