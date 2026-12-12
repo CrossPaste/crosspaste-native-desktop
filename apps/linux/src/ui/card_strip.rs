@@ -11,15 +11,19 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 
+use crosspaste_ui_core::{PasteCardViewModel, ThemePalette};
+
 use crate::card_helpers::{
     CARD_DRAG_PREVIEW_OPACITY, compute_card_drag_hotspot, compute_card_drag_preview_size,
 };
 use crate::icons::CrossPasteIcon;
 use crate::layout_metrics::SearchWindowMetrics;
 use crate::ui::horizontal_scrollbar::{
-    HorizontalStripScrollbar, handle_vertical_wheel_as_horizontal,
+    HorizontalStripScrollbar, HorizontalWheelScrollTranslator, SmoothHorizontalWheelAnimator,
+    VERTICAL_WHEEL_SCROLL_STEP_PX, WheelScrollAction, classify_scroll_event_detail,
 };
 use crate::ui::icons::icon_image;
+use crate::ui::media_cache::{CachedCardImage, CachedSourceIcon, FileCardMeta, MediaCache};
 use crate::ui::paste_card::{
     CardCallbacks, RenderedCardHandle, build_card_drag_preview_paintable,
     build_drag_content_provider, show_paste_context_menu,
@@ -30,6 +34,7 @@ use crate::ui::paste_card::{
 pub struct CardStripCallbacks {
     pub on_need_load_more: Rc<dyn Fn()>,
     pub on_scrolled: Rc<dyn Fn()>,
+    pub on_viewport_range_changed: Rc<dyn Fn(usize, usize)>,
     pub on_clear_filters: Rc<dyn Fn()>,
     pub on_popover_closed: Rc<dyn Fn()>,
     pub translate: Rc<dyn Fn(&str) -> String>,
@@ -81,16 +86,21 @@ pub struct HorizontalCardStrip {
     pub scrolled: gtk4::ScrolledWindow,
     cards_row: gtk4::Box,
     trailing_spinner_slot: gtk4::Box,
+    trailing_spinner: gtk4::Spinner,
     empty_box: gtk4::Box,
     empty_label: gtk4::Label,
     clear_filters_button: gtk4::Button,
     to_start_button: gtk4::Button,
     scrollbar: Rc<HorizontalStripScrollbar>,
+    smooth_wheel: Rc<SmoothHorizontalWheelAnimator>,
     callbacks: CardStripCallbacks,
 
     metrics: Cell<SearchWindowMetrics>,
     handles: RefCell<Vec<RenderedCardHandle>>,
     card_callbacks: RefCell<Option<CardCallbacks>>,
+    window_visible: Cell<bool>,
+    last_active_range: Cell<(usize, usize)>,
+    last_prefetch_range: Cell<(usize, usize)>,
     last_click_paste_id: Cell<Option<i64>>,
     pending_drag: RefCell<Option<PendingCardDrag>>,
     active_drag_widget: RefCell<Option<glib::WeakRef<gtk4::Box>>>,
@@ -137,7 +147,8 @@ impl HorizontalCardStrip {
         spinner.set_halign(gtk4::Align::Center);
         spinner.set_valign(gtk4::Align::Center);
         spinner.set_vexpand(true);
-        spinner.start();
+        // Keep stopped until the trailing slot is actually visible near the viewport so GTK4's
+        // frame clock sleeps at 0 Hz when idle at offset 0.
         trailing_spinner_slot.append(&spinner);
         trailing_spinner_slot.set_visible(false);
 
@@ -220,20 +231,27 @@ impl HorizontalCardStrip {
         root.add_overlay(&to_start_button);
         root.set_measure_overlay(&to_start_button, false);
 
+        let smooth_wheel = SmoothHorizontalWheelAnimator::new(&scrolled);
+
         let strip = Rc::new(Self {
             root,
             scrolled: scrolled.clone(),
             cards_row,
             trailing_spinner_slot,
+            trailing_spinner: spinner,
             empty_box,
             empty_label,
             clear_filters_button,
             to_start_button: to_start_button.clone(),
             scrollbar,
+            smooth_wheel: smooth_wheel.clone(),
             callbacks,
             metrics: Cell::new(metrics),
             handles: RefCell::new(Vec::new()),
             card_callbacks: RefCell::new(None),
+            window_visible: Cell::new(true),
+            last_active_range: Cell::new((0, 0)),
+            last_prefetch_range: Cell::new((0, 0)),
             last_click_paste_id: Cell::new(None),
             pending_drag: RefCell::new(None),
             active_drag_widget: RefCell::new(None),
@@ -246,16 +264,48 @@ impl HorizontalCardStrip {
 
         strip.wire_card_strip_interactions();
 
-        // Mouse vertical scroll wheel -> horizontal scroll (`dy * 50.0`), preserving native horizontal gestures.
+        // Axis-locked touchpad + display-synced smooth mouse wheel horizontal scroll translation.
         {
             let hadj = scrolled.hadjustment();
+            let translator = Rc::new(RefCell::new(HorizontalWheelScrollTranslator::new(
+                VERTICAL_WHEEL_SCROLL_STEP_PX,
+            )));
             let scroll_ctrl = gtk4::EventControllerScroll::new(
                 gtk4::EventControllerScrollFlags::VERTICAL
                     | gtk4::EventControllerScrollFlags::HORIZONTAL,
             );
-            scroll_ctrl.connect_scroll(move |_, dx, dy| {
-                handle_vertical_wheel_as_horizontal(&hadj, dx, dy)
-            });
+            {
+                let tr = translator.clone();
+                scroll_ctrl.connect_scroll_begin(move |_| tr.borrow_mut().reset());
+            }
+            {
+                let tr = translator.clone();
+                scroll_ctrl.connect_scroll_end(move |_| tr.borrow_mut().reset());
+            }
+            {
+                let tr = translator;
+                let anim = smooth_wheel;
+                scroll_ctrl.connect_scroll(move |ctrl, dx, dy| {
+                    let class = classify_scroll_event_detail(ctrl, dx, dy);
+                    let action = tr
+                        .borrow_mut()
+                        .translate(class, dx, dy, glib::monotonic_time());
+                    match action {
+                        WheelScrollAction::PassThrough => glib::Propagation::Proceed,
+                        WheelScrollAction::ApplyImmediate(delta) => {
+                            anim.cancel();
+                            let max_val = (hadj.upper() - hadj.page_size()).max(0.0);
+                            let next = (hadj.value() + delta).clamp(0.0, max_val);
+                            hadj.set_value(next);
+                            glib::Propagation::Stop
+                        }
+                        WheelScrollAction::SmoothDelta(delta) => {
+                            anim.add_delta(delta);
+                            glib::Propagation::Stop
+                        }
+                    }
+                });
+            }
             scrolled.add_controller(scroll_ctrl);
         }
 
@@ -311,13 +361,148 @@ impl HorizontalCardStrip {
 
     pub fn set_trailing_loading(&self, visible: bool) {
         self.trailing_spinner_slot.set_visible(visible);
+        self.sync_trailing_spinner_state();
+    }
+
+    pub fn set_window_visible(&self, visible: bool) {
+        if self.window_visible.replace(visible) == visible {
+            return;
+        }
+        if !visible {
+            self.smooth_wheel.cancel();
+            let handles = self.handles.borrow();
+            let (prev_start, prev_end) = self.last_active_range.get();
+            for handle in handles
+                .iter()
+                .take(prev_end.min(handles.len()))
+                .skip(prev_start.min(handles.len()))
+            {
+                handle.set_viewport_active(false);
+            }
+            self.last_active_range.set((0, 0));
+            self.trailing_spinner.stop();
+        } else {
+            self.sync_viewport_activity();
+            self.sync_trailing_spinner_state();
+        }
     }
 
     pub fn scroll_to_start(&self) {
+        self.smooth_wheel.cancel();
         self.pending_scroll_anchor.borrow_mut().take();
         self.suppress_next_removal_animation.set(true);
         self.scrolled.hadjustment().set_value(0.0);
-        self.to_start_button.set_visible(false);
+        if self.to_start_button.is_visible() {
+            self.to_start_button.set_visible(false);
+        }
+    }
+
+    /// Returns the `[start, end)` card index window around the current viewport that should have
+    /// media pre-decoded (viewport + 8 cards buffer on each side).
+    pub fn current_prefetch_range(&self, total: usize) -> (usize, usize) {
+        if total == 0 {
+            return (0, 0);
+        }
+        let hadj = self.scrolled.hadjustment();
+        let view_left = hadj.value();
+        let page = hadj
+            .page_size()
+            .max(f64::from(self.metrics.get().card_size) * 4.0);
+        let stride = f64::from(self.metrics.get().card_stride().max(1));
+        let first_visible = (view_left / stride).floor().max(0.0) as usize;
+        let last_visible = ((view_left + page) / stride).ceil().max(0.0) as usize;
+        let start = first_visible.saturating_sub(8).min(total);
+        let end = last_visible.saturating_add(8).min(total);
+        (start, end)
+    }
+
+    /// Returns `Some(existing_len)` when `next_items` matches all currently rendered cards by
+    /// value and only appends new items at the tail (pagination), allowing append-only DOM updates
+    /// without rebuilding existing cards or interrupting kinetic scroll.
+    pub fn can_append_prefix(&self, next_items: &[PasteCardViewModel]) -> Option<usize> {
+        let handles = self.handles.borrow();
+        let cur_len = handles.len();
+        if cur_len == 0 || next_items.len() < cur_len {
+            return None;
+        }
+        for (handle, next_card) in handles.iter().zip(next_items.iter()) {
+            if handle.card != *next_card {
+                return None;
+            }
+        }
+        Some(cur_len)
+    }
+
+    /// Appends newly paginated cards to the tail of `cards_row` without touching existing widgets
+    /// or resetting the horizontal adjustment (preserving active GTK4 kinetic scroll momentum).
+    pub fn append_cards(
+        &self,
+        extra_handles: Vec<RenderedCardHandle>,
+        card_callbacks: CardCallbacks,
+    ) {
+        *self.card_callbacks.borrow_mut() = Some(card_callbacks);
+        if !extra_handles.is_empty() {
+            let mut handles = self.handles.borrow_mut();
+            for handle in extra_handles {
+                self.cards_row.append(&handle.root);
+                handles.push(handle);
+            }
+        }
+        self.sync_viewport_activity();
+        self.sync_trailing_spinner_state();
+    }
+
+    /// Patches the header color & source icon on any rendered card matching `path` in-place.
+    pub fn apply_source_icon(&self, path: &str, icon: &CachedSourceIcon, palette: ThemePalette) {
+        let metrics = self.metrics.get();
+        let handles = self.handles.borrow();
+        for handle in handles.iter() {
+            if handle.source_icon_path.as_deref() == Some(path) {
+                handle.update_source_icon(icon, metrics, palette);
+            }
+        }
+    }
+
+    /// Patches a newly decoded card image (Image, URL OG preview, or File video thumbnail) in-place.
+    pub fn apply_card_image(
+        &self,
+        path: &str,
+        cached: Option<&CachedCardImage>,
+        media_cache: &MediaCache,
+        palette: ThemePalette,
+    ) {
+        let Some(cbs) = self.card_callbacks.borrow().clone() else {
+            return;
+        };
+        let metrics = self.metrics.get();
+        let handles = self.handles.borrow();
+        for handle in handles.iter() {
+            if handle.thumbnail_path.as_deref() == Some(path) || handle.matches_video_thumb(path) {
+                let file_meta = media_cache.get_file_meta(handle.paste_id);
+                handle.update_card_image(cached, file_meta, metrics, palette, &cbs);
+            }
+        }
+    }
+
+    /// Patches newly probed file metadata (and optional cached video thumbnail) on a File card
+    /// in-place without rebuilding the card strip.
+    pub fn apply_file_meta(
+        &self,
+        paste_id: i64,
+        meta: &FileCardMeta,
+        cached_video_thumb: Option<Option<&CachedCardImage>>,
+        palette: ThemePalette,
+    ) {
+        let Some(cbs) = self.card_callbacks.borrow().clone() else {
+            return;
+        };
+        let metrics = self.metrics.get();
+        let handles = self.handles.borrow();
+        for handle in handles.iter() {
+            if handle.paste_id == paste_id {
+                handle.update_file_meta(meta, cached_video_thumb, metrics, palette, &cbs);
+            }
+        }
     }
 
     pub fn clear_scroll_anchor(&self) {
@@ -371,6 +556,7 @@ impl HorizontalCardStrip {
             compute_removal_slide_target(&prev_ids, &next_ids)
         };
 
+        self.smooth_wheel.cancel();
         self.removal_anim_epoch
             .set(self.removal_anim_epoch.get().wrapping_add(1));
         self.clear_dragging_visual();
@@ -383,6 +569,9 @@ impl HorizontalCardStrip {
             self.cards_row.append(&handle.root);
         }
         *self.handles.borrow_mut() = new_handles;
+        // Force fresh viewport-active & prefetch diff on the newly mounted cards.
+        self.last_active_range.set((0, 0));
+        self.last_prefetch_range.set((0, 0));
         if let Some((target_idx, removed_slots)) = removal_slide {
             self.animate_removal_slide(target_idx, removed_slots);
         }
@@ -829,6 +1018,7 @@ impl HorizontalCardStrip {
     }
 
     fn scroll_card_into_view(&self, widget: &gtk4::Box) {
+        self.smooth_wheel.cancel();
         self.pending_scroll_anchor.borrow_mut().take();
         if let Some(bounds) = widget.compute_bounds(&self.cards_row) {
             let hadj = self.scrolled.hadjustment();
@@ -875,6 +1065,77 @@ impl HorizontalCardStrip {
         });
     }
 
+    fn sync_viewport_activity(&self) {
+        let handles = self.handles.borrow();
+        let total = handles.len();
+        if total == 0 || !self.window_visible.get() {
+            let (prev_start, prev_end) = self.last_active_range.replace((0, 0));
+            for handle in handles
+                .iter()
+                .take(prev_end.min(total))
+                .skip(prev_start.min(total))
+            {
+                handle.set_viewport_active(false);
+            }
+            return;
+        }
+        let hadj = self.scrolled.hadjustment();
+        let view_left = hadj.value();
+        let page = hadj
+            .page_size()
+            .max(f64::from(self.metrics.get().card_size) * 4.0);
+        let stride = f64::from(self.metrics.get().card_stride().max(1));
+        let first_visible = (view_left / stride).floor().max(0.0) as usize;
+        let last_visible = ((view_left + page) / stride).ceil().max(0.0) as usize;
+
+        let next_start = first_visible.saturating_sub(1).min(total);
+        let next_end = last_visible.saturating_add(2).min(total);
+        let (prev_start, prev_end) = self.last_active_range.replace((next_start, next_end));
+
+        if prev_start == 0 && prev_end == 0 {
+            // Initial pass after `set_cards`: ensure cards outside the viewport pause immediately.
+            for (idx, handle) in handles.iter().enumerate() {
+                handle.set_viewport_active(idx >= next_start && idx < next_end);
+            }
+            return;
+        }
+
+        // Delta-diff: pause only cards that left `[prev_start, prev_end)` and resume only cards
+        // that newly entered `[next_start, next_end)`.
+        for (idx, handle) in handles
+            .iter()
+            .enumerate()
+            .take(prev_end.min(total))
+            .skip(prev_start.min(total))
+        {
+            if idx < next_start || idx >= next_end {
+                handle.set_viewport_active(false);
+            }
+        }
+        for (idx, handle) in handles.iter().enumerate().take(next_end).skip(next_start) {
+            if idx < prev_start || idx >= prev_end {
+                handle.set_viewport_active(true);
+            }
+        }
+    }
+
+    fn sync_trailing_spinner_state(&self) {
+        if !self.trailing_spinner_slot.is_visible() || !self.window_visible.get() {
+            self.trailing_spinner.stop();
+            return;
+        }
+        let total = self.handles.borrow().len();
+        let hadj = self.scrolled.hadjustment();
+        let page = hadj.page_size();
+        let stride = f64::from(self.metrics.get().card_stride().max(1));
+        let last_visible = ((hadj.value() + page) / stride).ceil().max(0.0) as usize;
+        if page > 0.0 && last_visible.saturating_add(2) >= total {
+            self.trailing_spinner.start();
+        } else {
+            self.trailing_spinner.stop();
+        }
+    }
+
     fn on_scroll_changed(&self) {
         let hadj = self.scrolled.hadjustment();
         let view_left = hadj.value();
@@ -888,12 +1149,23 @@ impl HorizontalCardStrip {
 
         // `ToStartView` appears when scrolled past 3 screens (`firstVisibleItemIndex >= visibleSize * 3`).
         let show_to_start = visible_count > 0 && first_visible >= visible_count * 3;
-        self.to_start_button.set_visible(show_to_start);
+        if self.to_start_button.is_visible() != show_to_start {
+            self.to_start_button.set_visible(show_to_start);
+        }
+
+        self.sync_viewport_activity();
+        self.sync_trailing_spinner_state();
 
         // Auto-pagination: when `items.len() - last_visible < visible_count`, load next page.
         let total = self.handles.borrow().len();
-        if total > 0 && total.saturating_sub(last_visible) < visible_count {
-            (self.callbacks.on_need_load_more)();
+        if total > 0 {
+            let prefetch = self.current_prefetch_range(total);
+            if self.last_prefetch_range.replace(prefetch) != prefetch {
+                (self.callbacks.on_viewport_range_changed)(prefetch.0, prefetch.1);
+            }
+            if total.saturating_sub(last_visible) < visible_count {
+                (self.callbacks.on_need_load_more)();
+            }
         }
 
         (self.callbacks.on_scrolled)();
@@ -966,6 +1238,7 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         CardStripCallbacks {
             on_need_load_more: Rc::new(|| {}),
             on_scrolled: Rc::new(|| {}),
+            on_viewport_range_changed: Rc::new(|_, _| {}),
             on_clear_filters: Rc::new(|| {}),
             on_popover_closed: Rc::new(|| {}),
             translate: translate.clone(),
@@ -1643,7 +1916,80 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         strip.pending_drag.borrow_mut().take();
     }
 
-    drop(handles);
+    // 8. Regression: pagination append preserves existing card widgets & scroll offset,
+    //    `can_append_prefix` rejects mutated existing cards, and offscreen `trailing_spinner`
+    //    stays stopped when scrolled at offset 0.
+    {
+        let existing_first_root = handles[0].root.clone();
+        let existing_cards: Vec<PasteCardViewModel> =
+            handles.iter().map(|h| h.card.clone()).collect();
+        drop(handles);
+
+        strip.scrolled.hadjustment().set_value(0.0);
+        pump_layout();
+        strip.set_trailing_loading(true);
+        assert!(
+            !strip.trailing_spinner.is_spinning(),
+            "offscreen trailing spinner must stay stopped at scroll offset 0"
+        );
+
+        let mut next_cards = existing_cards.clone();
+        let mut extra_card = existing_cards[0].clone();
+        extra_card.id = 999;
+        extra_card.title = Some("Paginated Card".into());
+        next_cards.push(extra_card.clone());
+        assert_eq!(strip.can_append_prefix(&next_cards), Some(8));
+
+        let mut mutated = next_cards.clone();
+        mutated[0].is_loading = true;
+        assert_eq!(
+            strip.can_append_prefix(&mutated),
+            None,
+            "mutating an existing card must force full rebuild instead of append-only"
+        );
+
+        let cbs = strip
+            .card_callbacks
+            .borrow()
+            .clone()
+            .expect("card callbacks");
+        let extra_ctx = CardRenderContext {
+            card: &extra_card,
+            index: 8,
+            is_selected: false,
+            show_top9: false,
+            window_visible: visible_flag.clone(),
+            metrics,
+            palette,
+            relative_time_text: Some("just now"),
+            sync_progress: None,
+            cached_image: None,
+            cached_source_icon: None,
+            cached_file_meta: None,
+            cached_video_thumb: None,
+            callbacks: &cbs,
+        };
+        let extra_handle = build_paste_card(&extra_ctx);
+        strip.scrolled.hadjustment().set_value(120.0);
+        pump_layout();
+        strip.append_cards(vec![extra_handle], cbs);
+        pump_layout();
+        assert_eq!(strip.handles.borrow().len(), 9);
+        assert_eq!(
+            strip.cards_row.first_child(),
+            Some(existing_first_root.upcast()),
+            "append_cards must preserve existing card widgets without tearing down the strip"
+        );
+        assert!(
+            (strip.scrolled.hadjustment().value() - 120.0).abs() < 1.0,
+            "append_cards must not reset active scroll offset"
+        );
+
+        strip.set_window_visible(false);
+        assert!(!strip.trailing_spinner.is_spinning());
+        strip.set_window_visible(true);
+    }
+
     window.close();
     gtk4::style_context_remove_provider_for_display(&display, &provider);
     while ctx.iteration(false) {}
