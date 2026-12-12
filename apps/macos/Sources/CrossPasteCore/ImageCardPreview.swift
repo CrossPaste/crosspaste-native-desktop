@@ -138,39 +138,62 @@ public struct SmartImageDisplayStrategy: Equatable, Sendable {
 
 /// 1:1 port of Kotlin `TransparentBackground` (`TransparentBackgroundView.kt`):
 /// `5 pt` checkerboard tiles alternating `#E2E2E2` on `(col + row) % 2 == 0` and `#FFFFFF` otherwise.
+/// Uses a single pre-rendered 10×10 pt sRGB tile image so GPU texture tiling renders any card size
+/// with zero per-frame CPU path construction.
 public struct TransparentBackgroundView: View {
     public static let stepSize: CGFloat = 5
     public static let grayArgb: UInt32 = 0xFFE2_E2E2
     public static let whiteArgb: UInt32 = 0xFFFF_FFFF
 
+    private static let tileImage: NSImage = makeCheckerboardTileImage()
+
+    private static func makeCheckerboardTileImage() -> NSImage {
+        let step = Int(stepSize)
+        let tileEdge = step * 2 // 10×10 pt repeating 2×2 checkerboard cell
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: tileEdge,
+            height: tileEdge,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return NSImage(size: NSSize(width: tileEdge, height: tileEdge))
+        }
+        ctx.setAllowsAntialiasing(false)
+        ctx.setShouldAntialias(false)
+
+        let white = NSColor(argb: whiteArgb).cgColor
+        let gray = NSColor(argb: grayArgb).cgColor
+
+        ctx.setFillColor(white)
+        ctx.fill(CGRect(x: 0, y: 0, width: tileEdge, height: tileEdge))
+
+        // CGContext origin is bottom-left: top-left (row 0, col 0) is y = step..<tileEdge,
+        // and bottom-right (row 1, col 1) is y = 0..<step.
+        ctx.setFillColor(gray)
+        ctx.fill([
+            CGRect(x: 0, y: step, width: step, height: step),
+            CGRect(x: step, y: 0, width: step, height: step),
+        ])
+
+        guard let cgImage = ctx.makeImage() else {
+            return NSImage(size: NSSize(width: tileEdge, height: tileEdge))
+        }
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: tileEdge, height: tileEdge))
+        image.isTemplate = false
+        return image
+    }
+
     public init() {}
 
     public var body: some View {
-        Canvas(opaque: true, colorMode: .nonLinear, rendersAsynchronously: false) { context, size in
-            guard size.width > 0, size.height > 0 else { return }
-            let step = Self.stepSize
-            let whiteColor = Color(argb: Self.whiteArgb)
-            let grayColor = Color(argb: Self.grayArgb)
-
-            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(whiteColor))
-
-            let columns = Int(ceil(size.width / step))
-            let rows = Int(ceil(size.height / step))
-            var grayPath = Path()
-            for row in 0 ..< rows {
-                let y = CGFloat(row) * step
-                let h = min(size.height - y, step)
-                guard h > 0 else { continue }
-                for col in 0 ..< columns where (row + col) % 2 == 0 {
-                    let x = CGFloat(col) * step
-                    let w = min(size.width - x, step)
-                    guard w > 0 else { continue }
-                    grayPath.addRect(CGRect(x: x, y: y, width: w, height: h))
-                }
-            }
-            context.fill(grayPath, with: .color(grayColor))
-        }
-        .allowsHitTesting(false)
+        Image(nsImage: Self.tileImage)
+            .resizable(resizingMode: .tile)
+            .interpolation(.none)
+            .allowsHitTesting(false)
     }
 }
 

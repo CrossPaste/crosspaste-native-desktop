@@ -215,7 +215,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var latestSearchFieldFrame: CGRect = .zero
     private var zoneBeforeTypeMenu: SearchFocusZone = .pasteList
     private var activeBubblePasteId: Int64?
-    private var latestCardCenterXById: [Int64: CGFloat] = [:]
+    private var cardCenterXResolver: (@MainActor (Int64) -> CGFloat?)?
+    private var wheelScrollTranslator = HorizontalWheelScrollTranslator()
+    private let smoothWheelAnimator = SmoothHorizontalWheelAnimator()
 
     /// Controls whether bare Escape dismisses the search window (default `true`; wired by
     /// `AppDelegate` to reflect whether `hide_window` is bound to `Esc`).
@@ -464,7 +466,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         store.showTop9Badges = false
         activeBubblePasteId = pasteId
         rebuildContentView()
-        let centerX = itemCenterX ?? latestCardCenterXById[pasteId]
+        let centerX = itemCenterX ?? cardCenterXResolver?(pasteId)
         bubbleController.show(
             pasteId: pasteId,
             itemCenterX: centerX,
@@ -577,7 +579,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             hostingView.frame = NSRect(origin: .zero, size: targetFrame.size)
         }
         if bubbleController.isVisible {
-            let centerX = activeBubblePasteId.flatMap { latestCardCenterXById[$0] }
+            let centerX = activeBubblePasteId.flatMap { cardCenterXResolver?($0) }
             bubbleController.updateAnchor(searchFrame: targetFrame, itemCenterX: centerX)
         }
     }
@@ -625,18 +627,20 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             onEditPaste: { [weak self] pasteId, centerX in
                 self?.openBubbleEditor(pasteId: pasteId, itemCenterX: centerX)
             },
-            onCardCenterXMapChange: { [weak self] centers in
-                guard let self else { return }
-                self.latestCardCenterXById = centers
-                if self.bubbleController.isVisible, let pasteId = self.activeBubblePasteId {
-                    if let updatedCenterX = centers[pasteId] {
-                        self.bubbleController.updateAnchor(
-                            searchFrame: self.panel.frame,
-                            itemCenterX: updatedCenterX
-                        )
-                    } else if !self.store.items.contains(where: { $0.id == pasteId }) {
-                        self.closeBubbleEditor(restoreSearchFocus: true)
-                    }
+            onRegisterCardCenterXResolver: { [weak self] resolver in
+                self?.cardCenterXResolver = resolver
+            },
+            onBubbleItemsChanged: { [weak self] in
+                guard let self, self.bubbleController.isVisible, let pasteId = self.activeBubblePasteId else {
+                    return
+                }
+                if let updatedCenterX = self.cardCenterXResolver?(pasteId) {
+                    self.bubbleController.updateAnchor(
+                        searchFrame: self.panel.frame,
+                        itemCenterX: updatedCenterX
+                    )
+                } else if !self.store.items.contains(where: { $0.id == pasteId }) {
+                    self.closeBubbleEditor(restoreSearchFocus: true)
                 }
             },
             onRequestBubbleAttention: { [weak self] in
@@ -903,17 +907,16 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             return event
         }
 
-        // Translate pure vertical mouse-wheel events over horizontal-only scroll views (the card
-        // strip and tag bar) into horizontal scrolling, matching Kotlin SidePasteboardContentView
-        // while preserving native trackpad horizontal gestures.
+        // Translate vertical mouse-wheel events (with display-synced smooth easing) and vertical
+        // two-finger trackpad swipes (with per-gesture axis locking) over horizontal-only scroll
+        // views into horizontal scrolling while passing horizontal trackpad swipes straight to
+        // AppKit's native `NSScrollView`.
         localScrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
             guard let self,
                   self.panel.isVisible,
                   !self.bubbleController.isVisible,
                   self.panel.attachedSheet == nil,
                   event.window === self.panel,
-                  event.scrollingDeltaX == 0,
-                  event.scrollingDeltaY != 0,
                   let contentView = self.panel.contentView,
                   let hitView = contentView.hitTest(event.locationInWindow),
                   let scrollView = Self.enclosingHorizontalScrollView(for: hitView),
@@ -926,13 +929,31 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             let maxX = max(0, documentView.bounds.width - clipView.bounds.width)
             guard maxX > 0 else { return event }
 
-            let deltaX = event.hasPreciseScrollingDeltas
-                ? -event.scrollingDeltaY
-                : -event.scrollingDeltaY * 40.0
-            let nextX = min(max(0, clipView.bounds.origin.x + deltaX), maxX)
-            clipView.scroll(to: NSPoint(x: nextX, y: clipView.bounds.origin.y))
-            scrollView.reflectScrolledClipView(clipView)
-            return nil
+            let decision = self.wheelScrollTranslator.decide(
+                deltaX: event.scrollingDeltaX,
+                deltaY: event.scrollingDeltaY,
+                hasPreciseDeltas: event.hasPreciseScrollingDeltas,
+                phase: event.phase,
+                momentumPhase: event.momentumPhase,
+                reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            )
+
+            switch decision {
+            case .passThrough:
+                self.smoothWheelAnimator.stop()
+                return event
+            case let .scrollImmediately(deltaX):
+                self.smoothWheelAnimator.stop()
+                if deltaX != 0 {
+                    let nextX = min(max(0, clipView.bounds.origin.x + deltaX), maxX)
+                    clipView.scroll(to: NSPoint(x: nextX, y: clipView.bounds.origin.y))
+                    scrollView.reflectScrolledClipView(clipView)
+                }
+                return nil
+            case let .scrollSmoothly(deltaX):
+                self.smoothWheelAnimator.addDelta(deltaX, to: scrollView)
+                return nil
+            }
         }
     }
 
@@ -971,8 +992,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             guard !selectedIds.isEmpty else { return }
             handlePasteSelection(pasteIds: selectedIds, mode: shiftPressed ? .primaryOnly : .default)
         case .selectPrev:
+            smoothWheelAnimator.stop()
             store.moveSelection(delta: -1)
         case .selectNext:
+            smoothWheelAnimator.stop()
             store.moveSelection(delta: 1)
         case .openTypeMenu:
             presentTypeFilterMenu(searchFieldFrame: nil)
@@ -1045,6 +1068,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             NSEvent.removeMonitor(monitor)
             localScrollMonitor = nil
         }
+        smoothWheelAnimator.stop()
+        wheelScrollTranslator.reset()
     }
 
     private func installOutsideClickMonitor() {

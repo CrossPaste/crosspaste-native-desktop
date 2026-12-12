@@ -2872,6 +2872,44 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(store.pasteTagsState(for: 42), .loaded([1]))
     }
 
+    @MainActor
+    func testPasteTagLoadDoesNotPublishHistoryStoreObjectWillChangeButNotifiesObserver() async throws {
+        let host = FakeAppHost()
+        let callCount = LockedBox<Int>(0)
+        host.getPasteTagsHandler = { _ in
+            callCount.withLock { $0 += 1 }
+            return [3, 5]
+        }
+
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        try await Task.sleep(for: .milliseconds(30))
+
+        var storePublishes = 0
+        let cancellable = store.objectWillChange.sink { _ in
+            storePublishes += 1
+        }
+        defer { cancellable.cancel() }
+
+        var observedStates: [PasteTagsLoadState] = []
+        let observerToken = store.observePasteTags(for: 42) { state in
+            observedStates.append(state)
+        }
+        defer { store.removePasteTagsObserver(observerToken) }
+
+        store.loadPasteTagsIfNeeded(pasteId: 42)
+        try await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertEqual(callCount.withLock { $0 }, 1)
+        XCTAssertEqual(store.pasteTagsState(for: 42), .loaded([3, 5]))
+        XCTAssertEqual(observedStates, [.loaded([3, 5])])
+        XCTAssertEqual(
+            storePublishes,
+            0,
+            "Loading per-card tag memberships must not trigger HistoryStore.objectWillChange"
+        )
+    }
+
     func testSearchWindowKeyRouter5ZoneTabAndArrows() {
         // Forward Tab cycle: searchInput -> typeFilter -> tagBar -> settings -> pasteList -> searchInput
         XCTAssertEqual(

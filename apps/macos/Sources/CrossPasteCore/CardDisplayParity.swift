@@ -244,62 +244,64 @@ public final class UrlMiddleEllipsisFormatter: @unchecked Sendable {
         let lineEndOffsets: [Int] // UTF-16 end offsets per line
     }
 
-    private static func measure(
-        _ text: String,
-        maxLines: Int,
-        availableWidth: CGFloat,
-        font: NSFont
-    ) -> LayoutMetrics {
-        let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.lineBreakMode = .byWordWrapping
+    private final class ReusableTextMeasurer {
+        private let attributes: [NSAttributedString.Key: Any]
+        private let storage: NSTextStorage
+        private let container: NSTextContainer
+        private let layoutManager: NSLayoutManager
 
-        let storage = NSTextStorage(
-            string: text,
-            attributes: [
+        init(availableWidth: CGFloat, font: NSFont) {
+            let paragraphStyle = NSMutableParagraphStyle()
+            paragraphStyle.lineBreakMode = .byWordWrapping
+            self.attributes = [
                 .font: font,
                 .paragraphStyle: paragraphStyle,
             ]
-        )
-        let container = NSTextContainer(size: NSSize(width: availableWidth, height: CGFloat.greatestFiniteMagnitude))
-        container.lineFragmentPadding = 0
-        container.maximumNumberOfLines = maxLines
-        container.lineBreakMode = .byWordWrapping
-
-        let layoutManager = NSLayoutManager()
-        layoutManager.addTextContainer(container)
-        storage.addLayoutManager(layoutManager)
-        layoutManager.ensureLayout(for: container)
-
-        let totalGlyphs = layoutManager.numberOfGlyphs
-        var lineEnds: [Int] = []
-        var glyphIndex = 0
-        var lastDisplayedGlyphEnd = 0
-        while glyphIndex < totalGlyphs {
-            var lineRange = NSRange(location: 0, length: 0)
-            let rect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: &lineRange)
-            if lineRange.length == 0 {
-                break
-            }
-            if rect.width <= 0 && rect.height <= 0 {
-                break
-            }
-            let charRange = layoutManager.characterRange(forGlyphRange: lineRange, actualGlyphRange: nil)
-            lineEnds.append(charRange.location + charRange.length)
-            lastDisplayedGlyphEnd = lineRange.location + lineRange.length
-            glyphIndex = lastDisplayedGlyphEnd
-            if lineEnds.count >= maxLines {
-                break
-            }
+            self.storage = NSTextStorage()
+            self.container = NSTextContainer(size: NSSize(width: availableWidth, height: CGFloat.greatestFiniteMagnitude))
+            self.container.lineFragmentPadding = 0
+            self.container.lineBreakMode = .byWordWrapping
+            self.layoutManager = NSLayoutManager()
+            self.layoutManager.addTextContainer(self.container)
+            self.storage.addLayoutManager(self.layoutManager)
         }
 
-        let visibleCharEnd = lineEnds.last ?? 0
-        let totalUTF16 = (text as NSString).length
-        let hasOverflow = lastDisplayedGlyphEnd < totalGlyphs || visibleCharEnd < totalUTF16
-        return LayoutMetrics(
-            lineCount: lineEnds.count,
-            hasVisualOverflow: hasOverflow,
-            lineEndOffsets: lineEnds
-        )
+        func measure(_ text: String, maxLines: Int) -> LayoutMetrics {
+            container.maximumNumberOfLines = maxLines
+            storage.setAttributedString(NSAttributedString(string: text, attributes: attributes))
+            layoutManager.ensureLayout(for: container)
+
+            let totalGlyphs = layoutManager.numberOfGlyphs
+            var lineEnds: [Int] = []
+            var glyphIndex = 0
+            var lastDisplayedGlyphEnd = 0
+            while glyphIndex < totalGlyphs {
+                var lineRange = NSRange(location: 0, length: 0)
+                let rect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: &lineRange)
+                if lineRange.length == 0 {
+                    break
+                }
+                if rect.width <= 0 && rect.height <= 0 {
+                    break
+                }
+                let charRange = layoutManager.characterRange(forGlyphRange: lineRange, actualGlyphRange: nil)
+                lineEnds.append(charRange.location + charRange.length)
+                lastDisplayedGlyphEnd = lineRange.location + lineRange.length
+                glyphIndex = lastDisplayedGlyphEnd
+                if lineEnds.count >= maxLines {
+                    break
+                }
+            }
+
+            let visibleCharEnd = lineEnds.last ?? 0
+            let totalUTF16 = (text as NSString).length
+            let hasOverflow = lastDisplayedGlyphEnd < totalGlyphs || visibleCharEnd < totalUTF16
+            return LayoutMetrics(
+                lineCount: lineEnds.count,
+                hasVisualOverflow: hasOverflow,
+                lineEndOffsets: lineEnds
+            )
+        }
     }
 
     private static func computeMiddleEllipsis(
@@ -309,7 +311,27 @@ public final class UrlMiddleEllipsisFormatter: @unchecked Sendable {
         font: NSFont,
         ellipsisPosition: CGFloat
     ) -> String {
-        let full = measure(text, maxLines: maxLines, availableWidth: availableWidth, font: font)
+        let hasLineBreak = text.contains("\n") || text.contains("\r")
+        let fontAttrs: [NSAttributedString.Key: Any] = [.font: font]
+        if !hasLineBreak {
+            let singleLineWidth = (text as NSString).size(withAttributes: fontAttrs).width
+            if singleLineWidth <= availableWidth {
+                return text
+            }
+            if maxLines == 1 {
+                let chars = Array(text)
+                guard chars.count > 2 else { return text }
+                return singleLineEllipsisFast(
+                    chars: chars,
+                    availableWidth: availableWidth,
+                    fontAttributes: fontAttrs,
+                    ellipsisPosition: ellipsisPosition
+                )
+            }
+        }
+
+        let measurer = ReusableTextMeasurer(availableWidth: availableWidth, font: font)
+        let full = measurer.measure(text, maxLines: maxLines)
         if !full.hasVisualOverflow {
             return text
         }
@@ -320,8 +342,7 @@ public final class UrlMiddleEllipsisFormatter: @unchecked Sendable {
         if maxLines == 1 {
             return singleLineEllipsis(
                 chars: chars,
-                availableWidth: availableWidth,
-                font: font,
+                measurer: measurer,
                 ellipsisPosition: ellipsisPosition
             )
         }
@@ -330,16 +351,15 @@ public final class UrlMiddleEllipsisFormatter: @unchecked Sendable {
             text: text,
             chars: chars,
             maxLines: maxLines,
-            availableWidth: availableWidth,
-            font: font,
+            measurer: measurer,
             ellipsisPosition: ellipsisPosition
         )
     }
 
-    private static func singleLineEllipsis(
+    private static func singleLineEllipsisFast(
         chars: [Character],
         availableWidth: CGFloat,
-        font: NSFont,
+        fontAttributes: [NSAttributedString.Key: Any],
         ellipsisPosition: CGFloat
     ) -> String {
         let ellipsis = "…"
@@ -364,7 +384,45 @@ public final class UrlMiddleEllipsisFormatter: @unchecked Sendable {
                 candidate.append(contentsOf: chars.suffix(suffixLength))
             }
 
-            let metrics = measure(candidate, maxLines: 1, availableWidth: availableWidth, font: font)
+            if (candidate as NSString).size(withAttributes: fontAttributes).width <= availableWidth {
+                bestFit = candidate
+                left = totalLength + 1
+            } else {
+                right = totalLength - 1
+            }
+        }
+
+        return bestFit
+    }
+
+    private static func singleLineEllipsis(
+        chars: [Character],
+        measurer: ReusableTextMeasurer,
+        ellipsisPosition: CGFloat
+    ) -> String {
+        let ellipsis = "…"
+        var left = 1
+        var right = chars.count
+        var bestFit = ellipsis
+
+        while left <= right {
+            let totalLength = (left + right) / 2
+            let availableForText = totalLength - 1
+            if availableForText <= 0 {
+                left = totalLength + 1
+                continue
+            }
+
+            let prefixLength = max(1, Int(CGFloat(availableForText) * ellipsisPosition))
+            let suffixLength = max(0, availableForText - prefixLength)
+
+            var candidate = String(chars.prefix(prefixLength))
+            candidate.append(ellipsis)
+            if suffixLength > 0 && prefixLength + suffixLength <= chars.count {
+                candidate.append(contentsOf: chars.suffix(suffixLength))
+            }
+
+            let metrics = measurer.measure(candidate, maxLines: 1)
             if !metrics.hasVisualOverflow && metrics.lineCount <= 1 {
                 bestFit = candidate
                 left = totalLength + 1
@@ -380,17 +438,15 @@ public final class UrlMiddleEllipsisFormatter: @unchecked Sendable {
         text: String,
         chars: [Character],
         maxLines: Int,
-        availableWidth: CGFloat,
-        font: NSFont,
+        measurer: ReusableTextMeasurer,
         ellipsisPosition: CGFloat
     ) -> String {
         let ellipsis = "…"
-        let prior = measure(text, maxLines: maxLines - 1, availableWidth: availableWidth, font: font)
+        let prior = measurer.measure(text, maxLines: maxLines - 1)
         guard let splitUTF16 = prior.lineEndOffsets.last, splitUTF16 > 0 else {
             return singleLineEllipsis(
                 chars: chars,
-                availableWidth: availableWidth,
-                font: font,
+                measurer: measurer,
                 ellipsisPosition: ellipsisPosition
             )
         }
@@ -426,7 +482,7 @@ public final class UrlMiddleEllipsisFormatter: @unchecked Sendable {
                 candidate.append(contentsOf: chars.suffix(min(lastLineSuffixLength, chars.count)))
             }
 
-            let metrics = measure(candidate, maxLines: maxLines, availableWidth: availableWidth, font: font)
+            let metrics = measurer.measure(candidate, maxLines: maxLines)
             if !metrics.hasVisualOverflow && metrics.lineCount <= maxLines {
                 bestFit = candidate
                 left = totalLastLineLength + 1

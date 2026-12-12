@@ -631,6 +631,14 @@ public enum RtfPreviewTruncator {
     }
 }
 
+private final class CachedSwiftUIAttributedStringBox: NSObject {
+    let attributed: AttributedString
+
+    init(_ attributed: AttributedString) {
+        self.attributed = attributed
+    }
+}
+
 /// WebKit-free cache for HTML and RTF card previews.
 ///
 /// HTML is parsed off the main thread by Rust's `parseHtmlToRichText` (`html5ever` →
@@ -643,6 +651,7 @@ public final class RichTextPreviewCache: @unchecked Sendable {
     public static let shared = RichTextPreviewCache()
 
     private let attributedCache = NSCache<NSString, NSAttributedString>()
+    private let swiftUIAttributedCache = NSCache<NSString, CachedSwiftUIAttributedStringBox>()
     private let htmlDocumentCache = NSCache<NSString, CachedRichTextDocumentBox>()
     private let queue = DispatchQueue(
         label: "com.crosspaste.macos.richtext-preview",
@@ -652,11 +661,36 @@ public final class RichTextPreviewCache: @unchecked Sendable {
 
     public init() {
         attributedCache.countLimit = 128
+        swiftUIAttributedCache.countLimit = 128
         htmlDocumentCache.countLimit = 128
     }
 
     public func cached(key: String) -> NSAttributedString? {
         attributedCache.object(forKey: key as NSString)
+    }
+
+    /// Returns a pre-converted SwiftUI `AttributedString` for synchronous card rendering during
+    /// scrolling, avoiding repeated `NSAttributedString` -> `AttributedString` conversions.
+    public func cachedAttributedString(key: String) -> AttributedString? {
+        let nsKey = key as NSString
+        if let boxed = swiftUIAttributedCache.object(forKey: nsKey) {
+            return boxed.attributed
+        }
+        if let nsAttr = attributedCache.object(forKey: nsKey),
+           let converted = try? AttributedString(nsAttr, including: \.appKit)
+        {
+            swiftUIAttributedCache.setObject(CachedSwiftUIAttributedStringBox(converted), forKey: nsKey)
+            return converted
+        }
+        return nil
+    }
+
+    private func storeRendered(_ rendered: NSAttributedString, forKey cacheKey: String) {
+        let nsKey = cacheKey as NSString
+        attributedCache.setObject(rendered, forKey: nsKey)
+        if let converted = try? AttributedString(rendered, including: \.appKit) {
+            swiftUIAttributedCache.setObject(CachedSwiftUIAttributedStringBox(converted), forKey: nsKey)
+        }
     }
 
     public func loadAttributedString(
@@ -688,7 +722,7 @@ public final class RichTextPreviewCache: @unchecked Sendable {
                         defaultTextColor: defaultTextColor,
                         lineHeightMultiple: 1.25
                     )
-                    self?.attributedCache.setObject(rendered, forKey: cacheKey as NSString)
+                    self?.storeRendered(rendered, forKey: cacheKey)
                     completion(rendered)
                 }
                 return
@@ -706,7 +740,7 @@ public final class RichTextPreviewCache: @unchecked Sendable {
                         defaultTextColor: defaultTextColor,
                         lineHeightMultiple: 1.25
                     )
-                    self?.attributedCache.setObject(rendered, forKey: cacheKey as NSString)
+                    self?.storeRendered(rendered, forKey: cacheKey)
                     completion(rendered)
                 }
             }
@@ -781,7 +815,7 @@ public final class RichTextPreviewCache: @unchecked Sendable {
                         return mutable
                     }
                     if let finalResult {
-                        self?.attributedCache.setObject(finalResult, forKey: cacheKey as NSString)
+                        self?.storeRendered(finalResult, forKey: cacheKey)
                     }
                     completion(finalResult)
                 }
@@ -888,28 +922,110 @@ public enum PasteFileKindHelper {
     }
 }
 
-/// Caches macOS native file/folder/extension icons via `NSWorkspace` for File paste cards.
-@MainActor
-public final class FileIconCache {
+/// Caches macOS native file/folder/extension icons via `NSWorkspace` for File paste cards,
+/// supporting off-main-thread resolution so scrolling file cards into view never stalls on disk
+/// `stat()` or LaunchServices IPC.
+public final class FileIconCache: @unchecked Sendable {
     public static let shared = FileIconCache()
 
     private let cache = NSCache<NSString, NSImage>()
+    private let extensionCache = NSCache<NSString, NSImage>()
+    private let lock = NSLock()
+    private var inFlight: [String: [@MainActor (NSImage) -> Void]] = [:]
+    private let queue = DispatchQueue(
+        label: "com.crosspaste.macos.file-icon",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
     public init() {
         cache.countLimit = 256
+        extensionCache.countLimit = 128
+    }
+
+    private static func cacheKey(forPath path: String?, pointSize: CGFloat) -> String {
+        if let path, !path.isEmpty {
+            return "\(path)#\(Int(pointSize.rounded()))"
+        }
+        return "generic#\(Int(pointSize.rounded()))"
+    }
+
+    /// Lock-free in-memory lookup with zero filesystem I/O.
+    public func cachedIcon(forPath path: String?, pointSize: CGFloat = 76) -> NSImage? {
+        cache.object(forKey: Self.cacheKey(forPath: path, pointSize: pointSize) as NSString)
+    }
+
+    /// Fast extension-based icon fallback that never touches the filesystem.
+    public func placeholderIcon(forPath path: String?, pointSize: CGFloat = 76) -> NSImage {
+        let sizeBucket = Int(pointSize.rounded())
+        let ext = path.map { ($0 as NSString).pathExtension.lowercased() } ?? ""
+        let key = "\(ext.isEmpty ? "data" : ext)#\(sizeBucket)" as NSString
+        if let cached = extensionCache.object(forKey: key) {
+            return cached
+        }
+        let icon: NSImage
+        if !ext.isEmpty, let type = UTType(filenameExtension: ext) {
+            icon = NSWorkspace.shared.icon(for: type)
+        } else {
+            icon = NSWorkspace.shared.icon(for: .data)
+        }
+        let sized = (icon.copy() as? NSImage) ?? icon
+        sized.size = NSSize(width: pointSize, height: pointSize)
+        extensionCache.setObject(sized, forKey: key)
+        return sized
+    }
+
+    /// Resolves the exact file/folder icon off the main thread with singleflight coalescing.
+    public func loadIcon(
+        forPath path: String?,
+        pointSize: CGFloat = 76,
+        completion: @escaping @MainActor (NSImage) -> Void
+    ) {
+        let key = Self.cacheKey(forPath: path, pointSize: pointSize)
+        if let cached = cache.object(forKey: key as NSString) {
+            Task { @MainActor in
+                completion(cached)
+            }
+            return
+        }
+
+        lock.lock()
+        if inFlight[key] != nil {
+            inFlight[key]?.append(completion)
+            lock.unlock()
+            return
+        }
+        inFlight[key] = [completion]
+        lock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            let resolved = self.resolveSync(forPath: path, pointSize: pointSize)
+            self.cache.setObject(resolved, forKey: key as NSString)
+
+            self.lock.lock()
+            let callbacks = self.inFlight.removeValue(forKey: key) ?? []
+            self.lock.unlock()
+
+            Task { @MainActor in
+                for callback in callbacks {
+                    callback(resolved)
+                }
+            }
+        }
     }
 
     public func icon(forPath path: String?, pointSize: CGFloat = 76) -> NSImage {
-        let key: String
-        if let path, !path.isEmpty {
-            key = "\(path)#\(Int(pointSize.rounded()))"
-        } else {
-            key = "generic#\(Int(pointSize.rounded()))"
-        }
+        let key = Self.cacheKey(forPath: path, pointSize: pointSize)
         if let cached = cache.object(forKey: key as NSString) {
             return cached
         }
+        let sized = resolveSync(forPath: path, pointSize: pointSize)
+        cache.setObject(sized, forKey: key as NSString)
+        return sized
+    }
 
+    private func resolveSync(forPath path: String?, pointSize: CGFloat) -> NSImage {
         let icon: NSImage
         if let path, !path.isEmpty, FileManager.default.fileExists(atPath: path) {
             icon = NSWorkspace.shared.icon(forFile: path)
@@ -926,7 +1042,6 @@ public final class FileIconCache {
 
         let sized = (icon.copy() as? NSImage) ?? icon
         sized.size = NSSize(width: pointSize, height: pointSize)
-        cache.setObject(sized, forKey: key as NSString)
         return sized
     }
 }
@@ -2090,41 +2205,87 @@ private final class LazyCardPasteboardProvider: NSObject, NSPasteboardItemDataPr
     }
 }
 
+/// Geometry parameters used by `CardInteractionNSView` to detect clicks and tooltips over the
+/// card's title text lazily on pointer interaction without adding extra SwiftUI gesture views.
+public struct CardTitleHitConfig: Equatable, Sendable {
+    public let titleText: String
+    public let titleHeight: CGFloat
+    public let titleFontSize: CGFloat
+    public let fontFamily: String?
+    public let hasSubtitle: Bool
+    public let isRightToLeft: Bool
+    public let leadingPadding: CGFloat
+    public let maxTitleWidthRatio: CGFloat
+
+    public init(
+        titleText: String,
+        titleHeight: CGFloat,
+        titleFontSize: CGFloat,
+        fontFamily: String?,
+        hasSubtitle: Bool,
+        isRightToLeft: Bool,
+        leadingPadding: CGFloat = 16,
+        maxTitleWidthRatio: CGFloat = 0.55
+    ) {
+        self.titleText = titleText
+        self.titleHeight = titleHeight
+        self.titleFontSize = titleFontSize
+        self.fontFamily = fontFamily
+        self.hasSubtitle = hasSubtitle
+        self.isRightToLeft = isRightToLeft
+        self.leadingPadding = leadingPadding
+        self.maxTitleWidthRatio = maxTitleWidthRatio
+    }
+}
+
 /// Native AppKit interaction layer for `PasteCardRowView`: selects immediately on `mouseDown`
 /// (matching Kotlin `SidePasteItemView`'s `onPress`), triggers double-click paste using AppKit's
-/// native `NSEvent.clickCount == 2` paired with this view's first click, and starts threshold
-/// `NSDraggingSource` sessions for all single/multi-item card types.
+/// native `NSEvent.clickCount == 2` paired with this view's first click, starts threshold
+/// `NSDraggingSource` sessions for all single/multi-item card types, handles title-tap inline
+/// rename, and builds the card's native `NSMenu` lazily on right-click (`menu(for:)`).
 public struct CardInteractionOverlay: NSViewRepresentable {
     public let isSelected: Bool
     public let isEditingTitle: Bool
+    public let titleHitConfig: CardTitleHitConfig?
     public let onSelect: () -> Void
     public let onSelectWithShift: ((Bool) -> Void)?
     public let onDoubleTap: () -> Void
+    public let onTitleTap: (() -> Void)?
     public let makeDraggingItems: (NSPoint) -> [NSDraggingItem]
+    public let makeContextMenu: (() -> NSMenu?)?
 
     public init(
         isSelected: Bool,
         isEditingTitle: Bool,
+        titleHitConfig: CardTitleHitConfig? = nil,
         onSelect: @escaping () -> Void = {},
         onSelectWithShift: ((Bool) -> Void)? = nil,
         onDoubleTap: @escaping () -> Void,
-        makeDraggingItems: @escaping (NSPoint) -> [NSDraggingItem]
+        onTitleTap: (() -> Void)? = nil,
+        makeDraggingItems: @escaping (NSPoint) -> [NSDraggingItem],
+        makeContextMenu: (() -> NSMenu?)? = nil
     ) {
         self.isSelected = isSelected
         self.isEditingTitle = isEditingTitle
+        self.titleHitConfig = titleHitConfig
         self.onSelect = onSelect
         self.onSelectWithShift = onSelectWithShift
         self.onDoubleTap = onDoubleTap
+        self.onTitleTap = onTitleTap
         self.makeDraggingItems = makeDraggingItems
+        self.makeContextMenu = makeContextMenu
     }
 
     public func makeNSView(context: Context) -> CardInteractionNSView {
         let view = CardInteractionNSView()
         view.isEditingTitle = isEditingTitle
+        view.titleHitConfig = titleHitConfig
         view.onSelect = onSelect
         view.onSelectWithShift = onSelectWithShift
         view.onDoubleTap = onDoubleTap
+        view.onTitleTap = onTitleTap
         view.makeDraggingItems = makeDraggingItems
+        view.makeContextMenu = makeContextMenu
         return view
     }
 
@@ -2133,29 +2294,47 @@ public struct CardInteractionOverlay: NSViewRepresentable {
             nsView.resetDoubleClickState()
         }
         nsView.isEditingTitle = isEditingTitle
+        nsView.titleHitConfig = titleHitConfig
         nsView.onSelect = onSelect
         nsView.onSelectWithShift = onSelectWithShift
         nsView.onDoubleTap = onDoubleTap
+        nsView.onTitleTap = onTitleTap
         nsView.makeDraggingItems = makeDraggingItems
+        nsView.makeContextMenu = makeContextMenu
     }
 }
 
-public final class CardInteractionNSView: NSView, NSDraggingSource {
+public final class CardInteractionNSView: NSView, NSDraggingSource, NSViewToolTipOwner {
     public var isEditingTitle: Bool = false {
         didSet {
-            if isEditingTitle {
-                resetDoubleClickState()
+            if isEditingTitle != oldValue {
+                if isEditingTitle {
+                    resetDoubleClickState()
+                }
+                updateTitleTooltipTagIfNeeded()
+            }
+        }
+    }
+    public var titleHitConfig: CardTitleHitConfig? {
+        didSet {
+            if titleHitConfig != oldValue {
+                updateTitleTooltipTagIfNeeded()
             }
         }
     }
     public var onSelect: (() -> Void)?
     public var onSelectWithShift: ((Bool) -> Void)?
     public var onDoubleTap: (() -> Void)?
+    public var onTitleTap: (() -> Void)?
     public var makeDraggingItems: ((NSPoint) -> [NSDraggingItem])?
+    public var makeContextMenu: (() -> NSMenu?)?
 
     private var mouseDownEvent: NSEvent?
     private var mouseDownPoint: NSPoint = .zero
+    private var mouseDownInTitle = false
     private var didStartDrag = false
+    private var titleToolTipTag: NSView.ToolTipTag?
+    private var lastToolTipBounds: NSRect = .zero
     /// Timestamp of this view's most recent `clickCount == 1` `mouseDown` event. Pairing
     /// `clickCount == 2` against this `mouseDown` timestamp guarantees the first click landed on
     /// this card within AppKit's double-click window without being affected by `mouseUp` hold time.
@@ -2166,15 +2345,92 @@ public final class CardInteractionNSView: NSView, NSDraggingSource {
         true
     }
 
+    public override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateTitleTooltipTagIfNeeded()
+    }
+
     public func resetDoubleClickState() {
         firstClickDownTimestamp = nil
         pendingDoubleTap = false
+    }
+
+    public override func menu(for event: NSEvent) -> NSMenu? {
+        makeContextMenu?() ?? super.menu(for: event)
+    }
+
+    public func view(
+        _ view: NSView,
+        stringForToolTip tag: NSView.ToolTipTag,
+        point: NSPoint,
+        userData data: UnsafeMutableRawPointer?
+    ) -> String {
+        guard !isEditingTitle,
+              let config = titleHitConfig,
+              !config.titleText.isEmpty,
+              titleHitRect(for: config).contains(point)
+        else {
+            return ""
+        }
+        return config.titleText
+    }
+
+    private func updateTitleTooltipTagIfNeeded() {
+        let shouldHaveTag = !isEditingTitle && titleHitConfig != nil && bounds.width > 0 && bounds.height > 0
+        if !shouldHaveTag {
+            if let existing = titleToolTipTag {
+                removeToolTip(existing)
+                titleToolTipTag = nil
+                lastToolTipBounds = .zero
+            }
+            return
+        }
+        guard titleToolTipTag == nil || lastToolTipBounds != bounds else { return }
+        if let existing = titleToolTipTag {
+            removeToolTip(existing)
+        }
+        titleToolTipTag = addToolTip(bounds, owner: self, userData: nil)
+        lastToolTipBounds = bounds
+    }
+
+    private func titleHitRect(for config: CardTitleHitConfig) -> NSRect {
+        let headerHeight = min(bounds.height, max(1, config.titleHeight))
+        let headerBottomY = bounds.height - headerHeight
+        let font = CrossPasteFontResolver.nsFont(
+            familyName: config.fontFamily,
+            size: config.titleFontSize,
+            weight: .medium
+        )
+        let measured = (config.titleText as NSString).size(withAttributes: [.font: font])
+        let maxTextWidth = max(24, bounds.width * config.maxTitleWidthRatio)
+        let hitWidth = min(maxTextWidth, max(24, ceil(measured.width) + 6))
+        let lineHeight = max(ceil(measured.height) + 4, config.titleFontSize * 1.35)
+
+        let titleMinY: CGFloat
+        if config.hasSubtitle {
+            // Two-line header VStack centered inside `headerHeight`: title sits in the upper band.
+            titleMinY = max(headerBottomY, bounds.height - headerHeight * 0.56)
+        } else {
+            titleMinY = headerBottomY + max(0, (headerHeight - lineHeight) * 0.5)
+        }
+        let titleHeight = min(bounds.height - titleMinY, max(lineHeight, headerHeight * 0.48))
+
+        let originX: CGFloat
+        if config.isRightToLeft {
+            originX = max(0, bounds.width - config.leadingPadding - hitWidth)
+        } else {
+            originX = config.leadingPadding
+        }
+        return NSRect(x: originX, y: titleMinY, width: hitWidth, height: titleHeight)
     }
 
     public override func mouseDown(with event: NSEvent) {
         mouseDownEvent = event
         mouseDownPoint = convert(event.locationInWindow, from: nil)
         didStartDrag = false
+        mouseDownInTitle = !isEditingTitle
+            && onTitleTap != nil
+            && titleHitConfig.map { titleHitRect(for: $0).contains(mouseDownPoint) } == true
 
         // Read Shift directly off the press event (1:1 with Kotlin SidePasteItemView):
         // selects/toggles immediately on press with 0 ms latency and suppresses double-tap while Shift is held.
@@ -2186,6 +2442,13 @@ public final class CardInteractionNSView: NSView, NSDraggingSource {
         }
 
         guard !isEditingTitle, !isShiftPressed else {
+            mouseDownInTitle = false
+            resetDoubleClickState()
+            return
+        }
+
+        if mouseDownInTitle {
+            // Clicking the title text starts inline title editing on mouseUp without pairing as a double-click paste.
             resetDoubleClickState()
             return
         }
@@ -2223,23 +2486,34 @@ public final class CardInteractionNSView: NSView, NSDraggingSource {
         }
 
         didStartDrag = true
+        mouseDownInTitle = false
         resetDoubleClickState()
         beginDraggingSession(with: draggingItems, event: startEvent, source: self)
     }
 
     public override func mouseUp(with event: NSEvent) {
         let wasDragging = didStartDrag
-        let shouldDoubleTap = pendingDoubleTap
+        let upPoint = convert(event.locationInWindow, from: nil)
+        let shouldEditTitle = mouseDownInTitle
             && !wasDragging
             && !isEditingTitle
             && !event.modifierFlags.contains(.shift)
-            && bounds.contains(convert(event.locationInWindow, from: nil))
+            && titleHitConfig.map { titleHitRect(for: $0).contains(upPoint) } == true
+        let shouldDoubleTap = pendingDoubleTap
+            && !wasDragging
+            && !shouldEditTitle
+            && !isEditingTitle
+            && !event.modifierFlags.contains(.shift)
+            && bounds.contains(upPoint)
 
         mouseDownEvent = nil
+        mouseDownInTitle = false
         didStartDrag = false
         pendingDoubleTap = false
 
-        if shouldDoubleTap {
+        if shouldEditTitle {
+            onTitleTap?()
+        } else if shouldDoubleTap {
             onDoubleTap?()
         }
     }

@@ -72,7 +72,12 @@ public final class HorizontalScrollController: ObservableObject {
 
     private weak var scrollView: NSScrollView?
     private var hideTask: Task<Void, Never>?
+    private var hideDeadlineNs: UInt64 = 0
     private var hasReceivedInitialMetrics: Bool = false
+
+    /// Optional callback invoked when scroll metrics change (e.g. to update `ToStartVisibilityState`
+    /// without observing `@Published` scroll properties on `HistoryPanelView`).
+    public var onMetricsChanged: ((CGFloat, CGFloat, CGFloat) -> Void)?
 
     public init(hideDelayNanoseconds: UInt64 = 1_000_000_000) {
         self.hideDelayNanoseconds = hideDelayNanoseconds
@@ -112,6 +117,9 @@ public final class HorizontalScrollController: ObservableObject {
     ) {
         let clampedOffset = max(0, contentOffsetX)
         let offsetChanged = hasReceivedInitialMetrics && abs(clampedOffset - self.contentOffsetX) > 0.5
+        let metricsChanged = abs(self.contentOffsetX - clampedOffset) > 0.25
+            || abs(self.viewportWidth - viewportWidth) > 0.25
+            || abs(self.contentWidth - contentWidth) > 0.25
 
         if abs(self.contentOffsetX - clampedOffset) > 0.25 {
             self.contentOffsetX = clampedOffset
@@ -122,14 +130,16 @@ public final class HorizontalScrollController: ObservableObject {
         if abs(self.contentWidth - contentWidth) > 0.25 {
             self.contentWidth = contentWidth
         }
+        if metricsChanged {
+            onMetricsChanged?(self.contentOffsetX, self.viewportWidth, self.contentWidth)
+        }
 
         if !hasReceivedInitialMetrics && viewportWidth > 0 {
             hasReceivedInitialMetrics = true
         }
 
         guard isScrollable else {
-            hideTask?.cancel()
-            hideTask = nil
+            cancelScheduledHide()
             if isScrollbarVisible {
                 isScrollbarVisible = false
             }
@@ -148,31 +158,47 @@ public final class HorizontalScrollController: ObservableObject {
         }
     }
 
+    /// Lightweight live-scroll hook used when `boundsDidChangeNotification` already synced metrics
+    /// on the same frame, avoiding redundant scroll-view reads while ensuring the scrollbar stays visible.
+    public func revealForLiveScroll() {
+        if isScrollable {
+            revealTemporarily()
+        }
+    }
+
     public func setHovered(_ hovered: Bool) {
+        guard isHovered != hovered else { return }
         isHovered = hovered
         guard isScrollable else {
-            isScrollbarVisible = false
+            if isScrollbarVisible {
+                isScrollbarVisible = false
+            }
             return
         }
         if hovered {
-            hideTask?.cancel()
-            hideTask = nil
-            isScrollbarVisible = true
+            cancelScheduledHide()
+            if !isScrollbarVisible {
+                isScrollbarVisible = true
+            }
         } else if !isDragging {
             scheduleHide()
         }
     }
 
     public func setDragging(_ dragging: Bool) {
+        guard isDragging != dragging else { return }
         isDragging = dragging
         guard isScrollable else {
-            isScrollbarVisible = false
+            if isScrollbarVisible {
+                isScrollbarVisible = false
+            }
             return
         }
         if dragging {
-            hideTask?.cancel()
-            hideTask = nil
-            isScrollbarVisible = true
+            cancelScheduledHide()
+            if !isScrollbarVisible {
+                isScrollbarVisible = true
+            }
         } else if !isHovered {
             scheduleHide()
         }
@@ -235,6 +261,40 @@ public final class HorizontalScrollController: ObservableObject {
         return true
     }
 
+    /// Computes the horizontal center X (in the scroll viewport's coordinate space) of the card at
+    /// `index` directly from live `NSScrollView` bounds, avoiding per-card `GeometryReader` +
+    /// `PreferenceKey` propagation during scrolling.
+    public func cardCenterX(
+        at index: Int,
+        cardSize: CGFloat,
+        spacing: CGFloat,
+        isRightToLeft: Bool = false
+    ) -> CGFloat? {
+        guard index >= 0 else { return nil }
+        let offsetX: CGFloat
+        let currentViewportWidth: CGFloat
+        let currentContentWidth: CGFloat
+        if let scrollView, let documentView = scrollView.documentView {
+            let clipBounds = scrollView.contentView.bounds
+            offsetX = max(0, clipBounds.origin.x)
+            currentViewportWidth = clipBounds.width
+            currentContentWidth = documentView.bounds.width
+        } else {
+            offsetX = max(0, contentOffsetX)
+            currentViewportWidth = viewportWidth
+            currentContentWidth = contentWidth
+        }
+
+        let stride = max(1, cardSize + spacing)
+        let leadingOffset = spacing + CGFloat(index) * stride + cardSize / 2.0
+        if isRightToLeft {
+            let rightEdge = max(currentContentWidth, currentViewportWidth)
+            guard rightEdge > 0 else { return nil }
+            return rightEdge - leadingOffset - offsetX
+        }
+        return leadingOffset - offsetX
+    }
+
     public func scrollByAccessibilityStep(increment: Bool) {
         guard isScrollable else { return }
         let step = max(1, viewportWidth * 0.8)
@@ -243,8 +303,7 @@ public final class HorizontalScrollController: ObservableObject {
     }
 
     public func resetVisibility() {
-        hideTask?.cancel()
-        hideTask = nil
+        cancelScheduledHide()
         hasReceivedInitialMetrics = false
         if contentOffsetX != 0 {
             contentOffsetX = 0
@@ -260,24 +319,136 @@ public final class HorizontalScrollController: ObservableObject {
         }
     }
 
+    private func cancelScheduledHide() {
+        hideTask?.cancel()
+        hideTask = nil
+        hideDeadlineNs = 0
+    }
+
     private func revealTemporarily() {
-        isScrollbarVisible = true
+        if !isScrollbarVisible {
+            isScrollbarVisible = true
+        }
         if !isHovered && !isDragging {
             scheduleHide()
         }
     }
 
+    /// Coalesces continuous scroll frames onto a single sleeping `Task` by extending a monotonic
+    /// deadline instead of cancelling and re-allocating a new `Task` on every frame.
     private func scheduleHide() {
-        hideTask?.cancel()
+        let now = DispatchTime.now().uptimeNanoseconds
         let delay = hideDelayNanoseconds
+        hideDeadlineNs = now &+ delay
+        guard hideTask == nil else { return }
         hideTask = Task { @MainActor [weak self] in
-            if delay > 0 {
-                try? await Task.sleep(nanoseconds: delay)
+            while let self, !Task.isCancelled {
+                let current = DispatchTime.now().uptimeNanoseconds
+                if current < self.hideDeadlineNs {
+                    let remaining = self.hideDeadlineNs - current
+                    try? await Task.sleep(nanoseconds: remaining)
+                    continue
+                }
+                break
             }
-            guard let self, !Task.isCancelled else { return }
-            if !self.isHovered && !self.isDragging {
+            guard let self else { return }
+            self.hideTask = nil
+            guard !Task.isCancelled else { return }
+            if !self.isHovered && !self.isDragging && self.isScrollbarVisible {
                 self.isScrollbarVisible = false
             }
+        }
+    }
+}
+
+/// Tracks whether the floating "scroll back to start" button should be visible without invalidating
+/// `HistoryPanelView` on every scroll frame or card appear/disappear, derived directly from scroll
+/// metrics so in-place card deletions never leave stale visible indices behind.
+@MainActor
+public final class ToStartVisibilityState: ObservableObject {
+    @Published public private(set) var isVisible: Bool = false
+
+    private var contentOffsetX: CGFloat = 0
+    private var viewportWidth: CGFloat = 0
+    private var contentWidth: CGFloat = 0
+    private var cardSize: CGFloat = SearchWindowMetrics.defaultCardSize
+    private var spacing: CGFloat = SearchWindowMetrics.padding
+    private var isRightToLeft: Bool = false
+
+    public init() {}
+
+    public func updateScrollMetrics(
+        contentOffsetX: CGFloat,
+        viewportWidth: CGFloat,
+        contentWidth: CGFloat
+    ) {
+        self.contentOffsetX = max(0, contentOffsetX)
+        self.viewportWidth = max(0, viewportWidth)
+        self.contentWidth = max(0, contentWidth)
+        recompute()
+    }
+
+    public func updateCardMetrics(
+        cardSize: CGFloat,
+        spacing: CGFloat,
+        isRightToLeft: Bool = false
+    ) {
+        self.cardSize = cardSize
+        self.spacing = spacing
+        self.isRightToLeft = isRightToLeft
+        recompute()
+    }
+
+    public func reset() {
+        contentOffsetX = 0
+        if isVisible {
+            isVisible = false
+        }
+    }
+
+    private func recompute() {
+        guard viewportWidth > 0, contentWidth > viewportWidth + 1 else {
+            if isVisible {
+                isVisible = false
+            }
+            return
+        }
+        let maxOffset = max(0, contentWidth - viewportWidth)
+        let distanceFromStart = isRightToLeft
+            ? max(0, maxOffset - contentOffsetX)
+            : max(0, contentOffsetX)
+        let slotWidth = max(1, cardSize + spacing)
+        let visibleCount = max(1, Int(viewportWidth / slotWidth))
+        let firstVisible = Int(floor(distanceFromStart / slotWidth))
+        let next = firstVisible >= visibleCount * 3
+        if isVisible != next {
+            isVisible = next
+        }
+    }
+}
+
+/// Non-publishing lifetime box owning `HorizontalScrollController` and `ToStartVisibilityState`
+/// so `HistoryPanelView` retains them via `@StateObject` without subscribing its own `body` to
+/// per-frame scroll offset publications.
+@MainActor
+public final class CardStripScrollStateBox: ObservableObject {
+    public let controller: HorizontalScrollController
+    public let toStartState: ToStartVisibilityState
+
+    public init(
+        controller: HorizontalScrollController? = nil,
+        toStartState: ToStartVisibilityState? = nil
+    ) {
+        let resolvedController = controller ?? HorizontalScrollController()
+        let resolvedToStartState = toStartState ?? ToStartVisibilityState()
+        self.controller = resolvedController
+        self.toStartState = resolvedToStartState
+        resolvedController.onMetricsChanged = { [weak resolvedToStartState] offsetX, viewportWidth, contentWidth in
+            resolvedToStartState?.updateScrollMetrics(
+                contentOffsetX: offsetX,
+                viewportWidth: viewportWidth,
+                contentWidth: contentWidth
+            )
         }
     }
 }
@@ -305,8 +476,9 @@ public struct HorizontalScrollObserver: NSViewRepresentable {
     }
 
     public func updateNSView(_ nsView: ObserverNSView, context: Context) {
+        let controllerChanged = context.coordinator.controller !== controller
         context.coordinator.controller = controller
-        context.coordinator.attachIfNeeded(from: nsView)
+        context.coordinator.attachIfNeeded(from: nsView, forceSyncIfAlreadyAttached: controllerChanged)
     }
 
     public final class ObserverNSView: NSView {
@@ -334,6 +506,7 @@ public struct HorizontalScrollObserver: NSViewRepresentable {
         private weak var observedDocumentView: NSView?
         private var tokens: [NSObjectProtocol] = []
         private var isSyncScheduled: Bool = false
+        private var pendingLiveScrollReveal: Bool = false
         private weak var pendingAttachScrollView: NSScrollView?
 
         public init(controller: HorizontalScrollController) {
@@ -346,12 +519,14 @@ public struct HorizontalScrollObserver: NSViewRepresentable {
             }
         }
 
-        public func attachIfNeeded(from view: NSView) {
+        public func attachIfNeeded(from view: NSView, forceSyncIfAlreadyAttached: Bool = false) {
             guard let scrollView = Self.enclosingScrollView(for: view) else { return }
             let documentView = scrollView.documentView
 
             if observedScrollView === scrollView && observedDocumentView === documentView {
-                scheduleDeferredSync(attach: nil)
+                if forceSyncIfAlreadyAttached {
+                    scheduleDeferredSync(attach: nil)
+                }
                 return
             }
 
@@ -366,26 +541,36 @@ public struct HorizontalScrollObserver: NSViewRepresentable {
             documentView?.postsFrameChangedNotifications = true
 
             let center = NotificationCenter.default
+            let enqueueCoalescedSync: @Sendable (Bool) -> Void = { [weak self] revealLiveScroll in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.scheduleDeferredSync(attach: nil, revealLiveScroll: revealLiveScroll)
+                    }
+                } else {
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            self?.scheduleDeferredSync(attach: nil, revealLiveScroll: revealLiveScroll)
+                        }
+                    }
+                }
+            }
+
             tokens.append(
                 center.addObserver(
                     forName: NSView.boundsDidChangeNotification,
                     object: clipView,
-                    queue: .main
-                ) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        self?.controller.syncFromScrollView()
-                    }
+                    queue: nil
+                ) { _ in
+                    enqueueCoalescedSync(false)
                 }
             )
             tokens.append(
                 center.addObserver(
                     forName: NSView.frameDidChangeNotification,
                     object: clipView,
-                    queue: .main
-                ) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        self?.controller.syncFromScrollView()
-                    }
+                    queue: nil
+                ) { _ in
+                    enqueueCoalescedSync(false)
                 }
             )
             if let documentView {
@@ -393,11 +578,9 @@ public struct HorizontalScrollObserver: NSViewRepresentable {
                     center.addObserver(
                         forName: NSView.frameDidChangeNotification,
                         object: documentView,
-                        queue: .main
-                    ) { [weak self] _ in
-                        Task { @MainActor [weak self] in
-                            self?.controller.syncFromScrollView()
-                        }
+                        queue: nil
+                    ) { _ in
+                        enqueueCoalescedSync(false)
                     }
                 )
             }
@@ -405,33 +588,40 @@ public struct HorizontalScrollObserver: NSViewRepresentable {
                 center.addObserver(
                     forName: NSScrollView.didLiveScrollNotification,
                     object: scrollView,
-                    queue: .main
-                ) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        self?.controller.handleLiveScroll()
-                    }
+                    queue: nil
+                ) { _ in
+                    enqueueCoalescedSync(true)
                 }
             )
 
             scheduleDeferredSync(attach: isNewScrollView ? scrollView : nil)
         }
 
-        /// Coalesces attach/update metric refreshes onto the next main-queue turn so `@Published`
-        /// scroll properties are never mutated synchronously inside a SwiftUI view update pass.
-        private func scheduleDeferredSync(attach scrollView: NSScrollView?) {
+        /// Coalesces attach, bounds, frame, and live-scroll notifications onto a single main-queue
+        /// turn so `@Published` scroll properties are never mutated synchronously inside a SwiftUI
+        /// view update pass and rapid 120 Hz scroll notifications never spawn redundant `Task`s.
+        private func scheduleDeferredSync(attach scrollView: NSScrollView?, revealLiveScroll: Bool = false) {
             if let scrollView {
                 pendingAttachScrollView = scrollView
+            }
+            if revealLiveScroll {
+                pendingLiveScrollReveal = true
             }
             guard !isSyncScheduled else { return }
             isSyncScheduled = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.isSyncScheduled = false
+                let shouldReveal = self.pendingLiveScrollReveal
+                self.pendingLiveScrollReveal = false
                 if let pending = self.pendingAttachScrollView {
                     self.pendingAttachScrollView = nil
                     self.controller.attach(scrollView: pending)
                 } else {
                     self.controller.syncFromScrollView()
+                }
+                if shouldReveal {
+                    self.controller.revealForLiveScroll()
                 }
             }
         }
@@ -562,5 +752,195 @@ public struct HorizontalStripScrollbarView: View {
             .accessibilityHidden(!metrics.isScrollable)
         }
         .frame(height: HorizontalScrollbarMetrics.hitAreaHeight)
+    }
+}
+
+/// Decision produced by `HorizontalWheelScrollTranslator` for a macOS scroll-wheel / trackpad event
+/// over a horizontal-only `NSScrollView`.
+public enum HorizontalWheelScrollDecision: Equatable, Sendable {
+    /// Leave the event untouched so AppKit's native `NSScrollView` handles horizontal trackpad
+    /// gestures, inertia, and rubber-banding.
+    case passThrough
+    /// Apply `deltaX` immediately to `clipView` and consume the event (precise trackpad/smooth-scroll
+    /// vertical-to-horizontal translation, or discrete wheel with Reduce Motion enabled).
+    case scrollImmediately(deltaX: CGFloat)
+    /// Accumulate `deltaX` into a display-synced smooth wheel animation and consume the event
+    /// (discrete mouse wheel without Reduce Motion).
+    case scrollSmoothly(deltaX: CGFloat)
+}
+
+/// Stateful per-gesture axis locker that converts vertical two-finger trackpad swipes (even with
+/// slight horizontal finger drift) and discrete vertical mouse wheels into horizontal scrolling,
+/// while passing horizontal trackpad swipes through untouched to AppKit's native `NSScrollView`.
+public struct HorizontalWheelScrollTranslator: Sendable {
+    private enum GestureAxisLock: Sendable {
+        case undecided
+        case verticalToHorizontal
+        case nativeHorizontal
+    }
+
+    public static let discreteWheelStepPoints: CGFloat = 40.0
+    public static let verticalDominanceRatio: CGFloat = 1.25
+
+    private var axisLock: GestureAxisLock = .undecided
+
+    public init() {}
+
+    public mutating func reset() {
+        axisLock = .undecided
+    }
+
+    public mutating func decide(
+        deltaX: CGFloat,
+        deltaY: CGFloat,
+        hasPreciseDeltas: Bool,
+        phase: NSEvent.Phase,
+        momentumPhase: NSEvent.Phase,
+        reduceMotion: Bool
+    ) -> HorizontalWheelScrollDecision {
+        let isDiscreteWheel = !hasPreciseDeltas && phase.isEmpty && momentumPhase.isEmpty
+        if isDiscreteWheel {
+            axisLock = .undecided
+            guard deltaX == 0, deltaY != 0 else { return .passThrough }
+            let stepX = -deltaY * Self.discreteWheelStepPoints
+            return reduceMotion ? .scrollImmediately(deltaX: stepX) : .scrollSmoothly(deltaX: stepX)
+        }
+
+        // Third-party smooth-scroll mice (e.g. MOS / LinearMouse) emit precise deltas without touch phases.
+        if phase.isEmpty && momentumPhase.isEmpty {
+            axisLock = .undecided
+            guard deltaY != 0, abs(deltaY) > abs(deltaX) * Self.verticalDominanceRatio else {
+                return .passThrough
+            }
+            return .scrollImmediately(deltaX: -deltaY)
+        }
+
+        if phase.contains(.began) || phase.contains(.mayBegin) {
+            axisLock = .undecided
+        }
+
+        if axisLock == .undecided {
+            if deltaX == 0 && deltaY == 0 {
+                return .passThrough
+            }
+            if abs(deltaY) > abs(deltaX) * Self.verticalDominanceRatio {
+                axisLock = .verticalToHorizontal
+            } else {
+                axisLock = .nativeHorizontal
+            }
+        }
+
+        let decision: HorizontalWheelScrollDecision
+        switch axisLock {
+        case .verticalToHorizontal:
+            decision = .scrollImmediately(deltaX: -deltaY)
+        case .nativeHorizontal, .undecided:
+            decision = .passThrough
+        }
+
+        if phase.contains(.cancelled) || momentumPhase.contains(.ended) || momentumPhase.contains(.cancelled) {
+            axisLock = .undecided
+        }
+        return decision
+    }
+}
+
+/// Display-synced (`CADisplayLink`) exponential smoother for discrete vertical mouse wheels over
+/// horizontal `NSScrollView`s so each wheel detent glides smoothly at native 60/120 Hz instead of
+/// teleporting abruptly in 40 pt steps.
+@MainActor
+public final class SmoothHorizontalWheelAnimator: NSObject {
+    private weak var scrollView: NSScrollView?
+    private var displayLink: CADisplayLink?
+    private var targetOffsetX: CGFloat = 0
+    private var lastAppliedOffsetX: CGFloat?
+    private var lastTimestamp: CFTimeInterval?
+
+    public override init() {
+        super.init()
+    }
+
+    deinit {
+        displayLink?.invalidate()
+    }
+
+    public func addDelta(_ deltaX: CGFloat, to targetScrollView: NSScrollView) {
+        guard let documentView = targetScrollView.documentView else { return }
+        let clipView = targetScrollView.contentView
+        let maxX = max(0, documentView.bounds.width - clipView.bounds.width)
+        guard maxX > 0 else {
+            stop()
+            return
+        }
+
+        if scrollView !== targetScrollView {
+            stop()
+            scrollView = targetScrollView
+            targetOffsetX = clipView.bounds.origin.x
+        } else if displayLink == nil {
+            targetOffsetX = clipView.bounds.origin.x
+        }
+
+        targetOffsetX = min(max(0, targetOffsetX + deltaX), maxX)
+        if abs(targetOffsetX - clipView.bounds.origin.x) < 0.25 {
+            stop()
+            return
+        }
+
+        if displayLink == nil {
+            lastTimestamp = nil
+            lastAppliedOffsetX = clipView.bounds.origin.x
+            let link = targetScrollView.displayLink(target: self, selector: #selector(handleDisplayLink(_:)))
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        }
+    }
+
+    public func stop() {
+        displayLink?.invalidate()
+        displayLink = nil
+        lastAppliedOffsetX = nil
+        lastTimestamp = nil
+        scrollView = nil
+    }
+
+    @objc private func handleDisplayLink(_ link: CADisplayLink) {
+        guard let scrollView, let documentView = scrollView.documentView else {
+            stop()
+            return
+        }
+        let clipView = scrollView.contentView
+        let currentX = clipView.bounds.origin.x
+        // Yield immediately if a programmatic scroll, scrollbar drag, or trackpad gesture moved clipView.
+        if let lastApplied = lastAppliedOffsetX, abs(currentX - lastApplied) > 1.0 {
+            stop()
+            return
+        }
+
+        let maxX = max(0, documentView.bounds.width - clipView.bounds.width)
+        let clampedTarget = min(max(0, targetOffsetX), maxX)
+        targetOffsetX = clampedTarget
+
+        let remaining = clampedTarget - currentX
+        if abs(remaining) < 0.5 {
+            clipView.scroll(to: NSPoint(x: clampedTarget, y: clipView.bounds.origin.y))
+            scrollView.reflectScrolledClipView(clipView)
+            stop()
+            return
+        }
+
+        let dt: CFTimeInterval
+        if let lastTimestamp {
+            dt = min(max(link.timestamp - lastTimestamp, 1.0 / 240.0), 1.0 / 20.0)
+        } else {
+            dt = min(max(link.targetTimestamp - link.timestamp, 1.0 / 240.0), 1.0 / 30.0)
+        }
+        lastTimestamp = link.timestamp
+
+        let factor = CGFloat(1.0 - exp(-dt * 18.0))
+        let nextX = min(max(0, currentX + remaining * factor), maxX)
+        lastAppliedOffsetX = nextX
+        clipView.scroll(to: NSPoint(x: nextX, y: clipView.bounds.origin.y))
+        scrollView.reflectScrolledClipView(clipView)
     }
 }
