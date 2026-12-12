@@ -96,6 +96,8 @@ internal sealed partial class PasteCardControl : UserControl
     private uint? _extractedHeaderArgb;
     private int _headerIconLoadGeneration;
     private int _bodyLoadGeneration;
+    private int _titleEditGeneration;
+    private bool _titleCommitInFlight;
 
     private double _appliedCardSize = -1;
     private double _appliedTitleHeight = -1;
@@ -349,6 +351,8 @@ internal sealed partial class PasteCardControl : UserControl
 
     public bool IsEditingTitle => _isEditingTitle;
 
+    public bool HasActiveTitleEditSession => _isEditingTitle || _titleCommitInFlight;
+
     public void BindData(
         PasteCardViewModel card,
         int index,
@@ -561,6 +565,14 @@ internal sealed partial class PasteCardControl : UserControl
     {
         _headerIconLoadGeneration++;
         _bodyLoadGeneration++;
+        _titleEditGeneration++;
+        if (_isEditingTitle)
+        {
+            _isEditingTitle = false;
+            _titleEditBox.Visibility = Visibility.Collapsed;
+            _titleText.Visibility = Visibility.Visible;
+            _callbacks.OnEditingTitleChanged(null);
+        }
         StopAndClearAnimatedMedia();
         _loadingView?.SetPanelVisibility(false);
         EndDragState();
@@ -570,6 +582,7 @@ internal sealed partial class PasteCardControl : UserControl
         _appliedHeaderIconSig = null;
         _appliedBodySig = null;
         _appliedBorderState = null;
+        _appliedDisplayTitle = null;
         RenderTransform = null;
     }
 
@@ -1065,19 +1078,48 @@ internal sealed partial class PasteCardControl : UserControl
 
     private async Task CommitInlineTitleEditAsync()
     {
+        var editGeneration = _titleEditGeneration;
+        var targetPasteId = _card.Id;
         var original = GetDisplayTitle();
-        await _titleCommitter.CommitAsync(
-            text: _titleEditBox.Text,
-            originalTitle: original,
-            updateNameAsync: newTitle => _callbacks.OnCommitTitleAsync(_card.Id, newTitle),
-            onRevert: CancelInlineTitleEdit,
-            onSaved: savedTitle =>
-            {
-                _titleText.Text = savedTitle;
-                ToolTipService.SetToolTip(_titleText, savedTitle);
-                EndInlineTitleEdit();
-            },
-            onFailure: CancelInlineTitleEdit);
+        _titleCommitInFlight = true;
+        try
+        {
+            await _titleCommitter.CommitAsync(
+                text: _titleEditBox.Text,
+                originalTitle: original,
+                updateNameAsync: newTitle => _callbacks.OnCommitTitleAsync(targetPasteId, newTitle),
+                onRevert: () =>
+                {
+                    if (_titleEditGeneration != editGeneration || _card.Id != targetPasteId)
+                    {
+                        return;
+                    }
+                    CancelInlineTitleEdit();
+                },
+                onSaved: savedTitle =>
+                {
+                    if (_titleEditGeneration != editGeneration || _card.Id != targetPasteId)
+                    {
+                        return;
+                    }
+                    _appliedDisplayTitle = savedTitle;
+                    _titleText.Text = savedTitle;
+                    ToolTipService.SetToolTip(_titleText, savedTitle);
+                    EndInlineTitleEdit();
+                },
+                onFailure: () =>
+                {
+                    if (_titleEditGeneration != editGeneration || _card.Id != targetPasteId)
+                    {
+                        return;
+                    }
+                    CancelInlineTitleEdit();
+                });
+        }
+        finally
+        {
+            _titleCommitInFlight = false;
+        }
     }
 
     private void CancelInlineTitleEdit()

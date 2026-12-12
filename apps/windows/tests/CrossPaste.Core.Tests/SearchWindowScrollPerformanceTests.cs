@@ -102,6 +102,12 @@ public sealed class SearchWindowScrollPerformanceTests
         var emptyWin = CardStripVirtualWindow.Calculate(0, 0, viewportWidth, cardSize, spacing);
         Assert.Equal(0, emptyWin.Count);
         Assert.Equal(0.0, CardStripVirtualWindow.ComputeContentWidth(0, showHasMoreSlot: false, cardSize, spacing));
+
+        // NaN initial Canvas Width/Height must always trigger dimension updates so ScrollableWidth initializes.
+        Assert.True(CardStripVirtualWindow.ShouldUpdateDimension(double.NaN, 0.0));
+        Assert.True(CardStripVirtualWindow.ShouldUpdateDimension(double.NaN, 1356.0));
+        Assert.False(CardStripVirtualWindow.ShouldUpdateDimension(1356.0, 1356.2));
+        Assert.True(CardStripVirtualWindow.ShouldUpdateDimension(1356.0, 1624.0));
     }
 
     [Fact]

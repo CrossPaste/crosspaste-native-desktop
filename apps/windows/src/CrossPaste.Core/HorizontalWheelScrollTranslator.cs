@@ -151,6 +151,9 @@ public readonly record struct CardStripVirtualWindow(int StartIndex, int EndInde
 
     public bool Contains(int index) => index >= StartIndex && index < EndIndexExclusive;
 
+    public static bool ShouldUpdateDimension(double current, double target, double epsilon = 0.5) =>
+        double.IsNaN(current) || double.IsInfinity(current) || Math.Abs(current - target) > epsilon;
+
     public static double ComputeCardLeft(int index, double cardSize, double spacing)
     {
         var stride = Math.Max(1.0, cardSize + spacing);

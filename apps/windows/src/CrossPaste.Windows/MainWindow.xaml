@@ -349,6 +349,8 @@
                 ViewChanged="CardStripScrollViewer_ViewChanged">
                 <Canvas
                     x:Name="CardStripPanel"
+                    Width="0"
+                    Height="0"
                     HorizontalAlignment="Left"
                     VerticalAlignment="Top" />
             </ScrollViewer>

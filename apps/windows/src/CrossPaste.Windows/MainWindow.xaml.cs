@@ -1591,11 +1591,11 @@ public sealed partial class MainWindow : Window
             metrics.CardSize,
             SearchWindowMetrics.Padding);
         var totalHeight = metrics.CardSize + SearchWindowMetrics.Padding;
-        if (Math.Abs(CardStripPanel.Width - totalWidth) > 0.5)
+        if (CardStripVirtualWindow.ShouldUpdateDimension(CardStripPanel.Width, totalWidth))
         {
             CardStripPanel.Width = totalWidth;
         }
-        if (Math.Abs(CardStripPanel.Height - totalHeight) > 0.5)
+        if (CardStripVirtualWindow.ShouldUpdateDimension(CardStripPanel.Height, totalHeight))
         {
             CardStripPanel.Height = totalHeight;
         }
@@ -1704,9 +1704,10 @@ public sealed partial class MainWindow : Window
             {
                 if (_cardControlsById.Remove(evictId, out var staleControl))
                 {
+                    var canRecycle = !staleControl.HasActiveTitleEditSession;
                     CardStripPanel.Children.Remove(staleControl);
                     staleControl.DetachFromStrip();
-                    if (_recycledCardPool.Count < MaxRecycledCards)
+                    if (canRecycle && _recycledCardPool.Count < MaxRecycledCards)
                     {
                         _recycledCardPool.Push(staleControl);
                     }
