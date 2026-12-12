@@ -1,5 +1,6 @@
 import AppKit
 import CrossPasteFFI
+import ObjectiveC
 import SwiftUI
 
 /// Single-line AppKit text field for inline card title editing with automatic focus, select-all,
@@ -260,6 +261,213 @@ public struct PreSidePreviewView: View {
     }
 }
 
+/// Lightweight hover chrome wrapper that isolates `@State isHovered` from `PasteCardRowView` so
+/// cards sliding under a stationary pointer during horizontal scrolling never re-evaluate card
+/// title/content subtrees.
+private struct CardHoverChromeShell<Content: View>: View {
+    let cardSize: CGFloat
+    let isSelected: Bool
+    let pasteBackground: Color
+    let importantColor: Color
+    let outlineColor: Color
+    let lightBorderColor: Color
+    let content: Content
+
+    @State private var isHovered: Bool = false
+
+    init(
+        cardSize: CGFloat,
+        isSelected: Bool,
+        pasteBackground: Color,
+        importantColor: Color,
+        outlineColor: Color,
+        lightBorderColor: Color,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.cardSize = cardSize
+        self.isSelected = isSelected
+        self.pasteBackground = pasteBackground
+        self.importantColor = importantColor
+        self.outlineColor = outlineColor
+        self.lightBorderColor = lightBorderColor
+        self.content = content()
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: SearchWindowMetrics.cardCornerRadius, style: .continuous)
+        ZStack {
+            shape
+                .fill(pasteBackground)
+                .shadow(color: .black.opacity(isHovered ? 0.18 : 0.08), radius: isHovered ? 4 : 1.5, y: 1)
+
+            content
+
+            shape
+                .strokeBorder(
+                    isSelected ? importantColor : (isHovered ? outlineColor.opacity(0.24) : lightBorderColor),
+                    lineWidth: isSelected ? SearchWindowMetrics.selectionBorderWidth : 0.5
+                )
+                .allowsHitTesting(false)
+        }
+        .frame(width: cardSize, height: cardSize)
+        .contentShape(shape)
+        .onHover { hovering in
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
+    }
+}
+
+/// AppKit action target and `Tags` submenu delegate for lazily-built `PasteCardRowView` context menus.
+@MainActor
+private final class PasteCardNativeMenuController: NSObject, NSMenuDelegate {
+    private static var menuAssociationKey: UInt8 = 0
+
+    private let actionsByItemId: [ObjectIdentifier: () -> Void]
+    private var dynamicActionsByItemId: [ObjectIdentifier: () -> Void] = [:]
+    private weak var tagsMenu: NSMenu?
+    private let tagsProvider: () -> [PasteTagViewModel]
+    private let pasteTagsStateProvider: () -> PasteTagsLoadState
+    private let localeStore: LocaleStore
+    private let onToggleTag: (Int64) -> Void
+    private let onRetryLoadTags: () -> Void
+    private let onRequestLoadTags: (() -> Void)?
+    private let onObservePasteTagsChange: ((@escaping @MainActor (PasteTagsLoadState) -> Void) -> (() -> Void))?
+    private var cancelTagsObservation: (() -> Void)?
+
+    init(
+        actionsByItemId: [ObjectIdentifier: () -> Void],
+        tagsMenu: NSMenu?,
+        tagsProvider: @escaping () -> [PasteTagViewModel],
+        pasteTagsStateProvider: @escaping () -> PasteTagsLoadState,
+        localeStore: LocaleStore,
+        onToggleTag: @escaping (Int64) -> Void,
+        onRetryLoadTags: @escaping () -> Void,
+        onRequestLoadTags: (() -> Void)?,
+        onObservePasteTagsChange: ((@escaping @MainActor (PasteTagsLoadState) -> Void) -> (() -> Void))?
+    ) {
+        self.actionsByItemId = actionsByItemId
+        self.tagsMenu = tagsMenu
+        self.tagsProvider = tagsProvider
+        self.pasteTagsStateProvider = pasteTagsStateProvider
+        self.localeStore = localeStore
+        self.onToggleTag = onToggleTag
+        self.onRetryLoadTags = onRetryLoadTags
+        self.onRequestLoadTags = onRequestLoadTags
+        self.onObservePasteTagsChange = onObservePasteTagsChange
+        super.init()
+    }
+
+    deinit {
+        cancelTagsObservation?()
+    }
+
+    /// Associates this controller with `menu` so it lives exactly as long as the `NSMenu` with zero
+    /// reference cycles (even if `menu(for:)` is inspected without opening the menu).
+    func attach(to menu: NSMenu) {
+        menu.delegate = self
+        objc_setAssociatedObject(menu, &Self.menuAssociationKey, self, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    }
+
+    @objc func handleAction(_ sender: NSMenuItem) {
+        let key = ObjectIdentifier(sender)
+        if let action = actionsByItemId[key] ?? dynamicActionsByItemId[key] {
+            action()
+        }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === tagsMenu else { return }
+        rebuildTagsSubmenu(menu)
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === tagsMenu else { return }
+        if case .loading = pasteTagsStateProvider() {
+            onRequestLoadTags?()
+            if cancelTagsObservation == nil, let onObservePasteTagsChange {
+                cancelTagsObservation = onObservePasteTagsChange { [weak self, weak menu] _ in
+                    guard let self, let menu else { return }
+                    self.rebuildTagsSubmenu(menu)
+                }
+            }
+        }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        cancelTagsObservation?()
+        cancelTagsObservation = nil
+    }
+
+    func rebuildTagsSubmenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+        dynamicActionsByItemId.removeAll(keepingCapacity: true)
+
+        let tags = tagsProvider()
+        guard !tags.isEmpty else {
+            let emptyItem = NSMenuItem(title: localeStore.t("no_tags"), action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            menu.addItem(emptyItem)
+            return
+        }
+
+        switch pasteTagsStateProvider() {
+        case .loading:
+            let loadingItem = NSMenuItem(title: localeStore.t("loading"), action: nil, keyEquivalent: "")
+            loadingItem.isEnabled = false
+            menu.addItem(loadingItem)
+            for tag in tags {
+                let item = makeTagMenuItem(tag: tag, isChecked: false, isEnabled: false)
+                menu.addItem(item)
+            }
+        case .failed:
+            let retryItem = NSMenuItem(
+                title: localeStore.t("retry"),
+                action: #selector(handleAction(_:)),
+                keyEquivalent: ""
+            )
+            retryItem.target = self
+            dynamicActionsByItemId[ObjectIdentifier(retryItem)] = onRetryLoadTags
+            menu.addItem(retryItem)
+            menu.addItem(.separator())
+            for tag in tags {
+                let item = makeTagMenuItem(tag: tag, isChecked: false, isEnabled: false)
+                menu.addItem(item)
+            }
+        case let .loaded(linkedTagIds):
+            for tag in tags {
+                let item = makeTagMenuItem(
+                    tag: tag,
+                    isChecked: linkedTagIds.contains(tag.id),
+                    isEnabled: true
+                )
+                dynamicActionsByItemId[ObjectIdentifier(item)] = { [onToggleTag] in
+                    onToggleTag(tag.id)
+                }
+                menu.addItem(item)
+            }
+        }
+    }
+
+    private func makeTagMenuItem(
+        tag: PasteTagViewModel,
+        isChecked: Bool,
+        isEnabled: Bool
+    ) -> NSMenuItem {
+        let item = NSMenuItem(
+            title: tag.name,
+            action: isEnabled ? #selector(handleAction(_:)) : nil,
+            keyEquivalent: ""
+        )
+        item.target = isEnabled ? self : nil
+        item.isEnabled = isEnabled
+        item.state = isChecked ? .on : .off
+        item.image = PasteCardRowView.tagMenuDotImage(forTagColor: tag.color)
+        return item
+    }
+}
+
 /// 1:1 native SwiftUI port of Kotlin `SidePasteItemView` + `SidePasteLayoutView` +
 /// `SidePasteTitleView` + `SidePreviewView` + `Top9IndexView` + `DesktopPasteMenuService`.
 public struct PasteCardRowView: View {
@@ -276,7 +484,13 @@ public struct PasteCardRowView: View {
     public let pluginMenuItems: [PluginContributedMenuItem]
     public let isEditingTitle: Bool
     public let isSearchWindowVisible: Bool
-    @ObservedObject private var localeStore: LocaleStore
+    private let localeStore: LocaleStore
+    private let tagsProvider: (() -> [PasteTagViewModel])?
+    private let pasteTagsStateProvider: (() -> PasteTagsLoadState)?
+    private let connectedDevicesProvider: (() -> [ConnectedDeviceViewModel])?
+    private let pluginMenuItemsProvider: (() -> [PluginContributedMenuItem])?
+    private let onRequestLoadTags: (() -> Void)?
+    private let onObservePasteTagsChange: ((@escaping @MainActor (PasteTagsLoadState) -> Void) -> (() -> Void))?
     public let onSelect: () -> Void
     public let onSelectWithShift: ((Bool) -> Void)?
     public let onDoubleTap: () -> Void
@@ -299,17 +513,18 @@ public struct PasteCardRowView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.crossPasteTheme) private var theme
-    @State private var isHovered: Bool = false
     @State private var extractedHeaderArgb: Int32?
     @State private var editedTitleText: String = ""
     @State private var titleCommitter = TitleEditCommitter()
-    @State private var richAttributedPreview: AttributedString?
-    @State private var videoThumbnail: NSImage?
-    @State private var imageMetadata: ImageFileMetadata?
-    @State private var fileMetadata: FileCardMetadata?
+    @State private var richAttributedPreviewEntry: (key: String, value: AttributedString)?
+    @State private var videoThumbnailEntry: (path: String, value: NSImage)?
+    @State private var imageMetadataEntry: (path: String, value: ImageFileMetadata)?
+    @State private var fileMetadataEntry: (key: String, value: FileCardMetadata)?
     @State private var cachedMultiFileURLs: [URL] = []
     @State private var thumbnailSnapshotBox = SnapshotImageBox()
+    @State private var titleFrameBox = CardTitleFrameBox()
 
     @MainActor
     public init(
@@ -320,13 +535,19 @@ public struct PasteCardRowView: View {
         showTop9: Bool,
         relativeTime: String,
         syncProgress: Float? = nil,
-        tags: [PasteTagViewModel],
+        tags: [PasteTagViewModel] = [],
         pasteTagsState: PasteTagsLoadState = .loaded([]),
         connectedDevices: [ConnectedDeviceViewModel] = [],
         pluginMenuItems: [PluginContributedMenuItem] = [],
         isEditingTitle: Bool = false,
         isSearchWindowVisible: Bool = true,
         localeStore: LocaleStore? = nil,
+        tagsProvider: (() -> [PasteTagViewModel])? = nil,
+        pasteTagsStateProvider: (() -> PasteTagsLoadState)? = nil,
+        connectedDevicesProvider: (() -> [ConnectedDeviceViewModel])? = nil,
+        pluginMenuItemsProvider: (() -> [PluginContributedMenuItem])? = nil,
+        onRequestLoadTags: (() -> Void)? = nil,
+        onObservePasteTagsChange: ((@escaping @MainActor (PasteTagsLoadState) -> Void) -> (() -> Void))? = nil,
         onSelect: @escaping () -> Void = {},
         onSelectWithShift: ((Bool) -> Void)? = nil,
         onDoubleTap: @escaping () -> Void,
@@ -362,7 +583,13 @@ public struct PasteCardRowView: View {
         self.pluginMenuItems = pluginMenuItems
         self.isEditingTitle = isEditingTitle
         self.isSearchWindowVisible = isSearchWindowVisible
-        self._localeStore = ObservedObject(wrappedValue: localeStore ?? LocaleStore())
+        self.localeStore = localeStore ?? LocaleStore()
+        self.tagsProvider = tagsProvider
+        self.pasteTagsStateProvider = pasteTagsStateProvider
+        self.connectedDevicesProvider = connectedDevicesProvider
+        self.pluginMenuItemsProvider = pluginMenuItemsProvider
+        self.onRequestLoadTags = onRequestLoadTags
+        self.onObservePasteTagsChange = onObservePasteTagsChange
         self.onSelect = onSelect
         self.onSelectWithShift = onSelectWithShift
         self.onDoubleTap = onDoubleTap
@@ -388,9 +615,30 @@ public struct PasteCardRowView: View {
         card.title ?? localeStore.pasteKindTitle(for: card.kind)
     }
 
+    private var richPreviewCacheKey: String? {
+        guard card.kind == .html || card.kind == .rtf else { return nil }
+        let resolvedColors = CardColorAccessibility.resolveRichTextColors(
+            richBackgroundArgb: card.richBackgroundArgb,
+            theme: theme
+        )
+        let defaultTextColorArgb = Int32(bitPattern: resolvedColors.textArgb)
+        return "\(card.id)-\(card.sizeBytes)-\(defaultTextColorArgb)-\(theme.isDark ? "d" : "l")-\(theme.fontFamily ?? "")"
+    }
+
+    private var resolvedRichPreview: AttributedString? {
+        guard let key = richPreviewCacheKey else { return nil }
+        if let cached = RichTextPreviewCache.shared.cachedAttributedString(key: key) {
+            return cached
+        }
+        return richAttributedPreviewEntry?.key == key ? richAttributedPreviewEntry?.value : nil
+    }
+
     private var resolvedImageMetadata: ImageFileMetadata? {
         guard card.kind == .image, let path = card.thumbnailPath else { return nil }
-        return imageMetadata ?? ImageMetadataCache.shared.cachedMetadata(forPath: path)
+        if let cached = ImageMetadataCache.shared.cachedMetadata(forPath: path) {
+            return cached
+        }
+        return imageMetadataEntry?.path == path ? imageMetadataEntry?.value : nil
     }
 
     private var resolvedImageIsAnimated: Bool {
@@ -401,7 +649,11 @@ public struct PasteCardRowView: View {
         guard card.kind == .file, (card.fileCount ?? 1) <= 1, let path = card.primaryFilePath else {
             return nil
         }
-        return fileMetadata ?? FileCardMetadataCache.shared.cachedMetadata(forCardId: card.id, path: path)
+        if let cached = FileCardMetadataCache.shared.cachedMetadata(forCardId: card.id, path: path) {
+            return cached
+        }
+        let expectedKey = FileCardMetadataCache.cacheKey(cardId: card.id, path: path)
+        return fileMetadataEntry?.key == expectedKey ? fileMetadataEntry?.value : nil
     }
 
     private var singleVideoFilePath: String? {
@@ -416,21 +668,51 @@ public struct PasteCardRowView: View {
         return path
     }
 
+    private var resolvedVideoThumbnail: NSImage? {
+        guard let path = singleVideoFilePath else { return nil }
+        if let cached = VideoThumbnailCache.shared.cachedThumbnail(forPath: path) {
+            return cached
+        }
+        return videoThumbnailEntry?.path == path ? videoThumbnailEntry?.value : nil
+    }
+
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: SearchWindowMetrics.cardCornerRadius, style: .continuous)
+        let currentRichPreview = resolvedRichPreview
+        let currentVideoThumb = resolvedVideoThumbnail
+        let currentImageMeta = resolvedImageMetadata
+        let currentFileMeta = resolvedFileMetadata
+        let titleHitConfig: CardTitleHitConfig? = card.isLoading ? nil : CardTitleHitConfig(
+            titleText: displayTitle,
+            titleHeight: metrics.cardTitleHeight,
+            titleFontSize: metrics.cardTitleFontSize,
+            fontFamily: theme.fontFamily,
+            hasSubtitle: !relativeTime.isEmpty,
+            isRightToLeft: layoutDirection == .rightToLeft
+        )
 
         ZStack(alignment: .bottomLeading) {
-            ZStack {
-                shape
-                    .fill(theme.pasteBackground)
-                    .shadow(color: .black.opacity(isHovered ? 0.18 : 0.08), radius: isHovered ? 4 : 1.5, y: 1)
-
+            CardHoverChromeShell(
+                cardSize: metrics.cardSize,
+                isSelected: isSelected,
+                pasteBackground: theme.pasteBackground,
+                importantColor: theme.importantColor,
+                outlineColor: theme.outline,
+                lightBorderColor: theme.lightBorderColor
+            ) {
                 CardInteractionOverlay(
                     isSelected: isSelected,
                     isEditingTitle: isEditingTitle,
+                    titleHitConfig: titleHitConfig,
+                    titleFrameBox: titleFrameBox,
                     onSelect: onSelect,
                     onSelectWithShift: onSelectWithShift,
                     onDoubleTap: card.isLoading ? {} : onDoubleTap,
+                    onTitleTap: card.isLoading ? nil : {
+                        titleCommitter.reset()
+                        editedTitleText = displayTitle
+                        onBeginTitleEdit()
+                    },
                     makeDraggingItems: { location in
                         guard !card.isLoading else { return [] }
                         let cardFrame = NSRect(x: 0, y: 0, width: metrics.cardSize, height: metrics.cardSize)
@@ -439,12 +721,12 @@ public struct PasteCardRowView: View {
                             displayScale: displayScale,
                             fontFamily: theme.fontFamily,
                             extractedHeaderArgb: extractedHeaderArgb,
-                            richAttributedPreview: richAttributedPreview,
-                            videoThumbnail: videoThumbnail,
+                            richAttributedPreview: currentRichPreview,
+                            videoThumbnail: currentVideoThumb,
                             loadedThumbnail: thumbnailSnapshotBox.image(forPath: card.thumbnailPath),
                             isAnimatedImage: resolvedImageIsAnimated,
-                            imageMetadata: resolvedImageMetadata,
-                            fileMetadata: resolvedFileMetadata,
+                            imageMetadata: currentImageMeta,
+                            fileMetadata: currentFileMeta,
                             fileIconPaths: resolvedFileIconPaths
                         )
                         return CardDragProvider.makeDraggingItems(
@@ -455,6 +737,9 @@ public struct PasteCardRowView: View {
                             dragImage: snapshot,
                             dragFrame: cardFrame
                         )
+                    },
+                    makeContextMenu: {
+                        buildNativeContextMenu()
                     }
                 )
                 .frame(width: metrics.cardSize, height: metrics.cardSize)
@@ -475,13 +760,14 @@ public struct PasteCardRowView: View {
                                 headerArgbOverride: extractedHeaderArgb,
                                 forDragSnapshot: false
                             )
+                            .allowsHitTesting(isEditingTitle)
                             contentArea(
-                                richPreview: richAttributedPreview,
-                                videoThumb: videoThumbnail,
+                                richPreview: currentRichPreview,
+                                videoThumb: currentVideoThumb,
                                 loadedThumbnail: nil,
                                 animatedImage: resolvedImageIsAnimated,
-                                imageMetadata: resolvedImageMetadata,
-                                fileMetadata: resolvedFileMetadata,
+                                imageMetadata: currentImageMeta,
+                                fileMetadata: currentFileMeta,
                                 fileIconPaths: resolvedFileIconPaths,
                                 resolvedTheme: theme,
                                 displayScale: displayScale,
@@ -492,16 +778,9 @@ public struct PasteCardRowView: View {
                     }
                 }
                 .frame(width: metrics.cardSize, height: metrics.cardSize)
+                .coordinateSpace(name: "PasteCardLocalSpace")
                 .clipShape(shape)
-
-                shape
-                    .strokeBorder(
-                        isSelected ? theme.importantColor : (isHovered ? theme.outline.opacity(0.24) : theme.lightBorderColor),
-                        lineWidth: isSelected ? SearchWindowMetrics.selectionBorderWidth : 0.5
-                    )
-                    .allowsHitTesting(false)
             }
-            .frame(width: metrics.cardSize, height: metrics.cardSize)
 
             if showTop9 && index < 9 {
                 top9Badge(resolvedTheme: theme)
@@ -509,13 +788,11 @@ public struct PasteCardRowView: View {
             }
         }
         .frame(width: metrics.cardSize, height: metrics.cardSize)
-        .contentShape(shape)
-        .onHover { hovering in
-            isHovered = hovering
-        }
         .task(id: "\(card.id)#\(card.fileCount ?? 0)") {
             guard (card.kind == .file || card.kind == .image), (card.fileCount ?? 1) > 1 else {
-                cachedMultiFileURLs = []
+                if !cachedMultiFileURLs.isEmpty {
+                    cachedMultiFileURLs = []
+                }
                 return
             }
             let expectedCard = card
@@ -551,7 +828,9 @@ public struct PasteCardRowView: View {
         }
         .task(id: "\(card.id)#\(card.sizeBytes)#\(card.richPreviewHtml?.count ?? 0)#\(card.richPreviewRtf?.count ?? 0)#\(card.richBackgroundArgb ?? 0)#\(theme.isDark ? 1 : 0)#\(theme.fontFamily ?? "")") {
             guard card.kind == .html || card.kind == .rtf else {
-                richAttributedPreview = nil
+                if richAttributedPreviewEntry != nil {
+                    richAttributedPreviewEntry = nil
+                }
                 return
             }
             let resolvedColors = CardColorAccessibility.resolveRichTextColors(
@@ -561,8 +840,8 @@ public struct PasteCardRowView: View {
             let defaultTextColorArgb = Int32(bitPattern: resolvedColors.textArgb)
             let fontFamily = theme.fontFamily
             let key = "\(card.id)-\(card.sizeBytes)-\(defaultTextColorArgb)-\(theme.isDark ? "d" : "l")-\(fontFamily ?? "")"
-            if let cached = RichTextPreviewCache.shared.cached(key: key) {
-                richAttributedPreview = try? AttributedString(cached, including: \.appKit)
+            if RichTextPreviewCache.shared.cachedAttributedString(key: key) != nil {
+                // Already read synchronously via `resolvedRichPreview`; avoid triggering a redundant redraw.
                 return
             }
 
@@ -575,9 +854,12 @@ public struct PasteCardRowView: View {
                     fontSize: 14,
                     fontFamily: fontFamily,
                     defaultTextColorArgb: defaultTextColorArgb
-                ) { nsAttr in
-                    guard card.id == expectedCardId, let nsAttr else { return }
-                    richAttributedPreview = try? AttributedString(nsAttr, including: \.appKit)
+                ) { _ in
+                    guard card.id == expectedCardId,
+                          richPreviewCacheKey == key,
+                          let converted = RichTextPreviewCache.shared.cachedAttributedString(key: key)
+                    else { return }
+                    richAttributedPreviewEntry = (key, converted)
                 }
                 return
             }
@@ -585,7 +867,9 @@ public struct PasteCardRowView: View {
             // Large RTF (> 16 KiB omitted from lightweight HistorySnapshot): load on demand up to 2 MiB
             // and truncate to a bounded preview snippet off the main thread before AppKit RTF import.
             guard card.kind == .rtf else {
-                richAttributedPreview = nil
+                if richAttributedPreviewEntry != nil {
+                    richAttributedPreviewEntry = nil
+                }
                 return
             }
             onLoadDetailForDragAsync { detail in
@@ -602,26 +886,33 @@ public struct PasteCardRowView: View {
                     fontSize: 14,
                     fontFamily: fontFamily,
                     defaultTextColorArgb: defaultTextColorArgb
-                ) { nsAttr in
-                    guard card.id == expectedCardId, let nsAttr else { return }
-                    richAttributedPreview = try? AttributedString(nsAttr, including: \.appKit)
+                ) { _ in
+                    guard card.id == expectedCardId,
+                          richPreviewCacheKey == key,
+                          let converted = RichTextPreviewCache.shared.cachedAttributedString(key: key)
+                    else { return }
+                    richAttributedPreviewEntry = (key, converted)
                 }
             }
         }
         .task(id: card.thumbnailPath) {
             guard card.kind == .image, let path = card.thumbnailPath else {
-                imageMetadata = nil
+                if imageMetadataEntry != nil {
+                    imageMetadataEntry = nil
+                }
                 return
             }
-            if let cached = ImageMetadataCache.shared.cachedMetadata(forPath: path) {
-                imageMetadata = cached
+            if ImageMetadataCache.shared.cachedMetadata(forPath: path) != nil {
+                // Already read synchronously via `resolvedImageMetadata`; avoid triggering a redundant redraw.
                 return
             }
-            imageMetadata = nil
+            if imageMetadataEntry != nil {
+                imageMetadataEntry = nil
+            }
             let expectedPath = path
             ImageMetadataCache.shared.loadMetadata(forPath: expectedPath) { metadata in
                 guard card.thumbnailPath == expectedPath else { return }
-                imageMetadata = metadata
+                imageMetadataEntry = metadata.map { (expectedPath, $0) }
             }
         }
         .task(id: "\(card.id)#\(card.primaryFilePath ?? "")#\(card.fileCount ?? 0)") {
@@ -630,164 +921,192 @@ public struct PasteCardRowView: View {
                   let path = card.primaryFilePath,
                   !path.isEmpty
             else {
-                fileMetadata = nil
+                if fileMetadataEntry != nil {
+                    fileMetadataEntry = nil
+                }
                 return
             }
-            if let cached = FileCardMetadataCache.shared.cachedMetadata(forCardId: card.id, path: path) {
-                fileMetadata = cached
+            if FileCardMetadataCache.shared.cachedMetadata(forCardId: card.id, path: path) != nil {
+                // Already read synchronously via `resolvedFileMetadata`; avoid triggering a redundant redraw.
                 return
             }
-            fileMetadata = nil
+            if fileMetadataEntry != nil {
+                fileMetadataEntry = nil
+            }
             let expectedCardId = card.id
             let expectedPath = path
+            let expectedKey = FileCardMetadataCache.cacheKey(cardId: expectedCardId, path: expectedPath)
             FileCardMetadataCache.shared.loadMetadata(forCardId: expectedCardId, path: expectedPath) { metadata in
                 guard card.id == expectedCardId && card.primaryFilePath == expectedPath else { return }
-                fileMetadata = metadata
+                fileMetadataEntry = metadata.map { (expectedKey, $0) }
             }
         }
         .task(id: "\(singleVideoFilePath ?? "")#\(Int((metrics.cardSize * max(displayScale, 1.0)).rounded()))") {
             guard let path = singleVideoFilePath else {
-                videoThumbnail = nil
+                if videoThumbnailEntry != nil {
+                    videoThumbnailEntry = nil
+                }
                 return
             }
-            if let cached = VideoThumbnailCache.shared.cachedThumbnail(forPath: path) {
-                videoThumbnail = cached
+            if VideoThumbnailCache.shared.cachedThumbnail(forPath: path) != nil {
+                // Already read synchronously via `resolvedVideoThumbnail`; avoid triggering a redundant redraw.
                 return
             }
             let expectedPath = path
             let maxPx = max(metrics.cardSize * max(displayScale, 1.0), 400)
             VideoThumbnailCache.shared.loadThumbnail(path: expectedPath, maxPixelSize: maxPx) { image in
                 guard singleVideoFilePath == expectedPath else { return }
-                videoThumbnail = image
+                videoThumbnailEntry = image.map { (expectedPath, $0) }
             }
-        }
-        .contextMenu {
-            cardContextMenu
         }
     }
 
-    // MARK: - Context Menu (1:1 with DesktopPasteMenuService.kt)
+    // MARK: - Lazy Native AppKit Context Menu (1:1 with DesktopPasteMenuService.kt)
 
-    @ViewBuilder
-    private var cardContextMenu: some View {
+    @MainActor
+    private func buildNativeContextMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        var actions: [ObjectIdentifier: () -> Void] = [:]
+
+        func makeItem(title: String, action: @escaping () -> Void) -> NSMenuItem {
+            let item = NSMenuItem(
+                title: title,
+                action: #selector(PasteCardNativeMenuController.handleAction(_:)),
+                keyEquivalent: ""
+            )
+            actions[ObjectIdentifier(item)] = action
+            return item
+        }
+
+        let resolvedTagsProvider = tagsProvider ?? { [tags] in tags }
+        let resolvedPasteTagsStateProvider = pasteTagsStateProvider ?? { [pasteTagsState] in pasteTagsState }
+        var tagsSubmenuRef: NSMenu?
+
         if card.isLoading {
-            Button(localeStore.t("copy")) { onCopy() }
-            Divider()
-            Button(localeStore.t("delete"), role: .destructive) { onDelete() }
+            menu.addItem(makeItem(title: localeStore.t("copy"), action: onCopy))
+            menu.addItem(.separator())
+            menu.addItem(makeItem(title: localeStore.t("delete"), action: onDelete))
         } else {
-            // Primary actions ordered by PasteKind
-            Button(localeStore.t("paste")) { onPaste(.default) }
-            if card.kind == .text || card.kind == .html || card.kind == .rtf {
-                Button(localeStore.t("paste_primary_type")) { onPaste(.primaryOnly) }
+            // Kick off on-demand tag membership lookup immediately on right-click so tags are
+            // usually ready before the pointer enters the `Tags` submenu.
+            if case .loading = resolvedPasteTagsStateProvider() {
+                onRequestLoadTags?()
             }
-            Button(localeStore.t("copy")) { onCopy() }
+
+            menu.addItem(makeItem(title: localeStore.t("paste")) { onPaste(.default) })
+            if card.kind == .text || card.kind == .html || card.kind == .rtf {
+                menu.addItem(makeItem(title: localeStore.t("paste_primary_type")) { onPaste(.primaryOnly) })
+            }
+            menu.addItem(makeItem(title: localeStore.t("copy"), action: onCopy))
 
             if (card.kind == .image || card.kind == .file) && !card.isRefFiles {
-                Button(localeStore.t("cut")) { onCut() }
+                menu.addItem(makeItem(title: localeStore.t("cut"), action: onCut))
             }
 
             switch card.kind {
             case .text, .html:
-                Button(localeStore.t("edit")) { (onEdit ?? onOpenDetail)() }
+                menu.addItem(makeItem(title: localeStore.t("edit"), action: onEdit ?? onOpenDetail))
             case .image:
-                Button(localeStore.t("edit")) { onOpen() }
-                Button(localeStore.t("quick_preview")) { onOpenDetail() }
+                menu.addItem(makeItem(title: localeStore.t("edit"), action: onOpen))
+                menu.addItem(makeItem(title: localeStore.t("quick_preview"), action: onOpenDetail))
             case .color, .url, .rtf, .file:
-                Button(localeStore.t("open")) { onOpen() }
-                Button(localeStore.t("quick_preview")) { onOpenDetail() }
+                menu.addItem(makeItem(title: localeStore.t("open"), action: onOpen))
+                menu.addItem(makeItem(title: localeStore.t("quick_preview"), action: onOpenDetail))
             case .unknown:
-                Button(localeStore.t("quick_preview")) { onOpenDetail() }
+                menu.addItem(makeItem(title: localeStore.t("quick_preview"), action: onOpenDetail))
             }
 
             if MacOSOCREligibility.canExtractText(
                 card: card,
                 batchFilePaths: cachedMultiFileURLs.isEmpty ? nil : cachedMultiFileURLs.map(\.path)
             ) {
-                Button(localeStore.t("extract_text")) {
-                    onExtractText()
-                }
+                menu.addItem(makeItem(title: localeStore.t("extract_text"), action: onExtractText))
             }
 
-            ForEach(pluginMenuItems) { pluginItem in
+            let resolvedPluginItems = pluginMenuItemsProvider?() ?? pluginMenuItems
+            for pluginItem in resolvedPluginItems {
                 if pluginItem.actions.isEmpty {
-                    Button(pluginItem.label) {
+                    menu.addItem(makeItem(title: pluginItem.label) {
                         onRunPlugin(pluginItem.directoryPath, nil)
-                    }
+                    })
                 } else {
-                    Menu(pluginItem.label) {
-                        ForEach(pluginItem.actions, id: \.id) { action in
-                            Button(action.label) {
-                                onRunPlugin(pluginItem.directoryPath, action.id)
-                            }
-                        }
+                    let parentItem = NSMenuItem(title: pluginItem.label, action: nil, keyEquivalent: "")
+                    let sub = NSMenu(title: pluginItem.label)
+                    sub.autoenablesItems = false
+                    for action in pluginItem.actions {
+                        sub.addItem(makeItem(title: action.label) {
+                            onRunPlugin(pluginItem.directoryPath, action.id)
+                        })
                     }
+                    parentItem.submenu = sub
+                    menu.addItem(parentItem)
                 }
             }
 
-            Divider()
+            menu.addItem(.separator())
 
-            tagsSubmenu
+            let tagsItem = NSMenuItem(title: localeStore.t("tags"), action: nil, keyEquivalent: "")
+            let tagsSubmenu = NSMenu(title: localeStore.t("tags"))
+            tagsSubmenu.autoenablesItems = false
+            tagsItem.submenu = tagsSubmenu
+            menu.addItem(tagsItem)
+            tagsSubmenuRef = tagsSubmenu
+
             if !card.isRemote {
-                syncToSubmenu
+                let syncItem = NSMenuItem(title: localeStore.t("sync_to"), action: nil, keyEquivalent: "")
+                let syncSubmenu = NSMenu(title: localeStore.t("sync_to"))
+                syncSubmenu.autoenablesItems = false
+                let devices = connectedDevicesProvider?() ?? connectedDevices
+                if devices.isEmpty {
+                    let empty = NSMenuItem(title: localeStore.t("no_connected_devices"), action: nil, keyEquivalent: "")
+                    empty.isEnabled = false
+                    syncSubmenu.addItem(empty)
+                } else {
+                    for device in devices {
+                        syncSubmenu.addItem(makeItem(title: device.displayName) {
+                            onSyncToDevice(device)
+                        })
+                    }
+                }
+                syncItem.submenu = syncSubmenu
+                menu.addItem(syncItem)
             }
 
-            Divider()
-
-            Button(localeStore.t("delete"), role: .destructive) {
-                onDelete()
-            }
+            menu.addItem(.separator())
+            menu.addItem(makeItem(title: localeStore.t("delete"), action: onDelete))
         }
-    }
 
-    private var tagsSubmenu: some View {
-        Menu(localeStore.t("tags")) {
-            if tags.isEmpty {
-                Text(localeStore.t("no_tags"))
-            } else {
-                switch pasteTagsState {
-                case .loading:
-                    Text(localeStore.t("loading"))
-                    ForEach(tags, id: \.id) { tag in
-                        Button {} label: {
-                            tagMenuItemLabel(for: tag)
-                        }
-                        .disabled(true)
-                    }
-                case .failed:
-                    Button(localeStore.t("retry")) {
-                        onRetryLoadTags()
-                    }
-                    Divider()
-                    ForEach(tags, id: \.id) { tag in
-                        Button {} label: {
-                            tagMenuItemLabel(for: tag)
-                        }
-                        .disabled(true)
-                    }
-                case .loaded(let linkedTagIds):
-                    ForEach(tags, id: \.id) { tag in
-                        Toggle(
-                            isOn: Binding(
-                                get: { linkedTagIds.contains(tag.id) },
-                                set: { _ in onToggleTag(tag.id) }
-                            )
-                        ) {
-                            tagMenuItemLabel(for: tag)
-                        }
-                    }
+        let controller = PasteCardNativeMenuController(
+            actionsByItemId: actions,
+            tagsMenu: tagsSubmenuRef,
+            tagsProvider: resolvedTagsProvider,
+            pasteTagsStateProvider: resolvedPasteTagsStateProvider,
+            localeStore: localeStore,
+            onToggleTag: onToggleTag,
+            onRetryLoadTags: onRetryLoadTags,
+            onRequestLoadTags: onRequestLoadTags,
+            onObservePasteTagsChange: onObservePasteTagsChange
+        )
+
+        func bindTargets(in targetMenu: NSMenu) {
+            for item in targetMenu.items {
+                if item.action != nil {
+                    item.target = controller
+                }
+                if let sub = item.submenu, sub !== tagsSubmenuRef {
+                    bindTargets(in: sub)
                 }
             }
         }
-    }
+        bindTargets(in: menu)
 
-    @ViewBuilder
-    private func tagMenuItemLabel(for tag: PasteTagViewModel) -> some View {
-        Label {
-            Text(tag.name)
-        } icon: {
-            Image(nsImage: Self.tagMenuDotImage(forTagColor: tag.color))
-                .renderingMode(.original)
+        if let tagsSubmenuRef {
+            tagsSubmenuRef.delegate = controller
+            controller.rebuildTagsSubmenu(tagsSubmenuRef)
         }
+        controller.attach(to: menu)
+        return menu
     }
 
     /// Renders a non-template sRGB circular dot `NSImage` for a tag's ARGB color so macOS
@@ -860,20 +1179,6 @@ public struct PasteCardRowView: View {
     @MainActor
     private static var tagMenuDotCache: [TagMenuDotCacheKey: NSImage] = [:]
 
-    private var syncToSubmenu: some View {
-        Menu(localeStore.t("sync_to")) {
-            if connectedDevices.isEmpty {
-                Text(localeStore.t("no_connected_devices"))
-            } else {
-                ForEach(connectedDevices, id: \.appInstanceId) { device in
-                    Button(device.displayName) {
-                        onSyncToDevice(device)
-                    }
-                }
-            }
-        }
-    }
-
     // MARK: - Drag Snapshot Rendering (1:1 with Kotlin SidePasteItemView graphicsLayer)
 
     /// Pure SwiftUI representation of the clipboard card used by `ImageRenderer` to capture a
@@ -934,6 +1239,7 @@ public struct PasteCardRowView: View {
                     }
                 }
                 .frame(width: metrics.cardSize, height: metrics.cardSize)
+                .coordinateSpace(name: "PasteCardLocalSpace")
                 .clipShape(shape)
 
                 shape
@@ -1084,20 +1390,14 @@ public struct PasteCardRowView: View {
                         .foregroundStyle(fg)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .help(displayTitle)
-                        .onTapGesture {
-                            guard !card.isLoading else { return }
-                            let isShiftPressed = NSEvent.modifierFlags.contains(.shift)
-                            if let onSelectWithShift {
-                                onSelectWithShift(isShiftPressed)
-                            } else {
-                                onSelect()
+                        .background(
+                            GeometryReader { titleGeo in
+                                let _ = {
+                                    titleFrameBox.swiftUIFrameInCard = titleGeo.frame(in: .named("PasteCardLocalSpace"))
+                                }()
+                                Color.clear
                             }
-                            guard !isShiftPressed else { return }
-                            titleCommitter.reset()
-                            editedTitleText = displayTitle
-                            onBeginTitleEdit()
-                        }
+                        )
                 }
 
                 if !relativeTime.isEmpty {
@@ -1212,7 +1512,8 @@ public struct PasteCardRowView: View {
                 videoThumb: videoThumb,
                 fileMetadata: fileMetadata,
                 fileIconPaths: fileIconPaths,
-                resolvedTheme: resolvedTheme
+                resolvedTheme: resolvedTheme,
+                forDragSnapshot: forDragSnapshot
             )
         case .html, .rtf:
             richTextContent(
@@ -1484,7 +1785,8 @@ public struct PasteCardRowView: View {
         videoThumb: NSImage?,
         fileMetadata: FileCardMetadata?,
         fileIconPaths: [String],
-        resolvedTheme: CrossPasteTheme
+        resolvedTheme: CrossPasteTheme,
+        forDragSnapshot: Bool
     ) -> some View {
         let previewHeight = max(1, metrics.cardContentHeight - CrossPasteUISize.huge)
         let previewSize = CGSize(width: metrics.cardSize, height: previewHeight)
@@ -1528,7 +1830,8 @@ public struct PasteCardRowView: View {
                     NativeMultiFileIconView(
                         filePaths: fileIconPaths,
                         fileCount: count,
-                        size: CrossPasteUISize.massive
+                        size: CrossPasteUISize.massive,
+                        forDragSnapshot: forDragSnapshot
                     )
                 }
 
@@ -1585,6 +1888,47 @@ public struct PasteCardRowView: View {
     }
 }
 
+/// Single async-cached native file icon layer that renders immediately from `FileIconCache` on hit
+/// or displays a zero-I/O extension placeholder while resolving the exact file icon off the main thread.
+private struct AsyncNativeFileIconImage: View {
+    let path: String?
+    let size: CGFloat
+    let forDragSnapshot: Bool
+
+    @State private var loadedIcon: NSImage?
+
+    var body: some View {
+        if forDragSnapshot {
+            render(FileIconCache.shared.icon(forPath: path, pointSize: size))
+        } else if let cached = FileIconCache.shared.cachedIcon(forPath: path, pointSize: size) {
+            render(cached)
+        } else {
+            render(loadedIcon ?? FileIconCache.shared.placeholderIcon(forPath: path, pointSize: size))
+                .task(id: "\(path ?? "")#\(Int(size.rounded()))") {
+                    if FileIconCache.shared.cachedIcon(forPath: path, pointSize: size) != nil {
+                        return
+                    }
+                    let expectedPath = path
+                    let expectedSize = size
+                    FileIconCache.shared.loadIcon(forPath: expectedPath, pointSize: expectedSize) { resolved in
+                        guard path == expectedPath && Int(size.rounded()) == Int(expectedSize.rounded()) else {
+                            return
+                        }
+                        loadedIcon = resolved
+                    }
+                }
+        }
+    }
+
+    private func render(_ icon: NSImage) -> some View {
+        Image(nsImage: icon)
+            .resizable()
+            .interpolation(.high)
+            .scaledToFit()
+            .frame(width: size, height: size)
+    }
+}
+
 /// Stacked macOS native file/folder/extension icons matching Kotlin `MultiFileIcon` geometry
 /// (`maxVisibleFiles = 3`, `scaleStep = 0.07`, `offsetStepPercent = 0.09`, `+2°` per rear layer,
 /// and center compensation) while rendering authentic `NSWorkspace` file icons.
@@ -1592,6 +1936,7 @@ struct NativeMultiFileIconView: View {
     let filePaths: [String]
     let fileCount: Int
     let size: CGFloat
+    var forDragSnapshot: Bool = false
 
     private let maxVisibleFiles = 3
     private let scaleStep: CGFloat = 0.07
@@ -1609,13 +1954,12 @@ struct NativeMultiFileIconView: View {
                 let offsetX = size * offsetStepPercent * CGFloat(layerIndex)
                 let offsetY = -(size * offsetStepPercent * CGFloat(layerIndex))
                 let path = layerIndex < filePaths.count ? filePaths[layerIndex] : filePaths.first
-                let icon = FileIconCache.shared.icon(forPath: path, pointSize: size)
 
-                Image(nsImage: icon)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-                    .frame(width: size, height: size)
+                AsyncNativeFileIconImage(
+                    path: path,
+                    size: size,
+                    forDragSnapshot: forDragSnapshot
+                )
                     .scaleEffect(scale)
                     .rotationEffect(.degrees(isTop ? 0 : Double(layerIndex) * 2.0))
                     .shadow(

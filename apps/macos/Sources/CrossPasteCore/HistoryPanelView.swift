@@ -811,10 +811,37 @@ private struct SearchFieldFramePreferenceKey: PreferenceKey {
     }
 }
 
-private struct CardCenterXPreferenceKey: PreferenceKey {
-    static var defaultValue: [Int64: CGFloat] = [:]
-    static func reduce(value: inout [Int64: CGFloat], nextValue: () -> [Int64: CGFloat]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+/// Isolated leaf overlay for the floating 36×36 "Back to start" button (`ToStartView.kt`) so
+/// toggling visibility or hover never invalidates `HistoryPanelView`.
+private struct ToStartButtonOverlay: View {
+    @ObservedObject var state: ToStartVisibilityState
+    let theme: CrossPasteTheme
+    let helpText: String
+    let onTap: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        if state.isVisible {
+            Button(action: onTap) {
+                CrossPasteIconView(.arrowLeftAlt, size: 18)
+                    .foregroundStyle(theme.primary.opacity(isHovered ? 1.0 : 0.5))
+                    .frame(width: 36, height: 36)
+                    .background(theme.surfaceContainerHighest.opacity(isHovered ? 1.0 : 0.5))
+                    .clipShape(Circle())
+                    .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                if isHovered != hovering {
+                    isHovered = hovering
+                }
+            }
+            .help(helpText)
+            .padding(.trailing, 32)
+            .padding(.bottom, 32 + SearchWindowMetrics.padding)
+            .transition(.opacity)
+        }
     }
 }
 
@@ -877,21 +904,25 @@ public struct HistoryPanelView: View {
     public let onSearchFieldFrameChange: (CGRect) -> Void
     public let onEditPaste: (Int64, CGFloat?) -> Void
     public let onCardCenterXMapChange: ([Int64: CGFloat]) -> Void
+    public let onRegisterCardCenterXResolver: ((@escaping @MainActor (Int64) -> CGFloat?) -> Void)?
+    public let onBubbleItemsChanged: (() -> Void)?
     public let onRequestBubbleAttention: () -> Void
+    /// Optional test hook invoked whenever `HistoryPanelView.body` evaluates.
+    public let onBodyEvaluated: (() -> Void)?
 
     @ObservedObject private var systemAppearance: SystemAppearanceObserver
-    @ObservedObject private var pluginsStore: PluginsStore
+    private let pluginsStore: PluginsStore
     @State private var tagDragState = TagDragReorderState<PasteTagViewModel>(initial: [])
     @State private var tagFramesById: [Int64: CGRect] = [:]
 
-    @State private var visibleCardIndices: Set<Int> = []
-    @State private var cardCenterXById: [Int64: CGFloat] = [:]
     @ObservedObject private var localeStore: LocaleStore
-    @State private var stripWidth: CGFloat = 1200
-    @State private var isToStartHovered: Bool = false
     @State private var searchFieldFrame: CGRect = .zero
-    @StateObject private var cardStripScrollController = HorizontalScrollController()
+    @StateObject private var scrollBox = CardStripScrollStateBox()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var cardStripScrollController: HorizontalScrollController {
+        scrollBox.controller
+    }
 
     private var activeTheme: CrossPasteTheme {
         let isDark = CrossPasteFFI.resolveIsDark(
@@ -920,11 +951,14 @@ public struct HistoryPanelView: View {
         onSearchFieldFrameChange: @escaping (CGRect) -> Void = { _ in },
         onEditPaste: @escaping (Int64, CGFloat?) -> Void = { _, _ in },
         onCardCenterXMapChange: @escaping ([Int64: CGFloat]) -> Void = { _ in },
-        onRequestBubbleAttention: @escaping () -> Void = {}
+        onRegisterCardCenterXResolver: ((@escaping @MainActor (Int64) -> CGFloat?) -> Void)? = nil,
+        onBubbleItemsChanged: (() -> Void)? = nil,
+        onRequestBubbleAttention: @escaping () -> Void = {},
+        onBodyEvaluated: (() -> Void)? = nil
     ) {
         self.store = store
         self.notificationStore = notificationStore
-        self._pluginsStore = ObservedObject(wrappedValue: pluginsStore ?? PluginsStore())
+        self.pluginsStore = pluginsStore ?? PluginsStore()
         self._localeStore = ObservedObject(wrappedValue: store.localeStore)
         self._systemAppearance = ObservedObject(wrappedValue: systemAppearance ?? .shared)
         self.focusToken = focusToken
@@ -940,10 +974,14 @@ public struct HistoryPanelView: View {
         self.onSearchFieldFrameChange = onSearchFieldFrameChange
         self.onEditPaste = onEditPaste
         self.onCardCenterXMapChange = onCardCenterXMapChange
+        self.onRegisterCardCenterXResolver = onRegisterCardCenterXResolver
+        self.onBubbleItemsChanged = onBubbleItemsChanged
         self.onRequestBubbleAttention = onRequestBubbleAttention
+        self.onBodyEvaluated = onBodyEvaluated
     }
 
     public var body: some View {
+        let _ = onBodyEvaluated?()
         let metrics = SearchWindowMetrics(searchWindowHeight: store.searchWindowHeight)
         let theme = activeTheme
 
@@ -970,12 +1008,10 @@ public struct HistoryPanelView: View {
         .environment(\.colorScheme, theme.colorScheme)
         .preferredColorScheme(theme.colorScheme)
         .onPreferenceChange(SearchFieldFramePreferenceKey.self) { frame in
-            searchFieldFrame = frame
+            if searchFieldFrame != frame {
+                searchFieldFrame = frame
+            }
             onSearchFieldFrameChange(frame)
-        }
-        .onPreferenceChange(CardCenterXPreferenceKey.self) { centers in
-            cardCenterXById = centers
-            onCardCenterXMapChange(centers)
         }
         .overlay(alignment: .topTrailing) {
             if let banner = store.bannerMessage, !banner.isEmpty {
@@ -986,16 +1022,58 @@ public struct HistoryPanelView: View {
         }
         .onAppear {
             tagDragState.syncFromSource(store.tags)
+            scrollBox.toStartState.updateCardMetrics(
+                cardSize: metrics.cardSize,
+                spacing: SearchWindowMetrics.padding,
+                isRightToLeft: localeStore.swiftUILayoutDirection == .rightToLeft
+            )
+            let activeStore = store
+            let activeLocaleStore = localeStore
+            let activeController = scrollBox.controller
+            onRegisterCardCenterXResolver? { pasteId in
+                guard let index = activeStore.items.firstIndex(where: { $0.id == pasteId }) else {
+                    return nil
+                }
+                let currentMetrics = SearchWindowMetrics(searchWindowHeight: activeStore.searchWindowHeight)
+                return activeController.cardCenterX(
+                    at: index,
+                    cardSize: currentMetrics.cardSize,
+                    spacing: SearchWindowMetrics.padding,
+                    isRightToLeft: activeLocaleStore.swiftUILayoutDirection == .rightToLeft
+                )
+            }
         }
         .onChange(of: store.tags) { _, newTags in
             tagDragState.syncFromSource(newTags)
         }
+        .onChange(of: store.searchWindowHeight) { _, newHeight in
+            let updated = SearchWindowMetrics(searchWindowHeight: newHeight)
+            scrollBox.toStartState.updateCardMetrics(
+                cardSize: updated.cardSize,
+                spacing: SearchWindowMetrics.padding,
+                isRightToLeft: localeStore.swiftUILayoutDirection == .rightToLeft
+            )
+        }
+        .onChange(of: localeStore.swiftUILayoutDirection) { _, newDirection in
+            scrollBox.toStartState.updateCardMetrics(
+                cardSize: metrics.cardSize,
+                spacing: SearchWindowMetrics.padding,
+                isRightToLeft: newDirection == .rightToLeft
+            )
+        }
+        .onChange(of: store.items) { _, _ in
+            if isBubbleOpen {
+                onBubbleItemsChanged?()
+            }
+        }
         .onChange(of: focusToken) { _, _ in
             cardStripScrollController.resetVisibility()
+            scrollBox.toStartState.reset()
         }
         .onChange(of: store.items.isEmpty) { _, isEmpty in
             if isEmpty {
                 cardStripScrollController.resetVisibility()
+                scrollBox.toStartState.reset()
             }
         }
         .sheet(
@@ -1448,201 +1526,184 @@ public struct HistoryPanelView: View {
 
     // MARK: - Horizontal Card Strip (matching SidePasteboardContentView.kt + ToStartView.kt)
 
-    private func shouldShowToStart(metrics: SearchWindowMetrics) -> Bool {
-        guard let firstVisible = visibleCardIndices.min() else { return false }
-        let slotWidth = max(1, metrics.cardSize + SearchWindowMetrics.padding)
-        let visibleCount = max(1, Int(stripWidth / slotWidth))
-        return firstVisible >= visibleCount * 3
-    }
-
     private func horizontalCardStrip(metrics: SearchWindowMetrics, theme: CrossPasteTheme) -> some View {
         ZStack(alignment: .bottom) {
-            GeometryReader { geo in
-                Group {
-                    if store.items.isEmpty {
-                        emptyState(theme: theme)
-                            .padding(.bottom, SearchWindowMetrics.padding)
-                    } else {
-                        ScrollViewReader { proxy in
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(alignment: .top, spacing: 0) {
-                                    ForEach(Array(store.items.enumerated()), id: \.element.id) { index, card in
-                                        PasteCardRowView(
-                                            card: card,
-                                            index: index,
-                                            metrics: metrics,
-                                            isSelected: store.isCardSelected(card.id),
-                                            showTop9: store.showTop9Badges,
-                                            relativeTime: store.relativeTimeLabel(for: card.id),
-                                            syncProgress: store.syncProgress(for: card.id),
-                                            tags: store.tags,
-                                            pasteTagsState: store.pasteTagsState(for: card.id),
-                                            connectedDevices: store.connectedDevices,
-                                            pluginMenuItems: pluginsStore.contributedMenuItems(for: card.kind),
-                                            isEditingTitle: store.editingCardTitlePasteId == card.id,
-                                            isSearchWindowVisible: store.isSubscribed,
-                                            localeStore: localeStore,
-                                            onSelect: {
-                                                store.select(pasteId: card.id, isShiftPressed: false)
-                                                store.focusZone(.pasteList)
-                                            },
-                                            onSelectWithShift: { isShiftPressed in
-                                                store.select(pasteId: card.id, isShiftPressed: isShiftPressed)
-                                                store.focusZone(.pasteList)
-                                            },
-                                            onDoubleTap: {
-                                                onSelectPaste(card.id, .default)
-                                            },
-                                            onCopy: {
-                                                store.copyPaste(pasteId: card.id)
-                                            },
-                                            onCut: {
-                                                store.cutPaste(pasteId: card.id)
-                                            },
-                                            onPaste: { mode in
-                                                onSelectPaste(card.id, mode)
-                                            },
-                                            onOpen: {
-                                                store.openPasteItem(card)
-                                            },
-                                            onEdit: {
-                                                onEditPaste(card.id, cardCenterXById[card.id])
-                                            },
-                                            onOpenDetail: {
-                                                store.openDetail(pasteId: card.id)
-                                            },
-                                            onBeginTitleEdit: {
-                                                store.editingCardTitlePasteId = card.id
-                                            },
-                                            onEndTitleEdit: {
-                                                if store.editingCardTitlePasteId == card.id {
-                                                    store.editingCardTitlePasteId = nil
-                                                }
-                                            },
-                                            onCommitTitle: { newTitle, completion in
-                                                store.updatePasteTitle(
-                                                    pasteId: card.id,
-                                                    title: newTitle,
-                                                    completion: completion
-                                                )
-                                            },
-                                            onExtractText: {
-                                                store.extractTextFromPaste(card)
-                                            },
-                                            onRunPlugin: { directoryPath, actionId in
-                                                pluginsStore.runPlugin(
-                                                    directoryPath: directoryPath,
-                                                    pasteId: card.id,
-                                                    actionId: actionId
-                                                )
-                                            },
-                                            onToggleTag: { tagId in
-                                                store.togglePasteTag(pasteId: card.id, tagId: tagId)
-                                            },
-                                            onRetryLoadTags: {
-                                                store.loadPasteTagsIfNeeded(pasteId: card.id, forceRetry: true)
-                                            },
-                                            onSyncToDevice: { device in
-                                                store.syncPasteToDevice(pasteId: card.id, device: device)
-                                            },
-                                            onLoadDetailForDragAsync: { completion in
-                                                store.loadDetailForDragAsync(pasteId: card.id, completion: completion)
-                                            },
-                                            onDelete: {
-                                                store.deletePaste(pasteId: card.id)
-                                            }
-                                        )
-                                        .background(
-                                            GeometryReader { cardGeo in
-                                                Color.clear.preference(
-                                                    key: CardCenterXPreferenceKey.self,
-                                                    value: [card.id: cardGeo.frame(in: .named("SearchWindowSpace")).midX]
-                                                )
-                                            }
-                                        )
-                                        // Keep the leading (and last-card trailing) spacing inside each
-                                        // keyed item container (matching Kotlin SidePasteboardContentView)
-                                        // so `proxy.scrollTo(firstId, anchor: .leading)` preserves the left
-                                        // padding instead of pinning the first card flush to x = 0.
-                                        .padding(.leading, SearchWindowMetrics.padding)
-                                        .padding(
-                                            .trailing,
-                                            index == store.items.count - 1 ? SearchWindowMetrics.padding : 0
-                                        )
-                                        .id(card.id)
-                                        .transition(.asymmetric(insertion: .identity, removal: .opacity))
-                                        .onAppear {
-                                            visibleCardIndices.insert(index)
+            Group {
+                if store.items.isEmpty {
+                    emptyState(theme: theme)
+                        .padding(.bottom, SearchWindowMetrics.padding)
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(alignment: .top, spacing: 0) {
+                                ForEach(Array(store.items.enumerated()), id: \.element.id) { index, card in
+                                    PasteCardRowView(
+                                        card: card,
+                                        index: index,
+                                        metrics: metrics,
+                                        isSelected: store.isCardSelected(card.id),
+                                        showTop9: store.showTop9Badges,
+                                        relativeTime: store.relativeTimeLabel(for: card.id),
+                                        syncProgress: store.syncProgress(for: card.id),
+                                        isEditingTitle: store.editingCardTitlePasteId == card.id,
+                                        isSearchWindowVisible: store.isSubscribed,
+                                        localeStore: localeStore,
+                                        tagsProvider: { store.tags },
+                                        pasteTagsStateProvider: { store.pasteTagsState(for: card.id) },
+                                        connectedDevicesProvider: { store.connectedDevices },
+                                        pluginMenuItemsProvider: { pluginsStore.contributedMenuItems(for: card.kind) },
+                                        onRequestLoadTags: {
                                             store.loadPasteTagsIfNeeded(pasteId: card.id)
-                                            if index >= max(0, store.items.count - 5) {
+                                        },
+                                        onObservePasteTagsChange: { handler in
+                                            let activeStore = store
+                                            let token = activeStore.observePasteTags(for: card.id, handler: handler)
+                                            return { [weak activeStore] in
+                                                activeStore?.removePasteTagsObserver(token)
+                                            }
+                                        },
+                                        onSelect: {
+                                            store.select(pasteId: card.id, isShiftPressed: false)
+                                            store.focusZone(.pasteList)
+                                        },
+                                        onSelectWithShift: { isShiftPressed in
+                                            store.select(pasteId: card.id, isShiftPressed: isShiftPressed)
+                                            store.focusZone(.pasteList)
+                                        },
+                                        onDoubleTap: {
+                                            onSelectPaste(card.id, .default)
+                                        },
+                                        onCopy: {
+                                            store.copyPaste(pasteId: card.id)
+                                        },
+                                        onCut: {
+                                            store.cutPaste(pasteId: card.id)
+                                        },
+                                        onPaste: { mode in
+                                            onSelectPaste(card.id, mode)
+                                        },
+                                        onOpen: {
+                                            store.openPasteItem(card)
+                                        },
+                                        onEdit: {
+                                            let centerX = cardStripScrollController.cardCenterX(
+                                                at: index,
+                                                cardSize: metrics.cardSize,
+                                                spacing: SearchWindowMetrics.padding,
+                                                isRightToLeft: localeStore.swiftUILayoutDirection == .rightToLeft
+                                            )
+                                            onEditPaste(card.id, centerX)
+                                        },
+                                        onOpenDetail: {
+                                            store.openDetail(pasteId: card.id)
+                                        },
+                                        onBeginTitleEdit: {
+                                            store.editingCardTitlePasteId = card.id
+                                        },
+                                        onEndTitleEdit: {
+                                            if store.editingCardTitlePasteId == card.id {
+                                                store.editingCardTitlePasteId = nil
+                                            }
+                                        },
+                                        onCommitTitle: { newTitle, completion in
+                                            store.updatePasteTitle(
+                                                pasteId: card.id,
+                                                title: newTitle,
+                                                completion: completion
+                                            )
+                                        },
+                                        onExtractText: {
+                                            store.extractTextFromPaste(card)
+                                        },
+                                        onRunPlugin: { directoryPath, actionId in
+                                            pluginsStore.runPlugin(
+                                                directoryPath: directoryPath,
+                                                pasteId: card.id,
+                                                actionId: actionId
+                                            )
+                                        },
+                                        onToggleTag: { tagId in
+                                            store.togglePasteTag(pasteId: card.id, tagId: tagId)
+                                        },
+                                        onRetryLoadTags: {
+                                            store.loadPasteTagsIfNeeded(pasteId: card.id, forceRetry: true)
+                                        },
+                                        onSyncToDevice: { device in
+                                            store.syncPasteToDevice(pasteId: card.id, device: device)
+                                        },
+                                        onLoadDetailForDragAsync: { completion in
+                                            store.loadDetailForDragAsync(pasteId: card.id, completion: completion)
+                                        },
+                                        onDelete: {
+                                            store.deletePaste(pasteId: card.id)
+                                        }
+                                    )
+                                    // Keep the leading (and last-card trailing) spacing inside each
+                                    // keyed item container (matching Kotlin SidePasteboardContentView)
+                                    // so `proxy.scrollTo(firstId, anchor: .leading)` preserves the left
+                                    // padding instead of pinning the first card flush to x = 0.
+                                    .padding(.leading, SearchWindowMetrics.padding)
+                                    .padding(
+                                        .trailing,
+                                        index == store.items.count - 1 ? SearchWindowMetrics.padding : 0
+                                    )
+                                    .id(card.id)
+                                    .transition(.asymmetric(insertion: .identity, removal: .opacity))
+                                    .onAppear {
+                                        if index >= max(0, store.items.count - 10) {
+                                            store.loadMoreIfNeeded()
+                                        }
+                                    }
+                                }
+
+                                if store.hasMore {
+                                    VStack {
+                                        if store.isLoadingMore {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                        } else {
+                                            Button("Load more") {
                                                 store.loadMoreIfNeeded()
                                             }
-                                        }
-                                        .onDisappear {
-                                            visibleCardIndices.remove(index)
-                                        }
-                                        .onChange(of: store.isSubscribed) { _, isSubscribed in
-                                            if isSubscribed {
-                                                store.loadPasteTagsIfNeeded(pasteId: card.id)
-                                            }
+                                            .buttonStyle(.borderless)
                                         }
                                     }
-
-                                    if store.hasMore {
-                                        VStack {
-                                            if store.isLoadingMore {
-                                                ProgressView()
-                                                    .controlSize(.small)
-                                            } else {
-                                                Button("Load more") {
-                                                    store.loadMoreIfNeeded()
-                                                }
-                                                .buttonStyle(.borderless)
-                                            }
-                                        }
-                                        .frame(width: metrics.cardSize, height: metrics.cardSize)
-                                        .padding(.trailing, SearchWindowMetrics.padding)
-                                    }
-                                }
-                                .animation(
-                                    reduceMotion ? nil : .easeOut(duration: 0.22),
-                                    value: store.itemRemovalRevision
-                                )
-                                .padding(.bottom, SearchWindowMetrics.padding)
-                                .background(HorizontalScrollObserver(controller: cardStripScrollController))
-                            }
-                            .onChange(of: store.scrollToSelectionRequest) { _, request in
-                                guard let request else { return }
-                                if localeStore.swiftUILayoutDirection == .leftToRight,
-                                   let index = store.items.firstIndex(where: { $0.id == request.pasteId }),
-                                   cardStripScrollController.ensureCardVisible(
-                                       at: index,
-                                       cardSize: metrics.cardSize,
-                                       spacing: SearchWindowMetrics.padding,
-                                       animated: !reduceMotion
-                                   )
-                                {
-                                    return
-                                }
-                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
-                                    proxy.scrollTo(request.pasteId)
+                                    .frame(width: metrics.cardSize, height: metrics.cardSize)
+                                    .padding(.trailing, SearchWindowMetrics.padding)
                                 }
                             }
-                            .onChange(of: store.scrollToTopToken) { _, _ in
-                                if let firstId = store.items.first?.id {
-                                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-                                        proxy.scrollTo(firstId, anchor: .leading)
-                                    }
+                            .animation(
+                                reduceMotion ? nil : .easeOut(duration: 0.22),
+                                value: store.itemRemovalRevision
+                            )
+                            .padding(.bottom, SearchWindowMetrics.padding)
+                            .background(HorizontalScrollObserver(controller: cardStripScrollController))
+                        }
+                        .onChange(of: store.scrollToSelectionRequest) { _, request in
+                            guard let request else { return }
+                            if localeStore.swiftUILayoutDirection == .leftToRight,
+                               let index = store.items.firstIndex(where: { $0.id == request.pasteId }),
+                               cardStripScrollController.ensureCardVisible(
+                                   at: index,
+                                   cardSize: metrics.cardSize,
+                                   spacing: SearchWindowMetrics.padding,
+                                   animated: !reduceMotion
+                               )
+                            {
+                                return
+                            }
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
+                                proxy.scrollTo(request.pasteId)
+                            }
+                        }
+                        .onChange(of: store.scrollToTopToken) { _, _ in
+                            if let firstId = store.items.first?.id {
+                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                                    proxy.scrollTo(firstId, anchor: .leading)
                                 }
                             }
                         }
                     }
-                }
-                .onAppear {
-                    stripWidth = geo.size.width
-                }
-                .onChange(of: geo.size.width) { _, newWidth in
-                    stripWidth = newWidth
                 }
             }
 
@@ -1651,33 +1712,15 @@ public struct HistoryPanelView: View {
             }
         }
         .overlay(alignment: .bottomTrailing) {
-            if shouldShowToStart(metrics: metrics) {
-                toStartButton(theme: theme)
-                    .padding(.trailing, 32)
-                    .padding(.bottom, 32 + SearchWindowMetrics.padding)
-                    .transition(.opacity)
+            ToStartButtonOverlay(
+                state: scrollBox.toStartState,
+                theme: theme,
+                helpText: localeStore.t("scroll_to_top")
+            ) {
+                store.scrollToStart()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    /// 1:1 port of Kotlin `ToStartView.kt`: 36×36 circular button (`alpha 0.5` idle -> `1.0` hover).
-    private func toStartButton(theme: CrossPasteTheme) -> some View {
-        Button {
-            store.scrollToStart()
-        } label: {
-            CrossPasteIconView(.arrowLeftAlt, size: 18)
-                .foregroundStyle(theme.primary.opacity(isToStartHovered ? 1.0 : 0.5))
-                .frame(width: 36, height: 36)
-                .background(theme.surfaceContainerHighest.opacity(isToStartHovered ? 1.0 : 0.5))
-                .clipShape(Circle())
-                .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            isToStartHovered = hovering
-        }
-        .help(localeStore.t("scroll_to_top"))
     }
 
     private func emptyState(theme: CrossPasteTheme) -> some View {

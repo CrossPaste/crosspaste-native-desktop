@@ -332,8 +332,10 @@ public final class HistoryStore: ObservableObject {
     @Published public private(set) var selectedKind: PasteKind?
     @Published public private(set) var selectedTagId: Int64?
     @Published public private(set) var tags: [PasteTagViewModel] = []
-    @Published public private(set) var pasteTagIdsByPasteId: [Int64: Set<Int64>] = [:]
-    @Published public private(set) var failedPasteTagLoads: Set<Int64> = []
+    /// Cached per-paste tag memberships read lazily by card context menus (intentionally NOT
+    /// `@Published` so loading tag memberships never invalidates `HistoryPanelView` during scrolling).
+    public private(set) var pasteTagIdsByPasteId: [Int64: Set<Int64>] = [:]
+    public private(set) var failedPasteTagLoads: Set<Int64> = []
     @Published public private(set) var relativeTimeLabels: [Int64: String] = [:]
     @Published public private(set) var syncProgressByPasteId: [Int64: Float] = [:]
     @Published public var activeDetail: PasteDetailViewModel?
@@ -452,6 +454,7 @@ public final class HistoryStore: ObservableObject {
     private var committedTagToggleVersion: UInt64 = 0
     private var latestCommittedPasteTags: [Int64: (version: UInt64, tagIds: [Int64])] = [:]
     private var inFlightPasteTagLoads: Set<Int64> = []
+    private var pasteTagsObservers: [UUID: (pasteId: Int64, handler: @MainActor (PasteTagsLoadState) -> Void)] = [:]
     private var nextSelectionScrollToken: Int = 0
 
     public init(
@@ -622,6 +625,7 @@ public final class HistoryStore: ObservableObject {
         pasteTagIdsByPasteId = [:]
         failedPasteTagLoads = []
         inFlightPasteTagLoads = []
+        pasteTagsObservers.removeAll()
         stopRelativeTimeTimer()
         stopConnectedDevicesTimer()
         tailRefreshExecutor.cancelAll()
@@ -1072,6 +1076,29 @@ public final class HistoryStore: ObservableObject {
         return .loading
     }
 
+    @discardableResult
+    public func observePasteTags(
+        for pasteId: Int64,
+        handler: @escaping @MainActor (PasteTagsLoadState) -> Void
+    ) -> UUID {
+        let token = UUID()
+        pasteTagsObservers[token] = (pasteId, handler)
+        return token
+    }
+
+    public func removePasteTagsObserver(_ token: UUID) {
+        pasteTagsObservers.removeValue(forKey: token)
+    }
+
+    private func notifyPasteTagsObservers(for pasteId: Int64) {
+        guard !pasteTagsObservers.isEmpty else { return }
+        let state = pasteTagsState(for: pasteId)
+        let matching = pasteTagsObservers.values.filter { $0.pasteId == pasteId }
+        for entry in matching {
+            entry.handler(state)
+        }
+    }
+
     public func loadPasteTagsIfNeeded(pasteId: Int64, forceRetry: Bool = false) {
         guard isSubscribed, let host else { return }
         if forceRetry {
@@ -1108,6 +1135,7 @@ public final class HistoryStore: ObservableObject {
                         self.failedPasteTagLoads.insert(pasteId)
                     }
                 }
+                self.notifyPasteTagsObservers(for: pasteId)
             }
         }
     }
@@ -1127,6 +1155,7 @@ public final class HistoryStore: ObservableObject {
                     if self.isSubscribed {
                         self.failedPasteTagLoads.remove(pasteId)
                         self.pasteTagIdsByPasteId[pasteId] = Set(updatedTagIds)
+                        self.notifyPasteTagsObservers(for: pasteId)
                         if var detail = self.activeDetail, detail.id == pasteId {
                             detail.tagIds = updatedTagIds
                             self.activeDetail = detail
@@ -1644,7 +1673,9 @@ public final class HistoryStore: ObservableObject {
         for (item, rt) in zip(items, labels) {
             map[item.id] = rt.label
         }
-        relativeTimeLabels = map
+        if relativeTimeLabels != map {
+            relativeTimeLabels = map
+        }
     }
 
     public func relativeTimeLabel(for pasteId: Int64) -> String {
