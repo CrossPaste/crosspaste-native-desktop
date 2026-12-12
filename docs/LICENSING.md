@@ -45,3 +45,8 @@ GPLv2-only sources, so new code must not translate such sources into Rust.
   `gtk4-layer-shell` and all three bundled Wayland protocols are kept at
   `apps/linux/vendor/gtk4-layer-shell/THIRD_PARTY_NOTICES.txt` and shipped alongside Linux packages
   (`.tar.gz`, `.deb`, `.rpm`, and AppImage) as `LICENSE-gtk4-layer-shell.txt`.
+- Bundled Inno Setup language files (`ChineseSimplified.isl`, `ChineseTraditional.isl`, and `Farsi.isl`)
+  under `apps/windows/packaging/Languages/` come from
+  [jrsoftware/issrc](https://github.com/jrsoftware/issrc) (`is-6_7_1`, `Files/Languages/Unofficial/`)
+  under the permissive **Inno Setup License** (compatible with AGPL-3.0). A verbatim copy of the
+  upstream license is kept at `apps/windows/packaging/Languages/LICENSE.txt`.
