@@ -297,7 +297,13 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertEqual(cap.attrib["Name"], "runFullTrust")
 
     def test_inno_setup_script_invariants(self) -> None:
-        iss_text = (WINDOWS_DIR / "packaging" / "CrossPaste.iss").read_text(encoding="utf-8")
+        iss_path = WINDOWS_DIR / "packaging" / "CrossPaste.iss"
+        iss_bytes = iss_path.read_bytes()
+        self.assertTrue(
+            iss_bytes.startswith(b"\xef\xbb\xbf"),
+            "CrossPaste.iss must carry a UTF-8 BOM so Inno Setup decodes non-ASCII [CustomMessages] reliably",
+        )
+        iss_text = iss_bytes.decode("utf-8-sig")
         self.assertIn("AppId={{7E4B6A18-2D9C-4A8F-B1E7-5F9D2C8A3E14}", iss_text)
         self.assertIn('#define MyAppExeName "CrossPaste.exe"', iss_text)
         self.assertIn("PrivilegesRequired=lowest", iss_text)
@@ -312,6 +318,36 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn("--minimize", iss_text)
         self.assertIn("ArchitecturesAllowed=arm64", iss_text)
         self.assertIn("ArchitecturesAllowed=x64compatible", iss_text)
+
+        lang_dir = WINDOWS_DIR / "packaging" / "Languages"
+        self.assertTrue((lang_dir / "LICENSE.txt").is_file())
+        for isl_name in ("ChineseSimplified.isl", "ChineseTraditional.isl", "Farsi.isl"):
+            isl_path = lang_dir / isl_name
+            self.assertTrue(isl_path.is_file(), f"Missing bundled Inno Setup language file: {isl_path}")
+            isl_bytes = isl_path.read_bytes()
+            self.assertTrue(
+                isl_bytes.startswith(b"\xef\xbb\xbf"),
+                f"{isl_name} must start with a UTF-8 BOM for Inno Setup 6 compatibility",
+            )
+            self.assertIn(f'MessagesFile: "Languages\\{isl_name}"', iss_text)
+
+        for lang_name in (
+            "english",
+            "chinesesimplified",
+            "chinesetraditional",
+            "farsi",
+            "japanese",
+            "korean",
+            "german",
+            "french",
+            "spanish",
+            "portuguese",
+            "brazilianportuguese",
+            "russian",
+        ):
+            self.assertIn(f'Name: "{lang_name}";', iss_text)
+            self.assertIn(f"{lang_name}.AutoStartTask=", iss_text)
+            self.assertIn(f"{lang_name}.AddCliToPathTask=", iss_text)
 
     def test_build_and_verify_script_invariants(self) -> None:
         build_ps1 = (SCRIPTS_DIR / "build.ps1").read_text(encoding="utf-8")

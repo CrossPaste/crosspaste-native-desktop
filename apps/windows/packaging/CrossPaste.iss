@@ -1,4 +1,4 @@
-; CrossPaste Windows Desktop Installer (Inno Setup 6)
+﻿; CrossPaste Windows Desktop Installer (Inno Setup 6)
 ;
 ; Invoked by apps/windows/scripts/build.ps1 via ISCC.exe:
 ;   ISCC.exe /DMyAppVersion=3.0.0 /DMyAppFullVersion=3.0.0.1 /DMyArch=x64 \
@@ -87,12 +87,10 @@ ChangesEnvironment=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
-#if FileExists(CompilerPath + "Languages\ChineseSimplified.isl")
-Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
-#endif
-#if FileExists(CompilerPath + "Languages\ChineseTraditional.isl")
-Name: "chinesetraditional"; MessagesFile: "compiler:Languages\ChineseTraditional.isl"
-#endif
+; Bundled from jrsoftware/issrc (is-6_7_1 Unofficial) because Inno Setup 6 does not ship them by default.
+Name: "chinesesimplified"; MessagesFile: "Languages\ChineseSimplified.isl"
+Name: "chinesetraditional"; MessagesFile: "Languages\ChineseTraditional.isl"
+Name: "farsi"; MessagesFile: "Languages\Farsi.isl"
 #if FileExists(CompilerPath + "Languages\Japanese.isl")
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 #endif
@@ -108,6 +106,12 @@ Name: "french"; MessagesFile: "compiler:Languages\French.isl"
 #if FileExists(CompilerPath + "Languages\Spanish.isl")
 Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
 #endif
+#if FileExists(CompilerPath + "Languages\Portuguese.isl")
+Name: "portuguese"; MessagesFile: "compiler:Languages\Portuguese.isl"
+#endif
+#if FileExists(CompilerPath + "Languages\BrazilianPortuguese.isl")
+Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+#endif
 #if FileExists(CompilerPath + "Languages\Russian.isl")
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 #endif
@@ -115,9 +119,43 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 [CustomMessages]
 english.AutoStartTask=Launch CrossPaste automatically when Windows starts
 english.AddCliToPathTask=Add CrossPaste CLI (crosspaste-cli) to user PATH
-#if FileExists(CompilerPath + "Languages\ChineseSimplified.isl")
 chinesesimplified.AutoStartTask=开机时自动启动 CrossPaste
 chinesesimplified.AddCliToPathTask=将 CrossPaste CLI (crosspaste-cli) 添加到用户 PATH
+chinesetraditional.AutoStartTask=登入 Windows 時自動啟動 CrossPaste
+chinesetraditional.AddCliToPathTask=將 CrossPaste CLI (crosspaste-cli) 加入使用者 PATH
+farsi.AutoStartTask=اجرای خودکار CrossPaste هنگام راه‌اندازی Windows
+farsi.AddCliToPathTask=افزودن CrossPaste CLI (crosspaste-cli) به PATH کاربری
+#if FileExists(CompilerPath + "Languages\Japanese.isl")
+japanese.AutoStartTask=Windows 起動時に CrossPaste を自動起動する
+japanese.AddCliToPathTask=CrossPaste CLI (crosspaste-cli) をユーザーの PATH に追加する
+#endif
+#if FileExists(CompilerPath + "Languages\Korean.isl")
+korean.AutoStartTask=Windows 시작 시 CrossPaste 자동 실행
+korean.AddCliToPathTask=CrossPaste CLI (crosspaste-cli)를 사용자 PATH에 추가
+#endif
+#if FileExists(CompilerPath + "Languages\German.isl")
+german.AutoStartTask=CrossPaste beim Windows-Start automatisch ausführen
+german.AddCliToPathTask=CrossPaste CLI (crosspaste-cli) zur Benutzer-PATH-Variable hinzufügen
+#endif
+#if FileExists(CompilerPath + "Languages\French.isl")
+french.AutoStartTask=Lancer CrossPaste automatiquement au démarrage de Windows
+french.AddCliToPathTask=Ajouter CrossPaste CLI (crosspaste-cli) au PATH utilisateur
+#endif
+#if FileExists(CompilerPath + "Languages\Spanish.isl")
+spanish.AutoStartTask=Iniciar CrossPaste automáticamente al arrancar Windows
+spanish.AddCliToPathTask=Añadir CrossPaste CLI (crosspaste-cli) al PATH de usuario
+#endif
+#if FileExists(CompilerPath + "Languages\Portuguese.isl")
+portuguese.AutoStartTask=Iniciar o CrossPaste automaticamente com o Windows
+portuguese.AddCliToPathTask=Adicionar o CrossPaste CLI (crosspaste-cli) ao PATH do utilizador
+#endif
+#if FileExists(CompilerPath + "Languages\BrazilianPortuguese.isl")
+brazilianportuguese.AutoStartTask=Iniciar o CrossPaste automaticamente com o Windows
+brazilianportuguese.AddCliToPathTask=Adicionar o CrossPaste CLI (crosspaste-cli) ao PATH do usuário
+#endif
+#if FileExists(CompilerPath + "Languages\Russian.isl")
+russian.AutoStartTask=Запускать CrossPaste автоматически при входе в Windows
+russian.AddCliToPathTask=Добавить CrossPaste CLI (crosspaste-cli) в пользовательскую переменную PATH
 #endif
 
 [Tasks]
