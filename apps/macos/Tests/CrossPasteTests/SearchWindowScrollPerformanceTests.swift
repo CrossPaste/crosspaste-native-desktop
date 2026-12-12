@@ -370,4 +370,242 @@ final class SearchWindowScrollPerformanceTests: XCTestCase {
         let swiftUIAttr = try XCTUnwrap(cache.cachedAttributedString(key: key))
         XCTAssertEqual(String(swiftUIAttr.characters), "Bold preview")
     }
+
+    @MainActor
+    func testRichTextCardUpdatesTextColorWhenSwitchingToAlreadyCachedDarkTheme() async throws {
+        _ = NSApplication.shared
+        final class ThemeBox: ObservableObject {
+            @Published var theme: CrossPasteTheme = .light
+        }
+        struct ThemeSwitchHostView: View {
+            @ObservedObject var box: ThemeBox
+            let card: PasteCardViewModel
+            let metrics: SearchWindowMetrics
+
+            var body: some View {
+                PasteCardRowView(
+                    card: card,
+                    index: 0,
+                    metrics: metrics,
+                    isSelected: false,
+                    showTop9: false,
+                    relativeTime: "now",
+                    onDoubleTap: {},
+                    onCopy: {},
+                    onPaste: { _ in },
+                    onOpenDetail: {},
+                    onToggleTag: { _ in },
+                    onDelete: {}
+                )
+                .environment(\.crossPasteTheme, box.theme)
+                .environment(\.colorScheme, box.theme.colorScheme)
+            }
+        }
+
+        let metrics = SearchWindowMetrics(searchWindowHeight: SearchWindowMetrics.defaultHeight)
+        let cardId: Int64 = 910_101
+        let html = "<p><b>████████████████████</b></p><p><b>████████████████████</b></p>"
+        let card = PasteCardViewModel(
+            id: cardId,
+            createdAtMs: 1_700_000_000_000,
+            kind: .html,
+            preview: "████████████████████",
+            title: "HTML",
+            sourceApp: "Notes",
+            sourceIconPath: nil,
+            thumbnailPath: nil,
+            colorArgb: nil,
+            fileCount: nil,
+            charCount: 40,
+            urlTitle: nil,
+            urlRaw: nil,
+            primaryFileName: nil,
+            primaryFilePath: nil,
+            externalFolderName: nil,
+            isRefFiles: false,
+            imageWidth: nil,
+            imageHeight: nil,
+            richBackgroundArgb: nil,
+            richPreviewHtml: html,
+            richPreviewRtf: nil,
+            sizeBytes: Int64(html.utf8.count),
+            favorite: false,
+            isRemote: false,
+            isLoading: false
+        )
+
+        // Pre-populate RichTextPreviewCache.shared with the Dark theme entry so switching from
+        // Light -> Dark hits the synchronous cache fast path while the view still holds Light @State.
+        let darkColors = CardColorAccessibility.resolveRichTextColors(richBackgroundArgb: nil, theme: .dark)
+        let darkTextArgb = Int32(bitPattern: darkColors.textArgb)
+        let darkKey = "\(card.id)-\(card.sizeBytes)-\(darkTextArgb)-d-"
+        let darkCached = expectation(description: "cache dark html preview")
+        RichTextPreviewCache.shared.loadAttributedString(
+            cacheKey: darkKey,
+            html: html,
+            rtf: nil,
+            fontSize: 14,
+            fontFamily: nil,
+            defaultTextColorArgb: darkTextArgb
+        ) { _ in
+            darkCached.fulfill()
+        }
+        await fulfillment(of: [darkCached], timeout: 2.0)
+        XCTAssertNotNil(RichTextPreviewCache.shared.cachedAttributedString(key: darkKey))
+
+        let box = ThemeBox()
+        let frame = NSRect(x: 0, y: 0, width: metrics.cardSize, height: metrics.cardSize)
+        let hostingView = NSHostingView(rootView: ThemeSwitchHostView(box: box, card: card, metrics: metrics))
+        hostingView.frame = frame
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = hostingView
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        // Allow Light-mode async preview to load into @State.
+        window.layoutIfNeeded()
+        hostingView.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(150))
+
+        // Switch the live card to Dark theme (already cached) without destroying SwiftUI @State.
+        box.theme = .dark
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.layoutIfNeeded()
+        hostingView.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+
+        let rep = try XCTUnwrap(hostingView.bitmapImageRepForCachingDisplay(in: hostingView.bounds))
+        hostingView.cacheDisplay(in: hostingView.bounds, to: rep)
+
+        // Sample the upper content body below the 60 pt header and verify bright (light-ink) text pixels exist.
+        var brightTextPixels = 0
+        let startY = Int(metrics.cardTitleHeight) + 8
+        let endY = min(rep.pixelsHigh - 1, startY + 60)
+        let startX = 12
+        let endX = min(rep.pixelsWide - 1, 180)
+        for y in startY ..< endY {
+            for x in startX ..< endX {
+                if let color = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                   color.redComponent > 0.7 && color.greenComponent > 0.7 && color.blueComponent > 0.7
+                {
+                    brightTextPixels += 1
+                }
+            }
+        }
+        XCTAssertGreaterThan(
+            brightTextPixels,
+            20,
+            "Switching an already-loaded rich-text card to a cached dark theme must render light text, not stale dark text"
+        )
+    }
+
+    @MainActor
+    func testLongCardTitleRemainsClickableForRenameAcrossFullVisibleWidth() throws {
+        _ = NSApplication.shared
+        let metrics = SearchWindowMetrics(searchWindowHeight: SearchWindowMetrics.defaultHeight)
+        let longTitle = "Very Long Clipboard Title Beyond Half Width"
+        let card = PasteCardViewModel(
+            id: 920_202,
+            createdAtMs: 1_700_000_000_000,
+            kind: .text,
+            preview: "Body",
+            title: longTitle,
+            sourceApp: nil,
+            sourceIconPath: nil,
+            thumbnailPath: nil,
+            colorArgb: nil,
+            fileCount: nil,
+            charCount: 4,
+            urlTitle: nil,
+            urlRaw: nil,
+            primaryFileName: nil,
+            primaryFilePath: nil,
+            externalFolderName: nil,
+            isRefFiles: false,
+            imageWidth: nil,
+            imageHeight: nil,
+            richBackgroundArgb: nil,
+            richPreviewHtml: nil,
+            richPreviewRtf: nil,
+            sizeBytes: 4,
+            favorite: false,
+            isRemote: false,
+            isLoading: false
+        )
+
+        var titleEditCount = 0
+        var doubleTapCount = 0
+        let frame = NSRect(x: 0, y: 0, width: metrics.cardSize, height: metrics.cardSize)
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        let hostingView = NSHostingView(
+            rootView: PasteCardRowView(
+                card: card,
+                index: 0,
+                metrics: metrics,
+                isSelected: false,
+                showTop9: false,
+                relativeTime: "now",
+                onDoubleTap: { doubleTapCount += 1 },
+                onCopy: {},
+                onPaste: { _ in },
+                onOpenDetail: {},
+                onBeginTitleEdit: { titleEditCount += 1 },
+                onToggleTag: { _ in },
+                onDelete: {}
+            )
+        )
+        hostingView.frame = frame
+        window.contentView = hostingView
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        window.layoutIfNeeded()
+        hostingView.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        func sendClick(at point: NSPoint, clickCount: Int, timestamp: TimeInterval) throws {
+            let down = try XCTUnwrap(
+                NSEvent.mouseEvent(
+                    with: .leftMouseDown,
+                    location: point,
+                    modifierFlags: [],
+                    timestamp: timestamp,
+                    windowNumber: window.windowNumber,
+                    context: nil,
+                    eventNumber: 1,
+                    clickCount: clickCount,
+                    pressure: 1.0
+                )
+            )
+            let up = try XCTUnwrap(
+                NSEvent.mouseEvent(
+                    with: .leftMouseUp,
+                    location: point,
+                    modifierFlags: [],
+                    timestamp: timestamp + 0.01,
+                    windowNumber: window.windowNumber,
+                    context: nil,
+                    eventNumber: 2,
+                    clickCount: clickCount,
+                    pressure: 0.0
+                )
+            )
+            window.sendEvent(down)
+            window.sendEvent(up)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+
+        // Default 252 pt card with 64 pt default icon leaves ~172 pt title width (x = 16..188).
+        // Clicking x = 165 (beyond the old 55% cap at x = 154.6) must start inline rename.
+        let tailTitlePoint = NSPoint(x: 165, y: metrics.cardSize - 20)
+        let t0 = ProcessInfo.processInfo.systemUptime
+        try sendClick(at: tailTitlePoint, clickCount: 1, timestamp: t0)
+        XCTAssertEqual(titleEditCount, 1, "Clicking visible tail of long title at x=165 must start rename")
+        XCTAssertEqual(doubleTapCount, 0)
+
+        // Double-clicking the same visible tail of the title must not trigger quick paste.
+        try sendClick(at: tailTitlePoint, clickCount: 1, timestamp: t0 + 0.8)
+        try sendClick(at: tailTitlePoint, clickCount: 2, timestamp: t0 + 0.9)
+        XCTAssertEqual(doubleTapCount, 0, "Double-clicking visible tail of long title must not trigger quick paste")
+    }
 }

@@ -518,12 +518,13 @@ public struct PasteCardRowView: View {
     @State private var extractedHeaderArgb: Int32?
     @State private var editedTitleText: String = ""
     @State private var titleCommitter = TitleEditCommitter()
-    @State private var richAttributedPreview: AttributedString?
-    @State private var videoThumbnail: NSImage?
-    @State private var imageMetadata: ImageFileMetadata?
-    @State private var fileMetadata: FileCardMetadata?
+    @State private var richAttributedPreviewEntry: (key: String, value: AttributedString)?
+    @State private var videoThumbnailEntry: (path: String, value: NSImage)?
+    @State private var imageMetadataEntry: (path: String, value: ImageFileMetadata)?
+    @State private var fileMetadataEntry: (key: String, value: FileCardMetadata)?
     @State private var cachedMultiFileURLs: [URL] = []
     @State private var thumbnailSnapshotBox = SnapshotImageBox()
+    @State private var titleFrameBox = CardTitleFrameBox()
 
     @MainActor
     public init(
@@ -626,12 +627,18 @@ public struct PasteCardRowView: View {
 
     private var resolvedRichPreview: AttributedString? {
         guard let key = richPreviewCacheKey else { return nil }
-        return richAttributedPreview ?? RichTextPreviewCache.shared.cachedAttributedString(key: key)
+        if let cached = RichTextPreviewCache.shared.cachedAttributedString(key: key) {
+            return cached
+        }
+        return richAttributedPreviewEntry?.key == key ? richAttributedPreviewEntry?.value : nil
     }
 
     private var resolvedImageMetadata: ImageFileMetadata? {
         guard card.kind == .image, let path = card.thumbnailPath else { return nil }
-        return imageMetadata ?? ImageMetadataCache.shared.cachedMetadata(forPath: path)
+        if let cached = ImageMetadataCache.shared.cachedMetadata(forPath: path) {
+            return cached
+        }
+        return imageMetadataEntry?.path == path ? imageMetadataEntry?.value : nil
     }
 
     private var resolvedImageIsAnimated: Bool {
@@ -642,7 +649,11 @@ public struct PasteCardRowView: View {
         guard card.kind == .file, (card.fileCount ?? 1) <= 1, let path = card.primaryFilePath else {
             return nil
         }
-        return fileMetadata ?? FileCardMetadataCache.shared.cachedMetadata(forCardId: card.id, path: path)
+        if let cached = FileCardMetadataCache.shared.cachedMetadata(forCardId: card.id, path: path) {
+            return cached
+        }
+        let expectedKey = FileCardMetadataCache.cacheKey(cardId: card.id, path: path)
+        return fileMetadataEntry?.key == expectedKey ? fileMetadataEntry?.value : nil
     }
 
     private var singleVideoFilePath: String? {
@@ -659,7 +670,10 @@ public struct PasteCardRowView: View {
 
     private var resolvedVideoThumbnail: NSImage? {
         guard let path = singleVideoFilePath else { return nil }
-        return videoThumbnail ?? VideoThumbnailCache.shared.cachedThumbnail(forPath: path)
+        if let cached = VideoThumbnailCache.shared.cachedThumbnail(forPath: path) {
+            return cached
+        }
+        return videoThumbnailEntry?.path == path ? videoThumbnailEntry?.value : nil
     }
 
     public var body: some View {
@@ -690,6 +704,7 @@ public struct PasteCardRowView: View {
                     isSelected: isSelected,
                     isEditingTitle: isEditingTitle,
                     titleHitConfig: titleHitConfig,
+                    titleFrameBox: titleFrameBox,
                     onSelect: onSelect,
                     onSelectWithShift: onSelectWithShift,
                     onDoubleTap: card.isLoading ? {} : onDoubleTap,
@@ -763,6 +778,7 @@ public struct PasteCardRowView: View {
                     }
                 }
                 .frame(width: metrics.cardSize, height: metrics.cardSize)
+                .coordinateSpace(name: "PasteCardLocalSpace")
                 .clipShape(shape)
             }
 
@@ -812,8 +828,8 @@ public struct PasteCardRowView: View {
         }
         .task(id: "\(card.id)#\(card.sizeBytes)#\(card.richPreviewHtml?.count ?? 0)#\(card.richPreviewRtf?.count ?? 0)#\(card.richBackgroundArgb ?? 0)#\(theme.isDark ? 1 : 0)#\(theme.fontFamily ?? "")") {
             guard card.kind == .html || card.kind == .rtf else {
-                if richAttributedPreview != nil {
-                    richAttributedPreview = nil
+                if richAttributedPreviewEntry != nil {
+                    richAttributedPreviewEntry = nil
                 }
                 return
             }
@@ -840,9 +856,10 @@ public struct PasteCardRowView: View {
                     defaultTextColorArgb: defaultTextColorArgb
                 ) { _ in
                     guard card.id == expectedCardId,
+                          richPreviewCacheKey == key,
                           let converted = RichTextPreviewCache.shared.cachedAttributedString(key: key)
                     else { return }
-                    richAttributedPreview = converted
+                    richAttributedPreviewEntry = (key, converted)
                 }
                 return
             }
@@ -850,8 +867,8 @@ public struct PasteCardRowView: View {
             // Large RTF (> 16 KiB omitted from lightweight HistorySnapshot): load on demand up to 2 MiB
             // and truncate to a bounded preview snippet off the main thread before AppKit RTF import.
             guard card.kind == .rtf else {
-                if richAttributedPreview != nil {
-                    richAttributedPreview = nil
+                if richAttributedPreviewEntry != nil {
+                    richAttributedPreviewEntry = nil
                 }
                 return
             }
@@ -871,16 +888,17 @@ public struct PasteCardRowView: View {
                     defaultTextColorArgb: defaultTextColorArgb
                 ) { _ in
                     guard card.id == expectedCardId,
+                          richPreviewCacheKey == key,
                           let converted = RichTextPreviewCache.shared.cachedAttributedString(key: key)
                     else { return }
-                    richAttributedPreview = converted
+                    richAttributedPreviewEntry = (key, converted)
                 }
             }
         }
         .task(id: card.thumbnailPath) {
             guard card.kind == .image, let path = card.thumbnailPath else {
-                if imageMetadata != nil {
-                    imageMetadata = nil
+                if imageMetadataEntry != nil {
+                    imageMetadataEntry = nil
                 }
                 return
             }
@@ -888,13 +906,13 @@ public struct PasteCardRowView: View {
                 // Already read synchronously via `resolvedImageMetadata`; avoid triggering a redundant redraw.
                 return
             }
-            if imageMetadata != nil {
-                imageMetadata = nil
+            if imageMetadataEntry != nil {
+                imageMetadataEntry = nil
             }
             let expectedPath = path
             ImageMetadataCache.shared.loadMetadata(forPath: expectedPath) { metadata in
                 guard card.thumbnailPath == expectedPath else { return }
-                imageMetadata = metadata
+                imageMetadataEntry = metadata.map { (expectedPath, $0) }
             }
         }
         .task(id: "\(card.id)#\(card.primaryFilePath ?? "")#\(card.fileCount ?? 0)") {
@@ -903,8 +921,8 @@ public struct PasteCardRowView: View {
                   let path = card.primaryFilePath,
                   !path.isEmpty
             else {
-                if fileMetadata != nil {
-                    fileMetadata = nil
+                if fileMetadataEntry != nil {
+                    fileMetadataEntry = nil
                 }
                 return
             }
@@ -912,20 +930,21 @@ public struct PasteCardRowView: View {
                 // Already read synchronously via `resolvedFileMetadata`; avoid triggering a redundant redraw.
                 return
             }
-            if fileMetadata != nil {
-                fileMetadata = nil
+            if fileMetadataEntry != nil {
+                fileMetadataEntry = nil
             }
             let expectedCardId = card.id
             let expectedPath = path
+            let expectedKey = FileCardMetadataCache.cacheKey(cardId: expectedCardId, path: expectedPath)
             FileCardMetadataCache.shared.loadMetadata(forCardId: expectedCardId, path: expectedPath) { metadata in
                 guard card.id == expectedCardId && card.primaryFilePath == expectedPath else { return }
-                fileMetadata = metadata
+                fileMetadataEntry = metadata.map { (expectedKey, $0) }
             }
         }
         .task(id: "\(singleVideoFilePath ?? "")#\(Int((metrics.cardSize * max(displayScale, 1.0)).rounded()))") {
             guard let path = singleVideoFilePath else {
-                if videoThumbnail != nil {
-                    videoThumbnail = nil
+                if videoThumbnailEntry != nil {
+                    videoThumbnailEntry = nil
                 }
                 return
             }
@@ -937,7 +956,7 @@ public struct PasteCardRowView: View {
             let maxPx = max(metrics.cardSize * max(displayScale, 1.0), 400)
             VideoThumbnailCache.shared.loadThumbnail(path: expectedPath, maxPixelSize: maxPx) { image in
                 guard singleVideoFilePath == expectedPath else { return }
-                videoThumbnail = image
+                videoThumbnailEntry = image.map { (expectedPath, $0) }
             }
         }
     }
@@ -1220,6 +1239,7 @@ public struct PasteCardRowView: View {
                     }
                 }
                 .frame(width: metrics.cardSize, height: metrics.cardSize)
+                .coordinateSpace(name: "PasteCardLocalSpace")
                 .clipShape(shape)
 
                 shape
@@ -1358,12 +1378,26 @@ public struct PasteCardRowView: View {
                         }
                     )
                     .frame(height: metrics.cardTitleEditorHeight)
+                } else if forDragSnapshot {
+                    Text(displayTitle)
+                        .crossPasteFont(size: metrics.cardTitleFontSize, weight: .medium)
+                        .foregroundStyle(fg)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 } else {
                     Text(displayTitle)
                         .crossPasteFont(size: metrics.cardTitleFontSize, weight: .medium)
                         .foregroundStyle(fg)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        .background(
+                            GeometryReader { titleGeo in
+                                let _ = {
+                                    titleFrameBox.swiftUIFrameInCard = titleGeo.frame(in: .named("PasteCardLocalSpace"))
+                                }()
+                                Color.clear
+                            }
+                        )
                 }
 
                 if !relativeTime.isEmpty {

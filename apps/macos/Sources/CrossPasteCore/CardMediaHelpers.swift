@@ -2205,6 +2205,17 @@ private final class LazyCardPasteboardProvider: NSObject, NSPasteboardItemDataPr
     }
 }
 
+/// Non-publishing card-local reference box holding the laid-out `Text(displayTitle)` rect in
+/// SwiftUI top-left card coordinates so `CardInteractionNSView` performs pixel-exact title click
+/// and tooltip hit-testing without emitting `PreferenceKey` updates or mutating `@State`.
+@MainActor
+public final class CardTitleFrameBox {
+    /// Title text frame in the card's SwiftUI top-left coordinate space (`.zero` when unavailable).
+    public var swiftUIFrameInCard: CGRect = .zero
+
+    public init() {}
+}
+
 /// Geometry parameters used by `CardInteractionNSView` to detect clicks and tooltips over the
 /// card's title text lazily on pointer interaction without adding extra SwiftUI gesture views.
 public struct CardTitleHitConfig: Equatable, Sendable {
@@ -2247,6 +2258,7 @@ public struct CardInteractionOverlay: NSViewRepresentable {
     public let isSelected: Bool
     public let isEditingTitle: Bool
     public let titleHitConfig: CardTitleHitConfig?
+    public let titleFrameBox: CardTitleFrameBox?
     public let onSelect: () -> Void
     public let onSelectWithShift: ((Bool) -> Void)?
     public let onDoubleTap: () -> Void
@@ -2258,6 +2270,7 @@ public struct CardInteractionOverlay: NSViewRepresentable {
         isSelected: Bool,
         isEditingTitle: Bool,
         titleHitConfig: CardTitleHitConfig? = nil,
+        titleFrameBox: CardTitleFrameBox? = nil,
         onSelect: @escaping () -> Void = {},
         onSelectWithShift: ((Bool) -> Void)? = nil,
         onDoubleTap: @escaping () -> Void,
@@ -2268,6 +2281,7 @@ public struct CardInteractionOverlay: NSViewRepresentable {
         self.isSelected = isSelected
         self.isEditingTitle = isEditingTitle
         self.titleHitConfig = titleHitConfig
+        self.titleFrameBox = titleFrameBox
         self.onSelect = onSelect
         self.onSelectWithShift = onSelectWithShift
         self.onDoubleTap = onDoubleTap
@@ -2280,6 +2294,7 @@ public struct CardInteractionOverlay: NSViewRepresentable {
         let view = CardInteractionNSView()
         view.isEditingTitle = isEditingTitle
         view.titleHitConfig = titleHitConfig
+        view.titleFrameBox = titleFrameBox
         view.onSelect = onSelect
         view.onSelectWithShift = onSelectWithShift
         view.onDoubleTap = onDoubleTap
@@ -2295,6 +2310,7 @@ public struct CardInteractionOverlay: NSViewRepresentable {
         }
         nsView.isEditingTitle = isEditingTitle
         nsView.titleHitConfig = titleHitConfig
+        nsView.titleFrameBox = titleFrameBox
         nsView.onSelect = onSelect
         nsView.onSelectWithShift = onSelectWithShift
         nsView.onDoubleTap = onDoubleTap
@@ -2322,6 +2338,7 @@ public final class CardInteractionNSView: NSView, NSDraggingSource, NSViewToolTi
             }
         }
     }
+    public var titleFrameBox: CardTitleFrameBox?
     public var onSelect: (() -> Void)?
     public var onSelectWithShift: ((Bool) -> Void)?
     public var onDoubleTap: (() -> Void)?
@@ -2394,6 +2411,23 @@ public final class CardInteractionNSView: NSView, NSDraggingSource, NSViewToolTi
     }
 
     private func titleHitRect(for config: CardTitleHitConfig) -> NSRect {
+        // Prefer the exact SwiftUI laid-out `Text(displayTitle)` rect in card-local coordinates
+        // (converted from top-left SwiftUI space to AppKit bottom-left bounds) so long titles with
+        // default or narrow source icons remain fully clickable and tooltip-active in both LTR & RTL.
+        if let laidOut = titleFrameBox?.swiftUIFrameInCard,
+           laidOut.width > 0,
+           laidOut.height > 0,
+           bounds.height > 0
+        {
+            let appKitRect = NSRect(
+                x: laidOut.minX,
+                y: bounds.height - laidOut.maxY,
+                width: laidOut.width,
+                height: laidOut.height
+            )
+            return appKitRect.intersection(bounds)
+        }
+
         let headerHeight = min(bounds.height, max(1, config.titleHeight))
         let headerBottomY = bounds.height - headerHeight
         let font = CrossPasteFontResolver.nsFont(
