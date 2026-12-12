@@ -9,6 +9,12 @@ param(
 
     [string]$CertSha1 = $env:CROSSPASTE_SIGN_CERT_SHA1,
 
+    [string]$TimestampUrl = $env:CROSSPASTE_TIMESTAMP_URL,
+
+    [string]$Description = "CrossPaste",
+
+    [string]$DescriptionUrl = "https://crosspaste.com",
+
     [string]$CertumEmail = $env:CROSSPASTE_CERTUM_EMAIL,
 
     [string]$CertumTotpSecret = $env:CROSSPASTE_CERTUM_TOTP_SECRET,
@@ -19,13 +25,7 @@ param(
 
     [string]$JsignJarPath = $env:CROSSPASTE_JSIGN_JAR_PATH,
 
-    [string]$JsignCacheDir = $env:CROSSPASTE_JSIGN_CACHE_DIR,
-
-    [string]$TimestampUrl = $env:CROSSPASTE_TIMESTAMP_URL,
-
-    [string]$Description = "CrossPaste",
-
-    [string]$DescriptionUrl = "https://crosspaste.com"
+    [string]$JsignCacheDir = $env:CROSSPASTE_JSIGN_CACHE_DIR
 )
 
 $ErrorActionPreference = "Stop"
@@ -112,7 +112,9 @@ $HasCertFile = -not [string]::IsNullOrWhiteSpace($CertPath)
 $HasCertSha1 = -not [string]::IsNullOrWhiteSpace($CertSha1)
 $HasCertumEmail = -not [string]::IsNullOrWhiteSpace($CertumEmail)
 $HasCertumSecret = -not [string]::IsNullOrWhiteSpace($CertumTotpSecret)
-$HasCertum = $HasCertumEmail -or $HasCertumSecret
+$HasCertumCard = -not [string]::IsNullOrWhiteSpace($CertumCard)
+$HasCertumAlias = -not [string]::IsNullOrWhiteSpace($CertumAlias)
+$HasCertum = $HasCertumEmail -or $HasCertumSecret -or $HasCertumCard -or $HasCertumAlias
 
 if ($HasCertum -and ($HasCertFile -or $HasCertSha1)) {
     throw "Conflicting Authenticode signing configurations: provide either Certum Cloud credentials (-CertumEmail/-CertumTotpSecret) or signtool credentials (-CertPath/-CertSha1), not both."

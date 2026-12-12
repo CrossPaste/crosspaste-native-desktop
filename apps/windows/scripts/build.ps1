@@ -231,7 +231,7 @@ if ($null -ne $NormalizedSparkleKey) {
     Remove-Item -LiteralPath $SparklePubPath -Force
 }
 
-$HasCertumEnv = (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_CERTUM_EMAIL)) -or (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_CERTUM_TOTP_SECRET))
+$HasCertumEnv = (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_CERTUM_EMAIL)) -or (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_CERTUM_TOTP_SECRET)) -or (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_CERTUM_CARD)) -or (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_CERTUM_ALIAS))
 $ShouldSign = $Sign.IsPresent -or (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_SIGN_CERT_PATH)) -or (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_SIGN_CERT_SHA1)) -or $HasCertumEnv
 $SignScript = Join-Path $ScriptDir "sign-binaries.ps1"
 if ($ShouldSign) {

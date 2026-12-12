@@ -129,11 +129,15 @@ jobs:
           WIN_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           WIN_CERTUM_EMAIL: ${{ secrets.WINDOWS_CERTUM_EMAIL }}
           WIN_CERTUM_TOTP_SECRET: ${{ secrets.WINDOWS_CERTUM_TOTP_SECRET }}
+          WIN_CERTUM_CARD: ${{ secrets.WINDOWS_CERTUM_CARD }}
+          WIN_CERTUM_ALIAS: ${{ secrets.WINDOWS_CERTUM_ALIAS }}
         run: |
           $hasPfx = -not [string]::IsNullOrWhiteSpace($env:WIN_SIGN_PFX_BASE64)
           $hasCertumEmail = -not [string]::IsNullOrWhiteSpace($env:WIN_CERTUM_EMAIL)
           $hasCertumSecret = -not [string]::IsNullOrWhiteSpace($env:WIN_CERTUM_TOTP_SECRET)
-          $hasCertum = $hasCertumEmail -or $hasCertumSecret
+          $hasCertumCard = -not [string]::IsNullOrWhiteSpace($env:WIN_CERTUM_CARD)
+          $hasCertumAlias = -not [string]::IsNullOrWhiteSpace($env:WIN_CERTUM_ALIAS)
+          $hasCertum = $hasCertumEmail -or $hasCertumSecret -or $hasCertumCard -or $hasCertumAlias
 
           if ($hasCertum -and (-not $hasCertumEmail -or -not $hasCertumSecret)) {
             throw "Incomplete Certum Cloud secrets: configure both WINDOWS_CERTUM_EMAIL and WINDOWS_CERTUM_TOTP_SECRET."
