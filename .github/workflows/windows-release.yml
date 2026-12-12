@@ -123,22 +123,69 @@ jobs:
           path: ~/.cargo/bin/uniffi-bindgen-cs.exe
           key: uniffi-bindgen-cs-v0.12.0+v0.32.0-${{ runner.os }}
 
-      - name: Stage optional Authenticode certificate
+      - name: Stage optional Authenticode signing configuration
         id: cert
         env:
           WIN_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WIN_CERTUM_EMAIL: ${{ secrets.WINDOWS_CERTUM_EMAIL }}
+          WIN_CERTUM_TOTP_SECRET: ${{ secrets.WINDOWS_CERTUM_TOTP_SECRET }}
+          WIN_CERTUM_CARD: ${{ secrets.WINDOWS_CERTUM_CARD }}
+          WIN_CERTUM_ALIAS: ${{ secrets.WINDOWS_CERTUM_ALIAS }}
         run: |
-          if (-not [string]::IsNullOrWhiteSpace($env:WIN_SIGN_PFX_BASE64)) {
+          $hasPfx = -not [string]::IsNullOrWhiteSpace($env:WIN_SIGN_PFX_BASE64)
+          $hasCertumEmail = -not [string]::IsNullOrWhiteSpace($env:WIN_CERTUM_EMAIL)
+          $hasCertumSecret = -not [string]::IsNullOrWhiteSpace($env:WIN_CERTUM_TOTP_SECRET)
+          $hasCertumCard = -not [string]::IsNullOrWhiteSpace($env:WIN_CERTUM_CARD)
+          $hasCertumAlias = -not [string]::IsNullOrWhiteSpace($env:WIN_CERTUM_ALIAS)
+          $hasCertum = $hasCertumEmail -or $hasCertumSecret -or $hasCertumCard -or $hasCertumAlias
+
+          if ($hasCertum -and (-not $hasCertumEmail -or -not $hasCertumSecret)) {
+            throw "Incomplete Certum Cloud secrets: configure both WINDOWS_CERTUM_EMAIL and WINDOWS_CERTUM_TOTP_SECRET."
+          }
+          if ($hasCertum -and $hasPfx) {
+            throw "Conflicting Windows signing secrets: configure either Certum Cloud (WINDOWS_CERTUM_EMAIL + WINDOWS_CERTUM_TOTP_SECRET) or WINDOWS_SIGN_PFX_BASE64, not both."
+          }
+
+          if ($hasCertum) {
+            $jsignUrl = "https://github.com/CrossPaste/jsign/releases/download/v8.0-certum.1/jsign.jar"
+            $expectedSha256 = "2129F07A8173E8D319DC240B0883428E0C27D153285E258A7C465D8901C9FE64"
+            $jarPath = Join-Path $env:RUNNER_TEMP "jsign.jar"
+            $cacheDir = Join-Path $env:RUNNER_TEMP "jsign-cache"
+
+            $ProgressPreference = "SilentlyContinue"
+            Invoke-WebRequest -Uri $jsignUrl -OutFile $jarPath
+            $actualSha256 = (Get-FileHash -LiteralPath $jarPath -Algorithm SHA256).Hash
+            if ($actualSha256 -ne $expectedSha256) {
+              Remove-Item -LiteralPath $jarPath -Force -ErrorAction SilentlyContinue
+              throw "jsign.jar SHA-256 mismatch: expected $expectedSha256, got $actualSha256"
+            }
+
+            "jsign_jar_path=$jarPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "jsign_cache_dir=$cacheDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } elseif ($hasPfx) {
             $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
             [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN_SIGN_PFX_BASE64))
             "cert_path=$pfxPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           }
+
+      - name: Set up Java for Jsign
+        if: steps.cert.outputs.jsign_jar_path != ''
+        uses: actions/setup-java@v5
+        with:
+          java-version: "21"
+          distribution: "temurin"
 
       - name: Build, test, and package Windows artifacts (${{ matrix.platform }})
         env:
           CROSSPASTE_SPARKLE_PUBLIC_ED_KEY: ${{ secrets.WINDOWS_SPARKLE_PUBLIC_ED_KEY }}
           CROSSPASTE_SIGN_CERT_PATH: ${{ steps.cert.outputs.cert_path }}
           CROSSPASTE_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
+          CROSSPASTE_CERTUM_EMAIL: ${{ secrets.WINDOWS_CERTUM_EMAIL }}
+          CROSSPASTE_CERTUM_TOTP_SECRET: ${{ secrets.WINDOWS_CERTUM_TOTP_SECRET }}
+          CROSSPASTE_CERTUM_CARD: ${{ secrets.WINDOWS_CERTUM_CARD }}
+          CROSSPASTE_CERTUM_ALIAS: ${{ secrets.WINDOWS_CERTUM_ALIAS }}
+          CROSSPASTE_JSIGN_JAR_PATH: ${{ steps.cert.outputs.jsign_jar_path }}
+          CROSSPASTE_JSIGN_CACHE_DIR: ${{ steps.cert.outputs.jsign_cache_dir }}
           CROSSPASTE_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
           META_VERSION: ${{ needs.prepare.outputs.version }}
           META_REVISION: ${{ needs.prepare.outputs.revision }}
@@ -193,11 +240,18 @@ jobs:
           }
           .\apps\windows\scripts\verify-package.ps1 @verifyArgs
 
-      - name: Clean temporary signing certificate
+      - name: Clean temporary signing artifacts
         if: always()
         run: |
-          $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
-          if (Test-Path -LiteralPath $pfxPath) { Remove-Item -LiteralPath $pfxPath -Force }
+          foreach ($tempPath in @(
+            (Join-Path $env:RUNNER_TEMP "codesign.pfx"),
+            (Join-Path $env:RUNNER_TEMP "jsign.jar"),
+            (Join-Path $env:RUNNER_TEMP "jsign-cache")
+          )) {
+            if (Test-Path -LiteralPath $tempPath) {
+              Remove-Item -LiteralPath $tempPath -Recurse -Force
+            }
+          }
 
       - name: Upload ${{ matrix.arch }} release artifacts
         uses: actions/upload-artifact@v7
