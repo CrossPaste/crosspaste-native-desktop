@@ -54,6 +54,39 @@ struct ScrollAnchor {
     fallback_view_left: f64,
 }
 
+/// Converts physical GTK `hadjustment` viewport geometry into logical `[first_visible, last_visible)`
+/// history indices in `[0, total]`, accounting for RTL layouts where index 0 sits at the physical
+/// right edge (`upper`).
+fn compute_logical_visible_indices(
+    view_left: f64,
+    page: f64,
+    upper: f64,
+    padding: f64,
+    stride: f64,
+    total: usize,
+    is_rtl: bool,
+) -> (usize, usize) {
+    if total == 0 || stride <= 0.0 {
+        return (0, 0);
+    }
+    let (logical_start, logical_end) = if is_rtl {
+        if upper <= page + 1.0 {
+            (0.0, (page - padding).max(0.0))
+        } else {
+            let start = (upper - (view_left + page) - padding).max(0.0);
+            let end = (upper - view_left - padding).max(0.0);
+            (start, end)
+        }
+    } else {
+        let start = (view_left - padding).max(0.0);
+        let end = (view_left + page - padding).max(0.0);
+        (start, end)
+    };
+    let first = ((logical_start / stride).floor().max(0.0) as usize).min(total);
+    let last = ((logical_end / stride).ceil().max(0.0) as usize).clamp(first, total);
+    (first, last)
+}
+
 const REMOVAL_SLIDE_DURATION_US: i64 = 220_000;
 
 /// Detects a same-query in-place card removal between `prev_ids` and `next_ids` (excluding live
@@ -397,20 +430,29 @@ impl HorizontalCardStrip {
         }
     }
 
+    fn logical_visible_range(&self, total: usize) -> (usize, usize) {
+        let hadj = self.scrolled.hadjustment();
+        let metrics = self.metrics.get();
+        let page = hadj.page_size().max(f64::from(metrics.card_size) * 4.0);
+        let is_rtl = self.cards_row.direction() == gtk4::TextDirection::Rtl;
+        compute_logical_visible_indices(
+            hadj.value(),
+            page,
+            hadj.upper(),
+            f64::from(metrics.padding),
+            f64::from(metrics.card_stride().max(1)),
+            total,
+            is_rtl,
+        )
+    }
+
     /// Returns the `[start, end)` card index window around the current viewport that should have
     /// media pre-decoded (viewport + 8 cards buffer on each side).
     pub fn current_prefetch_range(&self, total: usize) -> (usize, usize) {
         if total == 0 {
             return (0, 0);
         }
-        let hadj = self.scrolled.hadjustment();
-        let view_left = hadj.value();
-        let page = hadj
-            .page_size()
-            .max(f64::from(self.metrics.get().card_size) * 4.0);
-        let stride = f64::from(self.metrics.get().card_stride().max(1));
-        let first_visible = (view_left / stride).floor().max(0.0) as usize;
-        let last_visible = ((view_left + page) / stride).ceil().max(0.0) as usize;
+        let (first_visible, last_visible) = self.logical_visible_range(total);
         let start = first_visible.saturating_sub(8).min(total);
         let end = last_visible.saturating_add(8).min(total);
         (start, end)
@@ -1079,21 +1121,14 @@ impl HorizontalCardStrip {
             }
             return;
         }
-        let hadj = self.scrolled.hadjustment();
-        let view_left = hadj.value();
-        let page = hadj
-            .page_size()
-            .max(f64::from(self.metrics.get().card_size) * 4.0);
-        let stride = f64::from(self.metrics.get().card_stride().max(1));
-        let first_visible = (view_left / stride).floor().max(0.0) as usize;
-        let last_visible = ((view_left + page) / stride).ceil().max(0.0) as usize;
+        let (first_visible, last_visible) = self.logical_visible_range(total);
 
         let next_start = first_visible.saturating_sub(1).min(total);
         let next_end = last_visible.saturating_add(2).min(total);
         let (prev_start, prev_end) = self.last_active_range.replace((next_start, next_end));
 
         if prev_start == 0 && prev_end == 0 {
-            // Initial pass after `set_cards`: ensure cards outside the viewport pause immediately.
+            // Initial pass after `set_cards`: activate strictly cards inside the viewport window.
             for (idx, handle) in handles.iter().enumerate() {
                 handle.set_viewport_active(idx >= next_start && idx < next_end);
             }
@@ -1127,8 +1162,7 @@ impl HorizontalCardStrip {
         let total = self.handles.borrow().len();
         let hadj = self.scrolled.hadjustment();
         let page = hadj.page_size();
-        let stride = f64::from(self.metrics.get().card_stride().max(1));
-        let last_visible = ((hadj.value() + page) / stride).ceil().max(0.0) as usize;
+        let (_, last_visible) = self.logical_visible_range(total);
         if page > 0.0 && last_visible.saturating_add(2) >= total {
             self.trailing_spinner.start();
         } else {
@@ -1138,14 +1172,12 @@ impl HorizontalCardStrip {
 
     fn on_scroll_changed(&self) {
         let hadj = self.scrolled.hadjustment();
-        let view_left = hadj.value();
         let page = hadj.page_size();
         let metrics = self.metrics.get();
-        let stride = f64::from(metrics.card_stride().max(1));
+        let total = self.handles.borrow().len();
 
         let visible_count = metrics.visible_card_count(page as i32);
-        let first_visible = (view_left / stride).floor().max(0.0) as usize;
-        let last_visible = ((view_left + page) / stride).ceil().max(0.0) as usize;
+        let (first_visible, last_visible) = self.logical_visible_range(total);
 
         // `ToStartView` appears when scrolled past 3 screens (`firstVisibleItemIndex >= visibleSize * 3`).
         let show_to_start = visible_count > 0 && first_visible >= visible_count * 3;
@@ -1157,7 +1189,6 @@ impl HorizontalCardStrip {
         self.sync_trailing_spinner_state();
 
         // Auto-pagination: when `items.len() - last_visible < visible_count`, load next page.
-        let total = self.handles.borrow().len();
         if total > 0 {
             let prefetch = self.current_prefetch_range(total);
             if self.last_prefetch_range.replace(prefetch) != prefetch {
@@ -1936,6 +1967,7 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         let mut next_cards = existing_cards.clone();
         let mut extra_card = existing_cards[0].clone();
         extra_card.id = 999;
+        extra_card.kind = PasteKind::Image;
         extra_card.title = Some("Paginated Card".into());
         next_cards.push(extra_card.clone());
         assert_eq!(strip.can_append_prefix(&next_cards), Some(8));
@@ -1975,6 +2007,10 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         strip.append_cards(vec![extra_handle], cbs);
         pump_layout();
         assert_eq!(strip.handles.borrow().len(), 9);
+        assert!(
+            !strip.handles.borrow()[8].is_loading_spinner_spinning(),
+            "appended offscreen image card must not leave its loading spinner running"
+        );
         assert_eq!(
             strip.cards_row.first_child(),
             Some(existing_first_root.upcast()),
@@ -1997,7 +2033,45 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
 
 #[cfg(test)]
 mod removal_slide_tests {
-    use super::compute_removal_slide_target;
+    use super::{compute_logical_visible_indices, compute_removal_slide_target};
+
+    #[test]
+    fn logical_visible_indices_handle_ltr_and_rtl_layouts() {
+        let stride = 268.0;
+        let padding = 16.0;
+        let total = 50usize;
+        let upper = padding + (total as f64) * stride;
+        let page = 1280.0;
+
+        // LTR at offset 0 -> shows cards 0..5.
+        assert_eq!(
+            compute_logical_visible_indices(0.0, page, upper, padding, stride, total, false),
+            (0, 5)
+        );
+        // RTL at physical right edge (view_left = upper - page) -> shows logical cards 0..5, NOT tail!
+        assert_eq!(
+            compute_logical_visible_indices(
+                upper - page,
+                page,
+                upper,
+                padding,
+                stride,
+                total,
+                true,
+            ),
+            (0, 5)
+        );
+        // RTL scrolled to physical left edge (view_left = 0.0) -> shows oldest cards 45..50.
+        assert_eq!(
+            compute_logical_visible_indices(0.0, page, upper, padding, stride, total, true),
+            (45, 50)
+        );
+        // RTL before initial layout allocates upper (upper == 0.0) -> defaults safely to start 0..5.
+        assert_eq!(
+            compute_logical_visible_indices(0.0, page, 0.0, padding, stride, total, true),
+            (0, 5)
+        );
+    }
 
     #[test]
     fn detects_only_in_place_removals_with_trailing_cards() {

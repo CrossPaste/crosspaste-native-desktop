@@ -2932,7 +2932,7 @@ impl ShellController {
                             target_h: ((metrics.card_content_height - 60).max(64) * 2) as u32,
                             allow_animation: false,
                         });
-                    } else if needs_slow_video_thumb && cache.mark_video_thumb_in_flight(paste_id) {
+                    } else if needs_slow_video_thumb {
                         let primary_path = self
                             .store
                             .borrow()
@@ -2940,7 +2940,9 @@ impl ShellController {
                             .iter()
                             .find(|c| c.id == paste_id)
                             .and_then(|c| c.primary_file_path.clone());
-                        if let Some(video_path) = primary_path {
+                        if let Some(video_path) = primary_path
+                            && cache.mark_video_thumb_in_flight(paste_id)
+                        {
                             self.media_worker.request(MediaRequest::VideoThumb {
                                 paste_id,
                                 video_path,

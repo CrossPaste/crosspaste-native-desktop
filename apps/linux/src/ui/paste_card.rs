@@ -183,6 +183,14 @@ impl RenderedCardHandle {
         self.video_thumb_path.borrow().as_deref() == Some(path)
     }
 
+    #[cfg(test)]
+    pub fn is_loading_spinner_spinning(&self) -> bool {
+        self.loading_spinner
+            .borrow()
+            .as_ref()
+            .is_some_and(gtk4::Spinner::is_spinning)
+    }
+
     /// Patches the card header color and source app icon in-place without rebuilding the card.
     pub fn update_source_icon(
         &self,
@@ -344,7 +352,10 @@ fn clear_box_children(container: &gtk4::Box) {
 pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
     let card = ctx.card;
     let metrics = ctx.metrics;
-    let initial_active = ctx.window_visible.get();
+    // Start newly constructed handles inactive so appended offscreen cards never leave
+    // loading spinners or animated GIF/WebP timers running; HorizontalCardStrip activates
+    // strictly the handles inside the visible viewport window.
+    let initial_active = false;
 
     // Outer frame is strictly `card_size x card_size` (matching macOS `PasteCardRowView` and
     // Windows `PasteCardControl`). The 3px selection stroke is rendered by a non-measured overlay
