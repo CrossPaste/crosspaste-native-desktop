@@ -101,8 +101,7 @@ internal sealed partial class PasteCardControl : UserControl
     private double _appliedTitleHeight = -1;
     private bool? _appliedThemeIsDark;
     private string? _appliedFontUri;
-    private bool _hasShadow;
-    private uint _appliedHeaderBgArgb;
+    private uint? _appliedHeaderBgArgb;
     private string? _appliedDisplayTitle;
     private string? _appliedRelativeTime;
     private int _appliedTop9Index = -1;
@@ -125,7 +124,8 @@ internal sealed partial class PasteCardControl : UserControl
         string? Preview,
         int? ColorArgb,
         int? RichBackgroundArgb,
-        string RichPreviewDigest,
+        string? RichPreviewHtml,
+        string? RichPreviewRtf,
         uint? CharCount,
         string? ThumbnailPath,
         string? UrlTitle,
@@ -274,7 +274,6 @@ internal sealed partial class PasteCardControl : UserControl
             shadow.Receivers.Add(shadowReceiver);
             _cardContainer.Shadow = shadow;
             _cardContainer.Translation = new Vector3(0, 0, 4);
-            _hasShadow = true;
         }
 
         // Overlay stroke sharing the exact outer CardSize bounds and CardCornerRadius with
@@ -342,11 +341,13 @@ internal sealed partial class PasteCardControl : UserControl
         var flyout = new MenuFlyout();
         flyout.Opening += ContextFlyout_Opening;
         _rootGrid.ContextFlyout = flyout;
-
-        BindData(card, index, metrics, palette, localeStore, allTags, connectedDevices, isSelected: false, showTop9: false, relativeTime: string.Empty, syncProgress: null, isPanelVisible: true, fontUri: fontUri, forceRebind: true);
+        // Caller attaches this control to the visual tree (so XamlRoot carries the true HiDPI
+        // RasterizationScale) before invoking BindData once — avoiding double binding and 1x decodes.
     }
 
     public long PasteId => _card.Id;
+
+    public bool IsEditingTitle => _isEditingTitle;
 
     public void BindData(
         PasteCardViewModel card,
@@ -489,7 +490,8 @@ internal sealed partial class PasteCardControl : UserControl
                 card.Preview,
                 card.ColorArgb,
                 card.RichBackgroundArgb,
-                RichTextPreviewHelper.ComputeContentDigest(card.RichPreviewHtml, card.RichPreviewRtf),
+                card.RichPreviewHtml,
+                card.RichPreviewRtf,
                 card.CharCount,
                 card.ThumbnailPath,
                 card.UrlTitle,
@@ -562,6 +564,13 @@ internal sealed partial class PasteCardControl : UserControl
         StopAndClearAnimatedMedia();
         _loadingView?.SetPanelVisibility(false);
         EndDragState();
+        _isHovered = false;
+        _extractedHeaderArgb = null;
+        _appliedHeaderBgArgb = null;
+        _appliedHeaderIconSig = null;
+        _appliedBodySig = null;
+        _appliedBorderState = null;
+        RenderTransform = null;
     }
 
     private void Card_Loaded(object sender, RoutedEventArgs e)
@@ -690,10 +699,9 @@ internal sealed partial class PasteCardControl : UserControl
         }
 
         _appliedBorderState = nextState;
-        if (_hasShadow)
-        {
-            _cardContainer.Translation = new Vector3(0, 0, _isHovered ? 12 : 4);
-        }
+        // Keep ThemeShadow Translation.Z constant at 4 so hovering cards sliding under a
+        // stationary pointer does not trigger WinUI shadow depth re-compositing; _selectionOverlay
+        // provides crisp border hover feedback.
         if (_isSelected)
         {
             _selectionOverlay.BorderThickness = new Thickness(SearchWindowMetrics.SelectionBorderWidth);

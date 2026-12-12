@@ -22,6 +22,7 @@ public sealed partial class HorizontalStripScrollbar : Grid
     private static readonly TimeSpan AutoHideDelay = TimeSpan.FromSeconds(1);
 
     private readonly Border _thumbBorder;
+    private readonly TranslateTransform _thumbTranslate;
     private readonly DispatcherTimer _hideTimer;
 
     private ScrollViewer? _scrollViewer;
@@ -32,6 +33,12 @@ public sealed partial class HorizontalStripScrollbar : Grid
     private HorizontalScrollbarMetrics _lastMetrics;
     private double _lastTrackWidth;
     private double _lastContentOffsetX;
+    private double _appliedThumbWidth = -1.0;
+    private double _appliedThumbOffsetX = double.NaN;
+    private bool _appliedThumbVisible;
+    private bool _appliedThumbActive;
+    private uint? _appliedThumbOnSurfaceArgb;
+    private long _hideDeadlineMs;
     private bool _autoHideScrollBars = true;
     private bool _hasReceivedInitialMetrics;
     private bool _isScrollbarVisible;
@@ -49,12 +56,15 @@ public sealed partial class HorizontalStripScrollbar : Grid
         Background = new SolidColorBrush(Colors.Transparent);
         IsHitTestVisible = false;
 
+        _thumbTranslate = new TranslateTransform { X = HorizontalScrollbarMetrics.HorizontalInset };
         _thumbBorder = new Border
         {
             Height = HorizontalScrollbarMetrics.Thickness,
             CornerRadius = new CornerRadius(HorizontalScrollbarMetrics.CornerRadius),
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 0, HorizontalScrollbarMetrics.BottomInset),
+            RenderTransform = _thumbTranslate,
             Opacity = 0.0,
             IsHitTestVisible = false,
             OpacityTransition = new ScalarTransition
@@ -102,7 +112,7 @@ public sealed partial class HorizontalStripScrollbar : Grid
 
     public void Detach()
     {
-        _hideTimer.Stop();
+        StopHideTimer();
         UnsubscribeSystemScrollbarPreference();
         if (_scrollViewer is not null)
         {
@@ -125,7 +135,7 @@ public sealed partial class HorizontalStripScrollbar : Grid
 
     public void ResetVisibility()
     {
-        _hideTimer.Stop();
+        StopHideTimer();
         _hasReceivedInitialMetrics = false;
         _lastContentOffsetX = 0.0;
         _isScrollbarVisible = false;
@@ -176,7 +186,7 @@ public sealed partial class HorizontalStripScrollbar : Grid
 
         if (!_lastMetrics.IsScrollable)
         {
-            _hideTimer.Stop();
+            StopHideTimer();
             _isScrollbarVisible = false;
             _isDragging = false;
             _capturedPointerId = null;
@@ -186,12 +196,17 @@ public sealed partial class HorizontalStripScrollbar : Grid
         }
 
         IsHitTestVisible = true;
-        _thumbBorder.Width = _lastMetrics.ThumbWidth;
-        _thumbBorder.Margin = new Thickness(
-            HorizontalScrollbarMetrics.HorizontalInset + _lastMetrics.ThumbOffsetX,
-            0,
-            0,
-            HorizontalScrollbarMetrics.BottomInset);
+        if (Math.Abs(_appliedThumbWidth - _lastMetrics.ThumbWidth) > 0.5)
+        {
+            _appliedThumbWidth = _lastMetrics.ThumbWidth;
+            _thumbBorder.Width = _lastMetrics.ThumbWidth;
+        }
+        var targetX = HorizontalScrollbarMetrics.HorizontalInset + _lastMetrics.ThumbOffsetX;
+        if (double.IsNaN(_appliedThumbOffsetX) || Math.Abs(_appliedThumbOffsetX - targetX) > 0.25)
+        {
+            _appliedThumbOffsetX = targetX;
+            _thumbTranslate.X = targetX;
+        }
 
         if (offsetChanged && revealIfOffsetChanged)
         {
@@ -288,7 +303,7 @@ public sealed partial class HorizontalStripScrollbar : Grid
         _autoHideScrollBars = autoHide;
         if (!_autoHideScrollBars)
         {
-            _hideTimer.Stop();
+            StopHideTimer();
         }
         else if (_isScrollbarVisible && !_isHovered && !_isDragging)
         {
@@ -300,12 +315,22 @@ public sealed partial class HorizontalStripScrollbar : Grid
 
     private void HideTimer_Tick(object? sender, object e)
     {
-        _hideTimer.Stop();
-        if (_autoHideScrollBars && !_isHovered && !_isDragging)
+        if (!_autoHideScrollBars || _isHovered || _isDragging)
         {
-            _isScrollbarVisible = false;
-            UpdateThumbVisuals();
+            StopHideTimer();
+            return;
         }
+
+        var remainingMs = _hideDeadlineMs - Environment.TickCount64;
+        if (remainingMs > 16)
+        {
+            _hideTimer.Interval = TimeSpan.FromMilliseconds(remainingMs);
+            return;
+        }
+
+        StopHideTimer();
+        _isScrollbarVisible = false;
+        UpdateThumbVisuals();
     }
 
     private void RevealTemporarily()
@@ -320,8 +345,23 @@ public sealed partial class HorizontalStripScrollbar : Grid
 
     private void RestartHideTimer()
     {
-        _hideTimer.Stop();
-        _hideTimer.Start();
+        // Extend the monotonic deadline without stopping/restarting DispatcherTimer on every
+        // scroll frame; HideTimer_Tick checks the latest deadline and reschedules once if needed.
+        _hideDeadlineMs = Environment.TickCount64 + (long)AutoHideDelay.TotalMilliseconds;
+        if (!_hideTimer.IsEnabled)
+        {
+            _hideTimer.Interval = AutoHideDelay;
+            _hideTimer.Start();
+        }
+    }
+
+    private void StopHideTimer()
+    {
+        _hideDeadlineMs = 0;
+        if (_hideTimer.IsEnabled)
+        {
+            _hideTimer.Stop();
+        }
     }
 
     private void UpdateThumbVisuals()
@@ -336,12 +376,22 @@ public sealed partial class HorizontalStripScrollbar : Grid
 
         if (_palette is { } palette)
         {
-            _thumbBorder.Background = ThemeBrushHelper.BrushFromArgb(
-                palette.Scheme.OnSurface,
-                isActive ? ActiveThumbOpacity : IdleThumbOpacity);
+            var onSurface = palette.Scheme.OnSurface;
+            if (_appliedThumbOnSurfaceArgb != onSurface || _appliedThumbActive != isActive)
+            {
+                _appliedThumbOnSurfaceArgb = onSurface;
+                _appliedThumbActive = isActive;
+                _thumbBorder.Background = ThemeBrushHelper.BrushFromArgb(
+                    onSurface,
+                    isActive ? ActiveThumbOpacity : IdleThumbOpacity);
+            }
         }
 
-        _thumbBorder.Opacity = isVisible ? 1.0 : 0.0;
+        if (_appliedThumbVisible != isVisible)
+        {
+            _appliedThumbVisible = isVisible;
+            _thumbBorder.Opacity = isVisible ? 1.0 : 0.0;
+        }
     }
 
     private void OnPointerEntered(object sender, PointerRoutedEventArgs e)
@@ -354,7 +404,7 @@ public sealed partial class HorizontalStripScrollbar : Grid
             return;
         }
 
-        _hideTimer.Stop();
+        StopHideTimer();
         _isScrollbarVisible = true;
         UpdateThumbVisuals();
     }
@@ -392,7 +442,7 @@ public sealed partial class HorizontalStripScrollbar : Grid
         e.Handled = true;
         _isDragging = true;
         _isScrollbarVisible = true;
-        _hideTimer.Stop();
+        StopHideTimer();
 
         if (CapturePointer(e.Pointer))
         {
