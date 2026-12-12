@@ -231,7 +231,8 @@ if ($null -ne $NormalizedSparkleKey) {
     Remove-Item -LiteralPath $SparklePubPath -Force
 }
 
-$ShouldSign = $Sign.IsPresent -or (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_SIGN_CERT_PATH)) -or (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_SIGN_CERT_SHA1))
+$HasCertumEnv = (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_CERTUM_EMAIL)) -or (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_CERTUM_TOTP_SECRET))
+$ShouldSign = $Sign.IsPresent -or (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_SIGN_CERT_PATH)) -or (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_SIGN_CERT_SHA1)) -or $HasCertumEnv
 $SignScript = Join-Path $ScriptDir "sign-binaries.ps1"
 if ($ShouldSign) {
     & $SignScript -Files @($ExePath, $DllPath, $CliPath)
@@ -347,12 +348,18 @@ if ($WantMsix) {
     $HasMsixCertSha1 = -not [string]::IsNullOrWhiteSpace($MsixSignCertSha1)
     if ($HasMsixCertPath -or $HasMsixCertSha1) {
         # Explicitly clear all desktop Authenticode defaults so sign-binaries.ps1 never
-        # inherits CROSSPASTE_SIGN_CERT_PATH / PASSWORD / SHA1 from the environment.
+        # inherits CROSSPASTE_SIGN_* or CROSSPASTE_CERTUM_* from the environment.
         $msixSignArgs = @{
-            Files        = @($MsixPath)
-            CertPath     = ""
-            CertPassword = ""
-            CertSha1     = ""
+            Files            = @($MsixPath)
+            CertPath         = ""
+            CertPassword     = ""
+            CertSha1         = ""
+            CertumEmail      = ""
+            CertumTotpSecret = ""
+            CertumCard       = ""
+            CertumAlias      = ""
+            JsignJarPath     = ""
+            JsignCacheDir    = ""
         }
         if ($HasMsixCertPath) {
             $msixSignArgs.CertPath = $MsixSignCertPath

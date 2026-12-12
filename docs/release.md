@@ -136,5 +136,5 @@ When migrating this repository into `CrossPaste/crosspaste-desktop` to replace t
   - `WINDOWS_CLIENT_SECRET` → `MSSTORE_CLIENT_SECRET`
 - **Additional native release secrets to configure**:
   - `MACOS_SPARKLE_PRIVATE_ED_KEY` (+ optional `MACOS_SPARKLE_PUBLIC_ED_KEY`, and `LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY` exported from Conveyor's root mnemonic via `conveyor keys export` so existing macOS 2.x installs upgrade cleanly)
-  - `WINDOWS_SPARKLE_PRIVATE_ED_KEY` (+ `WINDOWS_SPARKLE_PUBLIC_ED_KEY`, `WINDOWS_SIGN_PFX_BASE64`, `WINDOWS_SIGN_CERT_PASSWORD`, optional `WINDOWS_TIMESTAMP_URL`)
+  - `WINDOWS_SPARKLE_PRIVATE_ED_KEY` (+ `WINDOWS_SPARKLE_PUBLIC_ED_KEY`, Authenticode signing via either Certum SimplySign Cloud `WINDOWS_CERTUM_EMAIL` + `WINDOWS_CERTUM_TOTP_SECRET` (+ optional `WINDOWS_CERTUM_CARD` / `WINDOWS_CERTUM_ALIAS`) or PFX `WINDOWS_SIGN_PFX_BASE64` + `WINDOWS_SIGN_CERT_PASSWORD`, optional `WINDOWS_TIMESTAMP_URL`)
   - `APT_SIGNING_KEY` (GPG signing key for Debian/Ubuntu APT repository)

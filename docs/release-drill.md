@@ -49,9 +49,13 @@ Configure secrets on `CrossPaste/crosspaste-native-desktop` in two tiers (verify
 | macOS | `LEGACY_CONVEYOR_SPARKLE_PUBLIC_ED_KEY` | Optional guard (Variable or Secret) pinned to production `2.3.x` `SUPublicEDKey` so CI fails fast if the legacy private key is misconfigured |
 | Windows | `WINDOWS_SPARKLE_PRIVATE_ED_KEY` | Ed25519 private key for `appcast-windows.xml` & `appcast-windows-portable.xml` |
 | Windows | `WINDOWS_SPARKLE_PUBLIC_ED_KEY` | Matching Ed25519 public key embedded into native binaries (`NetSparkle_Ed25519.pub`) |
-| Windows | `WINDOWS_SIGN_PFX_BASE64` | Authenticode `.pfx` certificate (Base64) for signing desktop EXE / DLL / Inno Setup installer (Store MSIX stays unsigned for Microsoft Store signing) |
+| Windows | `WINDOWS_CERTUM_EMAIL` | Certum SimplySign account email for cloud Authenticode signing via pinned `CrossPaste/jsign` (`jsign.jar`) for desktop EXE / DLL / Inno Setup installer (Store MSIX stays unsigned for Microsoft Store signing) |
+| Windows | `WINDOWS_CERTUM_TOTP_SECRET` | Base32 TOTP seed (or `otpauth://` URI) from the Certum SimplySign activation QR code (required together with `WINDOWS_CERTUM_EMAIL`) |
+| Windows | `WINDOWS_CERTUM_CARD` | Optional 16-digit Certum virtual card number when the account holds multiple cards |
+| Windows | `WINDOWS_CERTUM_ALIAS` | Optional certificate common name or SHA-1 fingerprint when the card holds multiple certificates |
+| Windows | `WINDOWS_SIGN_PFX_BASE64` | Alternative Authenticode `.pfx` certificate (Base64) if not using Certum SimplySign Cloud (mutually exclusive with `WINDOWS_CERTUM_*`) |
 | Windows | `WINDOWS_SIGN_CERT_PASSWORD` | Password for `WINDOWS_SIGN_PFX_BASE64` |
-| Windows | `WINDOWS_TIMESTAMP_URL` | Optional RFC 3161 timestamp server URL override |
+| Windows | `WINDOWS_TIMESTAMP_URL` | Optional RFC 3161 timestamp server URL override (defaults to `http://time.certum.pl` for Certum Cloud) |
 | Linux | `APT_SIGNING_KEY` | ASCII-armored GPG private key for signing Debian/Ubuntu `dists/stable/InRelease` / `Release.gpg` |
 | Linux | `LEGACY_CONVEYOR_APT_SIGNING_KEY` | Exported Conveyor `gpg.key` (ASCII-armored or Base64 binary from `conveyor keys export`) for signing the legacy flat APT migration bridge (`debian/InRelease`, `debian/Packages*`) so existing Debian/Ubuntu `2.3.x` installs upgrade seamlessly via `apt upgrade` |
 | Linux | `LEGACY_CONVEYOR_APT_KEY_FINGERPRINT` | Optional 40-hex GPG fingerprint guard (Variable or Secret) pinned to production `2.3.x` `/etc/apt/trusted.gpg.d/crosspaste.asc` so CI fails fast if the legacy APT key is misconfigured |
