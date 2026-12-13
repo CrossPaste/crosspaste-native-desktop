@@ -10,12 +10,14 @@ public sealed class BubbleEditorTests
     // =========================================================================
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void BubblePositionX_CentersOnItemWhenItFits()
     {
         Assert.Equal(360.0, BubbleWindowMetrics.BubblePositionX(100, 1280, 480, 500));
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void BubblePositionX_ClampsToBothEdgesOfSearchWindow()
     {
         Assert.Equal(100.0, BubbleWindowMetrics.BubblePositionX(100, 1280, 480, 0));
@@ -23,12 +25,14 @@ public sealed class BubbleEditorTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void BubblePositionX_CentersInSearchWindowWithoutItem()
     {
         Assert.Equal(500.0, BubbleWindowMetrics.BubblePositionX(100, 1280, 480, null));
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void BubblePositionX_OversizedBubbleAlignsLeftForAnyItemPosition()
     {
         double?[] centers = [null, 0, 640, 1280];
@@ -40,6 +44,7 @@ public sealed class BubbleEditorTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void BubblePositionX_EqualOrZeroAvailableWidthKeepsClampRangeValid()
     {
         Assert.Equal(100.0, BubbleWindowMetrics.BubblePositionX(100, 480, 480, null));
@@ -47,6 +52,7 @@ public sealed class BubbleEditorTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void ComputePlacement_PositionsTailFourDipsAboveCardStripAndTracksClampedEdges()
     {
         // 1920x1080 monitor at 100% DPI: Search Window at bottom height 332 -> Y = 748.
@@ -73,6 +79,7 @@ public sealed class BubbleEditorTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void ComputePlacement_ScalesWithDpiAndClampsWithinWorkArea()
     {
         // 150% DPI monitor (1920x1080 physical pixels -> 1280x720 DIP).
@@ -93,6 +100,7 @@ public sealed class BubbleEditorTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void ToPhysicalLeftX_MirrorsRtlCardAnchorCoordinates()
     {
         Assert.Equal(120.0, BubbleWindowMetrics.ToPhysicalLeftX(120.0, 1920.0, isRightToLeft: false));
@@ -241,6 +249,7 @@ public sealed class BubbleEditorTests
     // =========================================================================
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void HtmlEditorContrast_MatchesKotlinLogic()
     {
         var lightPalette = ThemePaletteHelper.Resolve(ThemeMode.Light, isSystemDark: false);
