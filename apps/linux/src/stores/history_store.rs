@@ -910,6 +910,28 @@ impl HistoryStore {
     /// Handles card press with optional Shift modifier for ordered multi-selection,
     /// keeping at least one card selected (matching Kotlin `PasteSelectionViewModel.clickSelectedIndex`).
     pub fn click_select_id(&mut self, paste_id: i64, shift_pressed: bool) -> bool {
+        if !self.items.iter().any(|item| item.id == paste_id) {
+            return false;
+        }
+        // While a background tail refresh is pending, `selected_ids` intentionally retains
+        // not-yet-reconciled IDs (which may be absent from the temporary head window). Preserve
+        // those pending IDs instead of falling back to `items[0]` so Shift-clicking a visible card
+        // never selects or pastes an unrelated first card; `apply_tail_fetch` will reconcile once
+        // the refresh completes.
+        if shift_pressed && self.active_tail_request_id.is_some() && !self.selected_ids.is_empty() {
+            if let Some(pos) = self.selected_ids.iter().position(|&id| id == paste_id) {
+                if self.selected_ids.len() > 1 {
+                    self.selected_ids.remove(pos);
+                    self.pending_reconcile_primary_idx = None;
+                    return true;
+                }
+                return false;
+            }
+            self.selected_ids.push(paste_id);
+            self.pending_reconcile_primary_idx = None;
+            return true;
+        }
+
         let item_ids: Vec<i64> = self.items.iter().map(|item| item.id).collect();
         let result =
             click_select_history_item(&item_ids, &self.selected_ids, paste_id, shift_pressed);
@@ -2281,5 +2303,72 @@ mod tests {
         assert!(store.click_select_id(20, true));
         assert!(store.move_selection(1));
         assert_eq!(store.selected_ids(), &[50]);
+    }
+
+    #[test]
+    fn shift_click_during_deferred_tail_refresh_does_not_select_unrelated_first_card() {
+        let host = MockHost::new();
+        let mut rows: Vec<PasteCardViewModel> = (1..=350)
+            .rev()
+            .map(|id| sample_card(id, &format!("item {id}")))
+            .collect();
+        host.set_rows(rows.clone());
+
+        let mut store = HistoryStore::new(MAX_HISTORY_LIMIT);
+        store.attach(&host, || {}).unwrap();
+
+        let head_snap = host
+            .query_history_page(HistoryQuery {
+                generation: store.generation(),
+                limit: MAX_HISTORY_LIMIT,
+                ..Default::default()
+            })
+            .unwrap();
+        host.emit(head_snap);
+        assert!(store.drain_mailbox());
+
+        let req = match store.request_load_more() {
+            LoadMoreAction::FetchTail(req) => req,
+            other => panic!("expected FetchTail, got {other:?}"),
+        };
+        let tail_res = execute_tail_fetch(&host, &req);
+        assert!(store.apply_tail_fetch(req.request_id, tail_res, req.generation));
+
+        // Select ID 250 and delete it so the head snapshot triggers a deferred tail refresh
+        // while keeping ID 250 pending in `selected_ids`.
+        assert!(store.select_id(250));
+        rows.retain(|card| card.id != 250);
+        host.set_rows(rows);
+
+        let mut updated_head = host
+            .query_history_page(HistoryQuery {
+                generation: store.generation(),
+                limit: MAX_HISTORY_LIMIT,
+                ..Default::default()
+            })
+            .unwrap();
+        updated_head.revision = 2;
+        host.emit(updated_head);
+        assert!(store.drain_mailbox());
+
+        let refresh_req = store
+            .take_tail_fetch_request()
+            .expect("expected deferred tail refresh after head deletion");
+
+        // Between the deletion snapshot and the tail response, Shift-click visible card 200.
+        // Must preserve pending ID 250 without falling back to unrelated first card 350.
+        assert!(store.click_select_id(200, true));
+        assert_eq!(store.selected_ids(), &[250, 200]);
+        assert_eq!(store.selected_paste_ids_for_action(), vec![200]);
+
+        // Once the tail refresh settles, deleted ID 250 is pruned and only ID 200 remains.
+        let refresh_res = execute_tail_fetch(&host, &refresh_req);
+        assert!(store.apply_tail_fetch(
+            refresh_req.request_id,
+            refresh_res,
+            refresh_req.generation
+        ));
+        assert_eq!(store.selected_ids(), &[200]);
+        assert_eq!(store.selected_paste_ids_for_action(), vec![200]);
     }
 }
