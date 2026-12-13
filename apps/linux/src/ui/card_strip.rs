@@ -397,6 +397,17 @@ impl HorizontalCardStrip {
                 strip_ref.on_scroll_changed();
             });
         }
+        // Re-evaluate trailing spinner & viewport activity whenever viewport `page_size` or
+        // content `upper` changes (e.g., window resize, pagination append, or slot show/hide).
+        {
+            let strip_weak = Rc::downgrade(&strip);
+            scrolled.hadjustment().connect_changed(move |_| {
+                if let Some(s) = strip_weak.upgrade() {
+                    s.sync_viewport_activity();
+                    s.sync_trailing_spinner_state();
+                }
+            });
+        }
 
         // `ToStartView` click -> smooth jump back to index 0.
         {
@@ -1231,20 +1242,14 @@ impl HorizontalCardStrip {
             self.trailing_spinner.stop();
             return;
         }
-        let in_viewport = if let Some(bounds) =
-            self.trailing_spinner_slot.compute_bounds(&self.scrolled)
-            && bounds.width() > 0.0
-            && self.scrolled.width() > 0
-        {
-            let slot_left = f64::from(bounds.x());
-            let slot_right = slot_left + f64::from(bounds.width());
-            slot_right > 0.0 && slot_left < f64::from(self.scrolled.width())
-        } else {
-            let total = self.handles.borrow().len();
-            let metrics = self.metrics.get();
-            let is_rtl = self.cards_row.direction() == gtk4::TextDirection::Rtl;
-            is_trailing_slot_in_viewport(hadj.value(), page, hadj.upper(), metrics, total, is_rtl)
-        };
+        // Compute intersection directly from `hadjustment`'s current `(value, page_size, upper)`
+        // rather than `compute_bounds(&self.scrolled)`, which lags by one layout pass inside
+        // `value-changed` because `GtkViewport` only queues allocation on adjustment changes.
+        let total = self.handles.borrow().len();
+        let metrics = self.metrics.get();
+        let is_rtl = self.cards_row.direction() == gtk4::TextDirection::Rtl;
+        let in_viewport =
+            is_trailing_slot_in_viewport(hadj.value(), page, hadj.upper(), metrics, total, is_rtl);
         if in_viewport {
             self.trailing_spinner.start();
         } else {
@@ -2106,6 +2111,20 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         strip.set_window_visible(false);
         assert!(!strip.trailing_spinner.is_spinning());
         strip.set_window_visible(true);
+
+        // Immediately starts/stops trailing spinner synchronously on scroll without 1-frame lag.
+        let hadj = strip.scrolled.hadjustment();
+        let end_val = (hadj.upper() - hadj.page_size()).max(0.0);
+        hadj.set_value(end_val);
+        assert!(
+            strip.trailing_spinner.is_spinning(),
+            "trailing spinner must start immediately when scrolled into viewport"
+        );
+        hadj.set_value(0.0);
+        assert!(
+            !strip.trailing_spinner.is_spinning(),
+            "trailing spinner must stop immediately when scrolled back offscreen"
+        );
     }
 
     window.close();
