@@ -5,13 +5,14 @@
 //! `MAX_HISTORY_LIMIT`) while delegating querying and live updates to `crosspaste-ui-core`
 //! through [`LatestValueMailbox`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crosspaste_ui_core::{
     AppHost, DEFAULT_HISTORY_LIMIT, HistoryCursor, HistoryListener, HistoryQuery, HistorySnapshot,
     MAX_HISTORY_LIMIT, PasteCardViewModel, PasteKind, SubscriptionHandle, SyncProgressListener,
-    SyncProgressSnapshot, UiError,
+    SyncProgressSnapshot, UiError, click_select_history_item, dedupe_head_and_tail_indices,
+    move_history_selection, reconcile_history_selection, resolve_primary_selected_index,
 };
 
 use crate::mailbox::LatestValueMailbox;
@@ -751,9 +752,9 @@ impl HistoryStore {
             self.pending_reconcile_primary_idx = None;
             None
         } else {
-            self.selected_ids
-                .first()
-                .and_then(|id| self.items.iter().position(|item| item.id == *id))
+            let item_ids: Vec<i64> = self.items.iter().map(|item| item.id).collect();
+            resolve_primary_selected_index(&item_ids, &self.selected_ids)
+                .map(|idx| idx as usize)
                 .or(self.pending_reconcile_primary_idx)
         };
         self.is_loading = false;
@@ -846,10 +847,9 @@ impl HistoryStore {
         let latest_head_cursor = self.head_next_cursor;
         let boundary_moved = fetched_boundary != latest_head_cursor;
 
-        let prev_primary_idx = self
-            .selected_ids
-            .first()
-            .and_then(|id| self.items.iter().position(|item| item.id == *id))
+        let item_ids: Vec<i64> = self.items.iter().map(|item| item.id).collect();
+        let prev_primary_idx = resolve_primary_selected_index(&item_ids, &self.selected_ids)
+            .map(|idx| idx as usize)
             .or(self.pending_reconcile_primary_idx);
 
         match result {
@@ -910,55 +910,29 @@ impl HistoryStore {
     /// Handles card press with optional Shift modifier for ordered multi-selection,
     /// keeping at least one card selected (matching Kotlin `PasteSelectionViewModel.clickSelectedIndex`).
     pub fn click_select_id(&mut self, paste_id: i64, shift_pressed: bool) -> bool {
-        if !self.items.iter().any(|item| item.id == paste_id) {
-            return false;
-        }
-        if !shift_pressed {
-            return self.select_id(paste_id);
-        }
-        if let Some(pos) = self.selected_ids.iter().position(|&id| id == paste_id) {
-            if self.selected_ids.len() > 1 {
-                self.selected_ids.remove(pos);
-                self.pending_reconcile_primary_idx = None;
-                true
-            } else {
-                false
-            }
-        } else {
-            self.selected_ids.push(paste_id);
+        let item_ids: Vec<i64> = self.items.iter().map(|item| item.id).collect();
+        let result =
+            click_select_history_item(&item_ids, &self.selected_ids, paste_id, shift_pressed);
+        if result.changed {
+            self.selected_ids = result.selected_ids;
             self.pending_reconcile_primary_idx = None;
-            true
-        }
-    }
-
-    /// Moves selection backward (`delta < 0`) or forward (`delta > 0`) within the current list bounds,
-    /// collapsing any multi-selection to the newly highlighted card.
-    pub fn move_selection(&mut self, delta: isize) -> bool {
-        self.pending_reconcile_primary_idx = None;
-        if self.items.is_empty() {
-            self.selected_ids.clear();
-            return false;
-        }
-        let current_idx = self
-            .selected_ids
-            .last()
-            .copied()
-            .and_then(|id| self.items.iter().position(|item| item.id == id))
-            .unwrap_or(0);
-        let max_idx = self.items.len() - 1;
-        let next_idx = if delta < 0 {
-            current_idx.saturating_sub(delta.unsigned_abs())
-        } else {
-            current_idx.saturating_add(delta as usize).min(max_idx)
-        };
-        let next_id = self.items[next_idx].id;
-        if self.selected_ids.as_slice() != [next_id] {
-            self.selected_ids.clear();
-            self.selected_ids.push(next_id);
             true
         } else {
             false
         }
+    }
+
+    /// Moves selection backward (`delta < 0`) or forward (`delta > 0`) within the current list bounds,
+    /// stepping from the min/max multi-selected index and collapsing to the newly highlighted card
+    /// (matching Kotlin `selectPrev` / `selectNext`).
+    pub fn move_selection(&mut self, delta: isize) -> bool {
+        self.pending_reconcile_primary_idx = None;
+        let item_ids: Vec<i64> = self.items.iter().map(|item| item.id).collect();
+        let clamped_delta =
+            i32::try_from(delta).unwrap_or(if delta < 0 { i32::MIN } else { i32::MAX });
+        let result = move_history_selection(&item_ids, &self.selected_ids, clamped_delta);
+        self.selected_ids = result.selected_ids;
+        result.changed
     }
 
     fn issue_tail_fetch(&mut self, cursor: HistoryCursor, is_load_more: bool) -> TailFetchRequest {
@@ -989,30 +963,25 @@ impl HistoryStore {
     }
 
     fn rebuild_combined_items(&mut self) {
-        let mut seen = HashSet::with_capacity(self.head_items.len() + self.tail_items.len());
-        let mut combined = Vec::with_capacity(self.head_items.len() + self.tail_items.len());
-        for item in &self.head_items {
-            if seen.insert(item.id) {
-                combined.push(item.clone());
-            }
+        let head_ids: Vec<i64> = self.head_items.iter().map(|item| item.id).collect();
+        let tail_ids: Vec<i64> = self.tail_items.iter().map(|item| item.id).collect();
+        let indices = dedupe_head_and_tail_indices(&head_ids, &tail_ids);
+        let mut combined =
+            Vec::with_capacity(indices.head_indices.len() + indices.tail_indices.len());
+        for idx in indices.head_indices {
+            combined.push(self.head_items[idx as usize].clone());
         }
-        for item in &self.tail_items {
-            if seen.insert(item.id) {
-                combined.push(item.clone());
-            }
+        for idx in indices.tail_indices {
+            combined.push(self.tail_items[idx as usize].clone());
         }
         self.items = combined;
     }
 
     fn reconcile_selection(&mut self, prev_primary_idx: Option<usize>) {
-        self.selected_ids
-            .retain(|id| self.items.iter().any(|item| item.id == *id));
-        if self.selected_ids.is_empty() && !self.items.is_empty() {
-            let idx = prev_primary_idx
-                .map(|i| i.min(self.items.len() - 1))
-                .unwrap_or(0);
-            self.selected_ids.push(self.items[idx].id);
-        }
+        let item_ids: Vec<i64> = self.items.iter().map(|item| item.id).collect();
+        let prev_idx = prev_primary_idx.and_then(|idx| u32::try_from(idx).ok());
+        self.selected_ids =
+            reconcile_history_selection(&item_ids, &self.selected_ids, false, prev_idx);
     }
 }
 
@@ -2275,5 +2244,42 @@ mod tests {
         store.detach_sync_progress();
         assert!(sync_host.cancelled.load(Ordering::SeqCst));
         assert!(!store.drain_sync_progress_mailbox());
+    }
+
+    #[test]
+    fn move_selection_steps_from_min_and_max_bounds_of_multi_selection() {
+        let host = MockHost::new();
+        let mut store = HistoryStore::new(10);
+        store.attach(&host, || {}).unwrap();
+        let generation = store.generation();
+        host.emit(HistorySnapshot {
+            revision: 1,
+            query_generation: generation,
+            items: vec![
+                sample_card(10, "a"),
+                sample_card(20, "b"),
+                sample_card(30, "c"),
+                sample_card(40, "d"),
+                sample_card(50, "e"),
+            ],
+            next_cursor: None,
+            has_more: false,
+        });
+        assert!(store.drain_mailbox());
+
+        // Select index 3 (40) then Shift-select index 1 (20).
+        assert!(store.click_select_id(40, false));
+        assert!(store.click_select_id(20, true));
+        assert_eq!(store.selected_ids(), &[40, 20]);
+
+        // Moving backward steps from min index (1) - 1 = index 0 (10).
+        assert!(store.move_selection(-1));
+        assert_eq!(store.selected_ids(), &[10]);
+
+        // Re-select [40, 20]; moving forward steps from max index (3) + 1 = index 4 (50).
+        assert!(store.click_select_id(40, false));
+        assert!(store.click_select_id(20, true));
+        assert!(store.move_selection(1));
+        assert_eq!(store.selected_ids(), &[50]);
     }
 }
