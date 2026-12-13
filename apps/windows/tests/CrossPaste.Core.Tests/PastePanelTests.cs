@@ -650,5 +650,14 @@ public sealed class PastePanelTests
         Assert.True(VerticalScrollbarMetrics.ShouldShowThumb(true, autoHideScrollBars: true, isTemporarilyVisible: true, false, false));
         Assert.True(VerticalScrollbarMetrics.ShouldShowThumb(true, autoHideScrollBars: true, false, isHovered: true, false));
         Assert.True(VerticalScrollbarMetrics.ShouldShowThumb(true, autoHideScrollBars: true, false, false, isDragging: true));
+
+        // Vertical mouse wheel forwarding: negative delta scrolls down, positive scrolls up, clamped to [0, max]
+        Assert.Equal(48.0, VerticalScrollbarMetrics.NextOffsetForWheelDelta(0.0, -120, 500.0), precision: 6);
+        Assert.Equal(96.0, VerticalScrollbarMetrics.NextOffsetForWheelDelta(48.0, -120, 500.0), precision: 6);
+        Assert.Equal(48.0, VerticalScrollbarMetrics.NextOffsetForWheelDelta(96.0, 120, 500.0), precision: 6);
+        Assert.Equal(0.0, VerticalScrollbarMetrics.NextOffsetForWheelDelta(20.0, 120, 500.0), precision: 6);
+        Assert.Equal(500.0, VerticalScrollbarMetrics.NextOffsetForWheelDelta(480.0, -120, 500.0), precision: 6);
+        Assert.Equal(24.0, VerticalScrollbarMetrics.NextOffsetForWheelDelta(0.0, -60, 500.0), precision: 6);
+        Assert.Equal(0.0, VerticalScrollbarMetrics.NextOffsetForWheelDelta(10.0, -120, 0.0), precision: 6);
     }
 }

@@ -17,6 +17,8 @@ public readonly record struct VerticalScrollbarMetrics(
     public const double HitAreaWidth = 12.0;
     public const double TrailingInset = 3.0;
     public const double VerticalInset = 6.0;
+    public const int StandardWheelDetent = 120;
+    public const double DefaultWheelScrollStepDip = 48.0;
 
     public static VerticalScrollbarMetrics Calculate(
         double contentOffsetY,
@@ -64,6 +66,27 @@ public readonly record struct VerticalScrollbarMetrics(
 
         var progress = Math.Clamp(thumbOffsetY / maxThumbOffset, 0.0, 1.0);
         return progress * maxScrollOffset;
+    }
+
+    /// <summary>
+    /// Computes the next clamped vertical scroll offset for a vertical <c>MouseWheelDelta</c>.
+    /// Positive <paramref name="mouseWheelDelta"/> scrolls upward (toward offset 0); negative
+    /// scrolls downward (toward <paramref name="maxScrollOffset"/>).
+    /// </summary>
+    public static double NextOffsetForWheelDelta(
+        double currentOffsetY,
+        int mouseWheelDelta,
+        double maxScrollOffset,
+        double stepPerDetent = DefaultWheelScrollStepDip)
+    {
+        var clampedMax = Math.Max(0.0, maxScrollOffset);
+        if (clampedMax <= 0.0 || mouseWheelDelta == 0)
+        {
+            return Math.Clamp(currentOffsetY, 0.0, clampedMax);
+        }
+
+        var deltaY = -(mouseWheelDelta / (double)StandardWheelDetent) * stepPerDetent;
+        return Math.Clamp(currentOffsetY + deltaY, 0.0, clampedMax);
     }
 
     /// <summary>

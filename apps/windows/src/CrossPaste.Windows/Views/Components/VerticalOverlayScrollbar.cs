@@ -86,6 +86,7 @@ internal sealed partial class VerticalOverlayScrollbar : Grid
         PointerPressed += OnPointerPressed;
         PointerMoved += OnPointerMoved;
         PointerReleased += OnPointerReleased;
+        PointerWheelChanged += OnPointerWheelChanged;
         PointerCaptureLost += OnPointerCaptureLost;
         PointerCanceled += OnPointerCaptureLost;
     }
@@ -491,6 +492,43 @@ internal sealed partial class VerticalOverlayScrollbar : Grid
         }
 
         EndDrag();
+    }
+
+    private void OnPointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    {
+        if (_scrollViewer is null || !_lastMetrics.IsScrollable || _isDragging)
+        {
+            return;
+        }
+
+        var props = e.GetCurrentPoint(this).Properties;
+        if (props.IsHorizontalMouseWheel || props.MouseWheelDelta == 0)
+        {
+            return;
+        }
+
+        var maxScrollOffset = Math.Max(0.0, _scrollViewer.ScrollableHeight);
+        if (maxScrollOffset <= 0.0)
+        {
+            return;
+        }
+
+        var currentOffset = Math.Max(0.0, _scrollViewer.VerticalOffset);
+        var nextOffset = VerticalScrollbarMetrics.NextOffsetForWheelDelta(
+            currentOffsetY: currentOffset,
+            mouseWheelDelta: props.MouseWheelDelta,
+            maxScrollOffset: maxScrollOffset);
+
+        e.Handled = true;
+        if (Math.Abs(nextOffset - currentOffset) > 0.25)
+        {
+            _scrollViewer.ChangeView(null, nextOffset, null, disableAnimation: true);
+            SyncFromScrollViewer(revealIfOffsetChanged: true);
+        }
+        else
+        {
+            RevealTemporarily();
+        }
     }
 
     private void OnPointerCaptureLost(object sender, PointerRoutedEventArgs e)
