@@ -9,7 +9,7 @@ Even though each shell uses a different language and UI toolkit, **their archite
 ## Core Principle: Isomorphic Architecture, Idiomatic Rendering, Shared Pure Logic
 
 1. **Sink pure UI logic into `crosspaste-ui-core` first.** Never maintain three copies of geometry math, color formatting, keyboard navigation state machines, or display formatting across Swift, C#, and Rust.
-2. **Keep architecture, state boundaries, and naming identical across all three shells.** Every shell follows the same 4-layer model, the same Unidirectional Data Flow (UDF) + Latest-Value Coalescing Mailbox pattern, and the same canonical Domain Store and Controller catalog.
+2. **Keep architecture, state boundaries, and naming identical across all three shells.** Every shell follows the same 4-layer model, the same Unidirectional Data Flow (UDF) + Snapshot Mailbox / Ordered Event Queue pattern, and the same canonical Domain Store and Controller catalog.
 3. **Keep rendering and reactivity idiomatic to each toolkit.** Do not fight the native UI framework:
    - **macOS (SwiftUI + AppKit)**: `@MainActor` reactive stores (`ObservableObject` / `@Observable`) driving declarative SwiftUI views, backed by AppKit window controllers (`NSPanel` / `NSWindow`).
    - **Windows (C# + WinUI 3)**: GUI-free C# stores in `CrossPaste.Core` marshaled via `IUiDispatcher` (`DispatcherQueue`) driving WinUI 3 views in `CrossPaste.Windows`.
@@ -24,7 +24,7 @@ Rather than forcing one platform's quirks onto the others, the unified standard 
 | Borrowed From | Proven Pattern | Adopted Across All Three Shells |
 |---|---|---|
 | **Windows** (`CrossPaste.Core`) | Strict separation of GUI-free presentation core (`CrossPaste.Core`) from GUI toolkit code (`CrossPaste.Windows`), with `ICrossPasteHost` + `IUiDispatcher` seams | Every shell isolates GUI-free stores/models from toolkit code so stores can be unit-tested without launching a real GUI or Tokio host |
-| **Linux** (`mailbox.rs`, `history_store.rs`) | One generic `LatestValueMailbox<T>` coalescing primitive and narrow host/subscription traits | Replace per-store copy-pasted `*ListenerBridge` lock boilerplate with one generic coalescing bridge per shell so all subscriptions coalesce consistently |
+| **Linux** (`mailbox.rs`, `history_store.rs`) | One generic `LatestValueMailbox<T>` coalescing primitive and narrow host/subscription traits | Replace per-store copy-pasted `*ListenerBridge` lock boilerplate with generic snapshot-coalescing and ordered-event bridges per shell |
 | **macOS** (`Sources/CrossPasteCore`) | Focused, surface-scoped view and controller files with declarative view-consumes-store discipline | Keep views thin and split by UI surface (avoid 5k+ line monolithic UI files mixing subscriptions, business state, and widget construction) |
 | **Shared Rust** (`crosspaste-ui-core`) | Pure presentation modules (`theme.rs`, `relative_time.rs`, `rich_text.rs`, `changelog.rs`, `updates.rs`) exposed once via `crosspaste-ffi` | Expand `crosspaste-ui-core` to own pure layout metrics, card display rules, color/icon analysis, navigation reducers, and pairing UI helpers |
 
@@ -57,7 +57,7 @@ Rather than forcing one platform's quirks onto the others, the unified standard 
 |     ShortcutsStore, StorageStore, PluginsStore, NotificationStore,          |
 |     LocaleStore, UpdateCheckStore, BubbleEditorStore, NetworkProfileStore   |
 |     - Owns transient view state, subscription handles, generation guards    |
-|     - Bridges background Rust callbacks via one generic Coalescing Mailbox  |
+|     - Bridges background Rust callbacks via generic snapshot/event mailboxes  |
 |     - No AppKit/SwiftUI view, WinUI, or GTK4 widget dependencies            |
 +------------------------------------+----------------------------------------+
                                      | Queries, commands, subscriptions
@@ -80,30 +80,44 @@ Rather than forcing one platform's quirks onto the others, the unified standard 
 
 ---
 
-## Standard Pattern 1: Unidirectional Data Flow + Generic Coalescing Mailbox
+## Standard Pattern 1: Unidirectional Data Flow + Generic Snapshot/Event Mailboxes
 
-Every subscription from `crosspaste-ui-core` delivers snapshots on background Rust threads. All three shells MUST handle them with the exact same lifecycle and coalescing semantics:
+Subscriptions from `crosspaste-ui-core` deliver callbacks on background Rust threads in **two distinct delivery semantics**, and all three shells MUST handle both consistently:
+
+1. **Replaceable state snapshots** (`HistorySnapshot`, `DevicesSnapshot`, `SettingsSnapshot`, `ShortcutsSnapshot`, `PluginListSnapshot`, `LocaleSnapshot`, `SyncProgressSnapshot`, `NotificationCenterSnapshot`, `NetworkInterfacesSnapshot`, `NetworkProfileSnapshot`, transfer progress): use a **Latest-Value Coalescing Mailbox** (`CoalescingMailbox<T>`), which overwrites any undrained older snapshot and schedules at most one UI wakeup.
+2. **Discrete event streams** (e.g., `NotificationListener` emitting individual `UiNotification` events): **must NOT overwrite earlier undrained events**. Use an **Ordered Event Queue** (`EventQueue<T>`) that buffers events in FIFO order, coalesces UI-thread wakeups to drain the batch in order, and drops buffered events immediately once closed/invalidated—preserving every distinct toast, error/warning, sound, and system notification.
 
 ```text
-Rust watch/callback (background thread)
-  -> Generic CoalescingMailbox<T>.push(snapshot)
+Replaceable Snapshot Stream (Rust watch / snapshot callback):
+  -> CoalescingMailbox<T>.push(snapshot)
        - If closed/invalidated: drop immediately (never touch UI)
-       - Store latest snapshot (overwrite any undrained older snapshot)
+       - Overwrite any undrained older snapshot with the latest snapshot
        - Schedule at most ONE UI-thread wakeup when idle -> scheduled
   -> UI Thread Drain (MainActor / DispatcherQueue / GLib MainContext)
        - Take latest snapshot (if still active)
        - Apply to Store state (reconciling by stable ID & checking generation)
        - Notify View (SwiftUI publish / WinUI event / GTK diff patch)
+
+Discrete Event Stream (e.g., NotificationListener -> UiNotification):
+  -> EventQueue<T>.push(event)
+       - If closed/invalidated: drop immediately
+       - Append event to FIFO queue (never overwrite earlier undrained events)
+       - Schedule at most ONE UI-thread wakeup when idle -> scheduled
+  -> UI Thread Drain
+       - Drain queued events in FIFO order (if still active)
+       - Deliver each event to Store (e.g., NotificationStore.enqueue)
 ```
 
 ### Required Invariants (All Three Shells)
 
-- **One generic coalescing bridge per shell** instead of per-store lock boilerplate:
-  - **Linux**: Reuse `LatestValueMailbox<T>` ([apps/linux/src/mailbox.rs](../../apps/linux/src/mailbox.rs)) for *all* stores, not just `HistoryStore`.
-  - **macOS**: Consolidate the 11 hand-rolled listener bridges (`*ListenerBridge` + `PluginsListenerAdapter`, most of which currently spawn uncoalesced `Task { @MainActor }` per callback, such as `DevicesListenerBridge` and `SettingsListenerBridge`) onto one generic `MainActorCoalescingMailbox<T>` helper.
-  - **Windows**: Consolidate the 12 per-store `*ListenerBridge` classes in `CrossPaste.Core` onto one generic `UiCoalescingMailbox<T>` backed by `IUiDispatcher`.
-- **View close = immediate cancellation**: Closing a window or detaching a store cancels the Rust subscription handle *and* closes/invalidates its mailbox synchronously so already-queued callbacks are discarded before touching UI state.
-- **Generation guarding on async queries**: Any user-driven query (search text, filter, tag, cursor page load) increments a monotonic `generation` counter; late responses from older generations are dropped.
+- **Generic bridges per shell** instead of per-store lock boilerplate:
+  - **Linux**: Reuse `LatestValueMailbox<T>` ([apps/linux/src/mailbox.rs](../../apps/linux/src/mailbox.rs)) for all replaceable snapshot stores, and pair it with an ordered wakeup-coalescing queue for discrete `UiNotification` events.
+  - **macOS**: Consolidate the 11 hand-rolled listener bridges (`*ListenerBridge` + `PluginsListenerAdapter`, most of which currently spawn uncoalesced `Task { @MainActor }` per callback, such as `DevicesListenerBridge` and `SettingsListenerBridge`) onto one generic `MainActorCoalescingMailbox<T>` (for replaceable snapshots) and one generic `MainActorEventQueue<T>` (for discrete `NotificationListener` events).
+  - **Windows**: Consolidate the 12 per-store `*ListenerBridge` classes in `CrossPaste.Core` onto one generic `UiCoalescingMailbox<T>` (for replaceable snapshots) and `UiEventQueue<T>` (for discrete `NotificationListener` events), both backed by `IUiDispatcher`.
+- **Owner-scoped immediate cancellation**: Cancel a Rust subscription handle and close/invalidate its mailbox/queue synchronously when its **owning scope** ends so already-queued callbacks are discarded before touching UI state:
+  - **Window-scoped stores** (e.g., Search Window's `HistoryStore`, Quick Paste Panel's `PastePanelStore`) cancel when that window closes.
+  - **App-scoped stores** (e.g., `DevicesStore`, `NotificationStore`, `SettingsStore`, `LocaleStore`, `ShortcutsStore`, `PluginsStore`, `StorageStore`) attach when `AppHost` starts and stay subscribed across window close/reopen until the store detaches or the host shuts down—so background events such as incoming remote Pairing v3 requests (`DevicesStore` → `MainWindowController.show(trigger: .system)`) still wake a closed Main Window.
+- **`generation` + `request_id` guarding on async queries**: Increment the monotonic `generation` counter **only when replacing the live subscription query** (search text, kind/tag filter change, or expanding the live subscription window via `set_query`). Cursor-based **tail page loads** under the same live query (once the live window reaches `MAX_HISTORY_LIMIT`) MUST **keep the current `generation`** and guard stale page responses with a separate monotonic `request_id`—otherwise incrementing `generation` on a tail page load would cause `apply_snapshot` to reject subsequent live snapshots carrying the original `query_generation`.
 - **No store locks across callbacks or FFI calls**: Never hold a mutex while invoking a UI listener or calling back into Rust.
 
 ---
@@ -131,8 +145,8 @@ Every desktop domain maps to one canonical Store across all three shells. Names 
 
 Every Store exposes the same conceptual lifecycle methods (idiomatically named per language):
 
-- `attach(host)` / `start()` — loads initial snapshot (when applicable) and registers coalesced subscriptions.
-- `detach()` / `stop()` — cancels subscription handles and closes/invalidates all mailboxes.
+- `attach(host)` / `start()` — loads initial snapshot (when applicable) and registers snapshot/event subscriptions for the store's owning scope (app-scoped at `AppHost` startup, or window-scoped when its panel/window opens).
+- `detach()` / `stop()` — cancels subscription handles and closes/invalidates all mailboxes/queues when the owning scope ends (host shutdown for app-scoped stores; window close for window-scoped stores).
 - **Read-only state properties** — consumed by Views and Controllers.
 - **Semantic intent methods** — e.g., `setSearchText(...)`, `selectPaste(id:)`, `updateSettings(patch:)`, `pairNearbyDevice(id:)`, encapsulating validation, optimistic/generation guards, and error surfacing.
 
@@ -163,7 +177,7 @@ Each shell maps the four layers onto an idiomatic, predictable directory structu
 
 ```text
 apps/macos/Sources/CrossPasteCore/          # Target grouping (SwiftPM auto-discovers subdirs)
-  Core/                                     # Generic MainActorCoalescingMailbox, CancellationToken, protocols
+  Core/                                     # Generic MainActorCoalescingMailbox, MainActorEventQueue, CancellationToken, protocols
   Stores/                                   # Canonical *Store.swift files (no AppKit/SwiftUI view code)
   Controllers/                              # AppLifecycle, FloatingPanel, MainWindow, Bubble, PastePanel, PasteAction
   Platform/                                 # GlobalHotKey, NetworkMonitor, SparkleBridge, RichTextAttributedAdapter, OCR
@@ -177,7 +191,7 @@ apps/macos/Sources/CrossPasteCore/          # Target grouping (SwiftPM auto-disc
 
 apps/windows/src/
   CrossPaste.Core/                          # L2 GUI-free C# library (already well-separated)
-    Bridges/                                # Generic UiCoalescingMailbox<T>, IUiDispatcher, ICrossPasteHost
+    Bridges/                                # Generic UiCoalescingMailbox<T>, UiEventQueue<T>, IUiDispatcher, ICrossPasteHost
     Stores/                                 # Canonical *Store.cs files (including Windows-only NetworkProfileStore)
     Controllers/                            # AppLifecycleController, PasteActionController, NetworkStateMonitorCoordinator
     Helpers/                                # Minimal Windows-only pure helpers (RTF codec, QR renderer, etc.)
@@ -186,7 +200,7 @@ apps/windows/src/
     Views/                                  # Search, MainWindow, BubbleEditor, PastePanel, Overlays, Components
 
 apps/linux/src/
-  mailbox.rs                                # Generic LatestValueMailbox<T> (shared by all stores)
+  mailbox.rs                                # Generic LatestValueMailbox<T> + ordered event queue (shared by all stores)
   stores/                                   # L2 GTK-free Rust stores (aligned with macOS/Windows catalog)
     history_store.rs, paste_panel_store.rs, bubble_editor_store.rs,
     devices_store.rs, settings_store.rs,
@@ -231,7 +245,7 @@ Execute incrementally in small, independently verifiable PRs—**no big-bang rew
 
 - **Phase 0 (This PR — Contract & Guardrails)**: Land `docs/rewrite/ui-patterns.md` and wire it into `docs/rewrite/ui-architecture.md`, `docs/REWRITE.md`, and `CLAUDE.md`. All new UI features and bug fixes immediately follow the 4-layer model and boundary rules.
 - **Phase 1 (Generic Coalescing Bridges + Tier-1 Sinking into `crosspaste-ui-core`)**:
-  1. Introduce one generic coalescing mailbox helper on macOS (`MainActorCoalescingMailbox<T>`) and Windows (`UiCoalescingMailbox<T>`), replacing hand-rolled per-store `*ListenerBridge` classes.
+  1. Introduce generic snapshot-mailbox and ordered-event-queue bridges on macOS (`MainActorCoalescingMailbox<T>` / `MainActorEventQueue<T>`) and Windows (`UiCoalescingMailbox<T>` / `UiEventQueue<T>`), replacing hand-rolled per-store `*ListenerBridge` classes.
   2. Sink Tier-1 pure modules (`layout_metrics`, `color`, `card_display`, `search_navigation`, pairing UI helpers) into `crosspaste-ui-core` + `crosspaste-ffi` with full Rust unit tests, then adopt them shell by shell.
 - **Phase 2 (macOS Structural Grouping)**: Organize `apps/macos/Sources/CrossPasteCore/` into `Core/`, `Stores/`, `Controllers/`, `Platform/`, `Theme/`, `Views/` and extract `BubbleEditorStore` to match the canonical catalog. Zero behavior change; verified locally with `swift test`.
 - **Phase 3 (Linux Store Extraction & View Decomposition)**: *(Sequence after in-flight search-window scroll-jank PRs merge to avoid unnecessary conflicts.)* Extract the inline subscriptions and state out of `apps/linux/src/ui/mod.rs` and `apps/linux/src/ui/main_window/mod.rs` into `apps/linux/src/stores/*` backed by `LatestValueMailbox<T>`, aligning Linux's module map 1:1 with macOS and Windows.
@@ -245,6 +259,6 @@ Before writing or reviewing any UI change on macOS, Windows, or Linux:
 
 1. **Parity check**: Did you check [ui-spec/README.md](ui-spec/README.md) and the Kotlin source for 1:1 placement, sizing, and content?
 2. **Core-first check**: Is any part of the logic pure calculation, formatting, geometry, or state reduction? If yes, add it to `crosspaste-ui-core` (+ `crosspaste-ffi`) instead of duplicating it in Swift/C#/GTK.
-3. **Layer check**: Are subscriptions and domain state in an L2 Store (not inside a View), using the shell's generic coalescing mailbox with proper cancellation on close?
+3. **Layer check**: Are subscriptions and domain state in an L2 Store (not inside a View), using the right bridge (latest-value mailbox for replaceable snapshots; ordered event queue for discrete events) with owner-scoped cancellation?
 4. **Cross-platform symmetry check**: Does the new Store/Controller/View name match the canonical catalog above so the other two shells can mirror it 1:1?
 5. **Testability check**: Can the new Store/pure logic be unit-tested without launching a GUI window?
