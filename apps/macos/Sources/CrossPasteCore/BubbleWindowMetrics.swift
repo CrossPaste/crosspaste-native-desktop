@@ -246,7 +246,7 @@ public struct EditHistoryStack<State: Equatable>: Equatable {
 /// Contrast helper matching Kotlin `PasteHtmlEditContentView.kt` (`ColorAccessibility.isDarkColor`).
 public enum BubbleColorAccessibility {
     public static func isDarkColor(argb: UInt32) -> Bool {
-        CrossPasteFFI.colorIsDark(argb: argb)
+        CrossPasteFFI.isDarkSrgbLuma(argb: argb)
     }
 
     /// Resolves the HTML editor's effective background and default ink color.
@@ -264,7 +264,8 @@ public enum BubbleColorAccessibility {
             schemeBackgroundArgb: theme.palette.scheme.background,
             schemeOnBackgroundArgb: theme.palette.scheme.onBackground,
             isThemeDark: theme.isDark,
-            compositeTranslucent: false
+            compositeTranslucent: false,
+            useWcagLuminance: false
         )
         return (resolved.backgroundArgb, resolved.defaultTextArgb)
     }

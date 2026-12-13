@@ -4024,6 +4024,11 @@ pub fn bubble_placement_y_down(
 }
 
 #[uniffi::export]
+pub fn is_dark_srgb_luma(argb: u32) -> bool {
+    ui::is_dark_srgb_luma(argb)
+}
+
+#[uniffi::export]
 pub fn resolve_html_editor_colors(
     html_background_argb: Option<i32>,
     fallback_background_argb: u32,
@@ -4031,6 +4036,7 @@ pub fn resolve_html_editor_colors(
     scheme_on_background_argb: u32,
     is_theme_dark: bool,
     composite_translucent: bool,
+    use_wcag_luminance: bool,
 ) -> ResolvedHtmlEditorColors {
     ui::resolve_html_editor_colors(
         html_background_argb,
@@ -4039,6 +4045,7 @@ pub fn resolve_html_editor_colors(
         scheme_on_background_argb,
         is_theme_dark,
         composite_translucent,
+        use_wcag_luminance,
     )
     .into()
 }
@@ -4580,5 +4587,18 @@ mod tests {
             crosspaste_tutorial_url("zh".into()),
             "https://crosspaste.com/tutorial/pasteboard"
         );
+
+        assert!(!is_dark_srgb_luma(0xFFA0_A0A0));
+        let light = theme_palette(false);
+        let mid_gray = resolve_html_editor_colors(
+            Some(0xFFA0_A0A0u32 as i32),
+            light.ui.section_card_background,
+            light.scheme.background,
+            light.scheme.on_background,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(mid_gray.default_text_argb, light.scheme.on_background);
     }
 }

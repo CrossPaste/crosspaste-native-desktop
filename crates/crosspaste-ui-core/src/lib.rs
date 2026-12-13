@@ -114,7 +114,7 @@ pub use layout_metrics::{
     bubble_tail_center_fraction, bubble_tail_clamped_center_x, clamp_search_window_height,
     collapse_whitespace, compute_search_window_metrics, crosspaste_download_url,
     crosspaste_faq_url, crosspaste_tutorial_url, crosspaste_web_url, default_paste_kind_title,
-    default_tag_color_for_next_sort_order, format_paste_panel_row_title,
+    default_tag_color_for_next_sort_order, format_paste_panel_row_title, is_dark_srgb_luma,
     is_fullscreen_window_on_top, is_rect_center_on_any_display, main_window_centered_rect,
     main_window_clamped_logical_size, main_window_reclamped_rect, paste_kind_i18n_key,
     paste_panel_button_size, paste_panel_default_button_rect, paste_panel_rect_beside,

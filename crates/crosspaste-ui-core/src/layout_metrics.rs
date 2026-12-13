@@ -540,12 +540,26 @@ pub struct ResolvedHtmlEditorColors {
     pub default_text_argb: u32,
 }
 
+/// Returns `true` when BT.601 sRGB perceived luma (`0.299*R + 0.587*G + 0.114*B`) is below `0.5`.
+///
+/// Preserves the macOS and Windows Bubble HTML editor brightness threshold so mid-tone backgrounds
+/// (e.g. `#A0A0A0`) retain high-contrast dark ink instead of flipping to low-contrast light ink.
+pub fn is_dark_srgb_luma(argb: u32) -> bool {
+    let r = f64::from((argb >> 16) & 0xFF) / 255.0;
+    let g = f64::from((argb >> 8) & 0xFF) / 255.0;
+    let b = f64::from(argb & 0xFF) / 255.0;
+    (0.299 * r + 0.587 * g + 0.114 * b) < 0.5
+}
+
 /// Resolves the HTML editor's effective background and readable default text ink color,
 /// matching Kotlin `PasteHtmlEditContentView.kt`.
 ///
 /// When `html_background_argb` is `None` or fully transparent (`alpha == 0`), falls back to
 /// `fallback_background_argb`. When `composite_translucent` is `true`, translucent backgrounds
-/// (`0 < alpha < 255`) are alpha-composited over `fallback_background_argb` before luminance check.
+/// (`0 < alpha < 255`) are alpha-composited over `fallback_background_argb` before the brightness
+/// check. When `use_wcag_luminance` is `true`, uses linearized WCAG luminance (`is_dark_color`,
+/// matching the Linux shell); when `false`, uses BT.601 sRGB luma (`is_dark_srgb_luma`, matching
+/// macOS and Windows).
 pub fn resolve_html_editor_colors(
     html_background_argb: Option<i32>,
     fallback_background_argb: u32,
@@ -553,6 +567,7 @@ pub fn resolve_html_editor_colors(
     scheme_on_background_argb: u32,
     is_theme_dark: bool,
     composite_translucent: bool,
+    use_wcag_luminance: bool,
 ) -> ResolvedHtmlEditorColors {
     let raw_non_transparent = html_background_argb
         .map(|raw| raw as u32)
@@ -566,7 +581,11 @@ pub fn resolve_html_editor_colors(
         None => fallback_background_argb,
     };
 
-    let is_bg_dark = is_dark_color(background_argb);
+    let is_bg_dark = if use_wcag_luminance {
+        is_dark_color(background_argb)
+    } else {
+        is_dark_srgb_luma(background_argb)
+    };
     let default_text_argb = if is_bg_dark == is_theme_dark {
         scheme_on_background_argb
     } else {
@@ -979,8 +998,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_html_editor_colors_handles_dark_light_transparent_and_translucent() {
+    fn resolve_html_editor_colors_handles_dark_light_midtone_transparent_and_translucent() {
         let light = theme_palette(false);
+        let dark = theme_palette(true);
+
         let dark_bg_in_light = resolve_html_editor_colors(
             Some(0xFF1E_1E1Eu32 as i32),
             light.ui.section_card_background,
@@ -988,15 +1009,71 @@ mod tests {
             light.scheme.on_background,
             false,
             false,
+            false,
         );
         assert_eq!(dark_bg_in_light.background_argb, 0xFF1E_1E1E);
         assert_eq!(dark_bg_in_light.default_text_argb, light.scheme.background);
+
+        // Mid-tone #A0A0A0: BT.601 sRGB luma is 0.627 >= 0.5 (light background -> readable dark
+        // ink on macOS/Windows), while WCAG linearized luminance is 0.352 < 0.5 (Linux path).
+        assert!(!is_dark_srgb_luma(0xFFA0_A0A0));
+        assert!(is_dark_color(0xFFA0_A0A0));
+
+        let mid_gray_bt601_light = resolve_html_editor_colors(
+            Some(0xFFA0_A0A0u32 as i32),
+            light.ui.section_card_background,
+            light.scheme.background,
+            light.scheme.on_background,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(mid_gray_bt601_light.background_argb, 0xFFA0_A0A0);
+        assert_eq!(
+            mid_gray_bt601_light.default_text_argb,
+            light.scheme.on_background
+        );
+        assert!(
+            contrast_ratio(
+                mid_gray_bt601_light.default_text_argb,
+                mid_gray_bt601_light.background_argb
+            ) > 6.5
+        );
+
+        let mid_gray_bt601_dark = resolve_html_editor_colors(
+            Some(0xFFA0_A0A0u32 as i32),
+            dark.ui.section_card_background,
+            dark.scheme.background,
+            dark.scheme.on_background,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(
+            mid_gray_bt601_dark.default_text_argb,
+            dark.scheme.background
+        );
+
+        let mid_gray_wcag_light = resolve_html_editor_colors(
+            Some(0xFFA0_A0A0u32 as i32),
+            light.scheme.background,
+            light.scheme.background,
+            light.scheme.on_background,
+            false,
+            true,
+            true,
+        );
+        assert_eq!(
+            mid_gray_wcag_light.default_text_argb,
+            light.scheme.background
+        );
 
         let transparent = resolve_html_editor_colors(
             Some(0),
             light.ui.section_card_background,
             light.scheme.background,
             light.scheme.on_background,
+            false,
             false,
             false,
         );
@@ -1012,6 +1089,7 @@ mod tests {
             WHITE_ARGB,
             BLACK_ARGB,
             false,
+            true,
             true,
         );
         assert_eq!((translucent.background_argb >> 24) & 0xFF, 0xFF);

@@ -186,6 +186,7 @@ pub fn resolve_html_editor_colors(
         scheme_on_bg.to_u32(),
         is_theme_dark,
         true,
+        true,
     );
     (
         ArgbColor::from_u32(resolved.background_argb),

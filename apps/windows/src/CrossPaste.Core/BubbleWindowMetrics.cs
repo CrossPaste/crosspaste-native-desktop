@@ -493,7 +493,7 @@ public sealed class TextDeltaHistory
 public static class BubbleColorAccessibility
 {
     public static bool IsDarkColor(uint argb) =>
-        CrosspasteFfiMethods.ColorIsDark(argb);
+        CrosspasteFfiMethods.IsDarkSrgbLuma(argb);
 
     /// <summary>
     /// Resolves the HTML editor's effective background and default ink color.
@@ -511,7 +511,8 @@ public static class BubbleColorAccessibility
             palette.Scheme.Background,
             palette.Scheme.OnBackground,
             palette.IsDark,
-            compositeTranslucent: false);
+            compositeTranslucent: false,
+            useWcagLuminance: false);
         return (resolved.BackgroundArgb, resolved.DefaultTextArgb);
     }
 

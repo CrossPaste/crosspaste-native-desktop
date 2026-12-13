@@ -262,6 +262,21 @@ public sealed class BubbleEditorTests
         Assert.Equal(0xFF1E_1E1Eu, darkBg);
         Assert.Equal(lightPalette.Scheme.Background, darkInk);
 
+        // Mid-tone gray (#A0A0A0) stays treated as a light background (BT.601 sRGB luma ~0.627),
+        // preserving high-contrast dark ink in both Light and Dark themes.
+        Assert.False(BubbleColorAccessibility.IsDarkColor(0xFFA0_A0A0u));
+        var (midGrayBg, midGrayLightInk) = BubbleColorAccessibility.ResolveHtmlEditorColors(
+            unchecked((int)0xFFA0_A0A0u),
+            lightPalette);
+        Assert.Equal(0xFFA0_A0A0u, midGrayBg);
+        Assert.Equal(lightPalette.Scheme.OnBackground, midGrayLightInk);
+
+        var (midGrayDarkBg, midGrayDarkInk) = BubbleColorAccessibility.ResolveHtmlEditorColors(
+            unchecked((int)0xFFA0_A0A0u),
+            darkPalette);
+        Assert.Equal(0xFFA0_A0A0u, midGrayDarkBg);
+        Assert.Equal(darkPalette.Scheme.Background, midGrayDarkInk);
+
         // Transparent / null background falls back to sectionCardBackground.
         var (transDarkBg, transDarkInk) = BubbleColorAccessibility.ResolveHtmlEditorColors(0, darkPalette);
         Assert.Equal(darkPalette.Ui.SectionCardBackground, transDarkBg);
