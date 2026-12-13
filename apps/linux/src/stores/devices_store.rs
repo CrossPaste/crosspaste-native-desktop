@@ -3,7 +3,7 @@
 //! Canonical L2 store matching macOS `DevicesStore.swift` and Windows `DevicesStore.cs`.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crosspaste_ui_core::{
     AppHost, DevicesListener, DevicesSnapshot, NearbyDeviceViewModel, PairedDeviceViewModel,
@@ -37,6 +37,11 @@ where
     W: Fn() + Send + Sync + 'static,
 {
     mailbox: Arc<LatestValueMailbox<DevicesSnapshot>>,
+    /// Captures the `show_pairing_code_seq` of the very first snapshot delivered by this
+    /// subscription before mailbox coalescing can overwrite it, so a remote `/sync/showPairingCode`
+    /// update (`0 -> 1`) coalesced with the initial snapshot before the first GTK drain still
+    /// wakes the Main Window.
+    first_delivered_seq: Arc<Mutex<Option<u64>>>,
     schedule_wakeup: W,
 }
 
@@ -45,6 +50,16 @@ where
     W: Fn() + Send + Sync + 'static,
 {
     fn on_devices_changed(&self, snapshot: DevicesSnapshot) {
+        if !self.mailbox.is_closed() {
+            let seq = snapshot.show_pairing_code_seq;
+            let mut guard = self
+                .first_delivered_seq
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.is_none() {
+                *guard = Some(seq);
+            }
+        }
         if self.mailbox.push(snapshot) {
             (self.schedule_wakeup)();
         }
@@ -74,6 +89,7 @@ pub struct DevicesStore {
     manual_refreshing_devices: HashSet<String>,
     subscription: Option<Box<dyn CancelableSubscription>>,
     mailbox: Option<Arc<LatestValueMailbox<DevicesSnapshot>>>,
+    first_delivered_seq: Option<Arc<Mutex<Option<u64>>>>,
 }
 
 impl Default for DevicesStore {
@@ -94,6 +110,7 @@ impl DevicesStore {
             manual_refreshing_devices: HashSet::new(),
             subscription: None,
             mailbox: None,
+            first_delivered_seq: None,
         }
     }
 
@@ -103,12 +120,15 @@ impl DevicesStore {
     {
         self.detach();
         let mailbox = LatestValueMailbox::new();
+        let first_delivered_seq = Arc::new(Mutex::new(None));
         let listener: Arc<dyn DevicesListener> = Arc::new(MailboxDevicesListener {
             mailbox: mailbox.clone(),
+            first_delivered_seq: first_delivered_seq.clone(),
             schedule_wakeup,
         });
         let sub = host.subscribe_devices(listener)?;
         self.mailbox = Some(mailbox);
+        self.first_delivered_seq = Some(first_delivered_seq);
         self.subscription = Some(sub);
         Ok(())
     }
@@ -117,6 +137,7 @@ impl DevicesStore {
         if let Some(mailbox) = self.mailbox.take() {
             mailbox.close();
         }
+        self.first_delivered_seq = None;
         if let Some(sub) = self.subscription.take() {
             sub.cancel();
         }
@@ -126,6 +147,14 @@ impl DevicesStore {
     /// actions for the UI shell.
     pub fn drain_mailbox(&mut self) -> Option<DevicesDrainOutcome> {
         let snapshot = self.mailbox.as_ref()?.take_latest()?;
+        if self.last_show_pairing_code_seq.is_none()
+            && let Some(baseline) = self.first_delivered_seq.as_ref()
+            && let Some(first_seq) = *baseline
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            self.last_show_pairing_code_seq = Some(first_seq);
+        }
         Some(self.apply_snapshot(snapshot))
     }
 
@@ -390,5 +419,45 @@ mod tests {
         store.detach();
         assert!(host.cancelled.load(Ordering::SeqCst));
         assert!(store.drain_mailbox().is_none());
+    }
+
+    #[test]
+    fn coalesced_initial_and_pairing_wakeup_snapshots_still_wake_window() {
+        let host = FakeDevicesHost::new();
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let w = wakeups.clone();
+
+        let mut store = DevicesStore::new();
+        store
+            .attach(&host, move || {
+                w.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+
+        // Both the initial subscription snapshot (seq=0) and a remote `/sync/showPairingCode`
+        // update (seq=1) arrive before the GTK main loop runs its first drain.
+        host.emit(base_snapshot(0, Vec::new()));
+        host.emit(base_snapshot(1, Vec::new()));
+        assert_eq!(wakeups.load(Ordering::SeqCst), 1);
+
+        let out = store.drain_mailbox().expect("coalesced snapshot expected");
+        assert!(
+            out.should_wake_window,
+            "coalescing seq 0 -> 1 before first drain must preserve remote pairing wakeup"
+        );
+    }
+
+    #[test]
+    fn non_zero_initial_pairing_seq_without_increment_does_not_spuriously_wake() {
+        let host = FakeDevicesHost::new();
+        let mut store = DevicesStore::new();
+        store.attach(&host, || {}).unwrap();
+
+        host.emit(base_snapshot(5, Vec::new()));
+        let out = store.drain_mailbox().expect("initial snapshot expected");
+        assert!(
+            !out.should_wake_window,
+            "initial snapshot alone must establish baseline without waking the window"
+        );
     }
 }

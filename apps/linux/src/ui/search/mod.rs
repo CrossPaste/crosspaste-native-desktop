@@ -2077,57 +2077,59 @@ impl ShellController {
         let _ = host.seed_changelog_version_if_needed();
         let _ = host.load_saved_notifications();
 
+        // Use `glib::idle_add_once` rather than `MainContext::invoke` for every store wakeup so
+        // subscriptions that emit an initial snapshot synchronously on the GTK main thread (such
+        // as `PluginsService::subscribe`) defer draining until after `attach` installs its mailbox
+        // and releases the outer `RefCell` mutable borrow.
         let _ = self
             .stores
             .settings
             .borrow_mut()
             .attach_settings(host.as_ref(), || {
-                glib::MainContext::default().invoke(drain_settings_mailbox_on_main_thread);
+                glib::idle_add_once(drain_settings_mailbox_on_main_thread);
             });
         let _ = self
             .stores
             .settings
             .borrow_mut()
             .attach_network_interfaces(host.as_ref(), || {
-                glib::MainContext::default()
-                    .invoke(drain_network_interfaces_mailbox_on_main_thread);
+                glib::idle_add_once(drain_network_interfaces_mailbox_on_main_thread);
             });
         let _ = self.stores.locale.borrow_mut().attach(host.as_ref(), || {
-            glib::MainContext::default().invoke(drain_locale_mailbox_on_main_thread);
+            glib::idle_add_once(drain_locale_mailbox_on_main_thread);
         });
         let _ = self
             .store
             .borrow_mut()
             .attach_sync_progress(host.as_ref(), || {
-                glib::MainContext::default().invoke(drain_sync_progress_mailbox_on_main_thread);
+                glib::idle_add_once(drain_sync_progress_mailbox_on_main_thread);
             });
         let _ = self
             .stores
             .notifications
             .borrow_mut()
             .attach_live(host.as_ref(), || {
-                glib::MainContext::default().invoke(drain_live_notifications_on_main_thread);
+                glib::idle_add_once(drain_live_notifications_on_main_thread);
             });
         let _ = self
             .stores
             .notifications
             .borrow_mut()
             .attach_saved(host.as_ref(), || {
-                glib::MainContext::default()
-                    .invoke(drain_saved_notifications_mailbox_on_main_thread);
+                glib::idle_add_once(drain_saved_notifications_mailbox_on_main_thread);
             });
         let _ = self
             .stores
             .shortcuts
             .borrow_mut()
             .attach(host.as_ref(), || {
-                glib::MainContext::default().invoke(drain_shortcuts_mailbox_on_main_thread);
+                glib::idle_add_once(drain_shortcuts_mailbox_on_main_thread);
             });
         let _ = self.stores.plugins.borrow_mut().attach(host.as_ref(), || {
-            glib::MainContext::default().invoke(drain_plugins_mailbox_on_main_thread);
+            glib::idle_add_once(drain_plugins_mailbox_on_main_thread);
         });
         let _ = self.stores.devices.borrow_mut().attach(host.as_ref(), || {
-            glib::MainContext::default().invoke(drain_devices_mailbox_on_main_thread);
+            glib::idle_add_once(drain_devices_mailbox_on_main_thread);
         });
         if self.capabilities.display_server == DisplayServer::Wayland
             && let Some(sup) = self.wayland_suppression.clone()
@@ -2208,7 +2210,7 @@ impl ShellController {
             return;
         };
         let attach_result = self.store.borrow_mut().attach(host.as_ref(), || {
-            glib::MainContext::default().invoke(drain_history_mailbox_on_main_thread);
+            glib::idle_add_once(drain_history_mailbox_on_main_thread);
         });
         if let Err(err) = attach_result {
             self.show_toast(
@@ -3986,5 +3988,82 @@ mod tests {
                 deferred_action: None,
             }
         );
+    }
+
+    #[test]
+    fn glib_idle_add_once_defers_sync_plugins_attach_drain_without_refcell_reentrancy() {
+        use crate::stores::CancelableSubscription;
+        use crate::stores::plugins_store::{PluginsHost, PluginsStore};
+        use crosspaste_ui_core::{PluginListSnapshot, PluginsListener};
+
+        struct NoopSub;
+        impl CancelableSubscription for NoopSub {
+            fn cancel(&self) {}
+        }
+
+        struct SyncPluginsHost;
+        impl PluginsHost for SyncPluginsHost {
+            fn subscribe_plugins(
+                &self,
+                listener: Arc<dyn PluginsListener>,
+            ) -> Result<Box<dyn CancelableSubscription>, UiError> {
+                listener.on_plugins_changed(PluginListSnapshot {
+                    revision: 1,
+                    plugins_directory: "/tmp/glib-sync-plugins".to_owned(),
+                    plugins: Vec::new(),
+                });
+                Ok(Box::new(NoopSub))
+            }
+        }
+
+        thread_local! {
+            static TEST_STORE: RefCell<Option<Rc<RefCell<PluginsStore>>>> =
+                const { RefCell::new(None) };
+        }
+
+        let store = Rc::new(RefCell::new(PluginsStore::new()));
+        TEST_STORE.with(|slot| {
+            *slot.borrow_mut() = Some(store.clone());
+        });
+
+        let ctx = glib::MainContext::default();
+        let _guard = ctx
+            .acquire()
+            .expect("test thread should acquire default GLib MainContext");
+
+        // Must NOT re-enter `store.borrow_mut()` synchronously during `subscribe_plugins`.
+        store
+            .borrow_mut()
+            .attach(&SyncPluginsHost, || {
+                glib::idle_add_once(|| {
+                    TEST_STORE.with(|slot| {
+                        if let Some(s) = slot.borrow().as_ref().cloned() {
+                            s.borrow_mut().drain_mailbox();
+                        }
+                    });
+                });
+            })
+            .expect("attach should succeed");
+
+        assert!(
+            store.borrow().snapshot().is_none(),
+            "drain must be deferred until after attach releases RefMut"
+        );
+
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+
+        assert_eq!(
+            store
+                .borrow()
+                .snapshot()
+                .map(|s| s.plugins_directory.as_str()),
+            Some("/tmp/glib-sync-plugins")
+        );
+
+        TEST_STORE.with(|slot| {
+            slot.borrow_mut().take();
+        });
     }
 }

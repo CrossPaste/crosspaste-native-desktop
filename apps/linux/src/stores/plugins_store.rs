@@ -227,4 +227,55 @@ mod tests {
             Some("/tmp/plugins-2")
         );
     }
+
+    #[test]
+    fn synchronous_initial_callback_during_attach_preserves_first_snapshot_for_deferred_drain() {
+        struct SyncInitialPluginsHost {
+            cancelled: Arc<AtomicBool>,
+        }
+
+        impl PluginsHost for SyncInitialPluginsHost {
+            fn subscribe_plugins(
+                &self,
+                listener: Arc<dyn PluginsListener>,
+            ) -> Result<Box<dyn CancelableSubscription>, UiError> {
+                // Mirrors `PluginsService::subscribe`, which emits the initial snapshot
+                // synchronously on the calling thread before returning the subscription handle.
+                listener.on_plugins_changed(PluginListSnapshot {
+                    revision: 1,
+                    plugins_directory: "/tmp/sync-initial".to_owned(),
+                    plugins: Vec::new(),
+                });
+                Ok(Box::new(FakeSub(self.cancelled.clone())))
+            }
+        }
+
+        let host = SyncInitialPluginsHost {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let w = wakeups.clone();
+
+        let store = std::cell::RefCell::new(PluginsStore::new());
+        // Simulates `ShellController::attach_host_subscriptions` holding a `RefMut` while
+        // scheduling a deferred wakeup (e.g. `glib::idle_add_once`).
+        store
+            .borrow_mut()
+            .attach(&host, move || {
+                w.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        assert_eq!(wakeups.load(Ordering::SeqCst), 1);
+
+        // Once the deferred wakeup runs after `attach` returns, the mailbox is installed and the
+        // initial snapshot is drained cleanly.
+        assert!(store.borrow_mut().drain_mailbox());
+        assert_eq!(
+            store
+                .borrow()
+                .snapshot()
+                .map(|s| s.plugins_directory.as_str()),
+            Some("/tmp/sync-initial")
+        );
+    }
 }

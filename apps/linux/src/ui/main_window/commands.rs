@@ -485,7 +485,7 @@ impl MainWindowController {
             let mut store = self.stores.storage.borrow_mut();
             store.export_state_mut().begin_export();
             store.begin_export_progress_listener(|| {
-                glib::MainContext::default().invoke(drain_storage_progress_on_main_thread);
+                glib::idle_add_once(drain_storage_progress_on_main_thread);
             })
         };
         if self.router.borrow().current_route() == MainWindowRoute::ExportData {
@@ -548,7 +548,7 @@ impl MainWindowController {
                 return;
             };
             let listener = store.begin_import_progress_listener(|| {
-                glib::MainContext::default().invoke(drain_storage_progress_on_main_thread);
+                glib::idle_add_once(drain_storage_progress_on_main_thread);
             });
             (archive_path, file_name, listener)
         };

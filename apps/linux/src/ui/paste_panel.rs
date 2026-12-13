@@ -1285,7 +1285,7 @@ impl PastePanelController {
         };
         self.store.borrow_mut().reset_for_window_open();
         let _ = self.store.borrow_mut().attach(host.as_ref(), || {
-            glib::MainContext::default().invoke(drain_paste_panel_history_on_main_thread);
+            glib::idle_add_once(drain_paste_panel_history_on_main_thread);
         });
     }
 
