@@ -60,6 +60,48 @@ fn compute_start_scroll_offset(upper: f64, page: f64, is_rtl: bool) -> f64 {
     if is_rtl { (upper - page).max(0.0) } else { 0.0 }
 }
 
+/// Returns whether the trailing pagination spinner slot (immediately after `total` cards)
+/// intersects the measured horizontal viewport `[view_left, view_left + page)`.
+fn is_trailing_slot_in_viewport(
+    view_left: f64,
+    page: f64,
+    upper: f64,
+    metrics: SearchWindowMetrics,
+    total: usize,
+    is_rtl: bool,
+) -> bool {
+    let stride = f64::from(metrics.card_stride().max(1));
+    if page <= 0.0 || total == 0 {
+        return false;
+    }
+    let padding = f64::from(metrics.padding);
+    let cards_extent = padding + (total as f64) * stride;
+    let slot_width = f64::from(metrics.card_size.max(1));
+    if is_rtl {
+        // In RTL, `trailing_spinner_slot` sits on the physical left edge (after `cards_row`
+        // logically), immediately left of `cards_row` at `[upper - cards_extent - slot_width, upper - cards_extent]`.
+        if upper <= page + 1.0 {
+            return true;
+        }
+        let slot_right = (upper - cards_extent).max(0.0);
+        let slot_left = (slot_right - slot_width).max(0.0);
+        let view_right = view_left + page;
+        slot_right > view_left && slot_left < view_right
+    } else {
+        let slot_left = cards_extent;
+        let slot_right = slot_left + slot_width;
+        let view_right = view_left + page;
+        slot_right > view_left && slot_left < view_right
+    }
+}
+
+/// Returns `true` when `view_left` is at the logical start edge of the strip (LTR `0.0` or RTL
+/// `(upper - page).max(0.0)` within 1 px), so query/filter resets do not capture a stale anchor.
+fn is_at_logical_start(view_left: f64, upper: f64, page: f64, is_rtl: bool) -> bool {
+    let start_offset = compute_start_scroll_offset(upper, page, is_rtl);
+    (view_left - start_offset).abs() <= 1.0
+}
+
 /// Converts physical GTK `hadjustment` viewport geometry into logical `[first_visible, last_visible)`
 /// history indices in `[0, total]`, accounting for RTL layouts where index 0 sits at the physical
 /// right edge (`upper`).
@@ -582,8 +624,10 @@ impl HorizontalCardStrip {
         if self.pending_scroll_anchor.borrow().is_some() {
             return;
         }
-        let view_left = self.scrolled.hadjustment().value();
-        if view_left <= 1.0 {
+        let hadj = self.scrolled.hadjustment();
+        let view_left = hadj.value();
+        let is_rtl = self.cards_row.direction() == gtk4::TextDirection::Rtl;
+        if is_at_logical_start(view_left, hadj.upper(), hadj.page_size(), is_rtl) {
             return;
         }
         let handles = self.handles.borrow();
@@ -1181,11 +1225,27 @@ impl HorizontalCardStrip {
             self.trailing_spinner.stop();
             return;
         }
-        let total = self.handles.borrow().len();
         let hadj = self.scrolled.hadjustment();
         let page = hadj.page_size();
-        let (_, last_visible) = self.logical_visible_range(total, false);
-        if page > 0.0 && last_visible.saturating_add(2) >= total {
+        if page <= 0.0 {
+            self.trailing_spinner.stop();
+            return;
+        }
+        let in_viewport = if let Some(bounds) =
+            self.trailing_spinner_slot.compute_bounds(&self.scrolled)
+            && bounds.width() > 0.0
+            && self.scrolled.width() > 0
+        {
+            let slot_left = f64::from(bounds.x());
+            let slot_right = slot_left + f64::from(bounds.width());
+            slot_right > 0.0 && slot_left < f64::from(self.scrolled.width())
+        } else {
+            let total = self.handles.borrow().len();
+            let metrics = self.metrics.get();
+            let is_rtl = self.cards_row.direction() == gtk4::TextDirection::Rtl;
+            is_trailing_slot_in_viewport(hadj.value(), page, hadj.upper(), metrics, total, is_rtl)
+        };
+        if in_viewport {
             self.trailing_spinner.start();
         } else {
             self.trailing_spinner.stop();
@@ -2057,6 +2117,7 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
 mod removal_slide_tests {
     use super::{
         compute_logical_visible_indices, compute_removal_slide_target, compute_start_scroll_offset,
+        is_at_logical_start, is_trailing_slot_in_viewport,
     };
 
     #[test]
@@ -2068,6 +2129,43 @@ mod removal_slide_tests {
         );
         // Narrow content fitting inside viewport clamps cleanly to 0.0 in RTL too.
         assert_eq!(compute_start_scroll_offset(800.0, 1280.0, true), 0.0);
+
+        // Logical start detection prevents capturing a stale scroll anchor in RTL after reset.
+        assert!(is_at_logical_start(0.5, 13_416.0, 1280.0, false));
+        assert!(!is_at_logical_start(120.0, 13_416.0, 1280.0, false));
+        assert!(is_at_logical_start(12_136.0, 13_416.0, 1280.0, true));
+        assert!(!is_at_logical_start(8_384.0, 13_416.0, 1280.0, true));
+    }
+
+    #[test]
+    fn trailing_spinner_only_activates_when_slot_intersects_measured_viewport() {
+        let metrics = crate::layout_metrics::SearchWindowMetrics::default();
+        let padding = f64::from(metrics.padding);
+        let stride = f64::from(metrics.card_stride());
+        let total = 50usize;
+        let upper = padding + (total as f64) * stride + stride;
+
+        // 640 px LTR window at offset 12,000: slot starts at 13,416 (offscreen) -> must stay stopped.
+        assert!(!is_trailing_slot_in_viewport(
+            12_000.0, 640.0, upper, metrics, total, false
+        ));
+        // Once viewport right edge crosses 13,416 (e.g. offset 12,800 -> right 13,440) -> starts.
+        assert!(is_trailing_slot_in_viewport(
+            12_800.0, 640.0, upper, metrics, total, false
+        ));
+        // RTL at physical right edge (logical start) -> slot on physical left is offscreen -> stopped.
+        assert!(!is_trailing_slot_in_viewport(
+            upper - 1280.0,
+            1280.0,
+            upper,
+            metrics,
+            total,
+            true
+        ));
+        // RTL scrolled to physical left edge (offset 0) -> slot intersects viewport -> starts.
+        assert!(is_trailing_slot_in_viewport(
+            0.0, 1280.0, upper, metrics, total, true
+        ));
     }
 
     #[test]
