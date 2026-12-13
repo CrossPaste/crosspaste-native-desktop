@@ -663,6 +663,94 @@ final class BubbleEditorTests: XCTestCase {
         XCTAssertFalse(store.isOpen)
         XCTAssertNil(store.session)
     }
+
+    @MainActor
+    func testBubbleEditorStoreRejectsStaleSaveAfterCloseOrSessionSwitchWithoutStickingIsSaving() async {
+        let store = BubbleEditorStore()
+        var outcomes: [Bool] = []
+        store.onEditOutcome = { outcomes.append($0) }
+
+        final class WriteRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var savedIds: [Int64] = []
+
+            func record(_ pasteId: Int64) {
+                lock.withLock { savedIds.append(pasteId) }
+            }
+
+            func snapshot() -> [Int64] {
+                lock.withLock { savedIds }
+            }
+        }
+        let recorder = WriteRecorder()
+        let host = StaleSaveProbeHost(
+            onSaveText: { pasteId in
+                recorder.record(pasteId)
+                return .updated
+            },
+            onSaveRichText: { pasteId, _, _ in
+                recorder.record(pasteId)
+                return .updated
+            }
+        )
+
+        // Open item A, load it, then close it.
+        store.open(pasteId: 1, host: host)
+        for _ in 0..<40 where store.session?.pasteId != 1 {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        store.close()
+
+        // Stale save for A after close must not hit the host or leave isSaving stuck.
+        var closedSaveResult: Bool?
+        store.saveText(pasteId: 1, text: "stale after close", originalHash: "hash-1") {
+            closedSaveResult = $0
+        }
+        XCTAssertEqual(closedSaveResult, false)
+        XCTAssertFalse(store.isSaving)
+        XCTAssertTrue(outcomes.isEmpty)
+
+        // Open item B and attempt a stale save captured for item A.
+        store.open(pasteId: 2, host: host)
+        for _ in 0..<40 where store.session?.pasteId != 2 {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        var switchedTextResult: Bool?
+        store.saveText(pasteId: 1, text: "stale while B open", originalHash: "hash-1") {
+            switchedTextResult = $0
+        }
+        var switchedRichResult: Bool?
+        store.saveRichText(
+            pasteId: 1,
+            document: RichTextDocument(paragraphs: []),
+            originalHash: "hash-1"
+        ) {
+            switchedRichResult = $0
+        }
+
+        XCTAssertEqual(switchedTextResult, false)
+        XCTAssertEqual(switchedRichResult, false)
+        XCTAssertFalse(store.isSaving)
+        XCTAssertTrue(outcomes.isEmpty)
+        XCTAssertTrue(recorder.snapshot().isEmpty)
+
+        // Saving the active item B still succeeds cleanly.
+        let saveBDone = expectation(description: "active item B save succeeds")
+        var saveBResult: Bool?
+        store.saveText(pasteId: 2, text: "edited B", originalHash: "hash-2") { saved in
+            saveBResult = saved
+            saveBDone.fulfill()
+        }
+        await fulfillment(of: [saveBDone], timeout: 2.0)
+
+        XCTAssertEqual(saveBResult, true)
+        XCTAssertFalse(store.isSaving)
+        XCTAssertEqual(outcomes, [true])
+        XCTAssertEqual(recorder.snapshot(), [2])
+
+        store.close()
+    }
 }
 
 private final class StaleSaveProbeHost: AppHostProtocol, @unchecked Sendable {

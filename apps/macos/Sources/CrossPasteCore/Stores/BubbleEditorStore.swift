@@ -140,6 +140,10 @@ public final class BubbleEditorStore: ObservableObject {
             completion(false)
             return
         }
+        guard isOpen, self.pasteId == pasteId, !isSaving else {
+            completion(false)
+            return
+        }
         let currentGeneration = generation
         isSaving = true
         ioQueue.async { [weak self] in
