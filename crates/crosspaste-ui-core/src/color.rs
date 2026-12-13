@@ -624,24 +624,59 @@ fn color_distance(p: PixelColor, c: ColorCluster) -> f64 {
     (dr * dr + dg * dg + db * db).sqrt()
 }
 
-/// Small deterministic PRNG seeded from the pixel hash so K-means++ initialization is reproducible.
-struct DeterministicRng(u64);
+/// Exact port of Kotlin's `kotlin.random.Random(seed: Int)` (`XorWowRandom`, based on Marsaglia's
+/// xorwow generator) so K-means++ initialization produces the exact same sampling sequence as Kotlin
+/// `DesktopIconColorExtractor.kt`.
+struct KotlinXorWowRng {
+    x: u32,
+    y: u32,
+    z: u32,
+    w: u32,
+    v: u32,
+    addend: u32,
+}
 
-impl DeterministicRng {
+impl KotlinXorWowRng {
     fn new(seed: i32) -> Self {
-        let s = (seed as i64 as u64) ^ 0x9E37_79B9_7F4A_7C15;
-        Self(if s == 0 { 0xCAFE_BABE } else { s })
+        let seed1 = seed as u32;
+        let seed2 = (seed >> 31) as u32;
+        let mut rng = Self {
+            x: seed1,
+            y: seed2,
+            z: 0,
+            w: 0,
+            v: !seed1,
+            addend: (seed1 << 10) ^ (seed2 >> 4),
+        };
+        for _ in 0..64 {
+            let _ = rng.next_u32();
+        }
+        rng
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        let mut t = self.x;
+        t ^= t >> 2;
+        self.x = self.y;
+        self.y = self.z;
+        self.z = self.w;
+        let v0 = self.v;
+        self.w = v0;
+        t = (t ^ (t << 1)) ^ v0 ^ (v0 << 4);
+        self.v = t;
+        self.addend = self.addend.wrapping_add(362_437);
+        t.wrapping_add(self.addend)
+    }
+
+    fn next_bits(&mut self, bit_count: u32) -> u32 {
+        debug_assert!((1..=31).contains(&bit_count));
+        self.next_u32() >> (32 - bit_count)
     }
 
     fn next_f64(&mut self) -> f64 {
-        // xorshift64*
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        let bits = x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11;
-        (bits as f64) * (1.0 / ((1u64 << 53) as f64))
+        let hi26 = u64::from(self.next_bits(26));
+        let lo27 = u64::from(self.next_bits(27));
+        ((hi26 << 27) + lo27) as f64 / ((1u64 << 53) as f64)
     }
 }
 
@@ -736,7 +771,7 @@ fn kmeans_plus_plus(pixels: &[PixelColor], k: usize) -> Vec<ColorCluster> {
             .wrapping_add(p.g.wrapping_mul(37))
             .wrapping_add(p.b.wrapping_mul(41))
     });
-    let mut rng = DeterministicRng::new(seed);
+    let mut rng = KotlinXorWowRng::new(seed);
 
     let mut sorted = pixels.to_vec();
     sorted.sort_by_key(|p| (p.r + p.g + p.b) / 3);
@@ -1327,6 +1362,119 @@ mod tests {
         assert_eq!(
             extract_dominant_icon_color_from_pixels(&[], 0, 0, false, false),
             None
+        );
+    }
+
+    #[test]
+    fn kotlin_xor_wow_rng_matches_kotlin_stdlib_bit_for_bit() {
+        let golden: &[(i32, [u64; 4])] = &[
+            (
+                0,
+                [
+                    0x3fe1_9698_429f_f572,
+                    0x3feb_29d2_f54a_7358,
+                    0x3fe5_175f_217e_63df,
+                    0x3f80_5bfa_60c1_d1c0,
+                ],
+            ),
+            (
+                1,
+                [
+                    0x3fc1_e295_1496_20b4,
+                    0x3fec_1269_0d05_b19b,
+                    0x3feb_f749_4a21_6123,
+                    0x3fee_c1d6_ec3b_69e9,
+                ],
+            ),
+            (
+                42,
+                [
+                    0x3fcc_f7e6_0cf7_e408,
+                    0x3fec_f567_ffca_398e,
+                    0x3fd1_539c_426b_daa2,
+                    0x3fef_0e41_2fd2_4066,
+                ],
+            ),
+            (
+                -1,
+                [
+                    0x3fed_e98d_adeb_e1c5,
+                    0x3fe0_2f45_0a96_c2c2,
+                    0x3fd4_a9a2_0258_323c,
+                    0x3fd9_a76b_2e9d_dcaa,
+                ],
+            ),
+            (
+                -123_456_789,
+                [
+                    0x3fe1_5f4b_f3a8_a5d7,
+                    0x3fd2_d8c3_fda0_2176,
+                    0x3fb4_563d_365c_5df0,
+                    0x3fc8_b3c0_375f_41a4,
+                ],
+            ),
+            (
+                0x1234_5678,
+                [
+                    0x3feb_d67d_170e_2f6c,
+                    0x3fe7_4d7d_bffc_4795,
+                    0x3fe0_2991_1928_9b45,
+                    0x3fcc_ba1d_e7fd_4d8c,
+                ],
+            ),
+        ];
+
+        for &(seed, expected_bits) in golden {
+            let mut rng = KotlinXorWowRng::new(seed);
+            for expected in expected_bits {
+                assert_eq!(
+                    rng.next_f64().to_bits(),
+                    expected,
+                    "Kotlin Random({seed}) mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extracts_exact_kotlin_rgb_for_multi_color_six_band_icon() {
+        let size = 64u32;
+        let bands: [[u8; 3]; 6] = [
+            [220, 60, 50],  // red
+            [230, 140, 40], // orange
+            [210, 200, 50], // yellow
+            [60, 185, 80],  // green
+            [45, 165, 200], // cyan
+            [155, 75, 210], // purple
+        ];
+        let mut rgba = vec![0u8; (size * size * 4) as usize];
+        let mut bgra = vec![0u8; (size * size * 4) as usize];
+        for y in 0..size {
+            for x in 0..size {
+                let band = ((x as usize * bands.len()) / size as usize).min(bands.len() - 1);
+                let [r, g, b] = bands[band];
+                let off = ((y * size + x) * 4) as usize;
+                rgba[off] = r;
+                rgba[off + 1] = g;
+                rgba[off + 2] = b;
+                rgba[off + 3] = 255;
+
+                bgra[off] = b;
+                bgra[off + 1] = g;
+                bgra[off + 2] = r;
+                bgra[off + 3] = 255;
+            }
+        }
+
+        // Exact Kotlin `DesktopIconColorExtractor` output for this 6-band icon (`#42CC58`).
+        let expected = 0xFF42_CC58u32;
+        assert_eq!(
+            extract_dominant_icon_color_from_pixels(&rgba, size, size, false, false),
+            Some(expected)
+        );
+        assert_eq!(
+            extract_dominant_icon_color_from_pixels(&bgra, size, size, true, true),
+            Some(expected)
         );
     }
 
