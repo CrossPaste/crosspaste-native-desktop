@@ -3677,6 +3677,10 @@ mod tests {
         //    on the same GTK4 initialization thread.
         crate::ui::main_window::widgets::tests::assert_xvfb_setting_counter_control_behavior();
         crate::ui::main_window::tests::assert_xvfb_main_window_in_place_updates();
+
+        // 8. Validate `glib::idle_add_once` defers synchronous initial-snapshot callbacks without
+        //    re-entering `RefCell::borrow_mut()` on the GTK/GLib main thread.
+        assert_xvfb_glib_idle_add_once_defers_sync_plugins_attach_drain();
     }
 
     fn assert_xvfb_search_window_focus_loss_and_popover_guard() {
@@ -3990,8 +3994,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn glib_idle_add_once_defers_sync_plugins_attach_drain_without_refcell_reentrancy() {
+    fn assert_xvfb_glib_idle_add_once_defers_sync_plugins_attach_drain() {
         use crate::stores::CancelableSubscription;
         use crate::stores::plugins_store::{PluginsHost, PluginsStore};
         use crosspaste_ui_core::{PluginListSnapshot, PluginsListener};
@@ -4027,9 +4030,6 @@ mod tests {
         });
 
         let ctx = glib::MainContext::default();
-        let _guard = ctx
-            .acquire()
-            .expect("test thread should acquire default GLib MainContext");
 
         // Must NOT re-enter `store.borrow_mut()` synchronously during `subscribe_plugins`.
         store
