@@ -659,5 +659,12 @@ public sealed class PastePanelTests
         Assert.Equal(500.0, VerticalScrollbarMetrics.NextOffsetForWheelDelta(480.0, -120, 500.0), precision: 6);
         Assert.Equal(24.0, VerticalScrollbarMetrics.NextOffsetForWheelDelta(0.0, -60, 500.0), precision: 6);
         Assert.Equal(0.0, VerticalScrollbarMetrics.NextOffsetForWheelDelta(10.0, -120, 0.0), precision: 6);
+
+        // Viewport-scaled wheel step matches WinUI ScrollViewer (max(48, viewportHeight * 0.15))
+        Assert.Equal(48.0, VerticalScrollbarMetrics.WheelScrollStepDip(200.0), precision: 6);
+        Assert.Equal(48.0, VerticalScrollbarMetrics.WheelScrollStepDip(320.0), precision: 6);
+        Assert.Equal(62.7, VerticalScrollbarMetrics.WheelScrollStepDip(418.0), precision: 6);
+        Assert.Equal(62.7, VerticalScrollbarMetrics.NextOffsetForWheelDelta(
+            0.0, -120, 1000.0, VerticalScrollbarMetrics.WheelScrollStepDip(418.0)), precision: 6);
     }
 }

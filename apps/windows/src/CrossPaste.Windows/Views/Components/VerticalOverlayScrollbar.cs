@@ -514,10 +514,12 @@ internal sealed partial class VerticalOverlayScrollbar : Grid
         }
 
         var currentOffset = Math.Max(0.0, _scrollViewer.VerticalOffset);
+        var stepPerDetent = VerticalScrollbarMetrics.WheelScrollStepDip(_scrollViewer.ViewportHeight);
         var nextOffset = VerticalScrollbarMetrics.NextOffsetForWheelDelta(
             currentOffsetY: currentOffset,
             mouseWheelDelta: props.MouseWheelDelta,
-            maxScrollOffset: maxScrollOffset);
+            maxScrollOffset: maxScrollOffset,
+            stepPerDetent: stepPerDetent);
 
         e.Handled = true;
         if (Math.Abs(nextOffset - currentOffset) > 0.25)

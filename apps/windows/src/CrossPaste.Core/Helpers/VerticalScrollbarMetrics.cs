@@ -19,6 +19,14 @@ public readonly record struct VerticalScrollbarMetrics(
     public const double VerticalInset = 6.0;
     public const int StandardWheelDetent = 120;
     public const double DefaultWheelScrollStepDip = 48.0;
+    public const double ViewportWheelStepFraction = 0.15;
+
+    /// <summary>
+    /// Computes the per-detent vertical scroll step matching WinUI <c>ScrollViewer</c>'s
+    /// viewport-scaled default (<c>max(48, viewportHeight * 0.15)</c>).
+    /// </summary>
+    public static double WheelScrollStepDip(double viewportHeight) =>
+        Math.Max(DefaultWheelScrollStepDip, Math.Max(0.0, viewportHeight) * ViewportWheelStepFraction);
 
     public static VerticalScrollbarMetrics Calculate(
         double contentOffsetY,
