@@ -742,12 +742,12 @@ fn parse_positive_dimension(raw: &str) -> Option<i32> {
 
 fn parse_svg_length_px(raw: &str) -> Option<i32> {
     let trimmed = raw.trim();
-    let without_px =
-        if trimmed.len() >= 2 && trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("px") {
-            &trimmed[..trimmed.len() - 2]
-        } else {
-            trimmed
-        };
+    let bytes = trimmed.as_bytes();
+    let without_px = if bytes.len() >= 2 && bytes[bytes.len() - 2..].eq_ignore_ascii_case(b"px") {
+        &trimmed[..trimmed.len() - 2]
+    } else {
+        trimmed
+    };
     parse_positive_dimension(without_px)
 }
 
@@ -1081,7 +1081,7 @@ pub fn decide_title_edit(original_title: &str, edited_text: &str) -> TitleEditDe
     if trimmed.is_empty() {
         return TitleEditDecision::Revert;
     }
-    if trimmed == original_title.trim() {
+    if trimmed == original_title {
         return TitleEditDecision::Unchanged {
             title: trimmed.to_owned(),
         };
@@ -2749,6 +2749,24 @@ mod tests {
             parse_svg_dimensions(&format!(r#"<svg viewBox="0 0 {inf} 100"></svg>"#)),
             None
         );
+        // Non-ASCII trailing units must never panic on UTF-8 byte boundaries and should fall back to viewBox.
+        assert_eq!(
+            parse_svg_dimensions(
+                r#"<svg width="100像素" height="50像素" viewBox="0 0 320 180"></svg>"#
+            ),
+            Some(SvgDimensions {
+                width: 320,
+                height: 180
+            })
+        );
+        assert_eq!(
+            parse_svg_dimensions(r#"<svg width="100😀" height="50°"></svg>"#),
+            None
+        );
+        assert_eq!(
+            parse_svg_dimensions(r#"<svg width="°" height="50"></svg>"#),
+            None
+        );
     }
 
     #[test]
@@ -2864,6 +2882,13 @@ mod tests {
             decide_title_edit("Text", "  Snippet  "),
             TitleEditDecision::Commit {
                 title: "Snippet".into()
+            }
+        );
+        // Trimming leading/trailing whitespace off a legacy untrimmed title must persist.
+        assert_eq!(
+            decide_title_edit("  Legacy  ", "Legacy"),
+            TitleEditDecision::Commit {
+                title: "Legacy".into()
             }
         );
 
