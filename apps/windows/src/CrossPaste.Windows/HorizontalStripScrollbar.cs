@@ -1,3 +1,4 @@
+using System.Numerics;
 using CrossPaste.Core;
 using CrossPaste.FFI;
 using Microsoft.UI;
@@ -22,7 +23,6 @@ public sealed partial class HorizontalStripScrollbar : Grid
     private static readonly TimeSpan AutoHideDelay = TimeSpan.FromSeconds(1);
 
     private readonly Border _thumbBorder;
-    private readonly TranslateTransform _thumbTranslate;
     private readonly DispatcherTimer _hideTimer;
 
     private ScrollViewer? _scrollViewer;
@@ -56,7 +56,9 @@ public sealed partial class HorizontalStripScrollbar : Grid
         Background = new SolidColorBrush(Colors.Transparent);
         IsHitTestVisible = false;
 
-        _thumbTranslate = new TranslateTransform { X = HorizontalScrollbarMetrics.HorizontalInset };
+        // Use Composition UIElement.Translation instead of RenderTransform (TranslateTransform):
+        // WinUI 3 throws E_ACCESSDENIED when combining RenderTransform with OpacityTransition on
+        // the same UIElement, whereas Translation is compositor-native and triggers zero layout passes.
         _thumbBorder = new Border
         {
             Height = HorizontalScrollbarMetrics.Thickness,
@@ -64,7 +66,7 @@ public sealed partial class HorizontalStripScrollbar : Grid
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Bottom,
             Margin = new Thickness(0, 0, 0, HorizontalScrollbarMetrics.BottomInset),
-            RenderTransform = _thumbTranslate,
+            Translation = new Vector3((float)HorizontalScrollbarMetrics.HorizontalInset, 0f, 0f),
             Opacity = 0.0,
             IsHitTestVisible = false,
             OpacityTransition = new ScalarTransition
@@ -205,7 +207,7 @@ public sealed partial class HorizontalStripScrollbar : Grid
         if (double.IsNaN(_appliedThumbOffsetX) || Math.Abs(_appliedThumbOffsetX - targetX) > 0.25)
         {
             _appliedThumbOffsetX = targetX;
-            _thumbTranslate.X = targetX;
+            _thumbBorder.Translation = new Vector3((float)targetX, 0f, 0f);
         }
 
         if (offsetChanged && revealIfOffsetChanged)
