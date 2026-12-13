@@ -1081,6 +1081,11 @@ pub fn decide_title_edit(original_title: &str, edited_text: &str) -> TitleEditDe
     if trimmed.is_empty() {
         return TitleEditDecision::Revert;
     }
+    if edited_text == original_title {
+        return TitleEditDecision::Unchanged {
+            title: original_title.to_owned(),
+        };
+    }
     if trimmed == original_title {
         return TitleEditDecision::Unchanged {
             title: trimmed.to_owned(),
@@ -2882,6 +2887,13 @@ mod tests {
             decide_title_edit("Text", "  Snippet  "),
             TitleEditDecision::Commit {
                 title: "Snippet".into()
+            }
+        );
+        // Untouched legacy untrimmed title (e.g. opened then blurred) must NOT trigger a write.
+        assert_eq!(
+            decide_title_edit("  Legacy  ", "  Legacy  "),
+            TitleEditDecision::Unchanged {
+                title: "  Legacy  ".into()
             }
         );
         // Trimming leading/trailing whitespace off a legacy untrimmed title must persist.

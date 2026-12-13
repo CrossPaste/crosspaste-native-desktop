@@ -310,6 +310,18 @@ mod tests {
                 title: "Snippet".into()
             }
         );
+        assert_eq!(
+            decide_title_edit("  Legacy  ", "  Legacy  "),
+            TitleEditDecision::Unchanged {
+                title: "  Legacy  ".into()
+            }
+        );
+        assert_eq!(
+            decide_title_edit("  Legacy  ", "Legacy"),
+            TitleEditDecision::Commit {
+                title: "Legacy".into()
+            }
+        );
     }
 
     #[test]

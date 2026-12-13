@@ -1336,6 +1336,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void OpenTargetResolver_RevealsExecutablesAndOpensOnlyPreviewableMediaOrHttpUrls()
     {
         var exeCard = MakeCard(1, 100, "setup.exe") with
