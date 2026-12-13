@@ -1166,6 +1166,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public async Task TitleEditCommitter_PreventsDoubleCommitAndRevertsBlank()
     {
         var committer = new TitleEditCommitter();
