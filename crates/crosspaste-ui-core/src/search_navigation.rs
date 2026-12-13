@@ -265,23 +265,37 @@ fn resolve_bubble_key(
         return None;
     }
     let key = logical_key(stroke.key, state.is_right_to_left);
+    // Scope text-editing modifier guards (selection / word-navigation protection) strictly to
+    // SearchInput so PasteList preserves Kotlin / macOS / Linux behavior when no text field owns
+    // focus.
+    if state.zone == SearchFocusZone::SearchInput {
+        return match key {
+            SearchKeyCode::Enter => (!stroke.ctrl && !stroke.alt && !stroke.meta)
+                .then_some(SearchWindowKeyAction::Paste),
+            SearchKeyCode::Up => stroke
+                .has_no_modifier()
+                .then_some(SearchWindowKeyAction::FocusSearchInput),
+            SearchKeyCode::Left => stroke
+                .has_no_modifier()
+                .then_some(SearchWindowKeyAction::SelectPrev),
+            SearchKeyCode::Right => stroke
+                .has_no_modifier()
+                .then_some(SearchWindowKeyAction::SelectNext),
+            SearchKeyCode::LetterN => (stroke.ctrl && !stroke.shift && !stroke.alt && !stroke.meta)
+                .then_some(SearchWindowKeyAction::SelectNext),
+            SearchKeyCode::LetterP => (stroke.ctrl && !stroke.shift && !stroke.alt && !stroke.meta)
+                .then_some(SearchWindowKeyAction::SelectPrev),
+            _ => None,
+        };
+    }
+
     match key {
-        SearchKeyCode::Enter => {
-            (!stroke.ctrl && !stroke.alt && !stroke.meta).then_some(SearchWindowKeyAction::Paste)
-        }
-        SearchKeyCode::Up => stroke
-            .has_no_modifier()
-            .then_some(SearchWindowKeyAction::FocusSearchInput),
-        SearchKeyCode::Left => stroke
-            .has_no_modifier()
-            .then_some(SearchWindowKeyAction::SelectPrev),
-        SearchKeyCode::Right => stroke
-            .has_no_modifier()
-            .then_some(SearchWindowKeyAction::SelectNext),
-        SearchKeyCode::LetterN => (stroke.ctrl && !stroke.shift && !stroke.alt && !stroke.meta)
-            .then_some(SearchWindowKeyAction::SelectNext),
-        SearchKeyCode::LetterP => (stroke.ctrl && !stroke.shift && !stroke.alt && !stroke.meta)
-            .then_some(SearchWindowKeyAction::SelectPrev),
+        SearchKeyCode::Enter => Some(SearchWindowKeyAction::Paste),
+        SearchKeyCode::Up => Some(SearchWindowKeyAction::FocusSearchInput),
+        SearchKeyCode::Left => Some(SearchWindowKeyAction::SelectPrev),
+        SearchKeyCode::Right => Some(SearchWindowKeyAction::SelectNext),
+        SearchKeyCode::LetterN => stroke.ctrl.then_some(SearchWindowKeyAction::SelectNext),
+        SearchKeyCode::LetterP => stroke.ctrl.then_some(SearchWindowKeyAction::SelectPrev),
         _ => None,
     }
 }
@@ -805,7 +819,8 @@ mod tests {
             ),
             Some(SearchWindowKeyAction::Paste)
         );
-        // Modified arrows do not hijack text selection / word movement.
+        // Modified arrows / Ctrl+Enter in SearchInput must not hijack text selection or word
+        // navigation.
         assert_eq!(
             resolve_search_window_key(
                 SearchKeyPhase::Bubble,
@@ -833,6 +848,78 @@ mod tests {
                 },
             ),
             None
+        );
+        assert_eq!(
+            resolve_search_window_key(
+                SearchKeyPhase::Bubble,
+                search_state,
+                SearchKeyStroke {
+                    key: SearchKeyCode::Enter,
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                    meta: false,
+                },
+            ),
+            None
+        );
+        // PasteList has no text editor to protect: modified arrows and Ctrl+Enter keep prior
+        // Kotlin / macOS / Linux behavior.
+        assert_eq!(
+            resolve_search_window_key(
+                SearchKeyPhase::Bubble,
+                list_state,
+                SearchKeyStroke {
+                    key: SearchKeyCode::Right,
+                    ctrl: false,
+                    shift: true,
+                    alt: false,
+                    meta: false,
+                },
+            ),
+            Some(SearchWindowKeyAction::SelectNext)
+        );
+        assert_eq!(
+            resolve_search_window_key(
+                SearchKeyPhase::Bubble,
+                list_state,
+                SearchKeyStroke {
+                    key: SearchKeyCode::Left,
+                    ctrl: false,
+                    shift: true,
+                    alt: false,
+                    meta: false,
+                },
+            ),
+            Some(SearchWindowKeyAction::SelectPrev)
+        );
+        assert_eq!(
+            resolve_search_window_key(
+                SearchKeyPhase::Bubble,
+                list_state,
+                SearchKeyStroke {
+                    key: SearchKeyCode::Enter,
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                    meta: false,
+                },
+            ),
+            Some(SearchWindowKeyAction::Paste)
+        );
+        assert_eq!(
+            resolve_search_window_key(
+                SearchKeyPhase::Bubble,
+                list_state,
+                SearchKeyStroke {
+                    key: SearchKeyCode::Enter,
+                    ctrl: false,
+                    shift: true,
+                    alt: false,
+                    meta: false,
+                },
+            ),
+            Some(SearchWindowKeyAction::Paste)
         );
         // Self-contained zones never bubble Enter to Paste.
         assert_eq!(
