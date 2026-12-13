@@ -54,6 +54,12 @@ struct ScrollAnchor {
     fallback_view_left: f64,
 }
 
+/// Computes the horizontal adjustment offset corresponding to logical history index 0
+/// (`0.0` in LTR; physical right edge `(upper - page).max(0.0)` in RTL).
+fn compute_start_scroll_offset(upper: f64, page: f64, is_rtl: bool) -> f64 {
+    if is_rtl { (upper - page).max(0.0) } else { 0.0 }
+}
+
 /// Converts physical GTK `hadjustment` viewport geometry into logical `[first_visible, last_visible)`
 /// history indices in `[0, total]`, accounting for RTL layouts where index 0 sits at the physical
 /// right edge (`upper`).
@@ -424,16 +430,32 @@ impl HorizontalCardStrip {
         self.smooth_wheel.cancel();
         self.pending_scroll_anchor.borrow_mut().take();
         self.suppress_next_removal_animation.set(true);
-        self.scrolled.hadjustment().set_value(0.0);
+        let hadj = self.scrolled.hadjustment();
+        let is_rtl = self.cards_row.direction() == gtk4::TextDirection::Rtl;
+        let target = compute_start_scroll_offset(hadj.upper(), hadj.page_size(), is_rtl);
+        hadj.set_value(target);
         if self.to_start_button.is_visible() {
             self.to_start_button.set_visible(false);
         }
     }
 
-    fn logical_visible_range(&self, total: usize) -> (usize, usize) {
+    fn logical_visible_range(
+        &self,
+        total: usize,
+        use_unallocated_fallback: bool,
+    ) -> (usize, usize) {
         let hadj = self.scrolled.hadjustment();
         let metrics = self.metrics.get();
-        let page = hadj.page_size().max(f64::from(metrics.card_size) * 4.0);
+        let measured_page = hadj.page_size();
+        // Use GTK's measured viewport whenever allocated (including narrow windows < 4 cards wide);
+        // only fall back to a 4-card estimate before initial layout allocates `page_size`.
+        let page = if measured_page > 0.0 {
+            measured_page
+        } else if use_unallocated_fallback {
+            f64::from(metrics.card_size) * 4.0
+        } else {
+            return (0, 0);
+        };
         let is_rtl = self.cards_row.direction() == gtk4::TextDirection::Rtl;
         compute_logical_visible_indices(
             hadj.value(),
@@ -452,7 +474,7 @@ impl HorizontalCardStrip {
         if total == 0 {
             return (0, 0);
         }
-        let (first_visible, last_visible) = self.logical_visible_range(total);
+        let (first_visible, last_visible) = self.logical_visible_range(total, true);
         let start = first_visible.saturating_sub(8).min(total);
         let end = last_visible.saturating_add(8).min(total);
         (start, end)
@@ -1121,7 +1143,7 @@ impl HorizontalCardStrip {
             }
             return;
         }
-        let (first_visible, last_visible) = self.logical_visible_range(total);
+        let (first_visible, last_visible) = self.logical_visible_range(total, true);
 
         let next_start = first_visible.saturating_sub(1).min(total);
         let next_end = last_visible.saturating_add(2).min(total);
@@ -1162,7 +1184,7 @@ impl HorizontalCardStrip {
         let total = self.handles.borrow().len();
         let hadj = self.scrolled.hadjustment();
         let page = hadj.page_size();
-        let (_, last_visible) = self.logical_visible_range(total);
+        let (_, last_visible) = self.logical_visible_range(total, false);
         if page > 0.0 && last_visible.saturating_add(2) >= total {
             self.trailing_spinner.start();
         } else {
@@ -1177,7 +1199,7 @@ impl HorizontalCardStrip {
         let total = self.handles.borrow().len();
 
         let visible_count = metrics.visible_card_count(page as i32);
-        let (first_visible, last_visible) = self.logical_visible_range(total);
+        let (first_visible, last_visible) = self.logical_visible_range(total, false);
 
         // `ToStartView` appears when scrolled past 3 screens (`firstVisibleItemIndex >= visibleSize * 3`).
         let show_to_start = visible_count > 0 && first_visible >= visible_count * 3;
@@ -2033,7 +2055,20 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
 
 #[cfg(test)]
 mod removal_slide_tests {
-    use super::{compute_logical_visible_indices, compute_removal_slide_target};
+    use super::{
+        compute_logical_visible_indices, compute_removal_slide_target, compute_start_scroll_offset,
+    };
+
+    #[test]
+    fn start_scroll_offset_targets_logical_index_zero_in_ltr_and_rtl() {
+        assert_eq!(compute_start_scroll_offset(13_416.0, 1280.0, false), 0.0);
+        assert_eq!(
+            compute_start_scroll_offset(13_416.0, 1280.0, true),
+            12_136.0
+        );
+        // Narrow content fitting inside viewport clamps cleanly to 0.0 in RTL too.
+        assert_eq!(compute_start_scroll_offset(800.0, 1280.0, true), 0.0);
+    }
 
     #[test]
     fn logical_visible_indices_handle_ltr_and_rtl_layouts() {
@@ -2047,6 +2082,12 @@ mod removal_slide_tests {
         assert_eq!(
             compute_logical_visible_indices(0.0, page, upper, padding, stride, total, false),
             (0, 5)
+        );
+        // Narrow 640 px LTR window at offset 11,780 -> measured exclusive end is 47 (not inflated to 48),
+        // keeping the offscreen trailing spinner stopped (`47 + 2 < 50`) and pagination idle.
+        assert_eq!(
+            compute_logical_visible_indices(11_780.0, 640.0, upper, padding, stride, total, false),
+            (43, 47)
         );
         // RTL at physical right edge (view_left = upper - page) -> shows logical cards 0..5, NOT tail!
         assert_eq!(
