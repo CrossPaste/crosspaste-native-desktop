@@ -354,4 +354,224 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
             "Resizing search window height preview or toggling theme must not re-fetch multi-file drag detail"
         )
     }
+
+    @MainActor
+    func testIncompleteMultiFilePreloadRetriesOnReappearAndDeduplicatesOnceComplete() async throws {
+        _ = NSApplication.shared
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-retry-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileURLs = (1 ... 3).map { tempDir.appendingPathComponent("f\($0).txt") }
+        let filePaths = fileURLs.map(\.path)
+
+        let multiFileCard = PasteCardViewModel(
+            id: 910,
+            createdAtMs: 1_700_000_000_000,
+            kind: .file,
+            preview: "3 files",
+            title: "Batch",
+            sourceApp: "Finder",
+            sourceIconPath: nil,
+            thumbnailPath: nil,
+            colorArgb: nil,
+            fileCount: 3,
+            charCount: nil,
+            urlTitle: nil,
+            urlRaw: nil,
+            primaryFileName: "f1.txt",
+            primaryFilePath: filePaths[0],
+            externalFolderName: nil,
+            isRefFiles: true,
+            imageWidth: nil,
+            imageHeight: nil,
+            richBackgroundArgb: nil,
+            richPreviewHtml: nil,
+            richPreviewRtf: nil,
+            sizeBytes: 300,
+            favorite: false,
+            isRemote: false,
+            isLoading: false
+        )
+
+        let detail = PasteDetailViewModel(
+            id: multiFileCard.id,
+            createdAtMs: multiFileCard.createdAtMs,
+            kind: .file,
+            title: multiFileCard.title,
+            sourceApp: multiFileCard.sourceApp,
+            sourceIconPath: nil,
+            fullText: nil,
+            html: nil,
+            rtf: nil,
+            url: nil,
+            urlTitle: nil,
+            colorArgb: nil,
+            imagePath: nil,
+            imageWidth: nil,
+            imageHeight: nil,
+            filePaths: filePaths,
+            sizeBytes: 300,
+            favorite: false,
+            isRemote: false,
+            tagIds: []
+        )
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _count = 0
+            func increment() {
+                lock.lock()
+                _count += 1
+                lock.unlock()
+            }
+            var value: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return _count
+            }
+        }
+
+        let counter = Counter()
+        let localeStore = LocaleStore()
+        let metrics = SearchWindowMetrics(searchWindowHeight: SearchWindowMetrics.defaultHeight)
+        let theme = CrossPasteTheme.resolve(isDark: false, fontFamily: nil)
+
+        // Build a horizontal LazyHStack where card 0 can scroll far offscreen and back while
+        // preserving its SwiftUI @State across appearances.
+        let fillerCards: [PasteCardViewModel] = (1 ... 12).map { idx in
+            PasteCardViewModel(
+                id: Int64(1000 + idx),
+                createdAtMs: 1_700_000_000_000 - Int64(idx),
+                kind: .text,
+                preview: "filler \(idx)",
+                title: "Filler \(idx)",
+                sourceApp: nil,
+                sourceIconPath: nil,
+                thumbnailPath: nil,
+                colorArgb: nil,
+                fileCount: nil,
+                charCount: 8,
+                urlTitle: nil,
+                urlRaw: nil,
+                primaryFileName: nil,
+                primaryFilePath: nil,
+                externalFolderName: nil,
+                isRefFiles: false,
+                imageWidth: nil,
+                imageHeight: nil,
+                richBackgroundArgb: nil,
+                richPreviewHtml: nil,
+                richPreviewRtf: nil,
+                sizeBytes: 8,
+                favorite: false,
+                isRemote: false,
+                isLoading: false
+            )
+        }
+        let allCards = [multiFileCard] + fillerCards
+
+        let rootView = ScrollView(.horizontal) {
+            LazyHStack(spacing: SearchWindowMetrics.padding) {
+                ForEach(Array(allCards.enumerated()), id: \.element.id) { index, card in
+                    PasteCardRowView(
+                        card: card,
+                        index: index,
+                        metrics: metrics,
+                        isSelected: false,
+                        showTop9: false,
+                        relativeTime: "now",
+                        localeStore: localeStore,
+                        onDoubleTap: {},
+                        onCopy: {},
+                        onPaste: { _ in },
+                        onOpenDetail: {},
+                        onToggleTag: { _ in },
+                        onLoadDetailForDragAsync: { done in
+                            if card.id == multiFileCard.id {
+                                counter.increment()
+                                done(detail)
+                            } else {
+                                done(nil)
+                            }
+                        },
+                        onDelete: {}
+                    )
+                }
+            }
+        }
+        .environment(\.crossPasteTheme, theme)
+        .environment(\.colorScheme, .light)
+
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.frame = NSRect(x: 0, y: 0, width: 400, height: 320)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 320),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hosting
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+
+        // 1) Files do not exist yet: initial preload runs once and returns empty.
+        XCTAssertEqual(counter.value, 1)
+
+        // Find the horizontal NSScrollView so we can scroll card 0 offscreen and back.
+        func findScrollView(in view: NSView) -> NSScrollView? {
+            if let sv = view as? NSScrollView, let doc = sv.documentView, doc.bounds.width > sv.contentView.bounds.width + 1 {
+                return sv
+            }
+            for child in view.subviews {
+                if let found = findScrollView(in: child) { return found }
+            }
+            return nil
+        }
+
+        let scrollView = try XCTUnwrap(findScrollView(in: hosting))
+        let clipView = scrollView.contentView
+
+        // 2) Scroll card 0 far offscreen so `.onDisappear` fires, then create all 3 files on disk.
+        clipView.scroll(to: NSPoint(x: 2400, y: 0))
+        scrollView.reflectScrolledClipView(clipView)
+        hosting.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+
+        for url in fileURLs {
+            try Data("ok".utf8).write(to: url)
+        }
+
+        // 3) Scroll back to card 0: incomplete preload must retry and resolve all 3 files.
+        clipView.scroll(to: NSPoint(x: 0, y: 0))
+        scrollView.reflectScrolledClipView(clipView)
+        hosting.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(
+            counter.value,
+            2,
+            "Incomplete multi-file preload must retry when the card reappears"
+        )
+
+        // 4) Scroll offscreen and back again after a complete 3-file preload: must remain deduplicated.
+        clipView.scroll(to: NSPoint(x: 2400, y: 0))
+        scrollView.reflectScrolledClipView(clipView)
+        hosting.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+
+        clipView.scroll(to: NSPoint(x: 0, y: 0))
+        scrollView.reflectScrolledClipView(clipView)
+        hosting.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(
+            counter.value,
+            2,
+            "Completed multi-file preload must stay deduplicated across subsequent reappearances"
+        )
+    }
 }

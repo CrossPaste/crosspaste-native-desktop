@@ -117,9 +117,13 @@ private final class SnapshotImageBox {
 }
 
 /// Non-observable tracker preventing duplicate in-flight or completed `getPasteDetail` requests
-/// when unrelated card task inputs (such as theme or search window preview height) change.
+/// when unrelated card task inputs (such as theme or search window preview height) change, while
+/// allowing empty/partial multi-file preloads to retry on a subsequent appearance.
 private final class CardDetailRequestTracker {
+    var isOnScreen: Bool = false
     var lastMultiFileDragKey: String?
+    var inFlightMultiFileDragKey: String?
+    var isMultiFileDragComplete: Bool = false
     var lastLargeRtfKey: String?
 }
 
@@ -725,22 +729,36 @@ public struct PasteCardRowView: View {
 
     @MainActor
     private func coordinateCardAsyncLoads() {
-        // 1) Multi-file drag URLs (deduplicated by card ID + file count, including in-flight requests)
+        // 1) Multi-file drag URLs (deduplicated per on-screen appearance and once complete;
+        // empty or partial preloads reset on disappear so reappearing cards retry).
         if (card.kind == .file || card.kind == .image), (card.fileCount ?? 1) > 1 {
-            let dragKey = "\(card.id)#\(card.fileCount ?? 0)"
+            let expectedCount = Int(card.fileCount ?? 1)
+            let dragKey = "\(card.id)#\(expectedCount)"
             if detailRequestTracker.lastMultiFileDragKey != dragKey {
                 detailRequestTracker.lastMultiFileDragKey = dragKey
+                detailRequestTracker.inFlightMultiFileDragKey = dragKey
+                detailRequestTracker.isMultiFileDragComplete = false
                 let expectedCard = card
                 onLoadDetailForDragAsync { detail in
                     let urls = CardDragProvider.fileURLs(for: expectedCard, detail: detail)
                     Task { @MainActor in
+                        if detailRequestTracker.inFlightMultiFileDragKey == dragKey {
+                            detailRequestTracker.inFlightMultiFileDragKey = nil
+                        }
                         guard detailRequestTracker.lastMultiFileDragKey == dragKey else { return }
                         cachedMultiFileURLs = urls
+                        let isComplete = urls.count >= expectedCount
+                        detailRequestTracker.isMultiFileDragComplete = isComplete
+                        if !isComplete && !detailRequestTracker.isOnScreen {
+                            detailRequestTracker.lastMultiFileDragKey = nil
+                        }
                     }
                 }
             }
         } else {
             detailRequestTracker.lastMultiFileDragKey = nil
+            detailRequestTracker.inFlightMultiFileDragKey = nil
+            detailRequestTracker.isMultiFileDragComplete = false
             if !cachedMultiFileURLs.isEmpty {
                 cachedMultiFileURLs = []
             }
@@ -1013,7 +1031,16 @@ public struct PasteCardRowView: View {
         }
         .frame(width: metrics.cardSize, height: metrics.cardSize)
         .task(id: asyncLoadKey) {
+            detailRequestTracker.isOnScreen = true
             coordinateCardAsyncLoads()
+        }
+        .onDisappear {
+            detailRequestTracker.isOnScreen = false
+            if !detailRequestTracker.isMultiFileDragComplete
+                && detailRequestTracker.inFlightMultiFileDragKey == nil
+            {
+                detailRequestTracker.lastMultiFileDragKey = nil
+            }
         }
     }
 
