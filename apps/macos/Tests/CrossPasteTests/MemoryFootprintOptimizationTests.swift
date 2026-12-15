@@ -1481,6 +1481,146 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
     }
 
     @MainActor
+    func testOffscreenLazyHStackStaticImagesReleaseEvictedBitmapsAcrossParentUpdates() throws {
+        _ = NSApplication.shared
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-offscreen-lazy-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let cardCount = 18
+        var imagePaths: [String] = []
+        for idx in 0 ..< cardCount {
+            let url = tempDir.appendingPathComponent("card_\(idx).png")
+            try makeSolidPNGData(width: 160, height: 160).write(to: url)
+            imagePaths.append(url.path)
+        }
+
+        ImageCache.shared.trimTransientCaches()
+        defer { ImageCache.shared.trimTransientCaches() }
+
+        final class WeakBox {
+            weak var image: NSImage?
+            init(_ image: NSImage) { self.image = image }
+        }
+        final class Tracker {
+            var weakRefs: [Int: WeakBox] = [:]
+        }
+        final class ScrollModel: ObservableObject {
+            @Published var parentTick = 0
+        }
+        struct StripView: View {
+            @ObservedObject var model: ScrollModel
+            let paths: [String]
+            let tracker: Tracker
+
+            var body: some View {
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 12) {
+                        ForEach(Array(paths.enumerated()), id: \.offset) { idx, path in
+                            StaticImageSidePreviewView(
+                                path: path,
+                                sourcePixelSize: CGSize(width: 160, height: 160),
+                                containerSize: CGSize(width: 200, height: 180),
+                                displayScale: 2.0,
+                                onImageResolved: { image in
+                                    tracker.weakRefs[idx] = WeakBox(image)
+                                }
+                            )
+                            .overlay(
+                                Rectangle()
+                                    .strokeBorder(model.parentTick.isMultiple(of: 2) ? Color.blue : Color.clear)
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                }
+            }
+        }
+
+        func findScrollView(in view: NSView) -> NSScrollView? {
+            if let sv = view as? NSScrollView, let doc = sv.documentView, doc.bounds.width > sv.contentView.bounds.width + 1 {
+                return sv
+            }
+            for child in view.subviews {
+                if let found = findScrollView(in: child) { return found }
+            }
+            return nil
+        }
+
+        let tracker = Tracker()
+        let model = ScrollModel()
+        let host = NSHostingView(rootView: StripView(model: model, paths: imagePaths, tracker: tracker))
+        host.frame = NSRect(x: 0, y: 0, width: 460, height: 200)
+        let window = NSWindow(
+            contentRect: host.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+
+        let scrollView = try XCTUnwrap(findScrollView(in: host))
+        let clipView = scrollView.contentView
+
+        // Scroll 6 times across the LazyHStack, triggering parent state updates after every step
+        // while earlier cards are off-screen yet still present in ImageCache.
+        for step in 1 ... 6 {
+            let targetX = CGFloat(step) * 420.0
+            clipView.scroll(to: NSPoint(x: targetX, y: 0))
+            scrollView.reflectScrolledClipView(clipView)
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+
+            model.parentTick += 1
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        }
+
+        // Verify early cards were loaded when they were on-screen.
+        let earlyLoadedIndices = (0 ..< 6).filter { tracker.weakRefs[$0] != nil }
+        XCTAssertGreaterThanOrEqual(
+            earlyLoadedIndices.count,
+            4,
+            "Expected early cards to have decoded before scrolling away"
+        )
+
+        // Now evict shared ImageCache and trigger parent updates while scrolled far past early cards.
+        let decodesBeforeEvictionRedraws = ImageCache.shared.decodeCount
+        ImageCache.shared.trimTransientCaches()
+        for _ in 0 ..< 4 {
+            autoreleasepool {
+                model.parentTick += 1
+                host.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+        }
+
+        // Visible cards at the current scroll position must not re-decode after eviction, and
+        // off-screen cards must not trigger spurious decodes when parent state updates.
+        XCTAssertEqual(
+            ImageCache.shared.decodeCount,
+            decodesBeforeEvictionRedraws,
+            "Neither visible cards nor off-screen cards should trigger decodes on parent updates after eviction"
+        )
+
+        // Early off-screen cards must have released their evicted bitmaps instead of re-pinning
+        // them in VisibleImageBox during off-screen LazyHStack re-evaluations.
+        let retainedEarlyCount = earlyLoadedIndices.filter { tracker.weakRefs[$0]?.image != nil }.count
+        XCTAssertEqual(
+            retainedEarlyCount,
+            0,
+            "Off-screen LazyHStack cards must release evicted bitmaps instead of re-pinning them on parent updates"
+        )
+    }
+
+    @MainActor
     func testIconColorExtractorCapsCacheEntriesAndSupportsTrim() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("crosspaste-colorcap-\(UUID().uuidString)", isDirectory: true)

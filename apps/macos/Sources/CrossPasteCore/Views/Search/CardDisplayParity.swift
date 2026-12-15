@@ -864,16 +864,23 @@ public struct SmartUrlPreviewView: View {
                 } else if let resolved = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx)
                     ?? visibleImageBox.image(forKey: taskKey)
                 {
-                    let _ = visibleImageBox.store(resolved, forKey: taskKey)
-                    let _ = onImageResolved?(resolved)
+                    let _ = {
+                        if visibleImageBox.isVisible {
+                            visibleImageBox.storeIfVisible(resolved, forKey: taskKey)
+                            onImageResolved?(resolved)
+                        }
+                    }()
                     renderSmartImage(resolved)
                 } else {
-                    let _ = visibleImageBox.clear()
+                    let _ = visibleImageBox.clearImage()
                     UrlPreviewFallbackIconView()
                         .task(id: taskKey) {
+                            guard !visibleImageBox.isDisappeared else { return }
                             if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx) {
-                                visibleImageBox.store(cached, forKey: taskKey)
-                                onImageResolved?(cached)
+                                visibleImageBox.storeIfVisible(cached, forKey: taskKey)
+                                if visibleImageBox.isVisible {
+                                    onImageResolved?(cached)
+                                }
                                 loadRevision &+= 1
                                 return
                             }
@@ -884,27 +891,43 @@ public struct SmartUrlPreviewView: View {
                                 maxPixelSize: expectedPx
                             )
                             guard !Task.isCancelled,
+                                  !visibleImageBox.isDisappeared,
                                   openGraphPath == expectedPath,
                                   decodeMaxPixelSize == expectedPx
                             else {
                                 return
                             }
                             if let image {
-                                visibleImageBox.store(image, forKey: taskKey)
-                                onImageResolved?(image)
+                                visibleImageBox.storeIfVisible(image, forKey: taskKey)
+                                if visibleImageBox.isVisible {
+                                    onImageResolved?(image)
+                                }
                                 loadRevision &+= 1
                             }
                         }
                 }
             } else {
-                let _ = visibleImageBox.clear()
+                let _ = visibleImageBox.clearImage()
                 UrlPreviewFallbackIconView()
             }
         }
         .frame(width: containerSize.width, height: containerSize.height)
         .clipped()
+        .onAppear {
+            if !forDragSnapshot, let path = openGraphPath {
+                let maxPx = decodeMaxPixelSize
+                let taskKey = "\(path)#\(maxPx)"
+                let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx)
+                visibleImageBox.markVisible(image: cached, forKey: taskKey)
+                if let cached {
+                    onImageResolved?(cached)
+                }
+            } else {
+                visibleImageBox.markVisible(image: nil, forKey: nil)
+            }
+        }
         .onDisappear {
-            visibleImageBox.clear()
+            visibleImageBox.markDisappeared()
         }
     }
 }

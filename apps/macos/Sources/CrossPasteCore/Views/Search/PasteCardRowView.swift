@@ -2078,36 +2078,45 @@ private struct AsyncNativeFileIconImage: View {
     var body: some View {
         let _ = loadRevision
         let taskKey = "\(path ?? "")#\(Int(size.rounded()))"
-        if forDragSnapshot {
-            render(FileIconCache.shared.icon(forPath: path, pointSize: size))
-        } else if let resolved = FileIconCache.shared.cachedIcon(forPath: path, pointSize: size)
-            ?? visibleIconBox.image(forKey: taskKey)
-        {
-            let _ = visibleIconBox.store(resolved, forKey: taskKey)
-            render(resolved)
-                .onDisappear {
-                    visibleIconBox.clear(forKey: taskKey)
-                }
-        } else {
-            let _ = visibleIconBox.clear()
-            render(FileIconCache.shared.placeholderIcon(forPath: path, pointSize: size))
-                .task(id: taskKey) {
-                    if let cached = FileIconCache.shared.cachedIcon(forPath: path, pointSize: size) {
-                        visibleIconBox.store(cached, forKey: taskKey)
-                        loadRevision &+= 1
-                        return
+        ZStack {
+            if forDragSnapshot {
+                render(FileIconCache.shared.icon(forPath: path, pointSize: size))
+            } else if let resolved = FileIconCache.shared.cachedIcon(forPath: path, pointSize: size)
+                ?? visibleIconBox.image(forKey: taskKey)
+            {
+                let _ = visibleIconBox.storeIfVisible(resolved, forKey: taskKey)
+                render(resolved)
+            } else {
+                let _ = visibleIconBox.clearImage()
+                render(FileIconCache.shared.placeholderIcon(forPath: path, pointSize: size))
+                    .task(id: taskKey) {
+                        guard !visibleIconBox.isDisappeared else { return }
+                        if let cached = FileIconCache.shared.cachedIcon(forPath: path, pointSize: size) {
+                            visibleIconBox.storeIfVisible(cached, forKey: taskKey)
+                            loadRevision &+= 1
+                            return
+                        }
+                        let expectedPath = path
+                        let expectedSize = size
+                        if let icon = await FileIconCache.shared.loadIcon(forPath: expectedPath, pointSize: expectedSize),
+                           !Task.isCancelled,
+                           !visibleIconBox.isDisappeared,
+                           path == expectedPath,
+                           Int(size.rounded()) == Int(expectedSize.rounded())
+                        {
+                            visibleIconBox.storeIfVisible(icon, forKey: taskKey)
+                            loadRevision &+= 1
+                        }
                     }
-                    let expectedPath = path
-                    let expectedSize = size
-                    if let icon = await FileIconCache.shared.loadIcon(forPath: expectedPath, pointSize: expectedSize),
-                       !Task.isCancelled,
-                       path == expectedPath,
-                       Int(size.rounded()) == Int(expectedSize.rounded())
-                    {
-                        visibleIconBox.store(icon, forKey: taskKey)
-                        loadRevision &+= 1
-                    }
-                }
+            }
+        }
+        .onAppear {
+            guard !forDragSnapshot else { return }
+            let cached = FileIconCache.shared.cachedIcon(forPath: path, pointSize: size)
+            visibleIconBox.markVisible(image: cached, forKey: taskKey)
+        }
+        .onDisappear {
+            visibleIconBox.markDisappeared()
         }
     }
 

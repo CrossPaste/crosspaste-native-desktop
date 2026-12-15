@@ -752,62 +752,85 @@ public struct StaticImageSidePreviewView: View {
             maxCropHeightPx: requestedCropHeight
         ) ?? visibleImageBox.image(forKey: taskKey)
 
-        if let resolved {
-            let _ = visibleImageBox.store(resolved, forKey: taskKey)
-            let _ = onImageResolved?(resolved)
-            loadedContent(resolved)
-                .onDisappear {
-                    visibleImageBox.clear(forKey: taskKey)
-                }
-        } else {
-            let _ = visibleImageBox.clear()
-            Group {
-                if failedTaskKey == taskKey {
-                    BrokenImagePlaceholderView(contentHeight: containerSize.height)
-                        .frame(width: containerSize.width, height: containerSize.height)
-                } else {
-                    ProgressView()
-                        .controlSize(.regular)
-                        .frame(width: containerSize.width, height: containerSize.height)
-                }
-            }
-            .task(id: taskKey) {
-                if let cached = ImageCache.shared.cachedImage(
-                    forPath: path,
-                    maxPixelSize: requestedPixels,
-                    maxCropHeightPx: requestedCropHeight
-                ) {
-                    visibleImageBox.store(cached, forKey: taskKey)
-                    onImageResolved?(cached)
-                    loadRevision &+= 1
-                    return
-                }
-                let expectedPath = path
-                let expectedSize = requestedPixels
-                let expectedCropHeight = requestedCropHeight
-                let image = await ImageCache.shared.loadImage(
-                    path: expectedPath,
-                    maxPixelSize: expectedSize,
-                    maxCropHeightPx: expectedCropHeight
-                )
-                guard !Task.isCancelled,
-                      path == expectedPath,
-                      maxPixelSize == expectedSize,
-                      maxCropHeightPx == expectedCropHeight
-                else {
-                    return
-                }
-                if let image {
-                    visibleImageBox.store(image, forKey: taskKey)
-                    onImageResolved?(image)
-                    if failedTaskKey == taskKey {
-                        failedTaskKey = nil
+        ZStack {
+            if let resolved {
+                let _ = {
+                    if visibleImageBox.isVisible {
+                        visibleImageBox.storeIfVisible(resolved, forKey: taskKey)
+                        onImageResolved?(resolved)
                     }
-                    loadRevision &+= 1
-                } else {
-                    failedTaskKey = taskKey
+                }()
+                loadedContent(resolved)
+            } else {
+                let _ = visibleImageBox.clearImage()
+                Group {
+                    if failedTaskKey == taskKey {
+                        BrokenImagePlaceholderView(contentHeight: containerSize.height)
+                            .frame(width: containerSize.width, height: containerSize.height)
+                    } else {
+                        ProgressView()
+                            .controlSize(.regular)
+                            .frame(width: containerSize.width, height: containerSize.height)
+                    }
+                }
+                .task(id: taskKey) {
+                    guard !visibleImageBox.isDisappeared else { return }
+                    if let cached = ImageCache.shared.cachedImage(
+                        forPath: path,
+                        maxPixelSize: requestedPixels,
+                        maxCropHeightPx: requestedCropHeight
+                    ) {
+                        visibleImageBox.storeIfVisible(cached, forKey: taskKey)
+                        if visibleImageBox.isVisible {
+                            onImageResolved?(cached)
+                        }
+                        loadRevision &+= 1
+                        return
+                    }
+                    let expectedPath = path
+                    let expectedSize = requestedPixels
+                    let expectedCropHeight = requestedCropHeight
+                    let image = await ImageCache.shared.loadImage(
+                        path: expectedPath,
+                        maxPixelSize: expectedSize,
+                        maxCropHeightPx: expectedCropHeight
+                    )
+                    guard !Task.isCancelled,
+                          !visibleImageBox.isDisappeared,
+                          path == expectedPath,
+                          maxPixelSize == expectedSize,
+                          maxCropHeightPx == expectedCropHeight
+                    else {
+                        return
+                    }
+                    if let image {
+                        visibleImageBox.storeIfVisible(image, forKey: taskKey)
+                        if visibleImageBox.isVisible {
+                            onImageResolved?(image)
+                        }
+                        if failedTaskKey == taskKey {
+                            failedTaskKey = nil
+                        }
+                        loadRevision &+= 1
+                    } else {
+                        failedTaskKey = taskKey
+                    }
                 }
             }
+        }
+        .onAppear {
+            let cached = ImageCache.shared.cachedImage(
+                forPath: path,
+                maxPixelSize: requestedPixels,
+                maxCropHeightPx: requestedCropHeight
+            )
+            visibleImageBox.markVisible(image: cached, forKey: taskKey)
+            if let cached {
+                onImageResolved?(cached)
+            }
+        }
+        .onDisappear {
+            visibleImageBox.markDisappeared()
         }
     }
 }

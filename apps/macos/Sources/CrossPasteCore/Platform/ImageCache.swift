@@ -610,31 +610,64 @@ public final class ImageCache: @unchecked Sendable {
 /// Non-observable reference box pinning the resolved `NSImage` for a single visible image view
 /// keyed by its exact decode/transform/crop key.
 ///
-/// Clearing the box in `.onDisappear` releases the bitmap immediately without mutating SwiftUI
-/// `@State`, avoiding `AttributeGraph` invalidations during fast scrolling while preventing
-/// visible cards from flickering or re-decoding when shared `ImageCache` evictions occur.
+/// Visibility is tracked through explicit `.onAppear` / `.onDisappear` hooks on an outer concrete
+/// container without mutating SwiftUI `@State`:
+/// - While visible, the resolved bitmap stays pinned so shared-cache evictions never cause visible
+///   cards to flicker or re-decode.
+/// - Once off-screen, `markDisappeared()` clears the bitmap and prevents off-screen `LazyHStack`
+///   re-evaluations from re-populating the box when the shared cache still happens to hold an entry.
 final class VisibleImageBox {
+    private enum Visibility {
+        case initial
+        case visible
+        case disappeared
+    }
+
+    private var visibility: Visibility = .initial
     private var key: String?
     private var image: NSImage?
 
-    func store(_ image: NSImage, forKey key: String) {
+    var isVisible: Bool {
+        visibility == .visible
+    }
+
+    var isDisappeared: Bool {
+        visibility == .disappeared
+    }
+
+    func markVisible(image: NSImage?, forKey key: String?) {
+        visibility = .visible
+        if let image, let key {
+            self.key = key
+            self.image = image
+        } else if self.key != key {
+            self.key = nil
+            self.image = nil
+        }
+    }
+
+    func storeIfVisible(_ image: NSImage, forKey key: String) {
+        guard visibility == .visible else { return }
         self.key = key
         self.image = image
     }
 
     func image(forKey key: String) -> NSImage? {
-        guard self.key == key else { return nil }
+        guard visibility == .visible, self.key == key else { return nil }
         return image
     }
 
-    func clear() {
+    /// Clears the retained bitmap while keeping the current visibility state intact (for example,
+    /// when a visible view switches decode keys on panel resize).
+    func clearImage() {
         key = nil
         image = nil
     }
 
-    func clear(forKey key: String) {
-        guard self.key == key else { return }
-        self.key = nil
+    /// Marks the view off-screen and releases any retained bitmap immediately.
+    func markDisappeared() {
+        visibility = .disappeared
+        key = nil
         image = nil
     }
 }
@@ -709,55 +742,78 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
             transform: transform
         ) ?? visibleImageBox.image(forKey: taskKey)
 
-        if let resolved {
-            let _ = visibleImageBox.store(resolved, forKey: taskKey)
-            let _ = onImageResolved?(resolved)
-            renderedImage(resolved)
-                .onDisappear {
-                    visibleImageBox.clear(forKey: taskKey)
-                }
-        } else {
-            let _ = visibleImageBox.clear()
-            Group {
-                if failedTaskKey == taskKey {
-                    failure()
-                } else {
-                    placeholder()
-                }
-            }
-            .task(id: taskKey) {
-                if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
-                    visibleImageBox.store(cached, forKey: taskKey)
-                    onImageResolved?(cached)
-                    loadRevision &+= 1
-                    return
-                }
-                let expectedPath = path
-                let expectedSize = maxPixelSize
-                let expectedTransform = transform
-                let image = await ImageCache.shared.loadImage(
-                    path: expectedPath,
-                    maxPixelSize: expectedSize,
-                    transform: expectedTransform
-                )
-                guard !Task.isCancelled,
-                      path == expectedPath,
-                      maxPixelSize == expectedSize,
-                      transform == expectedTransform
-                else {
-                    return
-                }
-                if let image {
-                    visibleImageBox.store(image, forKey: taskKey)
-                    onImageResolved?(image)
-                    if failedTaskKey == taskKey {
-                        failedTaskKey = nil
+        ZStack {
+            if let resolved {
+                let _ = {
+                    if visibleImageBox.isVisible {
+                        visibleImageBox.storeIfVisible(resolved, forKey: taskKey)
+                        onImageResolved?(resolved)
                     }
-                    loadRevision &+= 1
-                } else {
-                    failedTaskKey = taskKey
+                }()
+                renderedImage(resolved)
+            } else {
+                let _ = visibleImageBox.clearImage()
+                Group {
+                    if failedTaskKey == taskKey {
+                        failure()
+                    } else {
+                        placeholder()
+                    }
+                }
+                .task(id: taskKey) {
+                    guard !visibleImageBox.isDisappeared else { return }
+                    if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
+                        visibleImageBox.storeIfVisible(cached, forKey: taskKey)
+                        if visibleImageBox.isVisible {
+                            onImageResolved?(cached)
+                        }
+                        loadRevision &+= 1
+                        return
+                    }
+                    let expectedPath = path
+                    let expectedSize = maxPixelSize
+                    let expectedTransform = transform
+                    let image = await ImageCache.shared.loadImage(
+                        path: expectedPath,
+                        maxPixelSize: expectedSize,
+                        transform: expectedTransform
+                    )
+                    guard !Task.isCancelled,
+                          !visibleImageBox.isDisappeared,
+                          path == expectedPath,
+                          maxPixelSize == expectedSize,
+                          transform == expectedTransform
+                    else {
+                        return
+                    }
+                    if let image {
+                        visibleImageBox.storeIfVisible(image, forKey: taskKey)
+                        if visibleImageBox.isVisible {
+                            onImageResolved?(image)
+                        }
+                        if failedTaskKey == taskKey {
+                            failedTaskKey = nil
+                        }
+                        loadRevision &+= 1
+                    } else {
+                        failedTaskKey = taskKey
+                    }
                 }
             }
+        }
+        .onAppear {
+            let cached = ImageCache.shared.cachedImage(
+                forPath: path,
+                maxPixelSize: maxPixelSize,
+                transform: transform
+            )
+            visibleImageBox.markVisible(image: cached, forKey: taskKey)
+            if let cached {
+                onImageResolved?(cached)
+            }
+        }
+        .onDisappear {
+            visibleImageBox.markDisappeared()
         }
     }
 }
