@@ -938,6 +938,51 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
         XCTAssertEqual(sharedCache.decodeCount, 1)
     }
 
+    @MainActor
+    func testImageCacheRejoinsStartedDecodeAfterLastWaiterCancels() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-image-rejoin-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let imageURL = tempDir.appendingPathComponent("rejoin.png")
+        try makeSolidPNGData(width: 128, height: 128).write(to: imageURL)
+
+        let decodeStarted = DispatchSemaphore(value: 0)
+        let allowDecodeFinish = DispatchSemaphore(value: 0)
+        let cache = ImageCache(onDecodeStartForTesting: { _ in
+            decodeStarted.signal()
+            _ = allowDecodeFinish.wait(timeout: .now() + 5)
+        })
+
+        let firstToken = cache.loadImage(path: imageURL.path, maxPixelSize: 128, transform: .none) { _ in }
+        XCTAssertNotNil(firstToken)
+        XCTAssertEqual(
+            decodeStarted.wait(timeout: .now() + 5),
+            .success,
+            "First decode should start on worker thread"
+        )
+
+        // Last waiter cancels AFTER decode has started; the running decode must remain inFlight so
+        // a returning card rejoins it instead of launching a duplicate decode.
+        firstToken?.cancel()
+
+        let rejoinTask = Task {
+            await cache.loadImage(path: imageURL.path, maxPixelSize: 128, transform: .none)
+        }
+        // Let the rejoin task attach to the running inFlight request before unblocking decode.
+        try await Task.sleep(for: .milliseconds(30))
+        allowDecodeFinish.signal()
+
+        let image = await rejoinTask.value
+        XCTAssertNotNil(image)
+        XCTAssertEqual(
+            cache.decodeCount,
+            1,
+            "Returning request for an already-started decode must rejoin instead of decoding twice"
+        )
+    }
+
     private func makeSolidPNGData(width: Int, height: Int) throws -> Data {
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,

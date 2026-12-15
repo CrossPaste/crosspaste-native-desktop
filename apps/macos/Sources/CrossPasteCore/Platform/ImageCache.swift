@@ -102,6 +102,7 @@ public final class ImageCache: @unchecked Sendable {
 
     private final class InFlightRequest {
         let operation: BlockOperation
+        var hasStarted: Bool = false
         var waiters: [UUID: @MainActor (NSImage?) -> Void]
 
         init(operation: BlockOperation, waiters: [UUID: @MainActor (NSImage?) -> Void]) {
@@ -117,6 +118,7 @@ public final class ImageCache: @unchecked Sendable {
     private let maxSourceIconEntries: Int
     private var inFlight: [String: InFlightRequest] = [:]
     private var _decodeCount: Int = 0
+    private let onDecodeStartForTesting: (@Sendable (String) -> Void)?
 
     public static let maxConcurrentImageDecodes: Int = 4
 
@@ -138,6 +140,19 @@ public final class ImageCache: @unchecked Sendable {
         self.thumbnailCache.countLimit = thumbnailCountLimit
         self.thumbnailCache.totalCostLimit = max(thumbnailTotalCostLimit, 1)
         self.maxSourceIconEntries = max(maxSourceIconEntries, 1)
+        self.onDecodeStartForTesting = nil
+    }
+
+    init(
+        thumbnailCountLimit: Int = 128,
+        maxSourceIconEntries: Int = 128,
+        thumbnailTotalCostLimit: Int = ImageCache.defaultThumbnailTotalCostLimitBytes,
+        onDecodeStartForTesting: (@Sendable (String) -> Void)?
+    ) {
+        self.thumbnailCache.countLimit = thumbnailCountLimit
+        self.thumbnailCache.totalCostLimit = max(thumbnailTotalCostLimit, 1)
+        self.maxSourceIconEntries = max(maxSourceIconEntries, 1)
+        self.onDecodeStartForTesting = onDecodeStartForTesting
     }
 
     /// Releases transient clipboard image thumbnails while keeping a bounded set of lightweight
@@ -256,10 +271,23 @@ public final class ImageCache: @unchecked Sendable {
 
         let operation = BlockOperation()
         operation.addExecutionBlock { [weak self, weak operation] in
-            guard let self, let operation, !operation.isCancelled else {
-                self?.removeCancelledRequestIfMatching(key: key, operation: operation)
+            guard let self, let operation else { return }
+            self.lock.lock()
+            guard let request = self.inFlight[key],
+                  request.operation === operation,
+                  !operation.isCancelled,
+                  !request.waiters.isEmpty
+            else {
+                if self.inFlight[key]?.operation === operation {
+                    self.inFlight.removeValue(forKey: key)
+                }
+                self.lock.unlock()
                 return
             }
+            request.hasStarted = true
+            self.lock.unlock()
+
+            self.onDecodeStartForTesting?(key)
             let decoded = Self.decodeThumbnail(atPath: path, maxPixelSize: maxPixelSize, transform: transform)
 
             self.lock.lock()
@@ -317,7 +345,7 @@ public final class ImageCache: @unchecked Sendable {
         }
         request.waiters.removeValue(forKey: waiterId)
         let operationToCancel: BlockOperation?
-        if request.waiters.isEmpty {
+        if request.waiters.isEmpty && !request.hasStarted {
             inFlight.removeValue(forKey: key)
             operationToCancel = request.operation
         } else {
@@ -326,15 +354,6 @@ public final class ImageCache: @unchecked Sendable {
         lock.unlock()
 
         operationToCancel?.cancel()
-    }
-
-    private func removeCancelledRequestIfMatching(key: String, operation: BlockOperation?) {
-        guard let operation else { return }
-        lock.lock()
-        if inFlight[key]?.operation === operation {
-            inFlight.removeValue(forKey: key)
-        }
-        lock.unlock()
     }
 
     private func cacheKey(path: String, maxPixelSize: Int, transform: SourceIconTransform) -> String {
