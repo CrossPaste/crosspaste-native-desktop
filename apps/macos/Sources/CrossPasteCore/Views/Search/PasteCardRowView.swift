@@ -551,11 +551,12 @@ public struct PasteCardRowView: View {
     @State private var extractedHeaderArgb: Int32?
     @State private var editedTitleText: String = ""
     @State private var titleCommitter = TitleEditCommitter()
-    /// Lightweight cache-refresh tokens: avoid retaining large `AttributedString` or `NSImage`
-    /// objects inside SwiftUI `@State` so off-screen `LazyHStack` cards never pin evicted payloads
-    /// and never trigger `@State` mutations during `.onDisappear`.
+    /// Lightweight cache-refresh token for rich-text previews so off-screen `LazyHStack` cards
+    /// never pin evicted `AttributedString` payloads. Video file cards retain their resolved
+    /// thumbnail while visible (releasing it on disappear) so `NSCache` eviction across multiple
+    /// visible video cards never causes placeholder flicker or repeated regeneration.
     @State private var richPreviewRevision: UInt64 = 0
-    @State private var videoThumbnailRevision: UInt64 = 0
+    @State private var videoThumbnailEntry: (path: String, value: NSImage)?
     @State private var imageMetadataEntry: (path: String, value: ImageFileMetadata)?
     @State private var fileMetadataEntry: (key: String, value: FileCardMetadata)?
     @State private var cachedMultiFileURLs: [URL] = []
@@ -704,9 +705,11 @@ public struct PasteCardRowView: View {
     }
 
     private var resolvedVideoThumbnail: NSImage? {
-        let _ = videoThumbnailRevision
         guard let path = singleVideoFilePath else { return nil }
-        return VideoThumbnailCache.shared.cachedThumbnail(forPath: path)
+        if let cached = VideoThumbnailCache.shared.cachedThumbnail(forPath: path) {
+            return cached
+        }
+        return videoThumbnailEntry?.path == path ? videoThumbnailEntry?.value : nil
     }
 
     private struct CardAsyncLoadKey: Equatable {
@@ -828,6 +831,7 @@ public struct PasteCardRowView: View {
         case .html, .rtf:
             if imageMetadataEntry != nil { imageMetadataEntry = nil }
             if fileMetadataEntry != nil { fileMetadataEntry = nil }
+            if videoThumbnailEntry != nil { videoThumbnailEntry = nil }
 
             let resolvedColors = CardColorAccessibility.resolveRichTextColors(
                 richBackgroundArgb: card.richBackgroundArgb,
@@ -904,6 +908,7 @@ public struct PasteCardRowView: View {
 
         case .image:
             if fileMetadataEntry != nil { fileMetadataEntry = nil }
+            if videoThumbnailEntry != nil { videoThumbnailEntry = nil }
 
             if let path = card.thumbnailPath {
                 if ImageMetadataCache.shared.cachedMetadata(forPath: path) == nil {
@@ -948,23 +953,26 @@ public struct PasteCardRowView: View {
 
             if let videoPath = singleVideoFilePath {
                 loadVideoThumbnailIfNeeded(forPath: videoPath)
+            } else if videoThumbnailEntry != nil {
+                videoThumbnailEntry = nil
             }
 
         case .text, .color, .url, .unknown:
             if imageMetadataEntry != nil { imageMetadataEntry = nil }
             if fileMetadataEntry != nil { fileMetadataEntry = nil }
+            if videoThumbnailEntry != nil { videoThumbnailEntry = nil }
         }
     }
 
     @MainActor
-    private func loadVideoThumbnailIfNeeded(
-        forPath videoPath: String,
-        triggerRefreshIfCached: Bool = false
-    ) {
-        if VideoThumbnailCache.shared.cachedThumbnail(forPath: videoPath) != nil {
-            if triggerRefreshIfCached {
-                videoThumbnailRevision &+= 1
+    private func loadVideoThumbnailIfNeeded(forPath videoPath: String) {
+        if let cached = VideoThumbnailCache.shared.cachedThumbnail(forPath: videoPath) {
+            if videoThumbnailEntry?.path != videoPath {
+                videoThumbnailEntry = (videoPath, cached)
             }
+            return
+        }
+        if videoThumbnailEntry?.path == videoPath {
             return
         }
         let expectedPath = videoPath
@@ -972,10 +980,9 @@ public struct PasteCardRowView: View {
         detailRequestTracker.track(
             VideoThumbnailCache.shared.loadThumbnail(path: expectedPath, maxPixelSize: maxPx) { image in
                 guard detailRequestTracker.isOnScreen,
-                      singleVideoFilePath == expectedPath,
-                      image != nil
+                      singleVideoFilePath == expectedPath
                 else { return }
-                videoThumbnailRevision &+= 1
+                videoThumbnailEntry = image.map { (expectedPath, $0) }
             }
         )
     }
@@ -1025,12 +1032,12 @@ public struct PasteCardRowView: View {
                             displayScale: displayScale,
                             fontFamily: theme.fontFamily,
                             extractedHeaderArgb: extractedHeaderArgb,
-                            richAttributedPreview: currentRichPreview,
-                            videoThumbnail: currentVideoThumb,
+                            richAttributedPreview: resolvedRichPreview,
+                            videoThumbnail: resolvedVideoThumbnail,
                             loadedThumbnail: thumbnailSnapshotBox.image(forPath: card.thumbnailPath),
                             isAnimatedImage: resolvedImageIsAnimated,
-                            imageMetadata: currentImageMeta,
-                            fileMetadata: currentFileMeta,
+                            imageMetadata: resolvedImageMetadata,
+                            fileMetadata: resolvedFileMetadata,
                             fileIconPaths: resolvedFileIconPaths
                         )
                         return CardDragProvider.makeDraggingItems(
@@ -1103,12 +1110,15 @@ public struct PasteCardRowView: View {
             coordinateCardAsyncLoads()
         }
         .onDisappear {
-            // Only mutate plain reference trackers here (zero SwiftUI `@State` writes) so cards
-            // leaving the viewport during rapid scrolling never trigger AttributeGraph invalidations.
+            // Mutate plain reference trackers for all cards (and release video thumbnail state
+            // only on video file cards) so regular scrolling triggers zero AttributeGraph churn.
             detailRequestTracker.isOnScreen = false
             detailRequestTracker.cancelActiveLoadTokens()
             detailRequestTracker.lastLargeRtfKey = nil
             thumbnailSnapshotBox.clear()
+            if videoThumbnailEntry != nil {
+                videoThumbnailEntry = nil
+            }
             if !detailRequestTracker.isMultiFileDragComplete
                 && detailRequestTracker.inFlightMultiFileDragKey == nil
             {
@@ -1991,10 +2001,7 @@ public struct PasteCardRowView: View {
                         videoPath: videoPath,
                         thumbnail: videoThumb,
                         containerSize: previewSize,
-                        strategy: .default,
-                        onRequestLoadThumbnail: forDragSnapshot ? nil : {
-                            loadVideoThumbnailIfNeeded(forPath: videoPath, triggerRefreshIfCached: true)
-                        }
+                        strategy: .default
                     )
                 } else {
                     NativeMultiFileIconView(

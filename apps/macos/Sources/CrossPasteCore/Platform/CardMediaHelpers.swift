@@ -884,6 +884,7 @@ public final class VideoThumbnailCache: @unchecked Sendable {
     private let cache = NSCache<NSString, NSImage>()
     private let lock = NSLock()
     private var inFlight: [String: InFlightVideoRequest] = [:]
+    private var _loadRequestCount: Int = 0
     private let queue: OperationQueue = {
         let q = OperationQueue()
         q.name = "com.crosspaste.macos.video-thumb"
@@ -909,6 +910,20 @@ public final class VideoThumbnailCache: @unchecked Sendable {
         cache.object(forKey: path as NSString)
     }
 
+    var loadRequestCountForTesting: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _loadRequestCount
+    }
+
+    func storeForTesting(_ image: NSImage, forPath path: String) {
+        cache.setObject(
+            image,
+            forKey: path as NSString,
+            cost: ImageCache.estimatedBitmapCost(for: image)
+        )
+    }
+
     /// Generates a video thumbnail off the main thread using `QLThumbnailGenerator` first
     /// (1:1 with Kotlin `MacosApi.swift:createVideoThumbnail`, supporting MKV/AVI/WebM/FLV/etc.
     /// when QuickLook plugins exist) with `AVAssetImageGenerator` fallback, coalescing concurrent
@@ -928,6 +943,7 @@ public final class VideoThumbnailCache: @unchecked Sendable {
 
         let waiterId = UUID()
         lock.lock()
+        _loadRequestCount += 1
         if let existing = inFlight[path] {
             existing.waiters[waiterId] = completion
             lock.unlock()
@@ -2151,6 +2167,16 @@ public struct CardInteractionOverlay: NSViewRepresentable {
         nsView.onTitleTap = onTitleTap
         nsView.makeDraggingItems = makeDraggingItems
         nsView.makeContextMenu = makeContextMenu
+    }
+
+    public static func dismantleNSView(_ nsView: CardInteractionNSView, coordinator: ()) {
+        nsView.onSelect = nil
+        nsView.onSelectWithShift = nil
+        nsView.onDoubleTap = nil
+        nsView.onTitleTap = nil
+        nsView.makeDraggingItems = nil
+        nsView.makeContextMenu = nil
+        nsView.titleFrameBox = nil
     }
 }
 

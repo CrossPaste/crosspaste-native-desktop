@@ -1114,20 +1114,77 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
     }
 
     @MainActor
-    func testVideoFilePreviewViewReloadsWhenThumbnailIsEvictedWhileVisible() {
+    func testVisibleVideoCardRetainsThumbnailAcrossCacheEvictionAndReleasesOnDisappear() {
         _ = NSApplication.shared
-        let dummyThumb = NSImage(size: NSSize(width: 64, height: 64))
-        var requestCount = 0
+        let videoPath = "/tmp/crosspaste-video-pin-\(UUID().uuidString).mp4"
+        let thumb = NSImage(size: NSSize(width: 64, height: 64))
+        VideoThumbnailCache.shared.storeForTesting(thumb, forPath: videoPath)
+        defer { VideoThumbnailCache.shared.trim() }
 
-        let host = NSHostingView(
-            rootView: VideoFilePreviewView(
-                videoPath: "/tmp/sample.mp4",
-                thumbnail: dummyThumb,
-                containerSize: CGSize(width: 200, height: 140),
-                onRequestLoadThumbnail: { requestCount += 1 }
-            )
+        let card = PasteCardViewModel(
+            id: 9901,
+            createdAtMs: 1_750_000_000_000,
+            kind: .file,
+            preview: "clip.mp4",
+            title: "clip.mp4",
+            sourceApp: "Finder",
+            sourceIconPath: nil,
+            thumbnailPath: nil,
+            colorArgb: nil,
+            fileCount: 1,
+            charCount: nil,
+            urlTitle: nil,
+            urlRaw: nil,
+            primaryFileName: "clip.mp4",
+            primaryFilePath: videoPath,
+            externalFolderName: nil,
+            isRefFiles: false,
+            imageWidth: nil,
+            imageHeight: nil,
+            richBackgroundArgb: nil,
+            richPreviewHtml: nil,
+            richPreviewRtf: nil,
+            sizeBytes: 1024,
+            favorite: false,
+            isRemote: false,
+            isLoading: false
         )
-        host.frame = NSRect(x: 0, y: 0, width: 200, height: 140)
+
+        final class ToggleModel: ObservableObject {
+            @Published var isVisible = true
+            @Published var isSelected = false
+        }
+        struct HostWrapper: View {
+            @ObservedObject var model: ToggleModel
+            let card: PasteCardViewModel
+            var body: some View {
+                Group {
+                    if model.isVisible {
+                        PasteCardRowView(
+                            card: card,
+                            index: 0,
+                            metrics: SearchWindowMetrics(),
+                            isSelected: model.isSelected,
+                            showTop9: false,
+                            relativeTime: "now",
+                            onDoubleTap: {},
+                            onCopy: {},
+                            onPaste: { _ in },
+                            onOpenDetail: {},
+                            onToggleTag: { _ in },
+                            onDelete: {}
+                        )
+                    } else {
+                        Color.clear
+                    }
+                }
+            }
+        }
+
+        let initialLoads = VideoThumbnailCache.shared.loadRequestCountForTesting
+        let model = ToggleModel()
+        let host = NSHostingView(rootView: HostWrapper(model: model, card: card))
+        host.frame = NSRect(x: 0, y: 0, width: 300, height: 300)
         let window = NSWindow(
             contentRect: host.frame,
             styleMask: [.borderless],
@@ -1138,21 +1195,36 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
         window.orderFrontRegardless()
         defer { window.orderOut(nil) }
 
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        XCTAssertEqual(requestCount, 0, "Cached thumbnail should not trigger redundant reload")
-
-        // Simulate cache eviction while card stays visible on screen: thumbnail drops to nil.
-        host.rootView = VideoFilePreviewView(
-            videoPath: "/tmp/sample.mp4",
-            thumbnail: nil,
-            containerSize: CGSize(width: 200, height: 140),
-            onRequestLoadThumbnail: { requestCount += 1 }
-        )
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
         XCTAssertEqual(
-            requestCount,
-            1,
-            "Visible video card must automatically request thumbnail reload after cache eviction"
+            VideoThumbnailCache.shared.loadRequestCountForTesting,
+            initialLoads,
+            "Cached video thumbnail should resolve without triggering a new background generation"
+        )
+
+        // Evict shared cache while card remains visible and force redraws: the visible card retains
+        // its thumbnail and never enters a regeneration/eviction loop.
+        VideoThumbnailCache.shared.trim()
+        for toggle in [true, false, true] {
+            model.isSelected = toggle
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        XCTAssertEqual(
+            VideoThumbnailCache.shared.loadRequestCountForTesting,
+            initialLoads,
+            "Visible video card must not repeatedly regenerate thumbnails after shared cache eviction"
+        )
+
+        // Disappear clears the per-card thumbnail reference, so reappearing with an empty cache
+        // triggers a fresh thumbnail load.
+        model.isVisible = false
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        model.isVisible = true
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        XCTAssertGreaterThan(
+            VideoThumbnailCache.shared.loadRequestCountForTesting,
+            initialLoads,
+            "Reappearing after disappear with an evicted cache must trigger a fresh thumbnail load"
         )
     }
 
