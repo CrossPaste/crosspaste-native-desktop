@@ -512,7 +512,7 @@ final class CrossPasteThemeTests: XCTestCase {
             onRemoveDevice: { removed = true }
         )
 
-        withExtendedLifetime(target) {
+        try withExtendedLifetime(target) {
             XCTAssertEqual(menu.items.count, 3)
             XCTAssertEqual(menu.items[0].title, "添加备注")
             XCTAssertTrue(menu.items[1].isSeparatorItem)
@@ -524,11 +524,36 @@ final class CrossPasteThemeTests: XCTestCase {
             XCTAssertEqual(appliedColor, errorColor)
             XCTAssertEqual(menu.items[2].image?.isTemplate, false)
 
+            // Highlighting the destructive item switches to native highlighted foreground/template icon.
+            let delegate = try XCTUnwrap(menu.delegate)
+            delegate.menu?(menu, willHighlight: menu.items[2])
+            XCTAssertNil(menu.items[2].attributedTitle)
+            XCTAssertEqual(menu.items[2].title, "移除设备")
+            XCTAssertEqual(menu.items[2].image?.isTemplate, true)
+
+            // Moving highlight to another item restores destructive red styling.
+            delegate.menu?(menu, willHighlight: menu.items[0])
+            let restoredColor = menu.items[2].attributedTitle?
+                .attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+            XCTAssertEqual(restoredColor, errorColor)
+            XCTAssertEqual(menu.items[2].image?.isTemplate, false)
+
+            // Closing while highlighted also restores destructive red styling.
+            delegate.menu?(menu, willHighlight: menu.items[2])
+            XCTAssertNil(menu.items[2].attributedTitle)
+            delegate.menuDidClose?(menu)
+            let closedColor = menu.items[2].attributedTitle?
+                .attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+            XCTAssertEqual(closedColor, errorColor)
+            XCTAssertEqual(menu.items[2].image?.isTemplate, false)
+
             menu.performActionForItem(at: 0)
             menu.performActionForItem(at: 2)
         }
         XCTAssertTrue(edited)
         XCTAssertTrue(removed)
+        // `menu` retains its delegate via item `representedObject` (as used by `menu(for:)`).
+        XCTAssertNotNil(menu.delegate)
     }
 
     func testTagChipPaletteMatchesKotlinEditableTagChipLightAndDark() {
