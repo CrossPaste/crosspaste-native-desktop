@@ -657,6 +657,13 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         }
     }
 
+    public func windowDidEndSheet(_ notification: Notification) {
+        guard let panel, !panel.isVisible, !isShowingHeightPreview, !bubbleController.isVisible else {
+            return
+        }
+        scheduleIdleTeardown()
+    }
+
     private func capturePreviousApplication() {
         let myPid = ProcessInfo.processInfo.processIdentifier
         if let frontmost = NSWorkspace.shared.frontmostApplication,

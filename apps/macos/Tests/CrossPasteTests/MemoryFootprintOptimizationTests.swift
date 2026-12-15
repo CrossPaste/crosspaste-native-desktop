@@ -1855,6 +1855,203 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
     }
 
     @MainActor
+    func testFloatingPanelHideWhileSheetAttachedReschedulesTeardownOnSheetEnd() async throws {
+        _ = NSApplication.shared
+        let store = HistoryStore(pageSize: 10)
+        let lifecycle = AppLifecycleController()
+        let controller = FloatingPanelController(store: store, lifecycle: lifecycle)
+
+        let windowsBefore = Set(NSApp.windows.map(ObjectIdentifier.init))
+        controller.applyBottomDockedFrame(
+            screenFrame: NSRect(x: 0, y: 0, width: 1440, height: 900),
+            height: SearchWindowMetrics.defaultHeight
+        )
+        let panel = try XCTUnwrap(
+            NSApp.windows.compactMap { $0 as? CrossPastePanel }
+                .first { !windowsBefore.contains(ObjectIdentifier($0)) }
+        )
+        panel.orderFrontRegardless()
+
+        store.applySnapshot(
+            HistorySnapshot(
+                revision: 1,
+                queryGeneration: store.currentGeneration,
+                items: [
+                    PasteCardViewModel(
+                        id: 951,
+                        createdAtMs: 1_750_000_000_000,
+                        kind: .text,
+                        preview: "sheet teardown test",
+                        title: nil,
+                        sourceApp: "Notes",
+                        sourceIconPath: nil,
+                        thumbnailPath: nil,
+                        colorArgb: nil,
+                        fileCount: nil,
+                        charCount: 19,
+                        urlTitle: nil,
+                        urlRaw: nil,
+                        primaryFileName: nil,
+                        primaryFilePath: nil,
+                        externalFolderName: nil,
+                        isRefFiles: false,
+                        imageWidth: nil,
+                        imageHeight: nil,
+                        richBackgroundArgb: nil,
+                        richPreviewHtml: nil,
+                        richPreviewRtf: nil,
+                        sizeBytes: 19,
+                        favorite: false,
+                        isRemote: false,
+                        isLoading: false
+                    )
+                ],
+                nextCursor: nil,
+                hasMore: false
+            )
+        )
+
+        let sheet = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        panel.beginSheet(sheet, completionHandler: nil)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertNotNil(panel.attachedSheet)
+
+        // Hide while the sheet is still attached: zero-delay teardown must defer until sheet ends.
+        controller.hidePanel(restoreFocus: false)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(controller.hasResidentPanel, "Panel must not tear down while a sheet is still attached")
+
+        // Detaching the sheet triggers `windowDidEndSheet`, which reschedules teardown cleanly.
+        panel.endSheet(sheet)
+        let deadline = Date().addingTimeInterval(2.0)
+        while controller.hasResidentPanel && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertFalse(
+            controller.hasResidentPanel,
+            "Hidden panel must tear down once its attached sheet finishes detaching"
+        )
+        XCTAssertTrue(store.items.isEmpty, "Teardown after sheet detachment must release history items")
+    }
+
+    @MainActor
+    func testVirtualizedHorizontalCardStripRTLKeepsLeadingEdgePinnedOnLivePrepend() throws {
+        _ = NSApplication.shared
+        let localeStore = LocaleStore(initialLocale: "fa")
+        XCTAssertEqual(localeStore.swiftUILayoutDirection, .rightToLeft)
+        let store = HistoryStore(pageSize: 50, localeStore: localeStore)
+        let baseMs: Int64 = 1_750_000_000_000
+
+        func makeCard(id: Int64) -> PasteCardViewModel {
+            PasteCardViewModel(
+                id: id,
+                createdAtMs: baseMs + id * 1_000,
+                kind: .text,
+                preview: "RTL item #\(id)",
+                title: "RTL \(id)",
+                sourceApp: "Notes",
+                sourceIconPath: nil,
+                thumbnailPath: nil,
+                colorArgb: nil,
+                fileCount: nil,
+                charCount: 12,
+                urlTitle: nil,
+                urlRaw: nil,
+                primaryFileName: nil,
+                primaryFilePath: nil,
+                externalFolderName: nil,
+                isRefFiles: false,
+                imageWidth: nil,
+                imageHeight: nil,
+                richBackgroundArgb: nil,
+                richPreviewHtml: nil,
+                richPreviewRtf: nil,
+                sizeBytes: 12,
+                favorite: false,
+                isRemote: false,
+                isLoading: false
+            )
+        }
+
+        // Start with 4 cards (fits within 1200pt viewport).
+        var currentCards: [PasteCardViewModel] = [4, 3, 2, 1].map(makeCard)
+        store.applySnapshot(
+            HistorySnapshot(
+                revision: 1,
+                queryGeneration: store.currentGeneration,
+                items: currentCards,
+                nextCursor: nil,
+                hasMore: false
+            )
+        )
+
+        let rootView = HistoryPanelView(
+            store: store,
+            focusToken: 1,
+            onSelectPaste: { _, _ in },
+            onClose: {}
+        )
+        let host = NSHostingView(rootView: rootView)
+        host.frame = NSRect(x: 0, y: 0, width: 1200, height: SearchWindowMetrics.defaultHeight)
+        let window = NSWindow(
+            contentRect: host.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+
+        func findVirtualizedScrollView(in view: NSView) -> VirtualizedCardScrollView? {
+            if let sv = view as? VirtualizedCardScrollView { return sv }
+            for child in view.subviews {
+                if let found = findVirtualizedScrollView(in: child) { return found }
+            }
+            return nil
+        }
+
+        let scrollView = try XCTUnwrap(findVirtualizedScrollView(in: host))
+        let documentView = try XCTUnwrap(scrollView.documentView)
+        let clipView = scrollView.contentView
+
+        // Prepend card #5 and card #6 (crossing 1200pt viewport width): RTL leading edge must stay
+        // pinned to `maxOffset` so the newest card is never pushed off-screen.
+        for newId in [Int64(5), Int64(6)] {
+            currentCards.insert(makeCard(id: newId), at: 0)
+            store.applySnapshot(
+                HistorySnapshot(
+                    revision: UInt64(newId),
+                    queryGeneration: store.currentGeneration,
+                    items: currentCards,
+                    nextCursor: nil,
+                    hasMore: false
+                )
+            )
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+            let maxOffset = max(0, documentView.bounds.width - clipView.bounds.width)
+            XCTAssertGreaterThan(maxOffset, 0, "Expected scrollable RTL strip after adding card \(newId)")
+            XCTAssertEqual(
+                clipView.bounds.origin.x,
+                maxOffset,
+                accuracy: 1.0,
+                "RTL strip at leading edge must stay pinned to newest card \(newId)"
+            )
+        }
+    }
+
+    @MainActor
     func testIconColorExtractorCapsCacheEntriesAndSupportsTrim() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("crosspaste-colorcap-\(UUID().uuidString)", isDirectory: true)

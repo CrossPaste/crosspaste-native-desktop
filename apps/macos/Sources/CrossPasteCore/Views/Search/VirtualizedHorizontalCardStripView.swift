@@ -520,7 +520,8 @@ struct VirtualizedHorizontalCardStripView: NSViewRepresentable {
                 spacing: SearchWindowMetrics.padding
             )
             let isRTL = parent.layoutDirection == .rightToLeft
-            let viewportWidth = scrollView.contentView.bounds.width
+            let clipView = scrollView.contentView
+            let viewportWidth = clipView.bounds.width
             let targetContentWidth = geometry.contentWidth(
                 itemCount: parent.items.count,
                 hasMore: parent.hasMore
@@ -528,10 +529,16 @@ struct VirtualizedHorizontalCardStripView: NSViewRepresentable {
             let documentWidth = max(targetContentWidth, viewportWidth)
             let documentHeight = max(
                 parent.metrics.cardSize + SearchWindowMetrics.padding,
-                scrollView.contentView.bounds.height
+                clipView.bounds.height
             )
 
             let previousContentWidth = lastContentWidth
+            let previousDocumentWidth = max(previousContentWidth, lastViewportWidth)
+            let previousMaxOffset = max(0, previousDocumentWidth - lastViewportWidth)
+            let wasAtRTLLeading = isRTL
+                && hasAlignedInitialRTL
+                && lastViewportWidth > 0
+                && abs(clipView.bounds.origin.x - previousMaxOffset) <= 1.0
             let previousFirstItemId = lastFirstItemId
             let currentFirstItemId = parent.items.first?.id
 
@@ -541,14 +548,15 @@ struct VirtualizedHorizontalCardStripView: NSViewRepresentable {
                 documentView.frame = NSRect(x: 0, y: 0, width: documentWidth, height: documentHeight)
             }
 
-            let clipView = scrollView.contentView
             let maxOffset = max(0, documentWidth - viewportWidth)
 
             if isRTL {
-                if viewportWidth > 0 && (!hasAlignedInitialRTL || isInitial) {
+                if viewportWidth > 0 && (!hasAlignedInitialRTL || isInitial || wasAtRTLLeading) {
                     hasAlignedInitialRTL = true
-                    clipView.scroll(to: NSPoint(x: maxOffset, y: 0))
-                    scrollView.reflectScrolledClipView(clipView)
+                    if abs(clipView.bounds.origin.x - maxOffset) > 0.25 {
+                        clipView.scroll(to: NSPoint(x: maxOffset, y: 0))
+                        scrollView.reflectScrolledClipView(clipView)
+                    }
                 } else if viewportWidth > 0,
                           previousContentWidth > 0,
                           targetContentWidth > previousContentWidth,
