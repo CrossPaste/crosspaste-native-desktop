@@ -315,6 +315,13 @@ impl PastePanelStore {
         self.history.detach();
     }
 
+    /// Cancels the live history subscription and releases all cached paste-panel history items
+    /// and pagination buffers when the Quick Paste Panel hides.
+    pub fn detach_and_clear(&mut self) {
+        self.history.detach();
+        self.history = HistoryStore::new(PASTE_PANEL_PAGE_SIZE);
+    }
+
     pub fn drain_mailbox(&mut self) -> bool {
         self.history.drain_mailbox()
     }
@@ -623,5 +630,67 @@ mod tests {
         assert!(store.allow_paste(42, t0));
         assert!(!store.allow_paste(42, t0 + Duration::from_millis(100)));
         assert!(store.allow_paste(42, t0 + Duration::from_millis(REPEAT_PRESS_GUARD_MS)));
+    }
+
+    #[test]
+    fn paste_panel_store_detach_and_clear_releases_loaded_history() {
+        use crate::stores::history_store::HistorySubscription;
+        use crosspaste_ui_core::{HistoryCursor, HistoryListener, HistoryQuery, HistorySnapshot};
+        use std::sync::Arc;
+
+        struct DummySub;
+        impl HistorySubscription for DummySub {
+            fn set_query(&self, _query: HistoryQuery) {}
+            fn cancel(&self) {}
+        }
+
+        struct SingleBatchHost {
+            items: Vec<PasteCardViewModel>,
+        }
+        impl HistoryHost for SingleBatchHost {
+            fn subscribe_history(
+                &self,
+                query: HistoryQuery,
+                listener: Arc<dyn HistoryListener>,
+            ) -> Result<Box<dyn HistorySubscription>, UiError> {
+                listener.on_snapshot(HistorySnapshot {
+                    revision: 1,
+                    query_generation: query.generation,
+                    items: self.items.clone(),
+                    next_cursor: Some(HistoryCursor {
+                        created_at_ms: 0,
+                        id: 1,
+                    }),
+                    has_more: true,
+                });
+                Ok(Box::new(DummySub))
+            }
+
+            fn query_history_page(&self, query: HistoryQuery) -> Result<HistorySnapshot, UiError> {
+                Ok(HistorySnapshot {
+                    revision: 1,
+                    query_generation: query.generation,
+                    items: Vec::new(),
+                    next_cursor: None,
+                    has_more: false,
+                })
+            }
+        }
+
+        let mut second = sample_card(Some("Two"), "world", false);
+        second.id = 2;
+        let host = SingleBatchHost {
+            items: vec![sample_card(Some("One"), "hello", false), second],
+        };
+        let mut store = PastePanelStore::new();
+        store.attach(&host, || {}).expect("attach");
+        assert!(store.drain_mailbox());
+        assert_eq!(store.items().len(), 2);
+        assert!(store.has_more());
+
+        store.detach_and_clear();
+        assert!(store.items().is_empty());
+        assert!(!store.has_more());
+        assert!(!store.is_loading());
     }
 }

@@ -202,6 +202,14 @@ impl MainEventBridge {
     }
 }
 
+fn reclaim_allocator_memory() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint with no pointer arguments.
+    unsafe {
+        let _ = libc::malloc_trim(0);
+    }
+}
+
 thread_local! {
     static ACTIVE_MAIN_WINDOW: RefCell<Option<Weak<MainWindowController>>> = const { RefCell::new(None) };
 }
@@ -261,6 +269,7 @@ pub struct MainWindowController {
     pub cli_installing: Cell<bool>,
 
     // UI transient state
+    has_rendered_ui: Cell<bool>,
     pub always_on_top: Cell<bool>,
     pub proxy_expanded: Cell<bool>,
     pub changelog_expanded: Cell<bool>,
@@ -554,6 +563,7 @@ impl MainWindowController {
             height_commit_debounce: RefCell::new(None),
             pending_search_height: Cell::new(None),
             previewing_search_height: Cell::new(false),
+            has_rendered_ui: Cell::new(false),
         });
 
         ACTIVE_MAIN_WINDOW.with(|slot| {
@@ -562,7 +572,6 @@ impl MainWindowController {
 
         controller.wire_window_events();
         controller.wire_drop_target();
-        controller.render_all();
         controller
     }
 
@@ -572,6 +581,7 @@ impl MainWindowController {
             let ctrl = self.clone();
             self.window.connect_close_request(move |_| {
                 ctrl.on_window_hidden();
+                ctrl.teardown_hidden_ui();
                 ctrl.window.set_visible(false);
                 (ctrl.callbacks.on_hidden)();
                 glib::Propagation::Stop
@@ -795,6 +805,9 @@ impl MainWindowController {
             self.start_pairing_code_session(MainWindowTrigger::System);
         }
 
+        if !self.has_rendered_ui.get() {
+            self.render_all();
+        }
         self.window.set_visible(true);
         self.window.present();
         if self.always_on_top.get() {
@@ -961,8 +974,35 @@ impl MainWindowController {
         }
     }
 
+    /// Returns true when the Main Window is hidden and has no mounted page UI, so background
+    /// store events skip building GTK widget trees until the window is presented.
+    fn should_skip_background_render(&self) -> bool {
+        !self.window.is_visible() && !self.has_rendered_ui.get()
+    }
+
+    /// Unmounts the rendered sidebar/content widget trees and reclaims freed allocator pages
+    /// when the Main Window closes/hides so QR surfaces and settings pages do not stay resident.
+    fn teardown_hidden_ui(&self) {
+        self.active_storage_stats_table.borrow_mut().take();
+        self.active_storage_counters.borrow_mut().take();
+        self.active_network_counters.borrow_mut().take();
+        self.active_mcp_page.borrow_mut().take();
+        self.active_notification_center.borrow_mut().take();
+        self.active_pairing_code_view.borrow_mut().take();
+        self.active_transfer_bottom_bar.borrow_mut().take();
+        self.active_export_chips.borrow_mut().take();
+        clear_box(&self.content_container);
+        clear_box(&self.content_bottom_bar_host);
+        self.content_bottom_bar_host.set_visible(false);
+        clear_box(&self.sidebar_box);
+        clear_box(&self.decoration_bar);
+        self.has_rendered_ui.set(false);
+        reclaim_allocator_memory();
+    }
+
     pub fn hide_window(&self) {
         self.on_window_hidden();
+        self.teardown_hidden_ui();
         self.window.set_visible(false);
         (self.callbacks.on_hidden)();
     }
@@ -1198,18 +1238,27 @@ impl MainWindowController {
     }
 
     pub fn on_network_interfaces_updated(self: &Rc<Self>) {
+        if self.should_skip_background_render() {
+            return;
+        }
         if self.router.borrow().current_route() == MainWindowRoute::NetworkSettings {
             self.render_content();
         }
     }
 
     pub fn on_shortcuts_updated(self: &Rc<Self>) {
+        if self.should_skip_background_render() {
+            return;
+        }
         if self.router.borrow().current_route() == MainWindowRoute::ShortcutKeys {
             self.render_content();
         }
     }
 
     pub fn on_saved_notifications_updated(self: &Rc<Self>) {
+        if self.should_skip_background_render() {
+            return;
+        }
         self.render_decoration_bar();
         if self.router.borrow().current_route() == MainWindowRoute::NotificationCenter {
             if !self.sync_notification_relative_times_in_place() {
@@ -1229,6 +1278,9 @@ impl MainWindowController {
         );
         if should_dismiss_consent {
             self.close_app_modal();
+        }
+        if self.should_skip_background_render() {
+            return;
         }
         if self.router.borrow().current_route() == MainWindowRoute::Plugins {
             self.render_content();
@@ -1262,6 +1314,10 @@ impl MainWindowController {
         // without hijacking navigation to `PairingCode` (1:1 macOS/Windows).
         if outcome.should_wake_window {
             self.present_current_route_for_system_wake();
+        }
+
+        if self.should_skip_background_render() {
+            return;
         }
 
         self.render_devices_modal();
@@ -1377,12 +1433,15 @@ impl MainWindowController {
         }
         self.window.set_visible(false);
         self.on_window_hidden();
+        self.teardown_hidden_ui();
         (self.callbacks.on_hidden)();
         true
     }
 
     pub fn set_first_launch_completed(self: &Rc<Self>, completed: bool) {
-        if self.first_launch_completed.replace(completed) != completed {
+        if self.first_launch_completed.replace(completed) != completed
+            && !self.should_skip_background_render()
+        {
             self.render_sidebar();
         }
     }
@@ -1395,6 +1454,9 @@ impl MainWindowController {
             .borrow_mut()
             .export_state_mut()
             .sync_default_limit_if_unset(snapshot.max_sync_file_size_mib);
+        if self.should_skip_background_render() {
+            return;
+        }
         if prev.as_ref().is_none_or(|p| {
             p.show_changelog_badge != snapshot.show_changelog_badge
                 || p.show_tutorial != snapshot.show_tutorial
@@ -1465,10 +1527,16 @@ impl MainWindowController {
 
     pub fn on_theme_updated(self: &Rc<Self>, palette: ThemePalette) {
         self.palette.set(palette);
+        if self.should_skip_background_render() {
+            return;
+        }
         self.render_all();
     }
 
     pub fn on_locale_updated(self: &Rc<Self>) {
+        if self.should_skip_background_render() {
+            return;
+        }
         self.render_all();
     }
 
@@ -1522,6 +1590,9 @@ impl MainWindowController {
     /// Refreshes the sidebar indicator and ChangeLog update banner when [`UpdateCheckStore`]
     /// records a changed release evaluation.
     pub fn on_latest_update_changed(self: &Rc<Self>) {
+        if self.should_skip_background_render() {
+            return;
+        }
         self.render_sidebar();
         if self.router.borrow().current_route() == MainWindowRoute::ChangeLog {
             self.render_content();
@@ -2248,6 +2319,7 @@ impl MainWindowController {
     // ========================================================================
 
     pub fn render_all(self: &Rc<Self>) {
+        self.has_rendered_ui.set(true);
         let active_sidebar_btn = self.render_sidebar();
         self.render_decoration_bar();
         self.render_content();

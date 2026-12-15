@@ -23,9 +23,23 @@ use crosspaste_ui_core::{
 };
 use gtk4::cairo;
 use gtk4::gdk;
+use gtk4::gdk_pixbuf;
 use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
+
+/// Maximum source-app icon textures cached for Quick Paste Panel rows (48×48 downscaled).
+const MAX_PASTE_PANEL_ICON_CACHE: usize = 64;
+/// Target decode dimension (2× Retina for 24×24 panel row icons).
+const PASTE_PANEL_ICON_DECODE_PX: i32 = 48;
+
+fn reclaim_allocator_memory() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint with no pointer arguments.
+    unsafe {
+        let _ = libc::malloc_trim(0);
+    }
+}
 
 use crate::color::ArgbColor;
 use crate::controllers::paste_action::{
@@ -160,6 +174,7 @@ pub struct PastePanelController {
     queue: Arc<PanelEventQueue>,
     highlighted_id: Cell<Option<i64>>,
     source_icon_cache: RefCell<HashMap<String, Option<gdk::Texture>>>,
+    source_icon_order: RefCell<VecDeque<String>>,
 
     // Fullscreen suppression polling timer (X11 `_NET_WM_STATE_FULLSCREEN` + Wayland toplevel/IPC, 500 ms)
     fullscreen_poll_source: RefCell<Option<glib::SourceId>>,
@@ -199,6 +214,7 @@ impl PastePanelController {
             queue: PanelEventQueue::new(),
             highlighted_id: Cell::new(None),
             source_icon_cache: RefCell::new(HashMap::new()),
+            source_icon_order: RefCell::new(VecDeque::new()),
             fullscreen_poll_source: RefCell::new(None),
             fullscreen_check_in_flight: Arc::new(AtomicBool::new(false)),
             wayland_fullscreen_unsupported: Cell::new(false),
@@ -242,6 +258,7 @@ impl PastePanelController {
             self.stop_fullscreen_polling();
             self.hide_menu();
             self.hide_panel();
+            self.clear_hidden_panel_state();
             if let Some(btn) = self.button_window.borrow().as_ref() {
                 btn.set_visible(false);
             }
@@ -1229,11 +1246,35 @@ impl PastePanelController {
         if !was_open {
             return;
         }
-        self.detach_history();
+        self.clear_hidden_panel_state();
         self.update_button_opacity();
         if let Some(win) = self.panel_window.borrow().as_ref() {
             win.set_visible(false);
         }
+    }
+
+    fn clear_hidden_panel_state(&self) {
+        if let Some(src) = self.scrollbar_linger_source.borrow_mut().take() {
+            src.remove();
+        }
+        self.highlighted_id.set(None);
+        self.store.borrow_mut().detach_and_clear();
+        if let Some(list_box) = self.panel_list_box.borrow().as_ref() {
+            while let Some(child) = list_box.first_child() {
+                list_box.remove(&child);
+            }
+        }
+        {
+            let mut cache = self.source_icon_cache.borrow_mut();
+            cache.clear();
+            cache.shrink_to_fit();
+        }
+        {
+            let mut order = self.source_icon_order.borrow_mut();
+            order.clear();
+            order.shrink_to_fit();
+        }
+        reclaim_allocator_memory();
     }
 
     fn reposition_panel(&self) {
@@ -1461,10 +1502,12 @@ impl PastePanelController {
 
             row_btn.set_child(Some(&row_box));
 
-            let ctrl = self.clone();
+            let ctrl_weak = Rc::downgrade(self);
             let paste_id = card.id;
             row_btn.connect_clicked(move |_| {
-                ctrl.on_row_clicked(paste_id);
+                if let Some(ctrl) = ctrl_weak.upgrade() {
+                    ctrl.on_row_clicked(paste_id);
+                }
             });
 
             list_box.append(&row_btn);
@@ -1501,10 +1544,28 @@ impl PastePanelController {
         if let Some(cached) = self.source_icon_cache.borrow().get(path) {
             return cached.clone();
         }
-        let loaded = gdk::Texture::from_filename(path).ok();
-        self.source_icon_cache
-            .borrow_mut()
-            .insert(path.to_owned(), loaded.clone());
+        let loaded = gdk_pixbuf::Pixbuf::from_file_at_scale(
+            path,
+            PASTE_PANEL_ICON_DECODE_PX,
+            PASTE_PANEL_ICON_DECODE_PX,
+            true,
+        )
+        .ok()
+        .map(|pixbuf| gdk::Texture::for_pixbuf(&pixbuf))
+        .or_else(|| gdk::Texture::from_filename(path).ok());
+
+        let mut cache = self.source_icon_cache.borrow_mut();
+        let mut order = self.source_icon_order.borrow_mut();
+        if !cache.contains_key(path) {
+            while cache.len() >= MAX_PASTE_PANEL_ICON_CACHE {
+                let Some(oldest) = order.pop_front() else {
+                    break;
+                };
+                cache.remove(&oldest);
+            }
+            order.push_back(path.to_owned());
+        }
+        cache.insert(path.to_owned(), loaded.clone());
         loaded
     }
 
