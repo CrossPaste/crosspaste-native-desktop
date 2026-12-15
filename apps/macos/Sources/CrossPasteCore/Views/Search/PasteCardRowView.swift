@@ -947,25 +947,37 @@ public struct PasteCardRowView: View {
             }
 
             if let videoPath = singleVideoFilePath {
-                if VideoThumbnailCache.shared.cachedThumbnail(forPath: videoPath) == nil {
-                    let expectedPath = videoPath
-                    let maxPx = max(metrics.cardSize * max(displayScale, 1.0), 400)
-                    detailRequestTracker.track(
-                        VideoThumbnailCache.shared.loadThumbnail(path: expectedPath, maxPixelSize: maxPx) { image in
-                            guard detailRequestTracker.isOnScreen,
-                                  singleVideoFilePath == expectedPath,
-                                  image != nil
-                            else { return }
-                            videoThumbnailRevision &+= 1
-                        }
-                    )
-                }
+                loadVideoThumbnailIfNeeded(forPath: videoPath)
             }
 
         case .text, .color, .url, .unknown:
             if imageMetadataEntry != nil { imageMetadataEntry = nil }
             if fileMetadataEntry != nil { fileMetadataEntry = nil }
         }
+    }
+
+    @MainActor
+    private func loadVideoThumbnailIfNeeded(
+        forPath videoPath: String,
+        triggerRefreshIfCached: Bool = false
+    ) {
+        if VideoThumbnailCache.shared.cachedThumbnail(forPath: videoPath) != nil {
+            if triggerRefreshIfCached {
+                videoThumbnailRevision &+= 1
+            }
+            return
+        }
+        let expectedPath = videoPath
+        let maxPx = max(metrics.cardSize * max(displayScale, 1.0), 400)
+        detailRequestTracker.track(
+            VideoThumbnailCache.shared.loadThumbnail(path: expectedPath, maxPixelSize: maxPx) { image in
+                guard detailRequestTracker.isOnScreen,
+                      singleVideoFilePath == expectedPath,
+                      image != nil
+                else { return }
+                videoThumbnailRevision &+= 1
+            }
+        )
     }
 
     public var body: some View {
@@ -1979,7 +1991,10 @@ public struct PasteCardRowView: View {
                         videoPath: videoPath,
                         thumbnail: videoThumb,
                         containerSize: previewSize,
-                        strategy: .default
+                        strategy: .default,
+                        onRequestLoadThumbnail: forDragSnapshot ? nil : {
+                            loadVideoThumbnailIfNeeded(forPath: videoPath, triggerRefreshIfCached: true)
+                        }
                     )
                 } else {
                     NativeMultiFileIconView(

@@ -1114,6 +1114,49 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
     }
 
     @MainActor
+    func testVideoFilePreviewViewReloadsWhenThumbnailIsEvictedWhileVisible() {
+        _ = NSApplication.shared
+        let dummyThumb = NSImage(size: NSSize(width: 64, height: 64))
+        var requestCount = 0
+
+        let host = NSHostingView(
+            rootView: VideoFilePreviewView(
+                videoPath: "/tmp/sample.mp4",
+                thumbnail: dummyThumb,
+                containerSize: CGSize(width: 200, height: 140),
+                onRequestLoadThumbnail: { requestCount += 1 }
+            )
+        )
+        host.frame = NSRect(x: 0, y: 0, width: 200, height: 140)
+        let window = NSWindow(
+            contentRect: host.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(requestCount, 0, "Cached thumbnail should not trigger redundant reload")
+
+        // Simulate cache eviction while card stays visible on screen: thumbnail drops to nil.
+        host.rootView = VideoFilePreviewView(
+            videoPath: "/tmp/sample.mp4",
+            thumbnail: nil,
+            containerSize: CGSize(width: 200, height: 140),
+            onRequestLoadThumbnail: { requestCount += 1 }
+        )
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(
+            requestCount,
+            1,
+            "Visible video card must automatically request thumbnail reload after cache eviction"
+        )
+    }
+
+    @MainActor
     func testIconColorExtractorCapsCacheEntriesAndSupportsTrim() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("crosspaste-colorcap-\(UUID().uuidString)", isDirectory: true)

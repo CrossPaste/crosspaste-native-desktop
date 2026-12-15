@@ -908,17 +908,20 @@ public struct VideoFilePreviewView: View {
     public let thumbnail: NSImage?
     public let containerSize: CGSize
     public let strategy: SmartImageDisplayStrategy
+    public let onRequestLoadThumbnail: (() -> Void)?
 
     public init(
         videoPath: String,
         thumbnail: NSImage?,
         containerSize: CGSize,
-        strategy: SmartImageDisplayStrategy = .default
+        strategy: SmartImageDisplayStrategy = .default,
+        onRequestLoadThumbnail: (() -> Void)? = nil
     ) {
         self.videoPath = videoPath
         self.thumbnail = thumbnail
         self.containerSize = containerSize
         self.strategy = strategy
+        self.onRequestLoadThumbnail = onRequestLoadThumbnail
     }
 
     public var body: some View {
@@ -936,6 +939,9 @@ public struct VideoFilePreviewView: View {
                     fileCount: 1,
                     size: CrossPasteUISize.massive
                 )
+                .task(id: videoPath) {
+                    onRequestLoadThumbnail?()
+                }
             }
 
             ZStack {

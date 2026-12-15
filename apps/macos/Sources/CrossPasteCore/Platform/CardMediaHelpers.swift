@@ -892,9 +892,9 @@ public final class VideoThumbnailCache: @unchecked Sendable {
         return q
     }()
 
-    public init() {
-        cache.countLimit = 12
-        cache.totalCostLimit = 4 * 1024 * 1024
+    public init(countLimit: Int = 24, totalCostLimit: Int = 12 * 1024 * 1024) {
+        cache.countLimit = max(countLimit, 1)
+        cache.totalCostLimit = max(totalCostLimit, 1)
     }
 
     public func trim() {

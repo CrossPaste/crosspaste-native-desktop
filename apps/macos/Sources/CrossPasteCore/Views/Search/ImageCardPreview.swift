@@ -949,6 +949,10 @@ public struct AnimatedImageSidePreviewView: View {
                 }
             }
         }
+        .onDisappear {
+            frameState = .loading
+            decoder = nil
+        }
     }
 }
 
