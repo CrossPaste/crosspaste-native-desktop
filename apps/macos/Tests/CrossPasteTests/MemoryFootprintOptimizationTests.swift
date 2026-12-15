@@ -867,4 +867,98 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
     func testMemoryPressureReleaserRunsSafely() {
         MemoryPressureReleaser.relieveIdleMemory(deferAfterFlush: false)
     }
+
+    @MainActor
+    func testImageCacheCancellationSkipsQueuedDecodesAndPreservesSharedSingleflight() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-image-cancel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Generate several large PNGs so the 4-worker decode queue backs up long enough for
+        // queued operations to be cancelled before starting.
+        let largeImageData = try makeSolidPNGData(width: 1200, height: 1200)
+        var largeURLs: [URL] = []
+        for idx in 0 ..< 24 {
+            let url = tempDir.appendingPathComponent("large_\(idx).png")
+            try largeImageData.write(to: url)
+            largeURLs.append(url)
+        }
+        let targetURL = tempDir.appendingPathComponent("visible_small.png")
+        try makeSolidPNGData(width: 64, height: 64).write(to: targetURL)
+
+        // 1. Synchronously enqueue 24 large decodes on the 4-worker OperationQueue, then revoke all
+        // 24 tokens immediately so queued (unstarted) operations are cancelled before running.
+        let cache = ImageCache()
+        let tokens = largeURLs.compactMap { url in
+            cache.loadImage(path: url.path, maxPixelSize: 256, transform: .none) { _ in }
+        }
+        XCTAssertEqual(tokens.count, largeURLs.count)
+        for token in tokens {
+            token.cancel()
+        }
+
+        let visibleImage = await cache.loadImage(path: targetURL.path, maxPixelSize: 64, transform: .none)
+        XCTAssertNotNil(visibleImage)
+        XCTAssertLessThan(
+            cache.decodeCount,
+            largeURLs.count,
+            "Cancelling queued offscreen tokens must skip unstarted decodes in the bounded queue"
+        )
+
+        // 2. Async SwiftUI `.task` cancellation path: cancelling a Task waiting on `loadImage` must
+        // resume cleanly with nil without hanging.
+        let asyncCache = ImageCache()
+        let asyncTask = Task {
+            await asyncCache.loadImage(path: largeURLs[0].path, maxPixelSize: 256, transform: .none)
+        }
+        asyncTask.cancel()
+        let cancelledResult = await asyncTask.value
+        XCTAssertNil(cancelledResult)
+
+        // 3. Singleflight preservation: cancelling one of two waiters on the same cache key must NOT
+        // cancel the shared decode for the remaining active waiter.
+        let sharedURL = tempDir.appendingPathComponent("shared.png")
+        try largeImageData.write(to: sharedURL)
+        let sharedCache = ImageCache()
+
+        let expSecondWaiter = expectation(description: "remaining waiter receives decoded image")
+        var secondResult: NSImage?
+        let token1 = sharedCache.loadImage(path: sharedURL.path, maxPixelSize: 128, transform: .none) { _ in }
+        let token2 = sharedCache.loadImage(path: sharedURL.path, maxPixelSize: 128, transform: .none) { img in
+            secondResult = img
+            expSecondWaiter.fulfill()
+        }
+        XCTAssertNotNil(token1)
+        XCTAssertNotNil(token2)
+        token1?.cancel()
+
+        await fulfillment(of: [expSecondWaiter], timeout: 5.0)
+        XCTAssertNotNil(secondResult, "Cancelling one waiter must not cancel a shared singleflight decode")
+        XCTAssertEqual(sharedCache.decodeCount, 1)
+    }
+
+    private func makeSolidPNGData(width: Int, height: Int) throws -> Data {
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: width,
+            pixelsHigh: height,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: width * 4,
+            bitsPerPixel: 32
+        ) else {
+            throw NSError(domain: "MemoryFootprintOptimizationTests", code: 1)
+        }
+        if let bytes = rep.bitmapData {
+            memset(bytes, 0x80, width * height * 4)
+        }
+        guard let data = rep.representation(using: .png, properties: [:]) else {
+            throw NSError(domain: "MemoryFootprintOptimizationTests", code: 2)
+        }
+        return data
+    }
 }

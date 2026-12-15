@@ -22,6 +22,75 @@ public enum MemoryPressureReleaser {
     }
 }
 
+/// Handle for revoking an individual waiter from a pending `ImageCache` decode request.
+public final class ImageLoadToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelAction: (() -> Void)?
+
+    init(cancelAction: @escaping () -> Void) {
+        self.cancelAction = cancelAction
+    }
+
+    public func cancel() {
+        lock.lock()
+        let action = cancelAction
+        cancelAction = nil
+        lock.unlock()
+        action?()
+    }
+}
+
+private final class AsyncLoadCancellationState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isCancelled = false
+    private var token: ImageLoadToken?
+    private var continuation: CheckedContinuation<NSImage?, Never>?
+
+    func attach(continuation: CheckedContinuation<NSImage?, Never>) -> Bool {
+        lock.lock()
+        if isCancelled {
+            lock.unlock()
+            continuation.resume(returning: nil)
+            return false
+        }
+        self.continuation = continuation
+        lock.unlock()
+        return true
+    }
+
+    func setToken(_ token: ImageLoadToken) {
+        lock.lock()
+        if isCancelled {
+            lock.unlock()
+            token.cancel()
+            return
+        }
+        self.token = token
+        lock.unlock()
+    }
+
+    func resume(with image: NSImage?) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        token = nil
+        lock.unlock()
+        cont?.resume(returning: image)
+    }
+
+    func cancel() {
+        lock.lock()
+        isCancelled = true
+        let tok = token
+        token = nil
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        tok?.cancel()
+        cont?.resume(returning: nil)
+    }
+}
+
 /// Lightweight in-memory image cache that decodes thumbnails and source app icons off the main thread.
 ///
 /// Transformed source app icons (`.sideCardCrop` / `.alphaTrim`) are stored in a dedicated cache
@@ -31,12 +100,22 @@ public enum MemoryPressureReleaser {
 public final class ImageCache: @unchecked Sendable {
     public static let shared = ImageCache()
 
+    private final class InFlightRequest {
+        let operation: BlockOperation
+        var waiters: [UUID: @MainActor (NSImage?) -> Void]
+
+        init(operation: BlockOperation, waiters: [UUID: @MainActor (NSImage?) -> Void]) {
+            self.operation = operation
+            self.waiters = waiters
+        }
+    }
+
     private let thumbnailCache = NSCache<NSString, NSImage>()
     private let lock = NSLock()
     private var sourceIconCache: [String: NSImage] = [:]
     private var sourceIconOrder: [String] = []
     private let maxSourceIconEntries: Int
-    private var inFlight: [String: [@MainActor (NSImage?) -> Void]] = [:]
+    private var inFlight: [String: InFlightRequest] = [:]
     private var _decodeCount: Int = 0
 
     public static let maxConcurrentImageDecodes: Int = 4
@@ -104,18 +183,56 @@ public final class ImageCache: @unchecked Sendable {
         return sourceIconCache[key]
     }
 
+    /// Loads and caches an image asynchronously, automatically revoking this waiter if the
+    /// enclosing Swift concurrency `Task` is cancelled (cancelling the queued decode operation
+    /// when no other waiters remain for the same cache key).
+    public func loadImage(
+        path: String,
+        maxPixelSize: Int,
+        transform: SourceIconTransform = .none
+    ) async -> NSImage? {
+        if let existing = cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
+            return existing
+        }
+        if Task.isCancelled {
+            return nil
+        }
+
+        let cancellationState = AsyncLoadCancellationState()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard cancellationState.attach(continuation: continuation) else {
+                    return
+                }
+                let token = loadImage(
+                    path: path,
+                    maxPixelSize: maxPixelSize,
+                    transform: transform
+                ) { image in
+                    cancellationState.resume(with: image)
+                }
+                if let token {
+                    cancellationState.setToken(token)
+                }
+            }
+        } onCancel: {
+            cancellationState.cancel()
+        }
+    }
+
+    @discardableResult
     public func loadImage(
         path: String,
         maxPixelSize: Int,
         transform: SourceIconTransform = .none,
         completion: @escaping @MainActor (NSImage?) -> Void
-    ) {
+    ) -> ImageLoadToken? {
         let key = cacheKey(path: path, maxPixelSize: maxPixelSize, transform: transform)
         if let existing = cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
             Task { @MainActor in
                 completion(existing)
             }
-            return
+            return nil
         }
 
         // Coalesce concurrent requests for the same key so identical icons are never decoded or
@@ -126,18 +243,23 @@ public final class ImageCache: @unchecked Sendable {
             Task { @MainActor in
                 completion(existing)
             }
-            return
+            return nil
         }
-        if inFlight[key] != nil {
-            inFlight[key]?.append(completion)
+        let waiterId = UUID()
+        if let existingRequest = inFlight[key] {
+            existingRequest.waiters[waiterId] = completion
             lock.unlock()
-            return
+            return ImageLoadToken { [weak self] in
+                self?.cancelWaiter(key: key, waiterId: waiterId)
+            }
         }
-        inFlight[key] = [completion]
-        lock.unlock()
 
-        decodeQueue.addOperation { [weak self] in
-            guard let self else { return }
+        let operation = BlockOperation()
+        operation.addExecutionBlock { [weak self, weak operation] in
+            guard let self, let operation, !operation.isCancelled else {
+                self?.removeCancelledRequestIfMatching(key: key, operation: operation)
+                return
+            }
             let decoded = Self.decodeThumbnail(atPath: path, maxPixelSize: maxPixelSize, transform: transform)
 
             self.lock.lock()
@@ -160,15 +282,59 @@ public final class ImageCache: @unchecked Sendable {
                     self.sourceIconCache[key] = decoded
                 }
             }
-            let callbacks = self.inFlight.removeValue(forKey: key) ?? []
+            let callbacks: [@MainActor (NSImage?) -> Void]
+            if self.inFlight[key]?.operation === operation,
+               let finished = self.inFlight.removeValue(forKey: key)
+            {
+                callbacks = Array(finished.waiters.values)
+            } else {
+                callbacks = []
+            }
             self.lock.unlock()
 
+            guard !callbacks.isEmpty else { return }
             Task { @MainActor in
                 for callback in callbacks {
                     callback(decoded)
                 }
             }
         }
+
+        inFlight[key] = InFlightRequest(operation: operation, waiters: [waiterId: completion])
+        lock.unlock()
+
+        decodeQueue.addOperation(operation)
+        return ImageLoadToken { [weak self] in
+            self?.cancelWaiter(key: key, waiterId: waiterId)
+        }
+    }
+
+    private func cancelWaiter(key: String, waiterId: UUID) {
+        lock.lock()
+        guard let request = inFlight[key] else {
+            lock.unlock()
+            return
+        }
+        request.waiters.removeValue(forKey: waiterId)
+        let operationToCancel: BlockOperation?
+        if request.waiters.isEmpty {
+            inFlight.removeValue(forKey: key)
+            operationToCancel = request.operation
+        } else {
+            operationToCancel = nil
+        }
+        lock.unlock()
+
+        operationToCancel?.cancel()
+    }
+
+    private func removeCancelledRequestIfMatching(key: String, operation: BlockOperation?) {
+        guard let operation else { return }
+        lock.lock()
+        if inFlight[key]?.operation === operation {
+            inFlight.removeValue(forKey: key)
+        }
+        lock.unlock()
     }
 
     private func cacheKey(path: String, maxPixelSize: Int, transform: SourceIconTransform) -> String {
@@ -355,18 +521,23 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
                 let expectedPath = path
                 let expectedSize = maxPixelSize
                 let expectedTransform = transform
-                ImageCache.shared.loadImage(
+                let image = await ImageCache.shared.loadImage(
                     path: expectedPath,
                     maxPixelSize: expectedSize,
                     transform: expectedTransform
-                ) { image in
-                    guard path == expectedPath && maxPixelSize == expectedSize && transform == expectedTransform else { return }
-                    if let image {
-                        onImageResolved?(image)
-                        state = .loaded(image)
-                    } else {
-                        state = .failed
-                    }
+                )
+                guard !Task.isCancelled,
+                      path == expectedPath,
+                      maxPixelSize == expectedSize,
+                      transform == expectedTransform
+                else {
+                    return
+                }
+                if let image {
+                    onImageResolved?(image)
+                    state = .loaded(image)
+                } else {
+                    state = .failed
                 }
             }
         }

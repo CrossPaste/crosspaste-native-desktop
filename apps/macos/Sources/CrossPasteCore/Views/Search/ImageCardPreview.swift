@@ -688,17 +688,21 @@ public struct StaticImageSidePreviewView: View {
                 state = .loading
                 let expectedPath = path
                 let expectedSize = requestedPixels
-                ImageCache.shared.loadImage(
+                let image = await ImageCache.shared.loadImage(
                     path: expectedPath,
                     maxPixelSize: expectedSize
-                ) { image in
-                    guard path == expectedPath && maxPixelSize == expectedSize else { return }
-                    if let image {
-                        onImageResolved?(image)
-                        state = .loaded(image)
-                    } else {
-                        state = .failed
-                    }
+                )
+                guard !Task.isCancelled,
+                      path == expectedPath,
+                      maxPixelSize == expectedSize
+                else {
+                    return
+                }
+                if let image {
+                    onImageResolved?(image)
+                    state = .loaded(image)
+                } else {
+                    state = .failed
                 }
             }
         }
