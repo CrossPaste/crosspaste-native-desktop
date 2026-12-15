@@ -750,10 +750,11 @@ public struct PasteCardRowView: View {
         )
     }
 
+    /// Preloads multi-file / multi-image drag URLs immediately on card appearance (before any
+    /// fast-scroll decode deferral) so grabbing a newly visible multi-item card right after a fling
+    /// delivers every file URL instead of falling back to the primary item.
     @MainActor
-    private func coordinateCardAsyncLoads() {
-        // 1) Multi-file drag URLs (deduplicated per on-screen appearance and once complete;
-        // empty or partial preloads reset on disappear so reappearing cards retry).
+    private func preloadMultiFileDragURLsIfNeeded() {
         if (card.kind == .file || card.kind == .image), (card.fileCount ?? 1) > 1 {
             let expectedCount = Int(card.fileCount ?? 1)
             let dragKey = "\(card.id)#\(expectedCount)"
@@ -781,7 +782,7 @@ public struct PasteCardRowView: View {
                             detailRequestTracker.lastMultiFileDragKey = nil
                         } else if shouldRetryNow {
                             detailRequestTracker.lastMultiFileDragKey = nil
-                            coordinateCardAsyncLoads()
+                            preloadMultiFileDragURLsIfNeeded()
                         }
                     }
                 }
@@ -795,8 +796,11 @@ public struct PasteCardRowView: View {
                 cachedMultiFileURLs = []
             }
         }
+    }
 
-        // 2) Source app icon dominant color
+    @MainActor
+    private func coordinateCardAsyncLoads() {
+        // 1) Source app icon dominant color
         if let iconPath = card.sourceIconPath {
             if let cached = IconColorExtractor.shared.cachedColorArgb(forPath: iconPath) {
                 if cached == nil && extractedHeaderArgb != nil {
@@ -1093,6 +1097,7 @@ public struct PasteCardRowView: View {
             if wasOffScreen, detailRequestTracker.inFlightMultiFileDragKey != nil {
                 detailRequestTracker.reappearedDuringInFlight = true
             }
+            preloadMultiFileDragURLsIfNeeded()
             guard await (scrollActivity?.waitUntilReadyToLoad() ?? true), !Task.isCancelled else {
                 return
             }

@@ -622,16 +622,35 @@ public final class ImageCache: @unchecked Sendable {
         let scale = CGFloat(maxPixelSize) / CGFloat(maxEdge)
         let targetW = max(1, Int((CGFloat(cgImage.width) * scale).rounded()))
         let targetH = max(1, Int((CGFloat(cgImage.height) * scale).rounded()))
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
+        let fallbackSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let preferredSpace: CGColorSpace = {
+            if let sourceSpace = cgImage.colorSpace,
+               sourceSpace.model == .rgb,
+               sourceSpace.supportsOutput
+            {
+                return sourceSpace
+            }
+            return fallbackSpace
+        }()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        let ctx = CGContext(
             data: nil,
             width: targetW,
             height: targetH,
             bitsPerComponent: 8,
             bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
+            space: preferredSpace,
+            bitmapInfo: bitmapInfo
+        ) ?? CGContext(
+            data: nil,
+            width: targetW,
+            height: targetH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: fallbackSpace,
+            bitmapInfo: bitmapInfo
+        )
+        guard let ctx else {
             return cgImage
         }
         ctx.interpolationQuality = .high
