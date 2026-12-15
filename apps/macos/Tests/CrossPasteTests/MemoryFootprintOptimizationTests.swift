@@ -1055,33 +1055,62 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
     }
 
     @MainActor
-    func testCardScrollActivityTrackerDefersDuringFastFlingAndSkipsCancelledCards() async throws {
-        let tracker = CardScrollActivityTracker(
-            fastVelocityThresholdPtPerSec: 1000,
-            idleSettleWindowNs: 120_000_000,
-            pollSliceNs: 30_000_000
-        )
-
-        // Idle tracker returns immediately without suspending.
-        let idleReady = await tracker.waitUntilReadyToLoad()
-        XCTAssertTrue(idleReady)
-
-        // Simulate rapid scroll (> 5000 pt/s).
-        let now = DispatchTime.now().uptimeNanoseconds
-        tracker.recordScrollOffset(0, nowNs: now)
-        tracker.recordScrollOffset(400, nowNs: now + 20_000_000)
-        XCTAssertTrue(tracker.isFastScrolling(nowNs: now + 30_000_000))
-
-        // Task cancelled mid-fling returns false without proceeding to decode.
-        let cancelledTask = Task { @MainActor in
-            await tracker.waitUntilReadyToLoad()
+    func testRichTextPreviewCacheClampsLargeHtmlAndIgnoresPostTrimCompletions() async throws {
+        // 60 lines of multi-span syntax-highlighted HTML (~15 KiB) should be clamped to card
+        // preview bounds off the main thread instead of materializing hundreds of AttributedString runs.
+        var html = "<div>"
+        for line in 0 ..< 60 {
+            html += "<p><span style=\"color:#569cd6;\">func</span> line_\(line)_payload_text()</p>"
         }
-        cancelledTask.cancel()
-        let result = await cancelledTask.value
-        XCTAssertFalse(result)
+        html += "</div>"
 
-        // Once the idle settle window passes, scrolling is no longer fast and loads proceed.
-        XCTAssertFalse(tracker.isFastScrolling(nowNs: now + 200_000_000))
+        let cache = RichTextPreviewCache()
+        let loaded = expectation(description: "Clamped HTML preview loaded")
+        cache.loadAttributedString(
+            cacheKey: "clamped-html",
+            html: html,
+            rtf: nil,
+            fontSize: 14,
+            defaultTextColorArgb: Int32(bitPattern: 0xFF11_1111)
+        ) { attributed in
+            guard let attributed else {
+                XCTFail("Expected non-nil clamped HTML preview")
+                loaded.fulfill()
+                return
+            }
+            let lines = attributed.string.components(separatedBy: "\n")
+            XCTAssertLessThanOrEqual(lines.count, RichTextPreviewCache.maxHtmlPreviewParagraphs)
+            XCTAssertLessThanOrEqual(attributed.string.count, RichTextPreviewCache.maxHtmlPreviewChars)
+            XCTAssertTrue(attributed.string.contains("line_0_payload_text"))
+            XCTAssertFalse(attributed.string.contains("line_59_payload_text"))
+            XCTAssertNotNil(cache.cachedAttributedString(key: "clamped-html"))
+            loaded.fulfill()
+        }
+        await fulfillment(of: [loaded], timeout: 5.0)
+
+        // Calling trim() while a load is in flight must prevent stale results from re-populating.
+        cache.loadAttributedString(
+            cacheKey: "post-trim-html",
+            html: html,
+            rtf: nil,
+            fontSize: 14,
+            defaultTextColorArgb: Int32(bitPattern: 0xFF11_1111)
+        ) { _ in }
+        cache.trim()
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertNil(cache.cachedAttributedString(key: "clamped-html"))
+        XCTAssertNil(cache.cachedAttributedString(key: "post-trim-html"))
+        XCTAssertNil(cache.cached(key: "post-trim-html"))
+    }
+
+    func testImageCacheDefaultBudgetsPreventSourceIconThrashing() {
+        XCTAssertGreaterThanOrEqual(
+            ImageCache.defaultMaxSourceIconEntries,
+            96,
+            "Source icon LRU must comfortably hold typical multi-app histories without eviction thrashing"
+        )
+        XCTAssertGreaterThanOrEqual(ImageCache.maxConcurrentImageDecodes, 4)
+        XCTAssertGreaterThanOrEqual(ImageCache.defaultThumbnailCountLimit, 48)
     }
 
     @MainActor
@@ -1183,17 +1212,8 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
     }
 
     @MainActor
-    func testMultiFileDragURLPreloadStartsImmediatelyDuringFastScrollWithoutDeferral() throws {
+    func testMultiFileDragURLPreloadStartsImmediatelyOnCardAppear() throws {
         _ = NSApplication.shared
-        let tracker = CardScrollActivityTracker(
-            fastVelocityThresholdPtPerSec: 1000,
-            idleSettleWindowNs: 2_000_000_000,
-            pollSliceNs: 500_000_000
-        )
-        let now = DispatchTime.now().uptimeNanoseconds
-        tracker.recordScrollOffset(0, nowNs: now)
-        tracker.recordScrollOffset(800, nowNs: now + 10_000_000)
-        XCTAssertTrue(tracker.isFastScrolling(nowNs: now + 20_000_000))
 
         let card = PasteCardViewModel(
             id: 4201,
@@ -1243,7 +1263,6 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
             },
             onDelete: {}
         )
-        .environment(\.cardScrollActivity, tracker)
 
         let host = NSHostingView(rootView: rootView)
         host.frame = NSRect(x: 0, y: 0, width: 300, height: 300)
@@ -1257,13 +1276,11 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
         window.orderFrontRegardless()
         defer { window.orderOut(nil) }
 
-        // Only wait 80 ms — far shorter than the 2s fast-scroll idleSettleWindowNs — to prove
-        // multi-file drag URL preload started immediately without waiting for scroll settle.
         RunLoop.main.run(until: Date().addingTimeInterval(0.08))
         XCTAssertEqual(
             detailLoadCalls,
             1,
-            "Multi-file drag URL preload must start immediately even while fast scrolling is active"
+            "Multi-file drag URL preload must start immediately on card appearance"
         )
     }
 

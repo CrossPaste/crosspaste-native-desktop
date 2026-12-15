@@ -792,12 +792,6 @@ public struct UrlPreviewFallbackIconView: View {
 
 /// 1:1 port of Kotlin `UrlSidePreviewView.kt` OpenGraph preview box using `SmartImageDisplayStrategy`.
 public struct SmartUrlPreviewView: View {
-    private enum LoadState {
-        case loading
-        case loaded(NSImage)
-        case failed
-    }
-
     public let openGraphPath: String?
     public let containerSize: CGSize
     public let displayScale: CGFloat
@@ -806,8 +800,9 @@ public struct SmartUrlPreviewView: View {
     public let preloadedSnapshotImage: NSImage?
     public let onImageResolved: ((NSImage) -> Void)?
 
-    @Environment(\.cardScrollActivity) private var scrollActivity
-    @State private var state: LoadState = .loading
+    /// Cache-backed refresh token: holds zero strong `NSImage` references in `@State` so off-screen
+    /// `LazyHStack` cards never pin evicted bitmaps and never mutate `@State` during `.onDisappear`.
+    @State private var loadRevision: UInt64 = 0
 
     public init(
         openGraphPath: String?,
@@ -853,6 +848,7 @@ public struct SmartUrlPreviewView: View {
     }
 
     public var body: some View {
+        let _ = loadRevision
         ZStack {
             if let path = openGraphPath {
                 let maxPx = decodeMaxPixelSize
@@ -866,52 +862,30 @@ public struct SmartUrlPreviewView: View {
                     let _ = onImageResolved?(cached)
                     renderSmartImage(cached)
                 } else {
-                    Group {
-                        switch state {
-                        case .loading, .failed:
-                            UrlPreviewFallbackIconView()
-                        case let .loaded(image):
-                            let _ = onImageResolved?(image)
-                            renderSmartImage(image)
+                    UrlPreviewFallbackIconView()
+                        .task(id: "\(path)#\(maxPx)") {
+                            if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx) {
+                                onImageResolved?(cached)
+                                loadRevision &+= 1
+                                return
+                            }
+                            let expectedPath = path
+                            let expectedPx = maxPx
+                            let image = await ImageCache.shared.loadImage(
+                                path: expectedPath,
+                                maxPixelSize: expectedPx
+                            )
+                            guard !Task.isCancelled,
+                                  openGraphPath == expectedPath,
+                                  decodeMaxPixelSize == expectedPx
+                            else {
+                                return
+                            }
+                            if let image {
+                                onImageResolved?(image)
+                                loadRevision &+= 1
+                            }
                         }
-                    }
-                    .task(id: "\(path)#\(maxPx)") {
-                        if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx) {
-                            onImageResolved?(cached)
-                            state = .loaded(cached)
-                            return
-                        }
-                        state = .loading
-                        guard await (scrollActivity?.waitUntilReadyToLoad() ?? true) else {
-                            return
-                        }
-                        if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx) {
-                            onImageResolved?(cached)
-                            state = .loaded(cached)
-                            return
-                        }
-                        let expectedPath = path
-                        let expectedPx = maxPx
-                        let image = await ImageCache.shared.loadImage(
-                            path: expectedPath,
-                            maxPixelSize: expectedPx
-                        )
-                        guard !Task.isCancelled,
-                              openGraphPath == expectedPath,
-                              decodeMaxPixelSize == expectedPx
-                        else {
-                            return
-                        }
-                        if let image {
-                            onImageResolved?(image)
-                            state = .loaded(image)
-                        } else {
-                            state = .failed
-                        }
-                    }
-                    .onDisappear {
-                        state = .loading
-                    }
                 }
             } else {
                 UrlPreviewFallbackIconView()

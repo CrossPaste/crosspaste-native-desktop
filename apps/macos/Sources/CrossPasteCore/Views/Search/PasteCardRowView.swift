@@ -548,12 +548,14 @@ public struct PasteCardRowView: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.crossPasteTheme) private var theme
-    @Environment(\.cardScrollActivity) private var scrollActivity
     @State private var extractedHeaderArgb: Int32?
     @State private var editedTitleText: String = ""
     @State private var titleCommitter = TitleEditCommitter()
-    @State private var richAttributedPreviewEntry: (key: String, value: AttributedString)?
-    @State private var videoThumbnailEntry: (path: String, value: NSImage)?
+    /// Lightweight cache-refresh tokens: avoid retaining large `AttributedString` or `NSImage`
+    /// objects inside SwiftUI `@State` so off-screen `LazyHStack` cards never pin evicted payloads
+    /// and never trigger `@State` mutations during `.onDisappear`.
+    @State private var richPreviewRevision: UInt64 = 0
+    @State private var videoThumbnailRevision: UInt64 = 0
     @State private var imageMetadataEntry: (path: String, value: ImageFileMetadata)?
     @State private var fileMetadataEntry: (key: String, value: FileCardMetadata)?
     @State private var cachedMultiFileURLs: [URL] = []
@@ -661,11 +663,9 @@ public struct PasteCardRowView: View {
     }
 
     private var resolvedRichPreview: AttributedString? {
+        let _ = richPreviewRevision
         guard let key = richPreviewCacheKey else { return nil }
-        if let cached = RichTextPreviewCache.shared.cachedAttributedString(key: key) {
-            return cached
-        }
-        return richAttributedPreviewEntry?.key == key ? richAttributedPreviewEntry?.value : nil
+        return RichTextPreviewCache.shared.cachedAttributedString(key: key)
     }
 
     private var resolvedImageMetadata: ImageFileMetadata? {
@@ -704,11 +704,9 @@ public struct PasteCardRowView: View {
     }
 
     private var resolvedVideoThumbnail: NSImage? {
+        let _ = videoThumbnailRevision
         guard let path = singleVideoFilePath else { return nil }
-        if let cached = VideoThumbnailCache.shared.cachedThumbnail(forPath: path) {
-            return cached
-        }
-        return videoThumbnailEntry?.path == path ? videoThumbnailEntry?.value : nil
+        return VideoThumbnailCache.shared.cachedThumbnail(forPath: path)
     }
 
     private struct CardAsyncLoadKey: Equatable {
@@ -830,7 +828,6 @@ public struct PasteCardRowView: View {
         case .html, .rtf:
             if imageMetadataEntry != nil { imageMetadataEntry = nil }
             if fileMetadataEntry != nil { fileMetadataEntry = nil }
-            if videoThumbnailEntry != nil { videoThumbnailEntry = nil }
 
             let resolvedColors = CardColorAccessibility.resolveRichTextColors(
                 richBackgroundArgb: card.richBackgroundArgb,
@@ -854,9 +851,9 @@ public struct PasteCardRowView: View {
                             guard detailRequestTracker.isOnScreen,
                                   card.id == expectedCardId,
                                   richPreviewCacheKey == key,
-                                  let converted = RichTextPreviewCache.shared.cachedAttributedString(key: key)
+                                  RichTextPreviewCache.shared.cachedAttributedString(key: key) != nil
                             else { return }
-                            richAttributedPreviewEntry = (key, converted)
+                            richPreviewRevision &+= 1
                         }
                     )
                 } else if card.kind == .rtf {
@@ -890,9 +887,9 @@ public struct PasteCardRowView: View {
                                         guard detailRequestTracker.isOnScreen,
                                               card.id == expectedCardId,
                                               richPreviewCacheKey == key,
-                                              let converted = RichTextPreviewCache.shared.cachedAttributedString(key: key)
+                                              RichTextPreviewCache.shared.cachedAttributedString(key: key) != nil
                                         else { return }
-                                        richAttributedPreviewEntry = (key, converted)
+                                        richPreviewRevision &+= 1
                                     }
                                 )
                             }
@@ -900,18 +897,13 @@ public struct PasteCardRowView: View {
                     }
                 } else {
                     detailRequestTracker.lastLargeRtfKey = nil
-                    if richAttributedPreviewEntry != nil {
-                        richAttributedPreviewEntry = nil
-                    }
                 }
             } else {
                 detailRequestTracker.lastLargeRtfKey = nil
             }
 
         case .image:
-            if richAttributedPreviewEntry != nil { richAttributedPreviewEntry = nil }
             if fileMetadataEntry != nil { fileMetadataEntry = nil }
-            if videoThumbnailEntry != nil { videoThumbnailEntry = nil }
 
             if let path = card.thumbnailPath {
                 if ImageMetadataCache.shared.cachedMetadata(forPath: path) == nil {
@@ -931,7 +923,6 @@ public struct PasteCardRowView: View {
             }
 
         case .file:
-            if richAttributedPreviewEntry != nil { richAttributedPreviewEntry = nil }
             if imageMetadataEntry != nil { imageMetadataEntry = nil }
 
             if (card.fileCount ?? 1) <= 1, let path = card.primaryFilePath, !path.isEmpty {
@@ -961,20 +952,19 @@ public struct PasteCardRowView: View {
                     let maxPx = max(metrics.cardSize * max(displayScale, 1.0), 400)
                     detailRequestTracker.track(
                         VideoThumbnailCache.shared.loadThumbnail(path: expectedPath, maxPixelSize: maxPx) { image in
-                            guard detailRequestTracker.isOnScreen, singleVideoFilePath == expectedPath else { return }
-                            videoThumbnailEntry = image.map { (expectedPath, $0) }
+                            guard detailRequestTracker.isOnScreen,
+                                  singleVideoFilePath == expectedPath,
+                                  image != nil
+                            else { return }
+                            videoThumbnailRevision &+= 1
                         }
                     )
                 }
-            } else if videoThumbnailEntry != nil {
-                videoThumbnailEntry = nil
             }
 
         case .text, .color, .url, .unknown:
-            if richAttributedPreviewEntry != nil { richAttributedPreviewEntry = nil }
             if imageMetadataEntry != nil { imageMetadataEntry = nil }
             if fileMetadataEntry != nil { fileMetadataEntry = nil }
-            if videoThumbnailEntry != nil { videoThumbnailEntry = nil }
         }
     }
 
@@ -1098,20 +1088,15 @@ public struct PasteCardRowView: View {
                 detailRequestTracker.reappearedDuringInFlight = true
             }
             preloadMultiFileDragURLsIfNeeded()
-            guard await (scrollActivity?.waitUntilReadyToLoad() ?? true), !Task.isCancelled else {
-                return
-            }
             coordinateCardAsyncLoads()
         }
         .onDisappear {
+            // Only mutate plain reference trackers here (zero SwiftUI `@State` writes) so cards
+            // leaving the viewport during rapid scrolling never trigger AttributeGraph invalidations.
             detailRequestTracker.isOnScreen = false
             detailRequestTracker.cancelActiveLoadTokens()
             detailRequestTracker.lastLargeRtfKey = nil
             thumbnailSnapshotBox.clear()
-            if richAttributedPreviewEntry != nil { richAttributedPreviewEntry = nil }
-            if videoThumbnailEntry != nil { videoThumbnailEntry = nil }
-            if imageMetadataEntry != nil { imageMetadataEntry = nil }
-            if fileMetadataEntry != nil { fileMetadataEntry = nil }
             if !detailRequestTracker.isMultiFileDragComplete
                 && detailRequestTracker.inFlightMultiFileDragKey == nil
             {
@@ -2065,39 +2050,30 @@ private struct AsyncNativeFileIconImage: View {
     let size: CGFloat
     let forDragSnapshot: Bool
 
-    @Environment(\.cardScrollActivity) private var scrollActivity
-    @State private var loadedIcon: NSImage?
+    @State private var loadRevision: UInt64 = 0
 
     var body: some View {
+        let _ = loadRevision
         if forDragSnapshot {
             render(FileIconCache.shared.icon(forPath: path, pointSize: size))
         } else if let cached = FileIconCache.shared.cachedIcon(forPath: path, pointSize: size) {
             render(cached)
         } else {
-            render(loadedIcon ?? FileIconCache.shared.placeholderIcon(forPath: path, pointSize: size))
+            render(FileIconCache.shared.placeholderIcon(forPath: path, pointSize: size))
                 .task(id: "\(path ?? "")#\(Int(size.rounded()))") {
                     if FileIconCache.shared.cachedIcon(forPath: path, pointSize: size) != nil {
-                        return
-                    }
-                    guard await (scrollActivity?.waitUntilReadyToLoad() ?? true), !Task.isCancelled else {
-                        return
-                    }
-                    if let cached = FileIconCache.shared.cachedIcon(forPath: path, pointSize: size) {
-                        loadedIcon = cached
+                        loadRevision &+= 1
                         return
                     }
                     let expectedPath = path
                     let expectedSize = size
-                    if let resolved = await FileIconCache.shared.loadIcon(forPath: expectedPath, pointSize: expectedSize),
+                    if await FileIconCache.shared.loadIcon(forPath: expectedPath, pointSize: expectedSize) != nil,
                        !Task.isCancelled,
                        path == expectedPath,
                        Int(size.rounded()) == Int(expectedSize.rounded())
                     {
-                        loadedIcon = resolved
+                        loadRevision &+= 1
                     }
-                }
-                .onDisappear {
-                    loadedIcon = nil
                 }
         }
     }
