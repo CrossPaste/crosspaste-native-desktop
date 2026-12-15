@@ -1,6 +1,7 @@
 import AppKit
 @testable import CrossPasteCore
 import CrossPasteFFI
+import SwiftUI
 import XCTest
 
 final class MemoryFootprintOptimizationTests: XCTestCase {
@@ -211,5 +212,146 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
         )
         XCTAssertFalse(pastePanel.hasResidentButtonWindow)
         XCTAssertFalse(pastePanel.hasResidentListWindow)
+    }
+
+    func testMainWindowTargetUsableFrameRestoresPreviousSecondaryDisplayAndFallsBackWhenDisconnected() {
+        let primaryFrame = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let primaryVisible = NSRect(x: 0, y: 0, width: 1440, height: 875)
+        let secondaryFrame = NSRect(x: 1440, y: 0, width: 1440, height: 900)
+        let secondaryVisible = NSRect(x: 1440, y: 0, width: 1440, height: 875)
+        let previousOnSecondary = NSRect(x: 1600, y: 100, width: 600, height: 700)
+
+        let resolvedUsable = MainWindowMetrics.targetUsableFrame(
+            forPreviousFrame: previousOnSecondary,
+            displays: [
+                (frame: primaryFrame, visibleFrame: primaryVisible),
+                (frame: secondaryFrame, visibleFrame: secondaryVisible),
+            ],
+            fallbackVisibleFrame: primaryVisible
+        )
+        XCTAssertEqual(resolvedUsable, secondaryVisible)
+
+        let reclamped = MainWindowMetrics.reclampedFrame(
+            preservingTopLeftOf: previousOnSecondary,
+            in: resolvedUsable
+        )
+        XCTAssertEqual(reclamped.origin.x, 1600, accuracy: 0.5)
+
+        // When the previous display is disconnected, fall back to the active main screen.
+        let fallbackUsable = MainWindowMetrics.targetUsableFrame(
+            forPreviousFrame: previousOnSecondary,
+            displays: [(frame: primaryFrame, visibleFrame: primaryVisible)],
+            fallbackVisibleFrame: primaryVisible
+        )
+        XCTAssertEqual(fallbackUsable, primaryVisible)
+    }
+
+    @MainActor
+    func testMultiFilePasteCardRowViewDoesNotReloadDetailAcrossHeightPreviewAndThemeChanges() async throws {
+        _ = NSApplication.shared
+        let card = PasteCardViewModel(
+            id: 909,
+            createdAtMs: 1_700_000_000_000,
+            kind: .file,
+            preview: "3 files",
+            title: "Archive",
+            sourceApp: "Finder",
+            sourceIconPath: nil,
+            thumbnailPath: nil,
+            colorArgb: nil,
+            fileCount: 3,
+            charCount: nil,
+            urlTitle: nil,
+            urlRaw: nil,
+            primaryFileName: "a.txt",
+            primaryFilePath: "/tmp/a.txt",
+            externalFolderName: nil,
+            isRefFiles: false,
+            imageWidth: nil,
+            imageHeight: nil,
+            richBackgroundArgb: nil,
+            richPreviewHtml: nil,
+            richPreviewRtf: nil,
+            sizeBytes: 1024,
+            favorite: false,
+            isRemote: false,
+            isLoading: false
+        )
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _count = 0
+            func increment() {
+                lock.lock()
+                _count += 1
+                lock.unlock()
+            }
+            var value: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return _count
+            }
+        }
+        let detailRequestCounter = Counter()
+        let localeStore = LocaleStore()
+
+        func makeRootView(height: CGFloat, isDark: Bool) -> some View {
+            let theme = CrossPasteTheme.resolve(isDark: isDark, fontFamily: nil)
+            return PasteCardRowView(
+                card: card,
+                index: 0,
+                metrics: SearchWindowMetrics(searchWindowHeight: height),
+                isSelected: false,
+                showTop9: false,
+                relativeTime: "now",
+                localeStore: localeStore,
+                onDoubleTap: {},
+                onCopy: {},
+                onPaste: { _ in },
+                onOpenDetail: {},
+                onToggleTag: { _ in },
+                onLoadDetailForDragAsync: { done in
+                    detailRequestCounter.increment()
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+                        done(nil)
+                    }
+                },
+                onDelete: {}
+            )
+            .environment(\.crossPasteTheme, theme)
+            .environment(\.colorScheme, isDark ? .dark : .light)
+        }
+
+        let hosting = NSHostingView(rootView: AnyView(makeRootView(height: 300, isDark: false)))
+        hosting.frame = NSRect(x: 0, y: 0, width: 320, height: 320)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 320),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hosting
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(detailRequestCounter.value, 1)
+
+        // Simulate dragging the Appearance height slider + toggling theme while detail request is
+        // in-flight and after it completes.
+        for step in 1 ... 10 {
+            let height = CGFloat(300 + step * 10)
+            hosting.rootView = AnyView(makeRootView(height: height, isDark: step.isMultiple(of: 2)))
+            hosting.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(
+            detailRequestCounter.value,
+            1,
+            "Resizing search window height preview or toggling theme must not re-fetch multi-file drag detail"
+        )
     }
 }

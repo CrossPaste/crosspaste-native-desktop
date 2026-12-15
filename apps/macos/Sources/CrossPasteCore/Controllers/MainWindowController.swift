@@ -54,6 +54,31 @@ public enum MainWindowMetrics {
         return NSRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
     }
 
+    /// Picks the display whose frame has the largest overlap area with `previousFrame`, falling
+    /// back to `fallbackVisibleFrame` when `previousFrame` is absent or no longer intersects any
+    /// connected display.
+    public static func targetUsableFrame(
+        forPreviousFrame previousFrame: NSRect?,
+        displays: [(frame: NSRect, visibleFrame: NSRect)],
+        fallbackVisibleFrame: NSRect
+    ) -> NSRect {
+        guard let previousFrame else {
+            return fallbackVisibleFrame
+        }
+        var bestVisibleFrame: NSRect?
+        var bestArea: CGFloat = 0
+        for display in displays {
+            let overlap = previousFrame.intersection(display.frame)
+            guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { continue }
+            let area = overlap.width * overlap.height
+            if area > bestArea {
+                bestArea = area
+                bestVisibleFrame = display.visibleFrame
+            }
+        }
+        return bestVisibleFrame ?? fallbackVisibleFrame
+    }
+
     /// Matches Kotlin `MacAppWindowManager`: Dock icon is visible iff the main window is open and
     /// `config.showDockIcon` is enabled.
     public static func shouldShowDockIcon(mainWindowVisible: Bool, showDockIconConfig: Bool) -> Bool {
@@ -287,9 +312,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
             // remote wake must not revoke local authorization and close the shared acceptance window.
             break
         }
-        let win = ensureWindow()
-        let usableFrame = (win.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
-            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let usableFrame = resolveUsableFrame(forExistingWindow: window)
 
         let targetFrame: NSRect
         if hasShownOnce, let previous = lastFrame {
@@ -298,6 +321,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
             targetFrame = MainWindowMetrics.centeredFrame(in: usableFrame)
             hasShownOnce = true
         }
+        let win = ensureWindow(initialFrame: targetFrame)
         win.setFrame(targetFrame, display: true)
         lastFrame = targetFrame
 
@@ -440,15 +464,22 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
 
     // MARK: - Private
 
-    private func ensureWindow() -> NSWindow {
+    private func resolveUsableFrame(forExistingWindow existingWindow: NSWindow? = nil) -> NSRect {
+        let fallback = (existingWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let displays = NSScreen.screens.map { (frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        return MainWindowMetrics.targetUsableFrame(
+            forPreviousFrame: hasShownOnce ? lastFrame : nil,
+            displays: displays,
+            fallbackVisibleFrame: fallback
+        )
+    }
+
+    private func ensureWindow(initialFrame: NSRect) -> NSWindow {
         if let window {
             rebuildRootView()
             return window
         }
-
-        let usableFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
-            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let initialFrame = MainWindowMetrics.centeredFrame(in: usableFrame)
 
         let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
         let win = NSWindow(

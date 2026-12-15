@@ -116,6 +116,13 @@ private final class SnapshotImageBox {
     }
 }
 
+/// Non-observable tracker preventing duplicate in-flight or completed `getPasteDetail` requests
+/// when unrelated card task inputs (such as theme or search window preview height) change.
+private final class CardDetailRequestTracker {
+    var lastMultiFileDragKey: String?
+    var lastLargeRtfKey: String?
+}
+
 /// Pure layout/color helpers for Kotlin `PasteProgressbar.kt` + `PreSidePreviewView.kt`.
 public enum PasteProgressBarMetrics {
     /// Exact Kotlin `Color(0xFFC3FF93)` filled progress bar tint.
@@ -523,6 +530,7 @@ public struct PasteCardRowView: View {
     @State private var imageMetadataEntry: (path: String, value: ImageFileMetadata)?
     @State private var fileMetadataEntry: (key: String, value: FileCardMetadata)?
     @State private var cachedMultiFileURLs: [URL] = []
+    @State private var detailRequestTracker = CardDetailRequestTracker()
     @State private var thumbnailSnapshotBox = SnapshotImageBox()
     @State private var titleFrameBox = CardTitleFrameBox()
 
@@ -694,7 +702,8 @@ public struct PasteCardRowView: View {
     }
 
     private var asyncLoadKey: CardAsyncLoadKey {
-        CardAsyncLoadKey(
+        let resolvedVideoPath = singleVideoFilePath
+        return CardAsyncLoadKey(
             cardId: card.id,
             kind: card.kind,
             fileCount: card.fileCount,
@@ -707,24 +716,34 @@ public struct PasteCardRowView: View {
             fontFamily: theme.fontFamily,
             thumbnailPath: card.thumbnailPath,
             primaryFilePath: card.primaryFilePath,
-            singleVideoPath: singleVideoFilePath,
-            videoTargetPx: Int((metrics.cardSize * max(displayScale, 1.0)).rounded())
+            singleVideoPath: resolvedVideoPath,
+            videoTargetPx: resolvedVideoPath != nil
+                ? Int((metrics.cardSize * max(displayScale, 1.0)).rounded())
+                : 0
         )
     }
 
     @MainActor
     private func coordinateCardAsyncLoads() {
-        // 1) Multi-file drag URLs
+        // 1) Multi-file drag URLs (deduplicated by card ID + file count, including in-flight requests)
         if (card.kind == .file || card.kind == .image), (card.fileCount ?? 1) > 1 {
-            let expectedCard = card
-            onLoadDetailForDragAsync { detail in
-                let urls = CardDragProvider.fileURLs(for: expectedCard, detail: detail)
-                Task { @MainActor in
-                    cachedMultiFileURLs = urls
+            let dragKey = "\(card.id)#\(card.fileCount ?? 0)"
+            if detailRequestTracker.lastMultiFileDragKey != dragKey {
+                detailRequestTracker.lastMultiFileDragKey = dragKey
+                let expectedCard = card
+                onLoadDetailForDragAsync { detail in
+                    let urls = CardDragProvider.fileURLs(for: expectedCard, detail: detail)
+                    Task { @MainActor in
+                        guard detailRequestTracker.lastMultiFileDragKey == dragKey else { return }
+                        cachedMultiFileURLs = urls
+                    }
                 }
             }
-        } else if !cachedMultiFileURLs.isEmpty {
-            cachedMultiFileURLs = []
+        } else {
+            detailRequestTracker.lastMultiFileDragKey = nil
+            if !cachedMultiFileURLs.isEmpty {
+                cachedMultiFileURLs = []
+            }
         }
 
         // 2) Source app icon dominant color
@@ -748,6 +767,9 @@ public struct PasteCardRowView: View {
         }
 
         // 3) Kind-specific metadata / preview loads (mutually exclusive by card kind)
+        if card.kind != .rtf {
+            detailRequestTracker.lastLargeRtfKey = nil
+        }
         switch card.kind {
         case .html, .rtf:
             if imageMetadataEntry != nil { imageMetadataEntry = nil }
@@ -781,31 +803,39 @@ public struct PasteCardRowView: View {
                 } else if card.kind == .rtf {
                     // Large RTF (> 16 KiB omitted from lightweight HistorySnapshot): load on demand
                     // up to 2 MiB and truncate to a bounded preview snippet off the main thread.
-                    onLoadDetailForDragAsync { detail in
-                        guard let fullRtf = detail?.rtf,
-                              !fullRtf.isEmpty,
-                              fullRtf.utf8.count <= RtfPreviewTruncator.maxInputBytes
-                        else {
-                            return
-                        }
-                        RichTextPreviewCache.shared.loadAttributedString(
-                            cacheKey: key,
-                            html: nil,
-                            rtf: fullRtf,
-                            fontSize: 14,
-                            fontFamily: fontFamily,
-                            defaultTextColorArgb: defaultTextColorArgb
-                        ) { _ in
-                            guard card.id == expectedCardId,
-                                  richPreviewCacheKey == key,
-                                  let converted = RichTextPreviewCache.shared.cachedAttributedString(key: key)
-                            else { return }
-                            richAttributedPreviewEntry = (key, converted)
+                    if detailRequestTracker.lastLargeRtfKey != key {
+                        detailRequestTracker.lastLargeRtfKey = key
+                        onLoadDetailForDragAsync { detail in
+                            guard let fullRtf = detail?.rtf,
+                                  !fullRtf.isEmpty,
+                                  fullRtf.utf8.count <= RtfPreviewTruncator.maxInputBytes
+                            else {
+                                return
+                            }
+                            RichTextPreviewCache.shared.loadAttributedString(
+                                cacheKey: key,
+                                html: nil,
+                                rtf: fullRtf,
+                                fontSize: 14,
+                                fontFamily: fontFamily,
+                                defaultTextColorArgb: defaultTextColorArgb
+                            ) { _ in
+                                guard card.id == expectedCardId,
+                                      richPreviewCacheKey == key,
+                                      let converted = RichTextPreviewCache.shared.cachedAttributedString(key: key)
+                                else { return }
+                                richAttributedPreviewEntry = (key, converted)
+                            }
                         }
                     }
-                } else if richAttributedPreviewEntry != nil {
-                    richAttributedPreviewEntry = nil
+                } else {
+                    detailRequestTracker.lastLargeRtfKey = nil
+                    if richAttributedPreviewEntry != nil {
+                        richAttributedPreviewEntry = nil
+                    }
                 }
+            } else {
+                detailRequestTracker.lastLargeRtfKey = nil
             }
 
         case .image:
