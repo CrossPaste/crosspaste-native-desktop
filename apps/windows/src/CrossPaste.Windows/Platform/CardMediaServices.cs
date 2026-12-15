@@ -43,43 +43,95 @@ internal sealed record SvgLoadResult(
 /// </summary>
 internal static class CardMediaServices
 {
-    private const int MaxMetadataEntries = 512;
-    private const int MaxDecodedBitmapEntries = 192;
-    private const int MaxAnimatedSequenceEntries = 32;
-    private const int MaxRichTextEntries = 128;
-    private const int MaxShellIconEntries = 256;
-    private const int MaxVideoThumbEntries = 128;
+    private const int MaxMetadataEntries = 256;
+    private const int MaxDecodedBitmapEntries = 64;
+    private const long MaxDecodedBitmapBytes = 24L * 1024 * 1024;
+    private const int MaxAnimatedSequenceEntries = 4;
+    private const long MaxAnimatedSequenceCacheBytes = 24L * 1024 * 1024;
+    private const int MaxRichTextEntries = 64;
+    private const int MaxShellIconEntries = 128;
+    private const long MaxShellIconBytes = 8L * 1024 * 1024;
+    private const int MaxVideoThumbEntries = 48;
+    private const long MaxVideoThumbBytes = 16L * 1024 * 1024;
+    private const int MaxCheckerboardEntries = 8;
+    private const long MaxCheckerboardBytes = 8L * 1024 * 1024;
     private const long MaxAnimatedImageBytes = 32 * 1024 * 1024;
     private const long MaxSvgBytes = 16 * 1024 * 1024;
     private const int MaxDecodedAnimatedFrames = 120;
     private const uint MaxScannedAnimatedFrames = 4096;
-    private const long MaxDecodedAnimatedPixelBytes = 32 * 1024 * 1024;
+    private const long MaxDecodedAnimatedPixelBytes = 16L * 1024 * 1024;
     private const int MaxAnimatedFrameDimensionPx = 512;
+    private const int MaxStaticDecodeDimensionCapPx = 2048;
 
     private readonly record struct CardPathKey(long CardId, string Path);
     private readonly record struct SmartImageKey(long CardId, string Path, int MaxPixelSize);
     private readonly record struct ShellIconKey(string CacheKey, bool IsDirectory, uint SizePx);
     private readonly record struct CheckerKey(int WidthPx, int HeightPx, int SquarePx);
 
-    private static readonly ConcurrentDictionary<CardPathKey, ImageFileMetadata> ImageMetadata = new();
+    private static readonly BoundedByteLruCache<CardPathKey, ImageFileMetadata> ImageMetadata =
+        new(MaxMetadataEntries);
     private static readonly ConcurrentDictionary<CardPathKey, Task<ImageFileMetadata?>> InFlightImageMetadata = new();
 
-    private static readonly ConcurrentDictionary<SmartImageKey, DecodedBitmapEntry?> SmartImages = new();
+    private static readonly BoundedByteLruCache<SmartImageKey, DecodedBitmapEntry?> SmartImages =
+        new(MaxDecodedBitmapEntries, MaxDecodedBitmapBytes);
     private static readonly ConcurrentDictionary<SmartImageKey, Task<DecodedBitmapEntry?>> InFlightSmartImages = new();
 
-    private static readonly ConcurrentDictionary<SmartImageKey, DecodedAnimatedSequence?> AnimatedSequences = new();
+    private static readonly BoundedByteLruCache<SmartImageKey, DecodedAnimatedSequence?> AnimatedSequences =
+        new(MaxAnimatedSequenceEntries, MaxAnimatedSequenceCacheBytes);
     private static readonly ConcurrentDictionary<SmartImageKey, Task<DecodedAnimatedSequence?>> InFlightAnimatedSequences = new();
 
-    private static readonly ConcurrentDictionary<string, RichTextDocument?> RichTextPreviews = new(StringComparer.Ordinal);
+    private static readonly BoundedByteLruCache<string, RichTextDocument?> RichTextPreviews =
+        new(MaxRichTextEntries, comparer: StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, Task<RichTextDocument?>> InFlightRichText = new(StringComparer.Ordinal);
 
-    private static readonly ConcurrentDictionary<ShellIconKey, WriteableBitmap?> ShellIcons = new();
+    private static readonly BoundedByteLruCache<ShellIconKey, WriteableBitmap?> ShellIcons =
+        new(MaxShellIconEntries, MaxShellIconBytes);
     private static readonly ConcurrentDictionary<ShellIconKey, Task<WriteableBitmap?>> InFlightShellIcons = new();
 
-    private static readonly ConcurrentDictionary<CardPathKey, DecodedBitmapEntry?> VideoThumbnails = new();
+    private static readonly BoundedByteLruCache<CardPathKey, DecodedBitmapEntry?> VideoThumbnails =
+        new(MaxVideoThumbEntries, MaxVideoThumbBytes);
     private static readonly ConcurrentDictionary<CardPathKey, Task<DecodedBitmapEntry?>> InFlightVideoThumbs = new();
 
-    private static readonly ConcurrentDictionary<CheckerKey, WriteableBitmap> Checkerboards = new();
+    private static readonly BoundedByteLruCache<CheckerKey, WriteableBitmap> Checkerboards =
+        new(MaxCheckerboardEntries, MaxCheckerboardBytes);
+
+    private static readonly SemaphoreSlim DecodeConcurrency = new(4, 4);
+    private static long _cacheEpoch;
+
+    /// <summary>
+    /// Drops all transient decoded bitmaps, animated frame sequences, shell icons, video
+    /// thumbnails, rich-text previews, and metadata caches when the Search Window hides so
+    /// GPU/RAM allocations are returned promptly and stale in-flight decodes are discarded.
+    /// </summary>
+    public static void ClearTransientCaches()
+    {
+        Interlocked.Increment(ref _cacheEpoch);
+        ImageMetadata.Clear();
+        SmartImages.Clear();
+        AnimatedSequences.Clear();
+        RichTextPreviews.Clear();
+        ShellIcons.Clear();
+        VideoThumbnails.Clear();
+        Checkerboards.Clear();
+    }
+
+    private static async Task<T?> AwaitOrDefaultOnCancelAsync<T>(
+        Task<T?> task,
+        CancellationToken cancellationToken) where T : class
+    {
+        if (!cancellationToken.CanBeCanceled)
+        {
+            return await task.ConfigureAwait(false);
+        }
+        try
+        {
+            return await task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+    }
 
     // MARK: - Image Metadata Cache (off-UI-thread EXIF dimensions + animation frame count + file size)
 
@@ -90,7 +142,7 @@ internal static class CardMediaServices
             metadata = null;
             return false;
         }
-        if (ImageMetadata.TryGetValue(new CardPathKey(cardId, path), out var found))
+        if (ImageMetadata.TryGet(new CardPathKey(cardId, path), out var found))
         {
             metadata = found;
             return true;
@@ -99,32 +151,33 @@ internal static class CardMediaServices
         return false;
     }
 
-    public static Task<ImageFileMetadata?> LoadImageMetadataAsync(long cardId, string path)
+    public static Task<ImageFileMetadata?> LoadImageMetadataAsync(
+        long cardId,
+        string path,
+        CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(path))
+        if (string.IsNullOrWhiteSpace(path) || cancellationToken.IsCancellationRequested)
         {
             return Task.FromResult<ImageFileMetadata?>(null);
         }
         var key = new CardPathKey(cardId, path);
-        if (ImageMetadata.TryGetValue(key, out var cached))
+        if (ImageMetadata.TryGet(key, out var cached))
         {
             return Task.FromResult<ImageFileMetadata?>(cached);
         }
-        return InFlightImageMetadata.GetOrAdd(key, _ => ReadImageMetadataInternalAsync(key));
+        var epoch = Volatile.Read(ref _cacheEpoch);
+        var task = InFlightImageMetadata.GetOrAdd(key, _ => ReadImageMetadataInternalAsync(key, epoch));
+        return AwaitOrDefaultOnCancelAsync(task, cancellationToken);
     }
 
-    private static async Task<ImageFileMetadata?> ReadImageMetadataInternalAsync(CardPathKey key)
+    private static async Task<ImageFileMetadata?> ReadImageMetadataInternalAsync(CardPathKey key, long epoch)
     {
         try
         {
             var meta = await Task.Run(() => ReadImageMetadataOffThreadAsync(key.Path)).ConfigureAwait(false);
-            if (meta is not null)
+            if (meta is not null && Volatile.Read(ref _cacheEpoch) == epoch)
             {
-                if (ImageMetadata.Count >= MaxMetadataEntries)
-                {
-                    ImageMetadata.Clear();
-                }
-                ImageMetadata[key] = meta;
+                ImageMetadata.Set(key, meta);
             }
             return meta;
         }
@@ -164,80 +217,104 @@ internal static class CardMediaServices
     // MARK: - Smart Static Image Decode Cache (off-UI-thread EXIF-oriented, DPI-sized)
 
     public static bool TryGetSmartImage(long cardId, string path, int maxPixelSize, out DecodedBitmapEntry? entry) =>
-        SmartImages.TryGetValue(new SmartImageKey(cardId, path, maxPixelSize), out entry);
+        SmartImages.TryGet(new SmartImageKey(cardId, path, Math.Clamp(maxPixelSize, 1, MaxStaticDecodeDimensionCapPx)), out entry);
 
     public static Task<DecodedBitmapEntry?> LoadSmartImageAsync(
         long cardId,
         string path,
         int maxPixelSize,
-        DispatcherQueue dispatcherQueue)
+        DispatcherQueue dispatcherQueue,
+        CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(path))
+        if (string.IsNullOrWhiteSpace(path) || cancellationToken.IsCancellationRequested)
         {
             return Task.FromResult<DecodedBitmapEntry?>(null);
         }
-        var key = new SmartImageKey(cardId, path, Math.Max(1, maxPixelSize));
-        if (SmartImages.TryGetValue(key, out var cached))
+        var key = new SmartImageKey(cardId, path, Math.Clamp(maxPixelSize, 1, MaxStaticDecodeDimensionCapPx));
+        if (SmartImages.TryGet(key, out var cached))
         {
             return Task.FromResult(cached);
         }
-        return InFlightSmartImages.GetOrAdd(key, _ => DecodeSmartImageInternalAsync(key, dispatcherQueue));
+        var epoch = Volatile.Read(ref _cacheEpoch);
+        var task = InFlightSmartImages.GetOrAdd(key, _ => DecodeSmartImageInternalAsync(key, epoch, dispatcherQueue));
+        return AwaitOrDefaultOnCancelAsync(task, cancellationToken);
     }
 
     private static async Task<DecodedBitmapEntry?> DecodeSmartImageInternalAsync(
         SmartImageKey key,
+        long epoch,
         DispatcherQueue dispatcherQueue)
     {
+        var acquired = false;
         try
         {
+            await DecodeConcurrency.WaitAsync().ConfigureAwait(false);
+            acquired = true;
+
+            if (Volatile.Read(ref _cacheEpoch) != epoch)
+            {
+                return null;
+            }
+
             var decoded = await Task.Run(() => DecodeImageToBgraAsync(key.Path, key.MaxPixelSize)).ConfigureAwait(false);
+            if (Volatile.Read(ref _cacheEpoch) != epoch)
+            {
+                return null;
+            }
             if (decoded is null)
             {
-                CacheSmartImage(key, null);
+                CacheSmartImage(key, null, 0);
                 return null;
             }
 
             var (pixels, width, height) = decoded.Value;
-            var bitmap = await CreateWriteableBitmapOnUiThreadAsync(dispatcherQueue, pixels, width, height);
-            if (bitmap is null)
+            var bitmap = await CreateWriteableBitmapOnUiThreadAsync(dispatcherQueue, pixels, width, height)
+                .ConfigureAwait(false);
+            if (bitmap is null || Volatile.Read(ref _cacheEpoch) != epoch)
             {
                 return null;
             }
 
             var entry = new DecodedBitmapEntry(bitmap, width, height);
-            CacheSmartImage(key, entry);
+            CacheSmartImage(key, entry, (long)width * height * 4L);
             return entry;
         }
         catch
         {
-            CacheSmartImage(key, null);
+            if (Volatile.Read(ref _cacheEpoch) == epoch)
+            {
+                CacheSmartImage(key, null, 0);
+            }
             return null;
         }
         finally
         {
+            if (acquired)
+            {
+                DecodeConcurrency.Release();
+            }
             InFlightSmartImages.TryRemove(key, out _);
         }
     }
 
-    private static void CacheSmartImage(SmartImageKey key, DecodedBitmapEntry? entry)
+    private static void CacheSmartImage(SmartImageKey key, DecodedBitmapEntry? entry, long byteCost)
     {
-        if (SmartImages.Count >= MaxDecodedBitmapEntries)
-        {
-            SmartImages.Clear();
-        }
-        SmartImages[key] = entry;
+        SmartImages.Set(key, entry, byteCost);
     }
 
     /// <summary>
     /// Loads an animated GIF/WebP into a WinUI <see cref="BitmapImage"/> from an in-memory buffer
-    /// (avoiding file locks) with <c>AutoPlay</c> controlled by search-window visibility.
+    /// (avoiding file locks) with <c>AutoPlay</c> controlled by search-window visibility and optional
+    /// decode downsampling via <paramref name="decodePixelWidth"/>.
     /// </summary>
     public static async Task<BitmapImage?> LoadAnimatedBitmapImageAsync(
         string path,
         bool autoPlay,
-        DispatcherQueue dispatcherQueue)
+        DispatcherQueue dispatcherQueue,
+        int decodePixelWidth = 0,
+        CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(path))
+        if (string.IsNullOrWhiteSpace(path) || cancellationToken.IsCancellationRequested)
         {
             return null;
         }
@@ -247,7 +324,7 @@ internal static class CardMediaServices
         {
             bytes = await Task.Run(() =>
             {
-                if (!File.Exists(path))
+                if (cancellationToken.IsCancellationRequested || !File.Exists(path))
                 {
                     return null;
                 }
@@ -257,20 +334,28 @@ internal static class CardMediaServices
                     return null;
                 }
                 return File.ReadAllBytes(path);
-            }).ConfigureAwait(false);
+            }, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
             return null;
         }
-        if (bytes is null || bytes.Length == 0)
+        if (bytes is null || bytes.Length == 0 || cancellationToken.IsCancellationRequested)
         {
             return null;
         }
 
+        var clampedDecodeWidth = decodePixelWidth > 0
+            ? Math.Clamp(decodePixelWidth, 64, MaxAnimatedFrameDimensionPx * 2)
+            : 0;
         var tcs = new TaskCompletionSource<BitmapImage?>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!dispatcherQueue.TryEnqueue(async () =>
         {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                tcs.TrySetResult(null);
+                return;
+            }
             try
             {
                 using var ms = new MemoryStream(bytes, writable: false);
@@ -280,7 +365,17 @@ internal static class CardMediaServices
                     AutoPlay = autoPlay,
                     CreateOptions = BitmapCreateOptions.None,
                 };
+                if (clampedDecodeWidth > 0)
+                {
+                    bitmap.DecodePixelWidth = clampedDecodeWidth;
+                }
                 await bitmap.SetSourceAsync(ras);
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    bitmap.Stop();
+                    tcs.TrySetResult(null);
+                    return;
+                }
                 // Only use native BitmapImage animation when WinUI actually animates the format
                 // (true for animated GIF; false for animated WebP, which uses frame-by-frame playback).
                 if (!bitmap.IsAnimatedBitmap)
@@ -298,7 +393,7 @@ internal static class CardMediaServices
         {
             tcs.TrySetResult(null);
         }
-        return await tcs.Task;
+        return await AwaitOrDefaultOnCancelAsync(tcs.Task, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -309,65 +404,91 @@ internal static class CardMediaServices
         long cardId,
         string path,
         int maxPixelSize,
-        DispatcherQueue dispatcherQueue)
+        DispatcherQueue dispatcherQueue,
+        CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(path))
+        if (string.IsNullOrWhiteSpace(path) || cancellationToken.IsCancellationRequested)
         {
             return Task.FromResult<DecodedAnimatedSequence?>(null);
         }
         var clampedMax = Math.Clamp(maxPixelSize, 64, MaxAnimatedFrameDimensionPx);
         var key = new SmartImageKey(cardId, path, clampedMax);
-        if (AnimatedSequences.TryGetValue(key, out var cached))
+        if (AnimatedSequences.TryGet(key, out var cached))
         {
             return Task.FromResult(cached);
         }
-        return InFlightAnimatedSequences.GetOrAdd(key, _ => DecodeAnimatedFramesInternalAsync(key, dispatcherQueue));
+        var epoch = Volatile.Read(ref _cacheEpoch);
+        var task = InFlightAnimatedSequences.GetOrAdd(key, _ => DecodeAnimatedFramesInternalAsync(key, epoch, dispatcherQueue));
+        return AwaitOrDefaultOnCancelAsync(task, cancellationToken);
     }
 
     private static async Task<DecodedAnimatedSequence?> DecodeAnimatedFramesInternalAsync(
         SmartImageKey key,
+        long epoch,
         DispatcherQueue dispatcherQueue)
     {
+        var acquired = false;
         try
         {
+            await DecodeConcurrency.WaitAsync().ConfigureAwait(false);
+            acquired = true;
+
+            if (Volatile.Read(ref _cacheEpoch) != epoch)
+            {
+                return null;
+            }
+
             var decoded = await Task.Run(() => DecodeAnimatedFramesOffThreadAsync(key.Path, key.MaxPixelSize))
                 .ConfigureAwait(false);
+            if (Volatile.Read(ref _cacheEpoch) != epoch)
+            {
+                return null;
+            }
             if (decoded is null || decoded.Value.Frames.Count < 2)
             {
-                CacheAnimatedSequence(key, null);
+                CacheAnimatedSequence(key, null, 0);
                 return null;
             }
 
             var (rawFrames, width, height) = decoded.Value;
-            var uiFrames = await CreateAnimatedFramesOnUiThreadAsync(dispatcherQueue, rawFrames, width, height);
+            var uiFrames = await CreateAnimatedFramesOnUiThreadAsync(dispatcherQueue, rawFrames, width, height)
+                .ConfigureAwait(false);
+            if (Volatile.Read(ref _cacheEpoch) != epoch)
+            {
+                return null;
+            }
             if (uiFrames is null || uiFrames.Count < 2)
             {
-                CacheAnimatedSequence(key, null);
+                CacheAnimatedSequence(key, null, 0);
                 return null;
             }
 
             var seq = new DecodedAnimatedSequence(uiFrames, width, height);
-            CacheAnimatedSequence(key, seq);
+            var byteCost = (long)width * height * 4L * uiFrames.Count;
+            CacheAnimatedSequence(key, seq, byteCost);
             return seq;
         }
         catch
         {
-            CacheAnimatedSequence(key, null);
+            if (Volatile.Read(ref _cacheEpoch) == epoch)
+            {
+                CacheAnimatedSequence(key, null, 0);
+            }
             return null;
         }
         finally
         {
+            if (acquired)
+            {
+                DecodeConcurrency.Release();
+            }
             InFlightAnimatedSequences.TryRemove(key, out _);
         }
     }
 
-    private static void CacheAnimatedSequence(SmartImageKey key, DecodedAnimatedSequence? seq)
+    private static void CacheAnimatedSequence(SmartImageKey key, DecodedAnimatedSequence? seq, long byteCost)
     {
-        if (AnimatedSequences.Count >= MaxAnimatedSequenceEntries)
-        {
-            AnimatedSequences.Clear();
-        }
-        AnimatedSequences[key] = seq;
+        AnimatedSequences.Set(key, seq, byteCost);
     }
 
     private static async Task<(List<(byte[] Pixels, TimeSpan Delay)> Frames, int Width, int Height)?> DecodeAnimatedFramesOffThreadAsync(
@@ -844,23 +965,31 @@ internal static class CardMediaServices
     // MARK: - Rich Text Preview Cache (off-UI-thread HTML & RTF -> RichTextDocument)
 
     public static bool TryGetRichTextPreview(string cacheKey, out RichTextDocument? doc) =>
-        RichTextPreviews.TryGetValue(cacheKey, out doc);
+        RichTextPreviews.TryGet(cacheKey, out doc);
 
     public static Task<RichTextDocument?> LoadRichTextPreviewAsync(
         string cacheKey,
         string? html,
-        string? rtf)
+        string? rtf,
+        CancellationToken cancellationToken = default)
     {
-        if (RichTextPreviews.TryGetValue(cacheKey, out var cached))
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromResult<RichTextDocument?>(null);
+        }
+        if (RichTextPreviews.TryGet(cacheKey, out var cached))
         {
             return Task.FromResult(cached);
         }
 
-        return InFlightRichText.GetOrAdd(cacheKey, _ => LoadRichTextInternalAsync(cacheKey, html, rtf));
+        var epoch = Volatile.Read(ref _cacheEpoch);
+        var task = InFlightRichText.GetOrAdd(cacheKey, _ => LoadRichTextInternalAsync(cacheKey, epoch, html, rtf));
+        return AwaitOrDefaultOnCancelAsync(task, cancellationToken);
     }
 
     private static async Task<RichTextDocument?> LoadRichTextInternalAsync(
         string cacheKey,
+        long epoch,
         string? html,
         string? rtf)
     {
@@ -879,11 +1008,10 @@ internal static class CardMediaServices
                 return null;
             }).ConfigureAwait(false);
 
-            if (RichTextPreviews.Count >= MaxRichTextEntries)
+            if (Volatile.Read(ref _cacheEpoch) == epoch)
             {
-                RichTextPreviews.Clear();
+                RichTextPreviews.Set(cacheKey, doc);
             }
-            RichTextPreviews[cacheKey] = doc;
             return doc;
         }
         catch
@@ -902,8 +1030,13 @@ internal static class CardMediaServices
         string? path,
         uint requestedSizePx,
         DispatcherQueue dispatcherQueue,
-        bool isDirectory = false)
+        bool isDirectory = false,
+        CancellationToken cancellationToken = default)
     {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromResult<WriteableBitmap?>(null);
+        }
         var normalized = (path ?? string.Empty).Trim();
         var sizePx = Math.Clamp(requestedSizePx, 32u, 256u);
         var cacheKey = normalized.Length == 0
@@ -911,52 +1044,77 @@ internal static class CardMediaServices
             : normalized.ToLowerInvariant();
         var key = new ShellIconKey(cacheKey, isDirectory, sizePx);
 
-        if (ShellIcons.TryGetValue(key, out var cached))
+        if (ShellIcons.TryGet(key, out var cached))
         {
             return Task.FromResult(cached);
         }
 
-        return InFlightShellIcons.GetOrAdd(key, _ => LoadFileIconInternalAsync(key, normalized, isDirectory, sizePx, dispatcherQueue));
+        var epoch = Volatile.Read(ref _cacheEpoch);
+        var task = InFlightShellIcons.GetOrAdd(
+            key,
+            _ => LoadFileIconInternalAsync(key, epoch, normalized, isDirectory, sizePx, dispatcherQueue));
+        return AwaitOrDefaultOnCancelAsync(task, cancellationToken);
     }
 
     private static async Task<WriteableBitmap?> LoadFileIconInternalAsync(
         ShellIconKey key,
+        long epoch,
         string path,
         bool isDirectory,
         uint sizePx,
         DispatcherQueue dispatcherQueue)
     {
+        var acquired = false;
         try
         {
+            await DecodeConcurrency.WaitAsync().ConfigureAwait(false);
+            acquired = true;
+
+            if (Volatile.Read(ref _cacheEpoch) != epoch)
+            {
+                return null;
+            }
+
             var decoded = await Task.Run(() => DecodeShellFileIconBgraAsync(path, isDirectory, sizePx)).ConfigureAwait(false);
+            if (Volatile.Read(ref _cacheEpoch) != epoch)
+            {
+                return null;
+            }
             if (decoded is null)
             {
-                CacheShellIcon(key, null);
+                CacheShellIcon(key, null, 0);
                 return null;
             }
             var (pixels, width, height) = decoded.Value;
-            var bitmap = await CreateWriteableBitmapOnUiThreadAsync(dispatcherQueue, pixels, width, height);
-            CacheShellIcon(key, bitmap);
+            var bitmap = await CreateWriteableBitmapOnUiThreadAsync(dispatcherQueue, pixels, width, height)
+                .ConfigureAwait(false);
+            if (Volatile.Read(ref _cacheEpoch) == epoch)
+            {
+                CacheShellIcon(key, bitmap, bitmap is null ? 0 : (long)width * height * 4L);
+            }
             return bitmap;
         }
         catch
         {
-            CacheShellIcon(key, null);
+            if (Volatile.Read(ref _cacheEpoch) == epoch)
+            {
+                CacheShellIcon(key, null, 0);
+            }
             return null;
         }
         finally
         {
+            if (acquired)
+            {
+                DecodeConcurrency.Release();
+            }
             InFlightShellIcons.TryRemove(key, out _);
         }
     }
 
-    private static void CacheShellIcon(ShellIconKey key, WriteableBitmap? bitmap)
+    private static void CacheShellIcon(ShellIconKey key, WriteableBitmap? bitmap, long byteCost)
     {
-        if (ShellIcons.Count >= MaxShellIconEntries)
-        {
-            ShellIcons.Clear();
-        }
-        ShellIcons[key] = bitmap;
+        ShellIcons.Set(key, bitmap, byteCost);
     }
 
     private static async Task<(byte[] Pixels, int Width, int Height)?> DecodeShellFileIconBgraAsync(
@@ -1008,69 +1166,90 @@ internal static class CardMediaServices
     // MARK: - Native Windows Video Thumbnail Cache (WinRT StorageFile ThumbnailMode.VideosView)
 
     public static bool TryGetVideoThumbnail(long cardId, string path, out DecodedBitmapEntry? entry) =>
-        VideoThumbnails.TryGetValue(new CardPathKey(cardId, path), out entry);
+        VideoThumbnails.TryGet(new CardPathKey(cardId, path), out entry);
 
     public static Task<DecodedBitmapEntry?> LoadVideoThumbnailAsync(
         long cardId,
         string path,
         uint requestedSizePx,
-        DispatcherQueue dispatcherQueue)
+        DispatcherQueue dispatcherQueue,
+        CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(path))
+        if (string.IsNullOrWhiteSpace(path) || cancellationToken.IsCancellationRequested)
         {
             return Task.FromResult<DecodedBitmapEntry?>(null);
         }
         var key = new CardPathKey(cardId, path);
-        if (VideoThumbnails.TryGetValue(key, out var cached))
+        if (VideoThumbnails.TryGet(key, out var cached))
         {
             return Task.FromResult(cached);
         }
-        return InFlightVideoThumbs.GetOrAdd(
+        var epoch = Volatile.Read(ref _cacheEpoch);
+        var task = InFlightVideoThumbs.GetOrAdd(
             key,
-            _ => LoadVideoThumbnailInternalAsync(key, Math.Clamp(requestedSizePx, 128u, 768u), dispatcherQueue));
+            _ => LoadVideoThumbnailInternalAsync(key, epoch, Math.Clamp(requestedSizePx, 128u, 768u), dispatcherQueue));
+        return AwaitOrDefaultOnCancelAsync(task, cancellationToken);
     }
 
     private static async Task<DecodedBitmapEntry?> LoadVideoThumbnailInternalAsync(
         CardPathKey key,
+        long epoch,
         uint sizePx,
         DispatcherQueue dispatcherQueue)
     {
+        var acquired = false;
         try
         {
+            await DecodeConcurrency.WaitAsync().ConfigureAwait(false);
+            acquired = true;
+
+            if (Volatile.Read(ref _cacheEpoch) != epoch)
+            {
+                return null;
+            }
+
             var decoded = await Task.Run(() => DecodeVideoThumbnailBgraAsync(key.Path, sizePx)).ConfigureAwait(false);
+            if (Volatile.Read(ref _cacheEpoch) != epoch)
+            {
+                return null;
+            }
             if (decoded is null)
             {
-                CacheVideoThumb(key, null);
+                CacheVideoThumb(key, null, 0);
                 return null;
             }
             var (pixels, width, height) = decoded.Value;
-            var bitmap = await CreateWriteableBitmapOnUiThreadAsync(dispatcherQueue, pixels, width, height);
-            if (bitmap is null)
+            var bitmap = await CreateWriteableBitmapOnUiThreadAsync(dispatcherQueue, pixels, width, height)
+                .ConfigureAwait(false);
+            if (bitmap is null || Volatile.Read(ref _cacheEpoch) != epoch)
             {
                 return null;
             }
             var entry = new DecodedBitmapEntry(bitmap, width, height);
-            CacheVideoThumb(key, entry);
+            CacheVideoThumb(key, entry, (long)width * height * 4L);
             return entry;
         }
         catch
         {
-            CacheVideoThumb(key, null);
+            if (Volatile.Read(ref _cacheEpoch) == epoch)
+            {
+                CacheVideoThumb(key, null, 0);
+            }
             return null;
         }
         finally
         {
+            if (acquired)
+            {
+                DecodeConcurrency.Release();
+            }
             InFlightVideoThumbs.TryRemove(key, out _);
         }
     }
 
-    private static void CacheVideoThumb(CardPathKey key, DecodedBitmapEntry? entry)
+    private static void CacheVideoThumb(CardPathKey key, DecodedBitmapEntry? entry, long byteCost)
     {
-        if (VideoThumbnails.Count >= MaxVideoThumbEntries)
-        {
-            VideoThumbnails.Clear();
-        }
-        VideoThumbnails[key] = entry;
+        VideoThumbnails.Set(key, entry, byteCost);
     }
 
     private static async Task<(byte[] Pixels, int Width, int Height)?> DecodeVideoThumbnailBgraAsync(
@@ -1103,7 +1282,7 @@ internal static class CardMediaServices
         var heightPx = Math.Clamp((int)Math.Ceiling(heightEpx * scale), 16, 1024);
         var squarePx = Math.Max(2, (int)Math.Round(ImageCardDisplayHelper.TransparentCheckerSquareSize * scale));
         var key = new CheckerKey(widthPx, heightPx, squarePx);
-        if (Checkerboards.TryGetValue(key, out var cached))
+        if (Checkerboards.TryGet(key, out var cached))
         {
             return cached;
         }
@@ -1135,11 +1314,7 @@ internal static class CardMediaServices
         }
         wb.Invalidate();
 
-        if (Checkerboards.Count >= 16)
-        {
-            Checkerboards.Clear();
-        }
-        Checkerboards[key] = wb;
+        Checkerboards.Set(key, wb, (long)widthPx * heightPx * 4L);
         return wb;
     }
 
