@@ -607,6 +607,38 @@ public final class ImageCache: @unchecked Sendable {
     }
 }
 
+/// Non-observable reference box pinning the resolved `NSImage` for a single visible image view
+/// keyed by its exact decode/transform/crop key.
+///
+/// Clearing the box in `.onDisappear` releases the bitmap immediately without mutating SwiftUI
+/// `@State`, avoiding `AttributeGraph` invalidations during fast scrolling while preventing
+/// visible cards from flickering or re-decoding when shared `ImageCache` evictions occur.
+final class VisibleImageBox {
+    private var key: String?
+    private var image: NSImage?
+
+    func store(_ image: NSImage, forKey key: String) {
+        self.key = key
+        self.image = image
+    }
+
+    func image(forKey key: String) -> NSImage? {
+        guard self.key == key else { return nil }
+        return image
+    }
+
+    func clear() {
+        key = nil
+        image = nil
+    }
+
+    func clear(forKey key: String) {
+        guard self.key == key else { return }
+        self.key = nil
+        image = nil
+    }
+}
+
 /// SwiftUI view that renders a cached image or decodes it off the main thread via `ImageCache`,
 /// distinguishing loading, loaded, and failed states so corrupt/missing images never spin forever.
 public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
@@ -619,11 +651,12 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
     @ViewBuilder public let placeholder: () -> Placeholder
     @ViewBuilder public let failure: () -> Failure
 
-    /// Cache-backed refresh token: keeps zero strong `NSImage` references inside SwiftUI `@State`
-    /// so off-screen `LazyHStack` cards never pin evicted bitmaps and never mutate `@State` in
-    /// `.onDisappear` during scrolling.
+    /// Cache-backed refresh token paired with a non-observable `VisibleImageBox` so visible cards
+    /// survive shared-cache eviction without re-decoding and off-screen cards release bitmaps in
+    /// `.onDisappear` with zero SwiftUI `@State` mutations.
     @State private var loadRevision: UInt64 = 0
     @State private var failedTaskKey: String?
+    @State private var visibleImageBox = VisibleImageBox()
 
     public init(
         path: String,
@@ -670,12 +703,21 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
     public var body: some View {
         let _ = loadRevision
         let taskKey = "\(path)#\(maxPixelSize)#\(transform.rawValue)"
-        // Fast path: when already cached (the common case during scrolling), render directly
-        // without spawning a SwiftUI `.task` or mutating `@State`.
-        if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
-            let _ = onImageResolved?(cached)
-            renderedImage(cached)
+        let resolved = ImageCache.shared.cachedImage(
+            forPath: path,
+            maxPixelSize: maxPixelSize,
+            transform: transform
+        ) ?? visibleImageBox.image(forKey: taskKey)
+
+        if let resolved {
+            let _ = visibleImageBox.store(resolved, forKey: taskKey)
+            let _ = onImageResolved?(resolved)
+            renderedImage(resolved)
+                .onDisappear {
+                    visibleImageBox.clear(forKey: taskKey)
+                }
         } else {
+            let _ = visibleImageBox.clear()
             Group {
                 if failedTaskKey == taskKey {
                     failure()
@@ -685,6 +727,7 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
             }
             .task(id: taskKey) {
                 if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
+                    visibleImageBox.store(cached, forKey: taskKey)
                     onImageResolved?(cached)
                     loadRevision &+= 1
                     return
@@ -705,6 +748,7 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
                     return
                 }
                 if let image {
+                    visibleImageBox.store(image, forKey: taskKey)
                     onImageResolved?(image)
                     if failedTaskKey == taskKey {
                         failedTaskKey = nil

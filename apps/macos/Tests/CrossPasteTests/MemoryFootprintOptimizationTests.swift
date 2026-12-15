@@ -1229,6 +1229,97 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
     }
 
     @MainActor
+    func testVisibleStaticImageRetainsBitmapAcrossCacheEvictionAndClearsOnDisappear() throws {
+        _ = NSApplication.shared
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-visible-img-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let imageURL = tempDir.appendingPathComponent("sample.png")
+        try makeSolidPNGData(width: 128, height: 128).write(to: imageURL)
+        ImageCache.shared.trimTransientCaches()
+        defer { ImageCache.shared.trimTransientCaches() }
+
+        final class ToggleModel: ObservableObject {
+            @Published var isVisible = true
+            @Published var selectionTick = 0
+        }
+        struct HostWrapper: View {
+            @ObservedObject var model: ToggleModel
+            let path: String
+            var body: some View {
+                Group {
+                    if model.isVisible {
+                        StaticImageSidePreviewView(
+                            path: path,
+                            sourcePixelSize: CGSize(width: 128, height: 128),
+                            containerSize: CGSize(width: 200, height: 200),
+                            displayScale: 2.0
+                        )
+                        .overlay(
+                            Rectangle()
+                                .strokeBorder(model.selectionTick.isMultiple(of: 2) ? Color.blue : Color.clear)
+                        )
+                    } else {
+                        Color.clear
+                    }
+                }
+            }
+        }
+
+        let startDecodes = ImageCache.shared.decodeCount
+        let model = ToggleModel()
+        let host = NSHostingView(rootView: HostWrapper(model: model, path: imageURL.path))
+        host.frame = NSRect(x: 0, y: 0, width: 220, height: 220)
+        let window = NSWindow(
+            contentRect: host.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        let waitDeadline = Date().addingTimeInterval(3.0)
+        while ImageCache.shared.decodeCount == startDecodes && Date() < waitDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let afterInitialDecode = ImageCache.shared.decodeCount
+        XCTAssertEqual(afterInitialDecode, startDecodes + 1)
+
+        // Evict shared ImageCache while the preview stays visible and trigger selection redraws:
+        // VisibleImageBox keeps displaying the resolved bitmap with 0 redundant decodes.
+        ImageCache.shared.trimTransientCaches()
+        for tick in 1 ... 5 {
+            model.selectionTick = tick
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        XCTAssertEqual(
+            ImageCache.shared.decodeCount,
+            afterInitialDecode,
+            "Visible static image must not re-decode on redraws after shared cache eviction"
+        )
+
+        // Hiding clears VisibleImageBox without mutating @State; reappearing with an evicted cache
+        // decodes fresh cleanly.
+        model.isVisible = false
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        model.isVisible = true
+        let reloadDeadline = Date().addingTimeInterval(3.0)
+        while ImageCache.shared.decodeCount == afterInitialDecode && Date() < reloadDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertEqual(
+            ImageCache.shared.decodeCount,
+            afterInitialDecode + 1,
+            "Reappearing after disappear with an evicted cache must decode fresh"
+        )
+    }
+
+    @MainActor
     func testIconColorExtractorCapsCacheEntriesAndSupportsTrim() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("crosspaste-colorcap-\(UUID().uuidString)", isDirectory: true)

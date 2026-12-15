@@ -684,10 +684,12 @@ public struct StaticImageSidePreviewView: View {
     public let strategy: SmartImageDisplayStrategy
     public let onImageResolved: ((NSImage) -> Void)?
 
-    /// Cache-backed refresh token: holds zero strong `NSImage` references in `@State` so off-screen
-    /// `LazyHStack` cards never pin evicted bitmaps and never mutate `@State` during `.onDisappear`.
+    /// Cache-backed refresh token paired with a non-observable `VisibleImageBox` so visible cards
+    /// survive shared-cache eviction without re-decoding and off-screen cards release bitmaps in
+    /// `.onDisappear` with zero SwiftUI `@State` mutations.
     @State private var loadRevision: UInt64 = 0
     @State private var failedTaskKey: String?
+    @State private var visibleImageBox = VisibleImageBox()
 
     public init(
         path: String,
@@ -744,14 +746,21 @@ public struct StaticImageSidePreviewView: View {
         let requestedPixels = maxPixelSize
         let requestedCropHeight = maxCropHeightPx
         let taskKey = "\(path)#\(requestedPixels)#\(requestedCropHeight ?? 0)"
-        if let cached = ImageCache.shared.cachedImage(
+        let resolved = ImageCache.shared.cachedImage(
             forPath: path,
             maxPixelSize: requestedPixels,
             maxCropHeightPx: requestedCropHeight
-        ) {
-            let _ = onImageResolved?(cached)
-            loadedContent(cached)
+        ) ?? visibleImageBox.image(forKey: taskKey)
+
+        if let resolved {
+            let _ = visibleImageBox.store(resolved, forKey: taskKey)
+            let _ = onImageResolved?(resolved)
+            loadedContent(resolved)
+                .onDisappear {
+                    visibleImageBox.clear(forKey: taskKey)
+                }
         } else {
+            let _ = visibleImageBox.clear()
             Group {
                 if failedTaskKey == taskKey {
                     BrokenImagePlaceholderView(contentHeight: containerSize.height)
@@ -768,6 +777,7 @@ public struct StaticImageSidePreviewView: View {
                     maxPixelSize: requestedPixels,
                     maxCropHeightPx: requestedCropHeight
                 ) {
+                    visibleImageBox.store(cached, forKey: taskKey)
                     onImageResolved?(cached)
                     loadRevision &+= 1
                     return
@@ -788,6 +798,7 @@ public struct StaticImageSidePreviewView: View {
                     return
                 }
                 if let image {
+                    visibleImageBox.store(image, forKey: taskKey)
                     onImageResolved?(image)
                     if failedTaskKey == taskKey {
                         failedTaskKey = nil

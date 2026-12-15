@@ -800,9 +800,11 @@ public struct SmartUrlPreviewView: View {
     public let preloadedSnapshotImage: NSImage?
     public let onImageResolved: ((NSImage) -> Void)?
 
-    /// Cache-backed refresh token: holds zero strong `NSImage` references in `@State` so off-screen
-    /// `LazyHStack` cards never pin evicted bitmaps and never mutate `@State` during `.onDisappear`.
+    /// Cache-backed refresh token paired with a non-observable `VisibleImageBox` so visible cards
+    /// survive shared-cache eviction without re-decoding and off-screen cards release bitmaps in
+    /// `.onDisappear` with zero SwiftUI `@State` mutations.
     @State private var loadRevision: UInt64 = 0
+    @State private var visibleImageBox = VisibleImageBox()
 
     public init(
         openGraphPath: String?,
@@ -852,19 +854,25 @@ public struct SmartUrlPreviewView: View {
         ZStack {
             if let path = openGraphPath {
                 let maxPx = decodeMaxPixelSize
+                let taskKey = "\(path)#\(maxPx)"
                 if forDragSnapshot {
                     if let resolved = preloadedSnapshotImage ?? ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx) {
                         renderSmartImage(resolved)
                     } else {
                         UrlPreviewFallbackIconView()
                     }
-                } else if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx) {
-                    let _ = onImageResolved?(cached)
-                    renderSmartImage(cached)
+                } else if let resolved = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx)
+                    ?? visibleImageBox.image(forKey: taskKey)
+                {
+                    let _ = visibleImageBox.store(resolved, forKey: taskKey)
+                    let _ = onImageResolved?(resolved)
+                    renderSmartImage(resolved)
                 } else {
+                    let _ = visibleImageBox.clear()
                     UrlPreviewFallbackIconView()
-                        .task(id: "\(path)#\(maxPx)") {
+                        .task(id: taskKey) {
                             if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx) {
+                                visibleImageBox.store(cached, forKey: taskKey)
                                 onImageResolved?(cached)
                                 loadRevision &+= 1
                                 return
@@ -882,17 +890,22 @@ public struct SmartUrlPreviewView: View {
                                 return
                             }
                             if let image {
+                                visibleImageBox.store(image, forKey: taskKey)
                                 onImageResolved?(image)
                                 loadRevision &+= 1
                             }
                         }
                 }
             } else {
+                let _ = visibleImageBox.clear()
                 UrlPreviewFallbackIconView()
             }
         }
         .frame(width: containerSize.width, height: containerSize.height)
         .clipped()
+        .onDisappear {
+            visibleImageBox.clear()
+        }
     }
 }
 
