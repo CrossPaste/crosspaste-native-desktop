@@ -313,6 +313,9 @@ public sealed partial class CrossPasteMainWindow : Window
         SyncPairingLifecycle();
         SyncAttentionState();
         RunActiveRouteCleanups();
+        RouteContentHost.Content = null;
+        _lastRenderedRoute = null;
+        _lastRenderedParameter = null;
         _onEndSearchWindowHeightPreview();
         Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
     }
@@ -1379,6 +1382,10 @@ public sealed partial class CrossPasteMainWindow : Window
 
     private void RebuildRouteContent()
     {
+        if (!_isVisible)
+        {
+            return;
+        }
         var currentRoute = _router.CurrentRoute;
         var currentParameter = _router.CurrentParameter;
         var isSameRoute = _lastRenderedRoute == currentRoute
