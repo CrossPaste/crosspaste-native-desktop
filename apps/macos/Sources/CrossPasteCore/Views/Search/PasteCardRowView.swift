@@ -676,6 +676,200 @@ public struct PasteCardRowView: View {
         return videoThumbnailEntry?.path == path ? videoThumbnailEntry?.value : nil
     }
 
+    private struct CardAsyncLoadKey: Equatable {
+        let cardId: Int64
+        let kind: PasteKind
+        let fileCount: UInt32?
+        let sourceIconPath: String?
+        let sizeBytes: Int64
+        let richHtmlCount: Int
+        let richRtfCount: Int
+        let richBackgroundArgb: Int32?
+        let isDark: Bool
+        let fontFamily: String?
+        let thumbnailPath: String?
+        let primaryFilePath: String?
+        let singleVideoPath: String?
+        let videoTargetPx: Int
+    }
+
+    private var asyncLoadKey: CardAsyncLoadKey {
+        CardAsyncLoadKey(
+            cardId: card.id,
+            kind: card.kind,
+            fileCount: card.fileCount,
+            sourceIconPath: card.sourceIconPath,
+            sizeBytes: card.sizeBytes,
+            richHtmlCount: card.richPreviewHtml?.count ?? 0,
+            richRtfCount: card.richPreviewRtf?.count ?? 0,
+            richBackgroundArgb: card.richBackgroundArgb,
+            isDark: theme.isDark,
+            fontFamily: theme.fontFamily,
+            thumbnailPath: card.thumbnailPath,
+            primaryFilePath: card.primaryFilePath,
+            singleVideoPath: singleVideoFilePath,
+            videoTargetPx: Int((metrics.cardSize * max(displayScale, 1.0)).rounded())
+        )
+    }
+
+    @MainActor
+    private func coordinateCardAsyncLoads() {
+        // 1) Multi-file drag URLs
+        if (card.kind == .file || card.kind == .image), (card.fileCount ?? 1) > 1 {
+            let expectedCard = card
+            onLoadDetailForDragAsync { detail in
+                let urls = CardDragProvider.fileURLs(for: expectedCard, detail: detail)
+                Task { @MainActor in
+                    cachedMultiFileURLs = urls
+                }
+            }
+        } else if !cachedMultiFileURLs.isEmpty {
+            cachedMultiFileURLs = []
+        }
+
+        // 2) Source app icon dominant color
+        if let iconPath = card.sourceIconPath {
+            if let cached = IconColorExtractor.shared.cachedColorArgb(forPath: iconPath) {
+                if cached == nil && extractedHeaderArgb != nil {
+                    extractedHeaderArgb = nil
+                }
+            } else {
+                if extractedHeaderArgb != nil {
+                    extractedHeaderArgb = nil
+                }
+                let expectedPath = iconPath
+                IconColorExtractor.shared.extractColorArgb(forPath: expectedPath) { argb in
+                    guard card.sourceIconPath == expectedPath else { return }
+                    extractedHeaderArgb = argb
+                }
+            }
+        } else if extractedHeaderArgb != nil {
+            extractedHeaderArgb = nil
+        }
+
+        // 3) Kind-specific metadata / preview loads (mutually exclusive by card kind)
+        switch card.kind {
+        case .html, .rtf:
+            if imageMetadataEntry != nil { imageMetadataEntry = nil }
+            if fileMetadataEntry != nil { fileMetadataEntry = nil }
+            if videoThumbnailEntry != nil { videoThumbnailEntry = nil }
+
+            let resolvedColors = CardColorAccessibility.resolveRichTextColors(
+                richBackgroundArgb: card.richBackgroundArgb,
+                theme: theme
+            )
+            let defaultTextColorArgb = Int32(bitPattern: resolvedColors.textArgb)
+            let fontFamily = theme.fontFamily
+            let key = "\(card.id)-\(card.sizeBytes)-\(defaultTextColorArgb)-\(theme.isDark ? "d" : "l")-\(fontFamily ?? "")"
+            if RichTextPreviewCache.shared.cachedAttributedString(key: key) == nil {
+                let expectedCardId = card.id
+                if card.richPreviewHtml != nil || card.richPreviewRtf != nil {
+                    RichTextPreviewCache.shared.loadAttributedString(
+                        cacheKey: key,
+                        html: card.richPreviewHtml,
+                        rtf: card.richPreviewRtf,
+                        fontSize: 14,
+                        fontFamily: fontFamily,
+                        defaultTextColorArgb: defaultTextColorArgb
+                    ) { _ in
+                        guard card.id == expectedCardId,
+                              richPreviewCacheKey == key,
+                              let converted = RichTextPreviewCache.shared.cachedAttributedString(key: key)
+                        else { return }
+                        richAttributedPreviewEntry = (key, converted)
+                    }
+                } else if card.kind == .rtf {
+                    // Large RTF (> 16 KiB omitted from lightweight HistorySnapshot): load on demand
+                    // up to 2 MiB and truncate to a bounded preview snippet off the main thread.
+                    onLoadDetailForDragAsync { detail in
+                        guard let fullRtf = detail?.rtf,
+                              !fullRtf.isEmpty,
+                              fullRtf.utf8.count <= RtfPreviewTruncator.maxInputBytes
+                        else {
+                            return
+                        }
+                        RichTextPreviewCache.shared.loadAttributedString(
+                            cacheKey: key,
+                            html: nil,
+                            rtf: fullRtf,
+                            fontSize: 14,
+                            fontFamily: fontFamily,
+                            defaultTextColorArgb: defaultTextColorArgb
+                        ) { _ in
+                            guard card.id == expectedCardId,
+                                  richPreviewCacheKey == key,
+                                  let converted = RichTextPreviewCache.shared.cachedAttributedString(key: key)
+                            else { return }
+                            richAttributedPreviewEntry = (key, converted)
+                        }
+                    }
+                } else if richAttributedPreviewEntry != nil {
+                    richAttributedPreviewEntry = nil
+                }
+            }
+
+        case .image:
+            if richAttributedPreviewEntry != nil { richAttributedPreviewEntry = nil }
+            if fileMetadataEntry != nil { fileMetadataEntry = nil }
+            if videoThumbnailEntry != nil { videoThumbnailEntry = nil }
+
+            if let path = card.thumbnailPath {
+                if ImageMetadataCache.shared.cachedMetadata(forPath: path) == nil {
+                    if imageMetadataEntry != nil {
+                        imageMetadataEntry = nil
+                    }
+                    let expectedPath = path
+                    ImageMetadataCache.shared.loadMetadata(forPath: expectedPath) { metadata in
+                        guard card.thumbnailPath == expectedPath else { return }
+                        imageMetadataEntry = metadata.map { (expectedPath, $0) }
+                    }
+                }
+            } else if imageMetadataEntry != nil {
+                imageMetadataEntry = nil
+            }
+
+        case .file:
+            if richAttributedPreviewEntry != nil { richAttributedPreviewEntry = nil }
+            if imageMetadataEntry != nil { imageMetadataEntry = nil }
+
+            if (card.fileCount ?? 1) <= 1, let path = card.primaryFilePath, !path.isEmpty {
+                if FileCardMetadataCache.shared.cachedMetadata(forCardId: card.id, path: path) == nil {
+                    if fileMetadataEntry != nil {
+                        fileMetadataEntry = nil
+                    }
+                    let expectedCardId = card.id
+                    let expectedPath = path
+                    let expectedKey = FileCardMetadataCache.cacheKey(cardId: expectedCardId, path: expectedPath)
+                    FileCardMetadataCache.shared.loadMetadata(forCardId: expectedCardId, path: expectedPath) { metadata in
+                        guard card.id == expectedCardId && card.primaryFilePath == expectedPath else { return }
+                        fileMetadataEntry = metadata.map { (expectedKey, $0) }
+                    }
+                }
+            } else if fileMetadataEntry != nil {
+                fileMetadataEntry = nil
+            }
+
+            if let videoPath = singleVideoFilePath {
+                if VideoThumbnailCache.shared.cachedThumbnail(forPath: videoPath) == nil {
+                    let expectedPath = videoPath
+                    let maxPx = max(metrics.cardSize * max(displayScale, 1.0), 400)
+                    VideoThumbnailCache.shared.loadThumbnail(path: expectedPath, maxPixelSize: maxPx) { image in
+                        guard singleVideoFilePath == expectedPath else { return }
+                        videoThumbnailEntry = image.map { (expectedPath, $0) }
+                    }
+                }
+            } else if videoThumbnailEntry != nil {
+                videoThumbnailEntry = nil
+            }
+
+        case .text, .color, .url, .unknown:
+            if richAttributedPreviewEntry != nil { richAttributedPreviewEntry = nil }
+            if imageMetadataEntry != nil { imageMetadataEntry = nil }
+            if fileMetadataEntry != nil { fileMetadataEntry = nil }
+            if videoThumbnailEntry != nil { videoThumbnailEntry = nil }
+        }
+    }
+
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: SearchWindowMetrics.cardCornerRadius, style: .continuous)
         let currentRichPreview = resolvedRichPreview
@@ -788,176 +982,8 @@ public struct PasteCardRowView: View {
             }
         }
         .frame(width: metrics.cardSize, height: metrics.cardSize)
-        .task(id: "\(card.id)#\(card.fileCount ?? 0)") {
-            guard (card.kind == .file || card.kind == .image), (card.fileCount ?? 1) > 1 else {
-                if !cachedMultiFileURLs.isEmpty {
-                    cachedMultiFileURLs = []
-                }
-                return
-            }
-            let expectedCard = card
-            onLoadDetailForDragAsync { detail in
-                let urls = CardDragProvider.fileURLs(for: expectedCard, detail: detail)
-                Task { @MainActor in
-                    cachedMultiFileURLs = urls
-                }
-            }
-        }
-        .task(id: card.sourceIconPath) {
-            guard let iconPath = card.sourceIconPath else {
-                if extractedHeaderArgb != nil {
-                    extractedHeaderArgb = nil
-                }
-                return
-            }
-            if let cached = IconColorExtractor.shared.cachedColorArgb(forPath: iconPath) {
-                if cached == nil && extractedHeaderArgb != nil {
-                    extractedHeaderArgb = nil
-                }
-                // Already read synchronously in `titleHeader`; avoid triggering a redundant redraw.
-                return
-            }
-            if extractedHeaderArgb != nil {
-                extractedHeaderArgb = nil
-            }
-            let expectedPath = iconPath
-            IconColorExtractor.shared.extractColorArgb(forPath: expectedPath) { argb in
-                guard card.sourceIconPath == expectedPath else { return }
-                extractedHeaderArgb = argb
-            }
-        }
-        .task(id: "\(card.id)#\(card.sizeBytes)#\(card.richPreviewHtml?.count ?? 0)#\(card.richPreviewRtf?.count ?? 0)#\(card.richBackgroundArgb ?? 0)#\(theme.isDark ? 1 : 0)#\(theme.fontFamily ?? "")") {
-            guard card.kind == .html || card.kind == .rtf else {
-                if richAttributedPreviewEntry != nil {
-                    richAttributedPreviewEntry = nil
-                }
-                return
-            }
-            let resolvedColors = CardColorAccessibility.resolveRichTextColors(
-                richBackgroundArgb: card.richBackgroundArgb,
-                theme: theme
-            )
-            let defaultTextColorArgb = Int32(bitPattern: resolvedColors.textArgb)
-            let fontFamily = theme.fontFamily
-            let key = "\(card.id)-\(card.sizeBytes)-\(defaultTextColorArgb)-\(theme.isDark ? "d" : "l")-\(fontFamily ?? "")"
-            if RichTextPreviewCache.shared.cachedAttributedString(key: key) != nil {
-                // Already read synchronously via `resolvedRichPreview`; avoid triggering a redundant redraw.
-                return
-            }
-
-            let expectedCardId = card.id
-            if card.richPreviewHtml != nil || card.richPreviewRtf != nil {
-                RichTextPreviewCache.shared.loadAttributedString(
-                    cacheKey: key,
-                    html: card.richPreviewHtml,
-                    rtf: card.richPreviewRtf,
-                    fontSize: 14,
-                    fontFamily: fontFamily,
-                    defaultTextColorArgb: defaultTextColorArgb
-                ) { _ in
-                    guard card.id == expectedCardId,
-                          richPreviewCacheKey == key,
-                          let converted = RichTextPreviewCache.shared.cachedAttributedString(key: key)
-                    else { return }
-                    richAttributedPreviewEntry = (key, converted)
-                }
-                return
-            }
-
-            // Large RTF (> 16 KiB omitted from lightweight HistorySnapshot): load on demand up to 2 MiB
-            // and truncate to a bounded preview snippet off the main thread before AppKit RTF import.
-            guard card.kind == .rtf else {
-                if richAttributedPreviewEntry != nil {
-                    richAttributedPreviewEntry = nil
-                }
-                return
-            }
-            onLoadDetailForDragAsync { detail in
-                guard let fullRtf = detail?.rtf,
-                      !fullRtf.isEmpty,
-                      fullRtf.utf8.count <= RtfPreviewTruncator.maxInputBytes
-                else {
-                    return
-                }
-                RichTextPreviewCache.shared.loadAttributedString(
-                    cacheKey: key,
-                    html: nil,
-                    rtf: fullRtf,
-                    fontSize: 14,
-                    fontFamily: fontFamily,
-                    defaultTextColorArgb: defaultTextColorArgb
-                ) { _ in
-                    guard card.id == expectedCardId,
-                          richPreviewCacheKey == key,
-                          let converted = RichTextPreviewCache.shared.cachedAttributedString(key: key)
-                    else { return }
-                    richAttributedPreviewEntry = (key, converted)
-                }
-            }
-        }
-        .task(id: card.thumbnailPath) {
-            guard card.kind == .image, let path = card.thumbnailPath else {
-                if imageMetadataEntry != nil {
-                    imageMetadataEntry = nil
-                }
-                return
-            }
-            if ImageMetadataCache.shared.cachedMetadata(forPath: path) != nil {
-                // Already read synchronously via `resolvedImageMetadata`; avoid triggering a redundant redraw.
-                return
-            }
-            if imageMetadataEntry != nil {
-                imageMetadataEntry = nil
-            }
-            let expectedPath = path
-            ImageMetadataCache.shared.loadMetadata(forPath: expectedPath) { metadata in
-                guard card.thumbnailPath == expectedPath else { return }
-                imageMetadataEntry = metadata.map { (expectedPath, $0) }
-            }
-        }
-        .task(id: "\(card.id)#\(card.primaryFilePath ?? "")#\(card.fileCount ?? 0)") {
-            guard card.kind == .file,
-                  (card.fileCount ?? 1) <= 1,
-                  let path = card.primaryFilePath,
-                  !path.isEmpty
-            else {
-                if fileMetadataEntry != nil {
-                    fileMetadataEntry = nil
-                }
-                return
-            }
-            if FileCardMetadataCache.shared.cachedMetadata(forCardId: card.id, path: path) != nil {
-                // Already read synchronously via `resolvedFileMetadata`; avoid triggering a redundant redraw.
-                return
-            }
-            if fileMetadataEntry != nil {
-                fileMetadataEntry = nil
-            }
-            let expectedCardId = card.id
-            let expectedPath = path
-            let expectedKey = FileCardMetadataCache.cacheKey(cardId: expectedCardId, path: expectedPath)
-            FileCardMetadataCache.shared.loadMetadata(forCardId: expectedCardId, path: expectedPath) { metadata in
-                guard card.id == expectedCardId && card.primaryFilePath == expectedPath else { return }
-                fileMetadataEntry = metadata.map { (expectedKey, $0) }
-            }
-        }
-        .task(id: "\(singleVideoFilePath ?? "")#\(Int((metrics.cardSize * max(displayScale, 1.0)).rounded()))") {
-            guard let path = singleVideoFilePath else {
-                if videoThumbnailEntry != nil {
-                    videoThumbnailEntry = nil
-                }
-                return
-            }
-            if VideoThumbnailCache.shared.cachedThumbnail(forPath: path) != nil {
-                // Already read synchronously via `resolvedVideoThumbnail`; avoid triggering a redundant redraw.
-                return
-            }
-            let expectedPath = path
-            let maxPx = max(metrics.cardSize * max(displayScale, 1.0), 400)
-            VideoThumbnailCache.shared.loadThumbnail(path: expectedPath, maxPixelSize: maxPx) { image in
-                guard singleVideoFilePath == expectedPath else { return }
-                videoThumbnailEntry = image.map { (expectedPath, $0) }
-            }
+        .task(id: asyncLoadKey) {
+            coordinateCardAsyncLoads()
         }
     }
 
