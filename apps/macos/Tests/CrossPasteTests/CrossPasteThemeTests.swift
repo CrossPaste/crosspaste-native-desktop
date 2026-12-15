@@ -524,10 +524,17 @@ final class CrossPasteThemeTests: XCTestCase {
             XCTAssertEqual(appliedColor, errorColor)
             XCTAssertEqual(menu.items[2].image?.isTemplate, false)
 
-            // Highlighting the destructive item switches to native highlighted foreground/template icon.
+            // Highlighting the destructive item switches to an attributed title without foregroundColor
+            // (so AppKit renders native highlighted text instead of hiding it) and a template icon.
             let delegate = try XCTUnwrap(menu.delegate)
             delegate.menu?(menu, willHighlight: menu.items[2])
-            XCTAssertNil(menu.items[2].attributedTitle)
+            let highlightedTitle = try XCTUnwrap(menu.items[2].attributedTitle)
+            XCTAssertEqual(highlightedTitle.string, "移除设备")
+            XCTAssertNil(highlightedTitle.attribute(.foregroundColor, at: 0, effectiveRange: nil))
+            XCTAssertEqual(
+                highlightedTitle.attribute(.font, at: 0, effectiveRange: nil) as? NSFont,
+                NSFont.menuFont(ofSize: 0)
+            )
             XCTAssertEqual(menu.items[2].title, "移除设备")
             XCTAssertEqual(menu.items[2].image?.isTemplate, true)
 
@@ -540,7 +547,9 @@ final class CrossPasteThemeTests: XCTestCase {
 
             // Closing while highlighted also restores destructive red styling.
             delegate.menu?(menu, willHighlight: menu.items[2])
-            XCTAssertNil(menu.items[2].attributedTitle)
+            let rehighlightedTitle = try XCTUnwrap(menu.items[2].attributedTitle)
+            XCTAssertEqual(rehighlightedTitle.string, "移除设备")
+            XCTAssertNil(rehighlightedTitle.attribute(.foregroundColor, at: 0, effectiveRange: nil))
             delegate.menuDidClose?(menu)
             let closedColor = menu.items[2].attributedTitle?
                 .attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor

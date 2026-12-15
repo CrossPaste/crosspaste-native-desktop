@@ -1029,6 +1029,7 @@ public enum DeviceOverflowMenuPresenter {
         let onRemoveDevice: () -> Void
         weak var removeItem: NSMenuItem?
         let normalRemoveTitle: NSAttributedString
+        let highlightedRemoveTitle: NSAttributedString
         let normalRemoveImage: NSImage?
         let highlightedRemoveImage: NSImage?
         private var isRemoveItemHighlighted = false
@@ -1037,12 +1038,14 @@ public enum DeviceOverflowMenuPresenter {
             onEditNickname: @escaping () -> Void,
             onRemoveDevice: @escaping () -> Void,
             normalRemoveTitle: NSAttributedString,
+            highlightedRemoveTitle: NSAttributedString,
             normalRemoveImage: NSImage?,
             highlightedRemoveImage: NSImage?
         ) {
             self.onEditNickname = onEditNickname
             self.onRemoveDevice = onRemoveDevice
             self.normalRemoveTitle = normalRemoveTitle
+            self.highlightedRemoveTitle = highlightedRemoveTitle
             self.normalRemoveImage = normalRemoveImage
             self.highlightedRemoveImage = highlightedRemoveImage
         }
@@ -1071,7 +1074,7 @@ public enum DeviceOverflowMenuPresenter {
             guard isRemoveItemHighlighted != highlighted, let removeItem else { return }
             isRemoveItemHighlighted = highlighted
             if highlighted {
-                removeItem.attributedTitle = nil
+                removeItem.attributedTitle = highlightedRemoveTitle
                 removeItem.image = highlightedRemoveImage
             } else {
                 removeItem.attributedTitle = normalRemoveTitle
@@ -1087,11 +1090,18 @@ public enum DeviceOverflowMenuPresenter {
         onEditNickname: @escaping () -> Void,
         onRemoveDevice: @escaping () -> Void
     ) -> (menu: NSMenu, target: AnyObject) {
+        let menuFont = NSFont.menuFont(ofSize: 0)
         let normalRemoveTitle = NSAttributedString(
             string: removeDeviceTitle,
             attributes: [
                 .foregroundColor: errorColor,
-                .font: NSFont.menuFont(ofSize: 0),
+                .font: menuFont,
+            ]
+        )
+        let highlightedRemoveTitle = NSAttributedString(
+            string: removeDeviceTitle,
+            attributes: [
+                .font: menuFont,
             ]
         )
         let highlightedRemoveImage: NSImage? = NSImage(
@@ -1117,6 +1127,7 @@ public enum DeviceOverflowMenuPresenter {
             onEditNickname: onEditNickname,
             onRemoveDevice: onRemoveDevice,
             normalRemoveTitle: normalRemoveTitle,
+            highlightedRemoveTitle: highlightedRemoveTitle,
             normalRemoveImage: normalRemoveImage,
             highlightedRemoveImage: highlightedRemoveImage
         )
