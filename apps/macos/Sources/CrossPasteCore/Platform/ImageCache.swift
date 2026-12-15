@@ -1,8 +1,26 @@
 import AppKit
+import Darwin
 import Foundation
 import ImageIO
 import QuickLookThumbnailing
 import SwiftUI
+
+/// Reclaims freed/fragmented dirty pages across Darwin malloc zones after idle UI teardown.
+public enum MemoryPressureReleaser {
+    /// Requests every registered Darwin malloc zone to return unused dirty pages to the kernel.
+    ///
+    /// Because `NSWindow.close()` and SwiftUI hosting teardown release some CoreAnimation and
+    /// AppKit allocations on the following runloop flush, `deferAfterFlush: true` also schedules
+    /// a second relief pass after the current transaction drains.
+    @MainActor
+    public static func relieveIdleMemory(deferAfterFlush: Bool = true) {
+        _ = malloc_zone_pressure_relief(nil, 0)
+        guard deferAfterFlush else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            _ = malloc_zone_pressure_relief(nil, 0)
+        }
+    }
+}
 
 /// Lightweight in-memory image cache that decodes thumbnails and source app icons off the main thread.
 ///
@@ -21,11 +39,15 @@ public final class ImageCache: @unchecked Sendable {
     private var inFlight: [String: [@MainActor (NSImage?) -> Void]] = [:]
     private var _decodeCount: Int = 0
 
-    private let decodeQueue = DispatchQueue(
-        label: "com.crosspaste.macos.image-decode",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
+    public static let maxConcurrentImageDecodes: Int = 4
+
+    private let decodeQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "com.crosspaste.macos.image-decode"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = ImageCache.maxConcurrentImageDecodes
+        return queue
+    }()
 
     public static let defaultThumbnailTotalCostLimitBytes: Int = 24 * 1024 * 1024
 
@@ -114,7 +136,7 @@ public final class ImageCache: @unchecked Sendable {
         inFlight[key] = [completion]
         lock.unlock()
 
-        decodeQueue.async { [weak self] in
+        decodeQueue.addOperation { [weak self] in
             guard let self else { return }
             let decoded = Self.decodeThumbnail(atPath: path, maxPixelSize: maxPixelSize, transform: transform)
 
@@ -162,7 +184,8 @@ public final class ImageCache: @unchecked Sendable {
         transform: SourceIconTransform
     ) -> NSImage? {
         let url = URL(fileURLWithPath: path)
-        if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) {
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceShouldCacheImmediately: true,

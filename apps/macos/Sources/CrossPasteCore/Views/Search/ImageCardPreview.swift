@@ -313,8 +313,9 @@ public final class ImageMetadataCache: @unchecked Sendable {
 
         let ext = (path as NSString).pathExtension.lowercased()
         let url = URL(fileURLWithPath: path)
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
 
-        if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+        if let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) {
             let frameCount = CGImageSourceGetCount(source)
             var width: Int?
             var height: Int?
@@ -423,7 +424,8 @@ public final class AnimatedImageFrameDecoder: @unchecked Sendable {
 
     public init?(path: String, maxPixelSize: Int) {
         let url = URL(fileURLWithPath: path)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
             return nil
         }
         let count = CGImageSourceGetCount(source)

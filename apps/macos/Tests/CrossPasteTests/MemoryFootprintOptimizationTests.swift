@@ -831,4 +831,40 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
             "Incomplete delayed response after card reappeared must trigger one retry"
         )
     }
+
+    func testCrossPasteGlyphPathShapeMatchesOriginalViewportTransform() {
+        let geometry = CrossPasteGlyphMetrics.geometry
+        XCTAssertEqual(geometry.strokeStartOffsets.count, geometry.strokes.count)
+
+        var expectedOffset: CGFloat = 0
+        for (idx, stroke) in geometry.strokes.enumerated() {
+            XCTAssertEqual(geometry.strokeStartOffsets[idx], expectedOffset, accuracy: 0.001)
+            expectedOffset += stroke.length
+        }
+        XCTAssertEqual(expectedOffset, geometry.totalLength, accuracy: 0.001)
+
+        // Non-square rect exercises both aspect-fit centering and glyph offset scaling.
+        let rect = CGRect(x: 0, y: 0, width: 200, height: 100)
+        let transform = CrossPasteGlyphPathShape.viewportTransform(in: rect)
+        let scale = 100.0 / CrossPasteGlyphMetrics.viewport
+        let expectedOrigin = CGPoint(
+            x: 50.0 + CrossPasteGlyphMetrics.glyphOffsetX * scale,
+            y: CrossPasteGlyphMetrics.glyphOffsetY * scale
+        )
+        let transformedOrigin = CGPoint.zero.applying(transform)
+        XCTAssertEqual(transformedOrigin.x, expectedOrigin.x, accuracy: 0.001)
+        XCTAssertEqual(transformedOrigin.y, expectedOrigin.y, accuracy: 0.001)
+
+        let zeroFraction = CrossPasteGlyphPathShape(sourcePath: geometry.strokes[0].path, fraction: 0)
+        XCTAssertTrue(zeroFraction.path(in: rect).isEmpty)
+
+        let fullFraction = CrossPasteGlyphPathShape(sourcePath: geometry.strokes[0].path, fraction: 1)
+        XCTAssertFalse(fullFraction.path(in: rect).isEmpty)
+        XCTAssertTrue(fullFraction.path(in: .zero).isEmpty)
+    }
+
+    @MainActor
+    func testMemoryPressureReleaserRunsSafely() {
+        MemoryPressureReleaser.relieveIdleMemory(deferAfterFlush: false)
+    }
 }
