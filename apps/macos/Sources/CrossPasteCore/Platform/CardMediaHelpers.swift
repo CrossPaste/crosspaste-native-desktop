@@ -526,6 +526,7 @@ public final class FileIconCache: @unchecked Sendable {
     private let extensionCache = NSCache<NSString, NSImage>()
     private let lock = NSLock()
     private var inFlight: [String: InFlightIconRequest] = [:]
+    private var _loadRequestCount: Int = 0
     private let queue: OperationQueue = {
         let q = OperationQueue()
         q.name = "com.crosspaste.macos.file-icon"
@@ -544,6 +545,12 @@ public final class FileIconCache: @unchecked Sendable {
     public func trim() {
         cache.removeAllObjects()
         extensionCache.removeAllObjects()
+    }
+
+    var loadRequestCountForTesting: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _loadRequestCount
     }
 
     private static func rasterizeIcon(_ icon: NSImage, pointSize: CGFloat) -> (image: NSImage, cost: Int) {
@@ -708,6 +715,7 @@ public final class FileIconCache: @unchecked Sendable {
 
         let waiterId = UUID()
         lock.lock()
+        _loadRequestCount += 1
         if let existing = inFlight[key] {
             existing.waiters[waiterId] = completion
             lock.unlock()

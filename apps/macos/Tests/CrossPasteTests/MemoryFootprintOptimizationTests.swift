@@ -1320,6 +1320,167 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
     }
 
     @MainActor
+    func testVisibleMultiFileIconsSurviveCacheEvictionAndReleaseOnDisappear() throws {
+        _ = NSApplication.shared
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-visible-fileicons-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Build a bright red custom file icon so it is unmistakably distinguishable from the
+        // generic neutral UTType.data placeholder icon.
+        let customIcon = NSImage(size: NSSize(width: 128, height: 128))
+        customIcon.lockFocus()
+        NSColor(srgbRed: 0.95, green: 0.12, blue: 0.12, alpha: 1.0).setFill()
+        NSRect(x: 0, y: 0, width: 128, height: 128).fill()
+        customIcon.unlockFocus()
+
+        let groupCount = 8
+        let filesPerGroup = 3
+        let iconSize: CGFloat = 120 // 240x240x4 ~= 230 KiB each; 24 icons ~= 5.5 MiB > 2 MiB cache budget
+        var groups: [[String]] = []
+        for g in 0 ..< groupCount {
+            var paths: [String] = []
+            for f in 0 ..< filesPerGroup {
+                let url = tempDir.appendingPathComponent("group\(g)_file\(f).bin")
+                try Data("payload-\(g)-\(f)".utf8).write(to: url)
+                XCTAssertTrue(NSWorkspace.shared.setIcon(customIcon, forFile: url.path, options: []))
+                paths.append(url.path)
+            }
+            groups.append(paths)
+        }
+
+        FileIconCache.shared.trim()
+        defer { FileIconCache.shared.trim() }
+
+        final class ToggleModel: ObservableObject {
+            @Published var isVisible = true
+            @Published var selectionTick = 0
+        }
+        struct HostWrapper: View {
+            @ObservedObject var model: ToggleModel
+            let groups: [[String]]
+            let iconSize: CGFloat
+
+            var body: some View {
+                Group {
+                    if model.isVisible {
+                        HStack(spacing: 12) {
+                            ForEach(Array(groups.enumerated()), id: \.offset) { _, paths in
+                                NativeMultiFileIconView(
+                                    filePaths: paths,
+                                    fileCount: paths.count,
+                                    size: iconSize
+                                )
+                                .frame(width: 140, height: 140)
+                                .background(Color.white)
+                                .overlay(
+                                    Rectangle()
+                                        .strokeBorder(model.selectionTick.isMultiple(of: 2) ? Color.blue : Color.clear)
+                                )
+                            }
+                        }
+                        .padding(8)
+                        .background(Color.white)
+                    } else {
+                        Color.white
+                    }
+                }
+            }
+        }
+
+        let startLoads = FileIconCache.shared.loadRequestCountForTesting
+        let model = ToggleModel()
+        let host = NSHostingView(rootView: HostWrapper(model: model, groups: groups, iconSize: iconSize))
+        let totalWidth = CGFloat(groupCount) * 152 + 16
+        host.frame = NSRect(x: 0, y: 0, width: totalWidth, height: 160)
+        let window = NSWindow(
+            contentRect: host.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        let expectedTotalIcons = groupCount * filesPerGroup
+        let loadDeadline = Date().addingTimeInterval(5.0)
+        while FileIconCache.shared.loadRequestCountForTesting < startLoads + expectedTotalIcons && Date() < loadDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        // Allow async main-actor callbacks and SwiftUI display pass to complete.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+
+        let afterInitialLoads = FileIconCache.shared.loadRequestCountForTesting
+        XCTAssertEqual(afterInitialLoads, startLoads + expectedTotalIcons)
+
+        func assertAllGroupsRenderCustomRedIcon(context: String) throws {
+            host.layoutSubtreeIfNeeded()
+            let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            let scaleX = CGFloat(rep.pixelsWide) / max(host.bounds.width, 1)
+            let scaleY = CGFloat(rep.pixelsHigh) / max(host.bounds.height, 1)
+
+            for g in 0 ..< groupCount {
+                let slotCenterX = Int((8.0 + CGFloat(g) * 152.0 + 70.0) * scaleX)
+                let slotCenterY = Int((80.0) * scaleY)
+                var foundRed = false
+                for dy in stride(from: -24, through: 24, by: 4) {
+                    for dx in stride(from: -24, through: 24, by: 4) {
+                        let px = min(max(slotCenterX + dx, 0), rep.pixelsWide - 1)
+                        let py = min(max(slotCenterY + dy, 0), rep.pixelsHigh - 1)
+                        if let color = rep.colorAt(x: px, y: py)?.usingColorSpace(.sRGB),
+                           color.redComponent > 0.75,
+                           color.greenComponent < 0.35,
+                           color.blueComponent < 0.35
+                        {
+                            foundRed = true
+                            break
+                        }
+                    }
+                    if foundRed { break }
+                }
+                XCTAssertTrue(
+                    foundRed,
+                    "Group \(g) fell back to generic placeholder instead of custom native icon (\(context))"
+                )
+            }
+        }
+
+        try assertAllGroupsRenderCustomRedIcon(context: "after initial load exceeding 2 MiB cache budget")
+
+        // Evict shared FileIconCache completely while visible and trigger redraws:
+        // VisibleImageBox must keep all 8 groups showing their custom native icons with 0 reloads.
+        FileIconCache.shared.trim()
+        for tick in 1 ... 5 {
+            model.selectionTick = tick
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        XCTAssertEqual(
+            FileIconCache.shared.loadRequestCountForTesting,
+            afterInitialLoads,
+            "Visible multi-file icons must not re-request FileIconCache on redraws after cache eviction"
+        )
+        try assertAllGroupsRenderCustomRedIcon(context: "after explicit cache trim and selection redraws")
+
+        // Hiding releases VisibleImageBox pins; reappearing with an evicted cache reloads fresh.
+        model.isVisible = false
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        FileIconCache.shared.trim()
+        model.isVisible = true
+        let reloadDeadline = Date().addingTimeInterval(5.0)
+        while FileIconCache.shared.loadRequestCountForTesting < afterInitialLoads + expectedTotalIcons && Date() < reloadDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertEqual(
+            FileIconCache.shared.loadRequestCountForTesting,
+            afterInitialLoads + expectedTotalIcons,
+            "Reappearing after disappear with an evicted cache must reload all file icons fresh"
+        )
+    }
+
+    @MainActor
     func testIconColorExtractorCapsCacheEntriesAndSupportsTrim() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("crosspaste-colorcap-\(UUID().uuidString)", isDirectory: true)

@@ -2073,27 +2073,38 @@ private struct AsyncNativeFileIconImage: View {
     let forDragSnapshot: Bool
 
     @State private var loadRevision: UInt64 = 0
+    @State private var visibleIconBox = VisibleImageBox()
 
     var body: some View {
         let _ = loadRevision
+        let taskKey = "\(path ?? "")#\(Int(size.rounded()))"
         if forDragSnapshot {
             render(FileIconCache.shared.icon(forPath: path, pointSize: size))
-        } else if let cached = FileIconCache.shared.cachedIcon(forPath: path, pointSize: size) {
-            render(cached)
+        } else if let resolved = FileIconCache.shared.cachedIcon(forPath: path, pointSize: size)
+            ?? visibleIconBox.image(forKey: taskKey)
+        {
+            let _ = visibleIconBox.store(resolved, forKey: taskKey)
+            render(resolved)
+                .onDisappear {
+                    visibleIconBox.clear(forKey: taskKey)
+                }
         } else {
+            let _ = visibleIconBox.clear()
             render(FileIconCache.shared.placeholderIcon(forPath: path, pointSize: size))
-                .task(id: "\(path ?? "")#\(Int(size.rounded()))") {
-                    if FileIconCache.shared.cachedIcon(forPath: path, pointSize: size) != nil {
+                .task(id: taskKey) {
+                    if let cached = FileIconCache.shared.cachedIcon(forPath: path, pointSize: size) {
+                        visibleIconBox.store(cached, forKey: taskKey)
                         loadRevision &+= 1
                         return
                     }
                     let expectedPath = path
                     let expectedSize = size
-                    if await FileIconCache.shared.loadIcon(forPath: expectedPath, pointSize: expectedSize) != nil,
+                    if let icon = await FileIconCache.shared.loadIcon(forPath: expectedPath, pointSize: expectedSize),
                        !Task.isCancelled,
                        path == expectedPath,
                        Int(size.rounded()) == Int(expectedSize.rounded())
                     {
+                        visibleIconBox.store(icon, forKey: taskKey)
                         loadRevision &+= 1
                     }
                 }
