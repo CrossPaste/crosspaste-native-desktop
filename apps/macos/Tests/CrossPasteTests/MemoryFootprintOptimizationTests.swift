@@ -1621,6 +1621,240 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
     }
 
     @MainActor
+    func testFloatingPanelDefaultHideTearsDownImmediatelyAndResetSearchSkipsScrollAnimation() async throws {
+        _ = NSApplication.shared
+        XCTAssertEqual(FloatingPanelController.defaultIdleTeardownDelaySeconds, 0)
+
+        let store = HistoryStore(pageSize: 10)
+        let lifecycle = AppLifecycleController()
+        let controller = FloatingPanelController(store: store, lifecycle: lifecycle)
+
+        controller.applyBottomDockedFrame(
+            screenFrame: NSRect(x: 0, y: 0, width: 1440, height: 900),
+            height: SearchWindowMetrics.defaultHeight
+        )
+        store.applySnapshot(
+            HistorySnapshot(
+                revision: 1,
+                queryGeneration: store.currentGeneration,
+                items: [
+                    PasteCardViewModel(
+                        id: 901,
+                        createdAtMs: 1_750_000_000_000,
+                        kind: .text,
+                        preview: "immediate teardown",
+                        title: nil,
+                        sourceApp: "Notes",
+                        sourceIconPath: nil,
+                        thumbnailPath: nil,
+                        colorArgb: nil,
+                        fileCount: nil,
+                        charCount: 18,
+                        urlTitle: nil,
+                        urlRaw: nil,
+                        primaryFileName: nil,
+                        primaryFilePath: nil,
+                        externalFolderName: nil,
+                        isRefFiles: false,
+                        imageWidth: nil,
+                        imageHeight: nil,
+                        richBackgroundArgb: nil,
+                        richPreviewHtml: nil,
+                        richPreviewRtf: nil,
+                        sizeBytes: 18,
+                        favorite: false,
+                        isRemote: false,
+                        isLoading: false
+                    )
+                ],
+                nextCursor: nil,
+                hasMore: false
+            )
+        )
+        XCTAssertTrue(controller.hasResidentPanel)
+        XCTAssertEqual(store.items.count, 1)
+
+        // Closing with default delay=0 must tear down on the next main-actor turn without waiting 15s.
+        controller.hidePanel(restoreFocus: false)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(controller.hasResidentPanel, "Default hidePanel must tear down immediately without delay")
+        XCTAssertTrue(store.items.isEmpty, "Immediate teardown must release rendered card items")
+
+        // Verify resetSearch uses non-animated scroll-to-top while explicit scrollToStart animates.
+        let tokenBefore = store.scrollToTopToken
+        store.scrollToStart()
+        XCTAssertEqual(store.scrollToTopToken, tokenBefore + 1)
+        XCTAssertTrue(store.scrollToTopAnimated, "Explicit scrollToStart button should animate")
+
+        store.resetSearch()
+        XCTAssertEqual(store.scrollToTopToken, tokenBefore + 2)
+        XCTAssertFalse(store.scrollToTopAnimated, "Panel reopen resetSearch must jump to start without animation")
+    }
+
+    func testVirtualizedCardStripGeometryLTRAndRTL() {
+        let geometry = VirtualizedCardStripGeometry(cardSize: 260, spacing: 12)
+        XCTAssertEqual(geometry.stride, 272)
+        XCTAssertEqual(geometry.contentWidth(itemCount: 0, hasMore: false), 0)
+        XCTAssertEqual(geometry.contentWidth(itemCount: 10, hasMore: false), 12 + 10 * 272)
+        XCTAssertEqual(geometry.contentWidth(itemCount: 10, hasMore: true), 12 + 11 * 272)
+
+        // LTR card positions and visible window.
+        XCTAssertEqual(geometry.cardOriginX(at: 0, itemCount: 100, hasMore: false, viewportWidth: 1200, isRightToLeft: false), 12)
+        XCTAssertEqual(geometry.cardOriginX(at: 1, itemCount: 100, hasMore: false, viewportWidth: 1200, isRightToLeft: false), 284)
+        let ltrStart = geometry.visibleIndexRange(
+            offsetX: 0,
+            viewportWidth: 1200,
+            itemCount: 100,
+            hasMore: false,
+            isRightToLeft: false,
+            overscan: 2
+        )
+        XCTAssertEqual(ltrStart, 0 ..< 7)
+
+        let ltrMiddle = geometry.visibleIndexRange(
+            offsetX: 13_600,
+            viewportWidth: 1200,
+            itemCount: 100,
+            hasMore: false,
+            isRightToLeft: false,
+            overscan: 2
+        )
+        XCTAssertEqual(ltrMiddle.lowerBound, 47)
+        XCTAssertEqual(ltrMiddle.upperBound, 57)
+
+        // RTL leading item (index 0) sits flush to the right edge with leading spacing.
+        let total = geometry.contentWidth(itemCount: 100, hasMore: false)
+        XCTAssertEqual(
+            geometry.cardOriginX(at: 0, itemCount: 100, hasMore: false, viewportWidth: 1200, isRightToLeft: true),
+            total - 12 - 260
+        )
+        let rtlStart = geometry.visibleIndexRange(
+            offsetX: total - 1200,
+            viewportWidth: 1200,
+            itemCount: 100,
+            hasMore: false,
+            isRightToLeft: true,
+            overscan: 2
+        )
+        XCTAssertEqual(rtlStart, 0 ..< 7)
+    }
+
+    @MainActor
+    func testVirtualizedHorizontalCardStripBoundsLiveCellsAcross200ItemsScroll() throws {
+        _ = NSApplication.shared
+        let store = HistoryStore(pageSize: 200)
+        let baseMs: Int64 = 1_750_000_000_000
+        let cards = (0 ..< 200).map { idx in
+            PasteCardViewModel(
+                id: Int64(idx + 1),
+                createdAtMs: baseMs - Int64(idx) * 1_000,
+                kind: .text,
+                preview: "Virtualized clipboard item #\(idx)",
+                title: "Item \(idx)",
+                sourceApp: "Notes",
+                sourceIconPath: nil,
+                thumbnailPath: nil,
+                colorArgb: nil,
+                fileCount: nil,
+                charCount: 32,
+                urlTitle: nil,
+                urlRaw: nil,
+                primaryFileName: nil,
+                primaryFilePath: nil,
+                externalFolderName: nil,
+                isRefFiles: false,
+                imageWidth: nil,
+                imageHeight: nil,
+                richBackgroundArgb: nil,
+                richPreviewHtml: nil,
+                richPreviewRtf: nil,
+                sizeBytes: 32,
+                favorite: false,
+                isRemote: false,
+                isLoading: false
+            )
+        }
+        store.applySnapshot(
+            HistorySnapshot(
+                revision: 1,
+                queryGeneration: store.currentGeneration,
+                items: cards,
+                nextCursor: nil,
+                hasMore: false
+            )
+        )
+
+        let rootView = HistoryPanelView(
+            store: store,
+            focusToken: 1,
+            onSelectPaste: { _, _ in },
+            onClose: {}
+        )
+        let host = NSHostingView(rootView: rootView)
+        host.frame = NSRect(x: 0, y: 0, width: 1200, height: SearchWindowMetrics.defaultHeight)
+        let window = NSWindow(
+            contentRect: host.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+
+        func findVirtualizedScrollView(in view: NSView) -> VirtualizedCardScrollView? {
+            if let sv = view as? VirtualizedCardScrollView { return sv }
+            for child in view.subviews {
+                if let found = findVirtualizedScrollView(in: child) { return found }
+            }
+            return nil
+        }
+
+        let scrollView = try XCTUnwrap(findVirtualizedScrollView(in: host))
+        let documentView = try XCTUnwrap(scrollView.documentView)
+        let clipView = scrollView.contentView
+        let maxOffset = max(0, documentView.bounds.width - clipView.bounds.width)
+        XCTAssertGreaterThan(maxOffset, 30_000, "200 cards must span full horizontal content width")
+
+        XCTAssertGreaterThan(scrollView.activeCellCountForTesting, 0)
+        XCTAssertLessThanOrEqual(
+            scrollView.activeCellCountForTesting,
+            12,
+            "Initial viewport must materialize only visible + overscan cards"
+        )
+
+        // Scroll across all 200 items in 20 jumps and verify active + recycled cell counts stay O(1).
+        for step in 1 ... 20 {
+            let targetX = maxOffset * CGFloat(step) / 20.0
+            clipView.scroll(to: NSPoint(x: targetX, y: 0))
+            scrollView.reflectScrolledClipView(clipView)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+
+            XCTAssertGreaterThan(scrollView.activeCellCountForTesting, 0)
+            XCTAssertLessThanOrEqual(
+                scrollView.activeCellCountForTesting,
+                12,
+                "Active cell count must remain O(1) at scroll step \(step) (got \(scrollView.activeCellCountForTesting))"
+            )
+            XCTAssertLessThanOrEqual(
+                scrollView.recycledPoolCountForTesting,
+                4,
+                "Recycled cell pool must remain capped at 4"
+            )
+        }
+
+        // Instant resetSearch must snap back to leading edge (x == 0) without animation.
+        store.resetSearch()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(clipView.bounds.origin.x, 0, accuracy: 1.0)
+        XCTAssertLessThanOrEqual(scrollView.activeCellCountForTesting, 12)
+    }
+
+    @MainActor
     func testIconColorExtractorCapsCacheEntriesAndSupportsTrim() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("crosspaste-colorcap-\(UUID().uuidString)", isDirectory: true)

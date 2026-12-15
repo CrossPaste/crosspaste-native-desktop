@@ -199,7 +199,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     public var onOpenTutorial: (() -> Void)?
     public private(set) var showTutorialButton: Bool = false
 
-    public nonisolated static let defaultIdleTeardownDelaySeconds: TimeInterval = 15
+    /// Search panel always reopens at the latest items (index 0), so tear down hidden UI and
+    /// transient caches immediately on the next main-actor turn after `hidePanel` without waiting.
+    public nonisolated static let defaultIdleTeardownDelaySeconds: TimeInterval = 0
 
     private let lifecycle: AppLifecycleController
     private let notificationStore: NotificationStore?
