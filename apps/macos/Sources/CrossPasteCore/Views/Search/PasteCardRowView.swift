@@ -123,6 +123,7 @@ private final class CardDetailRequestTracker {
     var isOnScreen: Bool = false
     var lastMultiFileDragKey: String?
     var inFlightMultiFileDragKey: String?
+    var reappearedDuringInFlight: Bool = false
     var isMultiFileDragComplete: Bool = false
     var lastLargeRtfKey: String?
 }
@@ -737,6 +738,7 @@ public struct PasteCardRowView: View {
             if detailRequestTracker.lastMultiFileDragKey != dragKey {
                 detailRequestTracker.lastMultiFileDragKey = dragKey
                 detailRequestTracker.inFlightMultiFileDragKey = dragKey
+                detailRequestTracker.reappearedDuringInFlight = false
                 detailRequestTracker.isMultiFileDragComplete = false
                 let expectedCard = card
                 onLoadDetailForDragAsync { detail in
@@ -749,8 +751,15 @@ public struct PasteCardRowView: View {
                         cachedMultiFileURLs = urls
                         let isComplete = urls.count >= expectedCount
                         detailRequestTracker.isMultiFileDragComplete = isComplete
+                        let shouldRetryNow = !isComplete
+                            && detailRequestTracker.isOnScreen
+                            && detailRequestTracker.reappearedDuringInFlight
+                        detailRequestTracker.reappearedDuringInFlight = false
                         if !isComplete && !detailRequestTracker.isOnScreen {
                             detailRequestTracker.lastMultiFileDragKey = nil
+                        } else if shouldRetryNow {
+                            detailRequestTracker.lastMultiFileDragKey = nil
+                            coordinateCardAsyncLoads()
                         }
                     }
                 }
@@ -758,6 +767,7 @@ public struct PasteCardRowView: View {
         } else {
             detailRequestTracker.lastMultiFileDragKey = nil
             detailRequestTracker.inFlightMultiFileDragKey = nil
+            detailRequestTracker.reappearedDuringInFlight = false
             detailRequestTracker.isMultiFileDragComplete = false
             if !cachedMultiFileURLs.isEmpty {
                 cachedMultiFileURLs = []
@@ -1031,7 +1041,11 @@ public struct PasteCardRowView: View {
         }
         .frame(width: metrics.cardSize, height: metrics.cardSize)
         .task(id: asyncLoadKey) {
+            let wasOffScreen = !detailRequestTracker.isOnScreen
             detailRequestTracker.isOnScreen = true
+            if wasOffScreen, detailRequestTracker.inFlightMultiFileDragKey != nil {
+                detailRequestTracker.reappearedDuringInFlight = true
+            }
             coordinateCardAsyncLoads()
         }
         .onDisappear {

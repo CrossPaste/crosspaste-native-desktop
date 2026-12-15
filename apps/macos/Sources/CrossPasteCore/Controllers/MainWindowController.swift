@@ -426,6 +426,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         idleTeardownTask?.cancel()
         idleTeardownTask = nil
         guard !isWindowVisible, !isWindowMiniaturized else { return }
+        guard devicesStore.activeDialog == nil else { return }
         guard let window, !window.isVisible, !window.isMiniaturized, window.attachedSheet == nil else {
             return
         }
