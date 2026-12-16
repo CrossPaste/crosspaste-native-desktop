@@ -337,7 +337,7 @@ public sealed partial class CrossPasteMainWindow : Window
         Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
         if (wasVisible)
         {
-            MemoryPressureReleaser.TryReclaimOnHide();
+            MemoryPressureReleaser.TryReclaimOnHide(MemoryReclaimScope.SecondaryWindow);
         }
     }
 
