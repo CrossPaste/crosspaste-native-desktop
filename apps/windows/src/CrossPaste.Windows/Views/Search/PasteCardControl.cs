@@ -477,7 +477,7 @@ internal sealed partial class PasteCardControl : UserControl
             }
             _cardLayout.Visibility = Visibility.Visible;
 
-            var displayTitle = GetDisplayTitle();
+            var displayTitle = DisplayTextBounds.BoundedLabel(GetDisplayTitle());
             if (forceRebind || !string.Equals(_appliedDisplayTitle, displayTitle, StringComparison.Ordinal))
             {
                 _appliedDisplayTitle = displayTitle;

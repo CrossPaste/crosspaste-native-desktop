@@ -1103,6 +1103,35 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
         XCTAssertNil(cache.cached(key: "post-trim-html"))
     }
 
+    func testDisplayTextBoundsMatchesSharedLimitsAndGuardsHugeUrlsAndDetailText() {
+        let limits = DisplayTextBounds.limits
+        XCTAssertEqual(Int(limits.cardRichTextMaxLines), 12)
+        XCTAssertEqual(Int(limits.cardRichTextMaxChars), 600)
+        XCTAssertEqual(RtfPreviewTruncator.maxPreviewLines, Int(limits.cardRichTextMaxLines))
+        XCTAssertEqual(RtfPreviewTruncator.maxPreviewChars, Int(limits.cardRichTextMaxChars))
+        XCTAssertEqual(RichTextPreviewCache.maxHtmlPreviewParagraphs, Int(limits.cardRichTextMaxLines))
+        XCTAssertEqual(RichTextPreviewCache.maxHtmlPreviewChars, Int(limits.cardRichTextMaxChars))
+        XCTAssertEqual(Int(limits.detailTextPreviewMaxChars), 200_000)
+
+        let hugeDetail = String(repeating: "a", count: Int(limits.detailTextPreviewMaxChars) + 500)
+        let boundedDetail = DisplayTextBounds.boundedDetailText(hugeDetail)
+        XCTAssertTrue(boundedDetail.wasTruncated)
+        XCTAssertEqual(boundedDetail.text.count, Int(limits.detailTextPreviewMaxChars) + 1)
+        XCTAssertTrue(boundedDetail.text.hasSuffix("…"))
+
+        let hugeUrl = "https://example.com/start/\(String(repeating: "x", count: 100_000))/tail-segment"
+        let formatted = UrlMiddleEllipsisFormatter().format(
+            url: hugeUrl,
+            maxLines: 2,
+            availableWidth: 220,
+            font: NSFont.systemFont(ofSize: 12)
+        )
+        XCTAssertTrue(formatted.hasPrefix("example.com/"))
+        XCTAssertTrue(formatted.contains("…"))
+        XCTAssertTrue(formatted.hasSuffix("tail-segment"))
+        XCTAssertLessThanOrEqual(formatted.count, Int(limits.urlEllipsisMaxInputChars))
+    }
+
     func testImageCacheDefaultBudgetsPreventSourceIconThrashing() {
         XCTAssertGreaterThanOrEqual(
             ImageCache.defaultMaxSourceIconEntries,

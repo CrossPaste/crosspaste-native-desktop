@@ -106,6 +106,38 @@ public enum CardColorAccessibility {
     }
 }
 
+// MARK: - Shared Display & Preview Text Bounds (crosspaste-ui-core single source of truth)
+
+public enum DisplayTextBounds {
+    public static let limits: UiTextPreviewLimits = CrossPasteFFI.uiTextPreviewLimits()
+
+    public static func sanitizeBounded(_ text: String, maxChars: Int) -> UiBoundedDisplayText {
+        CrossPasteFFI.sanitizeBoundedDisplayText(
+            input: text,
+            maxChars: UInt32(max(0, maxChars))
+        )
+    }
+
+    public static func boundedLabel(_ text: String) -> String {
+        sanitizeBounded(text, maxChars: Int(limits.displayLabelMaxChars)).text
+    }
+
+    public static func boundedDetailUrl(_ url: String) -> UiBoundedDisplayText {
+        sanitizeBounded(url, maxChars: Int(limits.detailUrlLabelMaxChars))
+    }
+
+    public static func boundedDetailText(_ text: String) -> UiBoundedDisplayText {
+        sanitizeBounded(text, maxChars: Int(limits.detailTextPreviewMaxChars))
+    }
+
+    public static func clampUrlInputForEllipsis(_ url: String) -> String {
+        CrossPasteFFI.clampUrlInputForEllipsis(
+            url: url,
+            maxChars: limits.urlEllipsisMaxInputChars
+        )
+    }
+}
+
 // MARK: - URL Scheme Stripping & Middle Ellipsis (1:1 with Kotlin UrlUtils.kt)
 
 public final class UrlMiddleEllipsisFormatter: @unchecked Sendable {
@@ -138,7 +170,8 @@ public final class UrlMiddleEllipsisFormatter: @unchecked Sendable {
         ellipsisPosition: CGFloat = 0.6
     ) -> String {
         let clampedLines = max(1, maxLines)
-        let text = Self.removeUrlScheme(url)
+        let stripped = Self.removeUrlScheme(url)
+        let text = DisplayTextBounds.clampUrlInputForEllipsis(stripped)
         guard !text.isEmpty, availableWidth > 1 else {
             return text
         }
@@ -707,7 +740,7 @@ public struct UrlBottomSolidView: View {
 
         VStack(alignment: .leading, spacing: CrossPasteUISize.tiny4X) {
             if let title, !title.isEmpty {
-                Text(title)
+                Text(DisplayTextBounds.boundedLabel(title))
                     .font(theme.font(size: 14, weight: .bold))
                     .foregroundStyle(theme.onSurface)
                     .lineLimit(1)
@@ -744,7 +777,7 @@ public struct FileBottomSolidView: View {
 
         VStack(alignment: .leading, spacing: CrossPasteUISize.tiny4X) {
             if let title = displayInfo.title, !title.isEmpty {
-                Text(title)
+                Text(DisplayTextBounds.boundedLabel(title))
                     .font(theme.font(size: 14, weight: .bold))
                     .foregroundStyle(theme.onSurface)
                     .lineLimit(1)
@@ -752,7 +785,7 @@ public struct FileBottomSolidView: View {
             }
 
             if !displayInfo.subtitle.isEmpty {
-                Text(displayInfo.subtitle)
+                Text(DisplayTextBounds.boundedLabel(displayInfo.subtitle))
                     .font(theme.font(size: 12, weight: .regular))
                     .foregroundStyle(theme.onSurface.opacity(0.65))
                     .lineLimit(subtitleMaxLines)

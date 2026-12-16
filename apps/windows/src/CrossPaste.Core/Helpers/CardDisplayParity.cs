@@ -552,6 +552,40 @@ public static class ImageCardDisplayHelper
         CrosspasteFfiMethods.ResolveTextCardFontSize(cardContentHeight);
 }
 
+// MARK: - Shared Display & Preview Text Bounds (crosspaste-ui-core single source of truth)
+
+public static class DisplayTextBounds
+{
+    public const int CardRichTextMaxLines = 12;
+    public const int CardRichTextMaxChars = 600;
+    public const int DetailTextPreviewMaxChars = 200_000;
+    public const int DisplayLabelMaxChars = 512;
+    public const int DetailUrlLabelMaxChars = 2_048;
+    public const int UrlEllipsisMaxInputChars = 2_048;
+
+    public static UiTextPreviewLimits GetLimits() =>
+        CrosspasteFfiMethods.UiTextPreviewLimits();
+
+    public static UiBoundedDisplayText SanitizeBounded(string? text, int maxChars) =>
+        string.IsNullOrEmpty(text)
+            ? new UiBoundedDisplayText(string.Empty, WasTruncated: false)
+            : CrosspasteFfiMethods.SanitizeBoundedDisplayText(text, (uint)Math.Max(0, maxChars));
+
+    public static string BoundedLabel(string? text) =>
+        SanitizeBounded(text, DisplayLabelMaxChars).Text;
+
+    public static UiBoundedDisplayText BoundedDetailUrl(string? url) =>
+        SanitizeBounded(url, DetailUrlLabelMaxChars);
+
+    public static UiBoundedDisplayText BoundedDetailText(string? text) =>
+        SanitizeBounded(text, DetailTextPreviewMaxChars);
+
+    public static string ClampUrlInputForEllipsis(string? url) =>
+        string.IsNullOrEmpty(url)
+            ? string.Empty
+            : CrosspasteFfiMethods.ClampUrlInputForEllipsis(url, UrlEllipsisMaxInputChars);
+}
+
 // MARK: - URL Scheme Stripping & 60% Middle Ellipsis (1:1 with Kotlin UrlUtils.kt)
 
 public readonly record struct TextLayoutMetrics(
@@ -588,7 +622,7 @@ public sealed class UrlMiddleEllipsisFormatter
         Func<string, double, bool>? fitsSingleLine = null)
     {
         var clampedLines = Math.Max(1, maxLines);
-        var text = RemoveUrlScheme(url);
+        var text = DisplayTextBounds.ClampUrlInputForEllipsis(RemoveUrlScheme(url));
         if (string.IsNullOrEmpty(text) || availableWidth <= 1.0)
         {
             return text;
@@ -924,8 +958,8 @@ public readonly record struct FileCardDisplayInfo(string? Title, string Subtitle
 
 public static class RichTextPreviewHelper
 {
-    public const int PreviewMaxLines = 20;
-    public const int PreviewMaxChars = 1600;
+    public const int PreviewMaxLines = DisplayTextBounds.CardRichTextMaxLines;
+    public const int PreviewMaxChars = DisplayTextBounds.CardRichTextMaxChars;
     public const int MaxRtfInputBytes = 2 * 1024 * 1024;
 
     /// <summary>
