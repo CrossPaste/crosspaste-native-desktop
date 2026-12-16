@@ -60,6 +60,8 @@ public sealed partial class CrossPasteMainWindow : Window
     private SettingsSnapshot? _lastAppliedSettings;
     private MainWindowRoute? _lastRenderedRoute;
     private string? _lastRenderedParameter;
+    private MainWindowRoute? _hiddenSourceExclusionPatternRoute;
+    private string? _hiddenSourceExclusionPatternDraft;
     private PairingCodePageView? _activePairingCodeView;
     private StorageSettingsPageView? _activeStorageSettingsView;
     private ExportRoutePageView? _activeExportRouteView;
@@ -312,6 +314,20 @@ public sealed partial class CrossPasteMainWindow : Window
         _pluginsModalOverlay.Dismiss();
         SyncPairingLifecycle();
         SyncAttentionState();
+        if (RouteContentHost.Content is DependencyObject existingRoot)
+        {
+            if (FindControlByTag(existingRoot, SettingsPagesBuilder.SourceExclusionPatternInputTag) is TextBox existingPatternBox
+                && !string.IsNullOrEmpty(existingPatternBox.Text))
+            {
+                _hiddenSourceExclusionPatternRoute = _lastRenderedRoute;
+                _hiddenSourceExclusionPatternDraft = existingPatternBox.Text;
+            }
+            else
+            {
+                _hiddenSourceExclusionPatternRoute = null;
+                _hiddenSourceExclusionPatternDraft = null;
+            }
+        }
         RunActiveRouteCleanups();
         RouteContentHost.Content = null;
         _lastRenderedRoute = null;
@@ -1520,6 +1536,16 @@ public sealed partial class CrossPasteMainWindow : Window
                 savedPatternSelectionStart = existingPatternBox.SelectionStart;
                 savedPatternSelectionLength = existingPatternBox.SelectionLength;
             }
+        }
+
+        if (savedPatternDraft is null && _hiddenSourceExclusionPatternDraft is not null)
+        {
+            if (_hiddenSourceExclusionPatternRoute == currentRoute)
+            {
+                savedPatternDraft = _hiddenSourceExclusionPatternDraft;
+            }
+            _hiddenSourceExclusionPatternRoute = null;
+            _hiddenSourceExclusionPatternDraft = null;
         }
 
         RunActiveRouteCleanups();
