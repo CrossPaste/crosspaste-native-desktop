@@ -1897,8 +1897,12 @@ internal sealed partial class PasteCardControl : UserControl
             initialHeight,
             contentWidth * dpiScale,
             contentHeight * dpiScale);
-        var sliceTargetWidthPx = Math.Max(64, (int)Math.Ceiling(contentWidth * dpiScale));
-        var sliceTargetHeightPx = Math.Max(64, (int)Math.Ceiling(contentHeight * dpiScale));
+        var (sliceTargetWidthPx, sliceTargetHeightPx) = ResolveLongScreenshotTopSliceTarget(
+            initialWidth,
+            initialHeight,
+            contentWidth,
+            contentHeight,
+            dpiScale);
 
         var isSvg = ImageCardDisplayHelper.IsSvgFile(card.ThumbnailPath);
         if (!isSvg
@@ -2098,8 +2102,12 @@ internal sealed partial class PasteCardControl : UserControl
             effHeight,
             contentWidth * dpiScale,
             contentHeight * dpiScale);
-        var sliceTargetWidthPx = Math.Max(64, (int)Math.Ceiling(contentWidth * dpiScale));
-        var sliceTargetHeightPx = Math.Max(64, (int)Math.Ceiling(contentHeight * dpiScale));
+        var (sliceTargetWidthPx, sliceTargetHeightPx) = ResolveLongScreenshotTopSliceTarget(
+            effWidth,
+            effHeight,
+            contentWidth,
+            contentHeight,
+            dpiScale);
         var entry = await CardMediaServices.LoadSmartImageAsync(
             card.Id,
             path,
@@ -2130,6 +2138,23 @@ internal sealed partial class PasteCardControl : UserControl
             imageLayer.Children.Clear();
             imageLayer.Children.Add(CardVisualBuilders.BuildBrokenImageFallback(contentHeight, palette));
         }
+    }
+
+    private static (int TargetWidthPx, int TargetHeightPx) ResolveLongScreenshotTopSliceTarget(
+        double? orientedWidth,
+        double? orientedHeight,
+        double contentWidth,
+        double contentHeight,
+        double dpiScale)
+    {
+        if (orientedWidth is > 0 && orientedHeight is > 0
+            && SmartImageDisplayStrategy.Default.IsLongScreenshot(orientedWidth.Value, orientedHeight.Value))
+        {
+            return (
+                Math.Max(64, (int)Math.Ceiling(contentWidth * dpiScale)),
+                Math.Max(64, (int)Math.Ceiling(contentHeight * dpiScale)));
+        }
+        return (0, 0);
     }
 
     private static Image MountImageWithCheckerboard(
