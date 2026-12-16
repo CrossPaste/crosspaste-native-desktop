@@ -94,8 +94,16 @@ public sealed class MemoryBudgetTests
         Assert.Equal(2, store.Items.Count);
         Assert.True(store.HasMore);
 
+        store.ShowTop9Badges = true;
+        Assert.True(store.ShowTop9Badges);
+
+        var notificationsAfterHide = 0;
+        store.StateChanged += () => notificationsAfterHide++;
+
         store.DetachAndClear();
 
+        Assert.Equal(0, notificationsAfterHide);
+        Assert.False(store.ShowTop9Badges);
         Assert.Empty(store.Items);
         Assert.Empty(store.SelectedPasteIds);
         Assert.False(store.HasMore);

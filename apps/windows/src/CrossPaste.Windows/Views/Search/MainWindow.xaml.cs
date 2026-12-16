@@ -469,7 +469,6 @@ public sealed partial class MainWindow : Window
         _wheelScrollTranslator.Reset();
         UpdateCardControlsPanelVisibility(false);
         TearDownHiddenCardStrip();
-        _historyStore.ShowTop9Badges = false;
         _historyStore.DetachAndClear();
         CardMediaServices.ClearTransientCaches();
         CardImageCache.ClearTransientCaches();

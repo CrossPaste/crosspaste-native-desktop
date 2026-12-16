@@ -57,7 +57,7 @@ internal static class PasteDetailDialog
         AnimatedFramePlayer? activeFramePlayer = null;
         var linkedTagIds = new HashSet<long>(detail.TagIds);
         var pendingTagIds = new HashSet<long>();
-        var tagToggleInFlight = false;
+        var tagToggleChain = Task.CompletedTask;
 
         var dpiScale = xamlRoot.RasterizationScale is double scale and > 0 ? scale : 2.0;
         var layout = PasteDetailLayoutMetrics.Compute(xamlRoot.Size.Width, xamlRoot.Size.Height);
@@ -453,14 +453,21 @@ internal static class PasteDetailDialog
 
                 pillButton.Click += async (_, _) =>
                 {
-                    if (isClosed || tagToggleInFlight || !pendingTagIds.Add(capturedTag.Id))
+                    if (isClosed || !pendingTagIds.Add(capturedTag.Id))
                     {
                         return;
                     }
-                    tagToggleInFlight = true;
                     pillButton.IsEnabled = false;
+                    var previousToggle = tagToggleChain;
+                    var currentToggleTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    tagToggleChain = currentToggleTcs.Task;
                     try
                     {
+                        await previousToggle;
+                        if (isClosed)
+                        {
+                            return;
+                        }
                         var updated = await onToggleTagAsync(detail.Id, capturedTag.Id);
                         if (isClosed)
                         {
@@ -477,7 +484,7 @@ internal static class PasteDetailDialog
                     }
                     finally
                     {
-                        tagToggleInFlight = false;
+                        currentToggleTcs.TrySetResult();
                         pendingTagIds.Remove(capturedTag.Id);
                         if (!isClosed)
                         {

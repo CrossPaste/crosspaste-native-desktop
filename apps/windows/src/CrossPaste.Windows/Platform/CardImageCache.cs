@@ -24,12 +24,13 @@ internal static class CardImageCache
     private const int MaxHeaderColorEntries = 512;
 
     private readonly record struct SideIconKey(string Path, int RequestSizePx);
+    private readonly record struct EpochedSideIconKey(SideIconKey Key, long Epoch);
 
     private static readonly BoundedByteLruCache<SideIconKey, SideSourceIconEntry?> SideIcons =
         new(MaxIconEntries, MaxIconBytes);
     private static readonly BoundedByteLruCache<string, uint?> HeaderColors =
         new(MaxHeaderColorEntries, comparer: StringComparer.OrdinalIgnoreCase);
-    private static readonly ConcurrentDictionary<SideIconKey, Task<SideSourceIconEntry?>> InFlightSideIcons = new();
+    private static readonly ConcurrentDictionary<EpochedSideIconKey, Task<SideSourceIconEntry?>> InFlightSideIcons = new();
     private static readonly SemaphoreSlim DecodeConcurrency = new(3, 3);
     private static long _cacheEpoch;
 
@@ -68,7 +69,8 @@ internal static class CardImageCache
         }
 
         var epoch = Volatile.Read(ref _cacheEpoch);
-        var task = InFlightSideIcons.GetOrAdd(key, _ => DecodeAndCacheSideIconAsync(key, epoch, dispatcherQueue));
+        var inFlightKey = new EpochedSideIconKey(key, epoch);
+        var task = InFlightSideIcons.GetOrAdd(inFlightKey, _ => DecodeAndCacheSideIconAsync(inFlightKey, dispatcherQueue));
         return AwaitOrDefaultOnCancelAsync(task, cancellationToken);
     }
 
@@ -91,10 +93,11 @@ internal static class CardImageCache
     }
 
     private static async Task<SideSourceIconEntry?> DecodeAndCacheSideIconAsync(
-        SideIconKey key,
-        long epoch,
+        EpochedSideIconKey inFlightKey,
         DispatcherQueue dispatcherQueue)
     {
+        var key = inFlightKey.Key;
+        var epoch = inFlightKey.Epoch;
         var acquired = false;
         try
         {
@@ -149,7 +152,7 @@ internal static class CardImageCache
             {
                 DecodeConcurrency.Release();
             }
-            InFlightSideIcons.TryRemove(key, out _);
+            InFlightSideIcons.TryRemove(inFlightKey, out _);
         }
     }
 
