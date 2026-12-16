@@ -236,6 +236,7 @@ pub fn build_search_window_css(
             )
         })
         .unwrap_or_default();
+    let window_height = metrics.window_height;
     let card_size = metrics.card_size;
     let card_title_h = metrics.card_title_height;
     let card_title_font_px = metrics.card_title_font_size();
@@ -259,10 +260,10 @@ window.cp-search-window {{
 
 @keyframes cp-search-slide-in {{
     from {{
-        transform: translateY(100%);
+        transform: translateY({window_height}px);
     }}
     to {{
-        transform: translateY(0);
+        transform: translateY(0px);
     }}
 }}
 
@@ -3887,6 +3888,11 @@ mod tests {
         assert!(tall_css.contains(".cp-card-header-title {\n    font-size: 20.24px;"));
         assert!(tall_css.contains(".cp-card-header-time {\n    font-size: 16.19px;"));
         assert!(tall_css.contains("min-height: 32px;\n    font-size: 20.24px;"));
+        // GTK4 translateY() only accepts CSS length units (not percentage).
+        assert!(default_css.contains("transform: translateY(332px);"));
+        assert!(default_css.contains("transform: translateY(0px);"));
+        assert!(tall_css.contains("transform: translateY(420px);"));
+        assert!(!default_css.contains("translateY(100%)"));
     }
 
     #[test]

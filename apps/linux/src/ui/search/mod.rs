@@ -22,8 +22,8 @@ use crosspaste_ui_core::{
     LocaleSnapshot, NotificationMessageType, PasteCardViewModel, PasteEditOutcome, PasteKind,
     PasteTagViewModel, PasteWriteMode, PluginItemViewModel, PluginRunResult, SettingsPatch,
     SettingsSnapshot, ShortcutAction, ShortcutPasteKind, ShortcutsSnapshot, TextArg, ThemeMode,
-    ThemePalette, UiError, UiNotification, UpdateCheckEvaluation, resolve_theme_palette,
-    translate_for_locale,
+    ThemePalette, UiError, UiNotification, UpdateCheckEvaluation, load_search_window_startup_prefs,
+    resolve_theme_palette, translate_for_locale,
 };
 use gtk4::gdk;
 use gtk4::gio;
@@ -599,6 +599,7 @@ struct ShellController {
     portal_dark_override: Cell<Option<bool>>,
     palette: Cell<ThemePalette>,
     metrics: Cell<SearchWindowMetrics>,
+    initial_enable_search_window_animation: bool,
     focused_zone: Cell<FocusZone>,
     ctrl_held: Cell<bool>,
     pending_cut_paste_id: Cell<Option<i64>>,
@@ -630,7 +631,8 @@ impl ShellController {
         let is_system_dark = detect_gtk_dark_preference();
         let theme_mode = ThemeMode::System;
         let palette = resolve_theme_palette(theme_mode, is_system_dark);
-        let metrics = SearchWindowMetrics::default();
+        let startup_prefs = load_search_window_startup_prefs();
+        let metrics = SearchWindowMetrics::from_height(startup_prefs.search_window_height);
 
         let css_provider = gtk4::CssProvider::new();
         css_provider.load_from_data(&build_search_window_css(&palette, metrics, ""));
@@ -1029,11 +1031,12 @@ impl ShellController {
             portal_dark_override: Cell::new(None),
             palette: Cell::new(palette),
             metrics: Cell::new(metrics),
+            initial_enable_search_window_animation: startup_prefs.enable_search_window_animation,
             focused_zone: Cell::new(FocusZone::SearchInput),
             ctrl_held: Cell::new(false),
             pending_cut_paste_id: Cell::new(None),
             cut_expire_source: RefCell::new(None),
-            window_visible: Rc::new(Cell::new(!start_minimized)),
+            window_visible: Rc::new(Cell::new(false)),
             focus_session_id: Cell::new(0),
             ignore_focus_loss: Cell::new(false),
             gained_focus_in_session: Cell::new(false),
@@ -1050,7 +1053,7 @@ impl ShellController {
         });
 
         *shell_weak.borrow_mut() = Some(Rc::downgrade(&controller));
-        controller.card_strip.set_window_visible(!start_minimized);
+        controller.card_strip.set_window_visible(false);
         controller.init_main_window();
         controller.init_paste_panel();
         controller.wire_window_controllers();
@@ -1468,7 +1471,7 @@ impl ShellController {
     }
 
     fn present(self: &Rc<Self>) {
-        let was_visible = self.window_visible.get();
+        let was_visible = self.window.is_visible();
         self.capture_prev_target_window();
         self.apply_window_size();
         self.set_window_visible(true);
@@ -1479,7 +1482,9 @@ impl ShellController {
                 .settings
                 .borrow()
                 .snapshot()
-                .is_none_or(|s| s.enable_search_window_animation);
+                .map_or(self.initial_enable_search_window_animation, |s| {
+                    s.enable_search_window_animation
+                });
             let system_animations =
                 gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
             if !was_visible && enable_animation && system_animations {

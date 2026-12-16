@@ -436,21 +436,32 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
     /// Computes the initial frame used when opening the Search Window: shifted below the bottom
     /// edge by `targetFrame.height` when slide-in animation is enabled and Reduce Motion is off,
-    /// or snapped directly to `targetFrame` when animation is disabled (Kotlin `#5384`).
+    /// or snapped directly to `targetFrame` when animation is disabled or when starting below the
+    /// active display would overlap another visible display (e.g. vertically stacked monitors,
+    /// Kotlin `#5384`).
     public static func slideInStartFrame(
         for targetFrame: NSRect,
         enableAnimation: Bool,
-        reduceMotion: Bool
+        reduceMotion: Bool,
+        otherScreenFrames: [NSRect] = []
     ) -> NSRect {
         guard enableAnimation && !reduceMotion else {
             return targetFrame
         }
-        return NSRect(
+        let proposed = NSRect(
             x: targetFrame.origin.x,
             y: targetFrame.origin.y - targetFrame.height,
             width: targetFrame.width,
             height: targetFrame.height
         )
+        let overlapsOtherDisplay = otherScreenFrames.contains { otherFrame in
+            let overlap = otherFrame.intersection(proposed)
+            return !overlap.isNull && overlap.width > 0 && overlap.height > 0
+        }
+        if overlapsOtherDisplay {
+            return targetFrame
+        }
+        return proposed
     }
 
     public func togglePanel() {
@@ -496,7 +507,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
         panel.orderFrontRegardless()
         panel.makeKey()
-        if shouldAnimateSlideIn, let targetFrame {
+        if shouldAnimateSlideIn, let targetFrame, panel.frame != targetFrame {
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = Self.slideInDurationSeconds
                 context.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -720,7 +731,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     public func applyBottomDockedFrame(
         screenFrame: NSRect,
         height: CGFloat,
-        prepareSlideIn: Bool = false
+        prepareSlideIn: Bool = false,
+        otherScreenFrames: [NSRect] = []
     ) -> NSRect {
         let targetFrame = SearchWindowMetrics.bottomDockedFrame(
             screenFrame: screenFrame,
@@ -731,9 +743,11 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         let initialFrame = Self.slideInStartFrame(
             for: targetFrame,
             enableAnimation: prepareSlideIn,
-            reduceMotion: false
+            reduceMotion: false,
+            otherScreenFrames: otherScreenFrames
         )
-        panel.setFrame(initialFrame, display: !prepareSlideIn)
+        let willSlide = initialFrame != targetFrame
+        panel.setFrame(initialFrame, display: !willSlide)
         if let contentView = panel.contentView {
             contentView.frame = NSRect(origin: .zero, size: targetFrame.size)
         }
@@ -752,16 +766,21 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         height: CGFloat,
         prepareSlideIn: Bool = false
     ) -> NSRect? {
+        let screens = NSScreen.screens
         let mouseLocation = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) })
+        let screen = screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) })
             ?? NSScreen.main
-            ?? NSScreen.screens.first
-        guard let screenFrame = screen?.frame else { return nil }
+            ?? screens.first
+        guard let activeScreen = screen else { return nil }
+        let otherScreenFrames = screens
+            .filter { $0 !== activeScreen }
+            .map(\.frame)
 
         return applyBottomDockedFrame(
-            screenFrame: screenFrame,
+            screenFrame: activeScreen.frame,
             height: height,
-            prepareSlideIn: prepareSlideIn
+            prepareSlideIn: prepareSlideIn,
+            otherScreenFrames: otherScreenFrames
         )
     }
 

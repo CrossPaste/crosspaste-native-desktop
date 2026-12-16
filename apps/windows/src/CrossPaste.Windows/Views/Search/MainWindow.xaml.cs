@@ -108,9 +108,17 @@ public sealed partial class MainWindow : Window
     private ProgressRing? _loadingMoreRing;
     private ulong _renderedGeneration;
     private int _lastScrolledSelectionToken;
+    private const double PanelSlideInDurationSeconds = 0.15;
     private Storyboard? _cardRemovalSlideStoryboard;
-    private Storyboard? _panelSlideInStoryboard;
     private TranslateTransform? _panelSlideInTransform;
+    private bool _panelSlideInActive;
+    private bool _hasSlideInWindowRegion;
+    private long _panelSlideInStartTimestamp;
+    private double _panelSlideInStartOffsetY;
+    private int _panelSlideInPixelWidth;
+    private int _panelSlideInPixelHeight;
+    private int _lastSlideInRegionTopPx = -1;
+    private PixelRect _lastDockedPixelRect;
     private readonly List<PasteCardControl> _animatingSlideCards = new();
     private bool _isToStartHovered;
     private string? _syncUnavailableReason;
@@ -426,11 +434,23 @@ public sealed partial class MainWindow : Window
 
         var wasVisible = _isPanelVisible;
         StopPanelSlideInAnimation();
-        var shouldAnimateSlideIn = !wasVisible && ShouldAnimateSearchWindowOpen();
+        var shouldAnimateSlideIn = !wasVisible
+            && ShouldAnimateSearchWindowOpen()
+            && _lastDockedPixelRect.Width > 0
+            && _lastDockedPixelRect.Height > 0;
         if (shouldAnimateSlideIn)
         {
             var transform = EnsurePanelSlideInTransform();
             transform.Y = EffectiveSearchWindowHeight;
+            if (Win32Interop.ApplyBottomRevealRegion(
+                _hwnd,
+                _lastDockedPixelRect.Width,
+                _lastDockedPixelRect.Height,
+                _lastDockedPixelRect.Height))
+            {
+                _hasSlideInWindowRegion = true;
+                _lastSlideInRegionTopPx = _lastDockedPixelRect.Height;
+            }
         }
 
         Win32Interop.ShowWindow(_hwnd, Win32Interop.SwShow);
@@ -444,7 +464,7 @@ public sealed partial class MainWindow : Window
         UpdateCardControlsPanelVisibility(true);
         if (shouldAnimateSlideIn)
         {
-            StartPanelSlideInAnimation(EffectiveSearchWindowHeight);
+            StartPanelSlideInAnimation(EffectiveSearchWindowHeight, _lastDockedPixelRect);
         }
         FocusSearchInput();
     }
@@ -480,46 +500,74 @@ public sealed partial class MainWindow : Window
         return _panelSlideInTransform;
     }
 
-    private void StartPanelSlideInAnimation(double startOffsetY)
+    private void StartPanelSlideInAnimation(double startOffsetY, PixelRect targetPixelRect)
     {
         var transform = EnsurePanelSlideInTransform();
         transform.Y = startOffsetY;
 
-        var storyboard = new Storyboard();
-        var anim = new DoubleAnimation
+        _panelSlideInStartOffsetY = startOffsetY;
+        _panelSlideInPixelWidth = targetPixelRect.Width;
+        _panelSlideInPixelHeight = targetPixelRect.Height;
+        _panelSlideInStartTimestamp = Stopwatch.GetTimestamp();
+        if (!_panelSlideInActive)
         {
-            From = startOffsetY,
-            To = 0.0,
-            Duration = new Duration(TimeSpan.FromMilliseconds(150)),
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
-            EnableDependentAnimation = false,
-        };
-        Storyboard.SetTarget(anim, transform);
-        Storyboard.SetTargetProperty(anim, "Y");
-        storyboard.Children.Add(anim);
-        storyboard.Completed += (_, _) =>
+            _panelSlideInActive = true;
+            CompositionTarget.Rendering += OnPanelSlideInRendering;
+        }
+    }
+
+    private void OnPanelSlideInRendering(object? sender, object e)
+    {
+        if (!_panelSlideInActive || !_isPanelVisible || _isQuitting)
         {
-            if (ReferenceEquals(_panelSlideInStoryboard, storyboard))
-            {
-                _panelSlideInStoryboard = null;
-                transform.Y = 0.0;
-            }
-        };
-        _panelSlideInStoryboard = storyboard;
-        storyboard.Begin();
+            StopPanelSlideInAnimation();
+            return;
+        }
+
+        var elapsedSeconds = Stopwatch.GetElapsedTime(_panelSlideInStartTimestamp).TotalSeconds;
+        var rawProgress = Math.Clamp(elapsedSeconds / PanelSlideInDurationSeconds, 0.0, 1.0);
+        if (rawProgress >= 1.0)
+        {
+            StopPanelSlideInAnimation();
+            return;
+        }
+
+        // CubicEase EaseOut: eased = 1 - (1 - t)^3, so remaining offset fraction is (1 - t)^3.
+        var inv = 1.0 - rawProgress;
+        var remaining = inv * inv * inv;
+
+        var transform = EnsurePanelSlideInTransform();
+        transform.Y = _panelSlideInStartOffsetY * remaining;
+
+        var topPx = Math.Clamp((int)Math.Round(_panelSlideInPixelHeight * remaining), 0, _panelSlideInPixelHeight);
+        if (topPx != _lastSlideInRegionTopPx
+            && Win32Interop.ApplyBottomRevealRegion(
+                _hwnd,
+                _panelSlideInPixelWidth,
+                _panelSlideInPixelHeight,
+                topPx))
+        {
+            _hasSlideInWindowRegion = true;
+            _lastSlideInRegionTopPx = topPx;
+        }
     }
 
     private void StopPanelSlideInAnimation()
     {
-        if (_panelSlideInStoryboard is not null)
+        if (_panelSlideInActive)
         {
-            var sb = _panelSlideInStoryboard;
-            _panelSlideInStoryboard = null;
-            sb.Stop();
+            _panelSlideInActive = false;
+            CompositionTarget.Rendering -= OnPanelSlideInRendering;
         }
         if (_panelSlideInTransform is not null)
         {
             _panelSlideInTransform.Y = 0.0;
+        }
+        _lastSlideInRegionTopPx = -1;
+        if (_hasSlideInWindowRegion)
+        {
+            _hasSlideInWindowRegion = false;
+            Win32Interop.ClearWindowRegion(_hwnd);
         }
     }
 
@@ -760,6 +808,10 @@ public sealed partial class MainWindow : Window
 
     private void PositionBottomDockedOnActiveMonitor(bool useWindowMonitor = false)
     {
+        if (_panelSlideInActive || _hasSlideInWindowRegion)
+        {
+            StopPanelSlideInAnimation();
+        }
         var (monitorBounds, workArea, dpiScale) = useWindowMonitor
             ? Win32Interop.GetMonitorMetricsForWindow(_hwnd)
             : Win32Interop.GetActiveMonitorMetrics(_hwnd);
@@ -769,6 +821,7 @@ public sealed partial class MainWindow : Window
             dpiScale,
             EffectiveSearchWindowHeight,
             coverTaskbar: EffectiveSearchWindowCoverTaskbar);
+        _lastDockedPixelRect = rect;
 
         var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(_hwnd);
         var appWindow = AppWindow.GetFromWindowId(windowId);
@@ -1066,6 +1119,7 @@ public sealed partial class MainWindow : Window
 
     private void CleanupPlatformHooks()
     {
+        StopPanelSlideInAnimation();
         Win32Interop.RemoveForegroundFocusHook();
         _focusTracker.Reset();
         _hotKeyManager.UnregisterAll();
