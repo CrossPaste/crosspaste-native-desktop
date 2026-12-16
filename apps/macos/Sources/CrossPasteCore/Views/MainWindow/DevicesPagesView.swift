@@ -1969,6 +1969,7 @@ struct PairingV3TrustDeviceSheet: View {
     @State private var isLoading = false
     @State private var uiError: PairingV3UiError?
     @State private var recovery: PairingV3Recovery = .none
+    @State private var autoConfirmGate = TokenAutoConfirmGate()
     @FocusState private var pinFieldFocused: Bool
 
     private var session: PairingSessionViewModel? {
@@ -1989,6 +1990,10 @@ struct PairingV3TrustDeviceSheet: View {
 
     private var canSubmit: Bool {
         hasSession && !isTerminal && uiError == nil && recovery == .none && pinComplete
+    }
+
+    private var canAutoSubmit: Bool {
+        canSubmit && !isLoading
     }
 
     private var inputLocked: Bool {
@@ -2160,6 +2165,14 @@ struct PairingV3TrustDeviceSheet: View {
             recovery = .none
             pinFieldFocused = true
         }
+        .onChange(of: canAutoSubmit) { _, ready in
+            if autoConfirmGate.tryConsume(canAutoConfirm: ready) {
+                submitPin()
+            }
+        }
+        .onChange(of: device.appInstanceId) { _, _ in
+            autoConfirmGate = TokenAutoConfirmGate()
+        }
         .onChange(of: dismissNonce) { _, _ in
             cancelPairing()
         }
@@ -2182,6 +2195,7 @@ struct PairingV3TrustDeviceSheet: View {
 
     private func submitPin() {
         guard let sessionId = session?.sessionId, !isLoading else { return }
+        autoConfirmGate.markConsumed()
         isLoading = true
         uiError = nil
         let submittedPin = pinInput

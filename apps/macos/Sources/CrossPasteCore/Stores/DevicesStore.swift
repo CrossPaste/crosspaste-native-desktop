@@ -62,6 +62,26 @@ public enum PairingTokenCardLogic {
     }
 }
 
+/// One-shot gate for auto-confirming a verification dialog the first time all 6 digits are
+/// entered. Once consumed (by auto-confirm or a complete manual submission), retries after
+/// failure, digit edits, PIN refreshes, or session restarts require manually clicking Confirm
+/// (Kotlin `#5382`).
+public struct TokenAutoConfirmGate: Equatable, Sendable {
+    public private(set) var consumed: Bool = false
+
+    public init() {}
+
+    public mutating func tryConsume(canAutoConfirm: Bool) -> Bool {
+        guard canAutoConfirm, !consumed else { return false }
+        consumed = true
+        return true
+    }
+
+    public mutating func markConsumed() {
+        consumed = true
+    }
+}
+
 /// Shared observable devices & Pairing v3 store backed by Rust `AppHost`.
 @MainActor
 public final class DevicesStore: ObservableObject {

@@ -6838,4 +6838,21 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(blueRGB.g, 0x7A / 255.0, accuracy: 0.03)
         XCTAssertEqual(blueRGB.b, 1.0, accuracy: 0.03)
     }
+
+    func testTokenAutoConfirmGateConsumesOnlyOnceAndRespectsManualSubmission() {
+        var gate = TokenAutoConfirmGate()
+        XCTAssertFalse(gate.tryConsume(canAutoConfirm: false))
+        XCTAssertFalse(gate.consumed)
+
+        XCTAssertTrue(gate.tryConsume(canAutoConfirm: true))
+        XCTAssertTrue(gate.consumed)
+
+        XCTAssertFalse(gate.tryConsume(canAutoConfirm: false))
+        XCTAssertFalse(gate.tryConsume(canAutoConfirm: true))
+
+        var manualGate = TokenAutoConfirmGate()
+        manualGate.markConsumed()
+        XCTAssertTrue(manualGate.consumed)
+        XCTAssertFalse(manualGate.tryConsume(canAutoConfirm: true))
+    }
 }
