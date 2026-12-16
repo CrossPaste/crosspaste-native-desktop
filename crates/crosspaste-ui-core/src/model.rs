@@ -17,8 +17,8 @@ pub const DEFAULT_HISTORY_LIMIT: u32 = 50;
 pub const MAX_HISTORY_LIMIT: u32 = 200;
 /// Maximum number of Unicode scalar values included in [`PasteCardViewModel::preview`].
 pub const MAX_PREVIEW_CHARS: usize = 240;
-/// Maximum number of Unicode scalar values included in card/detail title fields (`title`, `url_title`).
-pub const MAX_TITLE_CHARS: usize = 512;
+/// Maximum number of Unicode scalar values included in card/detail scraped URL titles (`url_title`).
+pub const MAX_URL_TITLE_CHARS: usize = 512;
 /// Maximum byte length for bounded inline HTML/RTF card previews so history snapshots stay light.
 pub const MAX_RICH_PREVIEW_BYTES: usize = 16_384;
 /// Kotlin `DesktopAppSize.MIN_SEARCH_WINDOW_HEIGHT`.
@@ -148,7 +148,7 @@ impl PasteCardViewModel {
 
         let title = appear
             .and_then(PasteItem::user_edit_name)
-            .and_then(|name| bounded_text(&name, MAX_TITLE_CHARS));
+            .filter(|name| !name.trim().is_empty());
 
         let source_icon_path = paste.source.as_deref().and_then(|source| {
             SourceIcon::find_cached_path(paths, &paste.app_instance_id, source)
@@ -254,7 +254,7 @@ impl PasteCardViewModel {
                     .as_ref()
                     .and_then(|extra| extra.get(properties::TITLE))
                     .and_then(|value| value.as_str())
-                    .and_then(|value| bounded_text(value, MAX_TITLE_CHARS));
+                    .and_then(|value| bounded_text(value, MAX_URL_TITLE_CHARS));
                 (title, Some(url.url.clone()))
             }
             _ => (None, None),
@@ -365,7 +365,7 @@ impl PasteDetailViewModel {
 
         let title = appear
             .and_then(PasteItem::user_edit_name)
-            .and_then(|name| bounded_text(&name, MAX_TITLE_CHARS));
+            .filter(|name| !name.trim().is_empty());
 
         let source_icon_path = paste.source.as_deref().and_then(|source| {
             SourceIcon::find_cached_path(paths, &paste.app_instance_id, source)
@@ -421,7 +421,7 @@ impl PasteDetailViewModel {
                         .as_ref()
                         .and_then(|extra| extra.get(properties::TITLE))
                         .and_then(|value| value.as_str())
-                        .and_then(|value| bounded_text(value, MAX_TITLE_CHARS));
+                        .and_then(|value| bounded_text(value, MAX_URL_TITLE_CHARS));
                 }
             }
             PasteItem::Color(c) => {
@@ -882,15 +882,15 @@ mod tests {
     }
 
     #[test]
-    fn oversized_url_title_and_user_edit_name_are_bounded_in_card_and_detail() {
+    fn oversized_url_title_is_bounded_while_user_edit_name_is_preserved() {
         use crosspaste_core::paste::{ExtraInfo, PasteCollection, create};
         use serde_json::Value;
 
         let dir = tempfile::tempdir().unwrap();
         let paths = UserDataPathProvider::new(dir.path().to_path_buf());
 
-        let huge_url_title = "标".repeat(MAX_TITLE_CHARS + 5_000);
-        let huge_user_name = "名".repeat(MAX_TITLE_CHARS + 2_000);
+        let huge_url_title = "标".repeat(MAX_URL_TITLE_CHARS + 5_000);
+        let long_user_name = "名".repeat(MAX_URL_TITLE_CHARS + 200);
         let mut extra = ExtraInfo::new();
         extra.insert(properties::TITLE.to_owned(), Value::String(huge_url_title));
 
@@ -899,7 +899,7 @@ mod tests {
             "https://example.com/archive.tar.gz",
             Some(extra),
         ));
-        appear_item.set_user_edit_name(huge_user_name);
+        appear_item.set_user_edit_name(long_user_name.clone());
         let paste = PasteData {
             id: 26,
             app_instance_id: "local".into(),
@@ -920,11 +920,9 @@ mod tests {
 
         let card = PasteCardViewModel::from_paste_data(&paste, &paths);
         let card_url_title = card.url_title.as_deref().expect("bounded url_title");
-        assert_eq!(card_url_title.chars().count(), MAX_TITLE_CHARS + 1);
+        assert_eq!(card_url_title.chars().count(), MAX_URL_TITLE_CHARS + 1);
         assert!(card_url_title.ends_with('…'));
-        let card_title = card.title.as_deref().expect("bounded title");
-        assert_eq!(card_title.chars().count(), MAX_TITLE_CHARS + 1);
-        assert!(card_title.ends_with('…'));
+        assert_eq!(card.title.as_deref(), Some(long_user_name.as_str()));
         assert_eq!(
             card.url_raw.as_deref(),
             Some("https://example.com/archive.tar.gz")
@@ -935,10 +933,8 @@ mod tests {
             .url_title
             .as_deref()
             .expect("bounded detail url_title");
-        assert_eq!(detail_url_title.chars().count(), MAX_TITLE_CHARS + 1);
+        assert_eq!(detail_url_title.chars().count(), MAX_URL_TITLE_CHARS + 1);
         assert!(detail_url_title.ends_with('…'));
-        let detail_title = detail.title.as_deref().expect("bounded detail title");
-        assert_eq!(detail_title.chars().count(), MAX_TITLE_CHARS + 1);
-        assert!(detail_title.ends_with('…'));
+        assert_eq!(detail.title.as_deref(), Some(long_user_name.as_str()));
     }
 }

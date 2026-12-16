@@ -1532,23 +1532,24 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts {
         .title
         .clone()
         .unwrap_or_else(|| (ctx.callbacks.translate)(paste_kind_i18n_key(Some(card.kind))));
-    let safe_title =
-        sanitize_bounded_gtk_label(&display_title, MAX_GTK_LABEL_DISPLAY_CHARS).into_owned();
+    let full_title = sanitize_for_gtk_label(&display_title).into_owned();
+    let bounded_title = sanitize_bounded_gtk_label(&full_title, MAX_GTK_LABEL_DISPLAY_CHARS);
 
     let title_host = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     title_host.set_hexpand(true);
 
-    let title_label = gtk4::Label::new(Some(&safe_title));
+    let title_label = gtk4::Label::new(Some(bounded_title.as_ref()));
     title_label.add_css_class("cp-card-header-title");
     title_label.set_xalign(0.0);
     title_label.set_ellipsize(pango::EllipsizeMode::End);
     title_label.set_max_width_chars(16);
-    title_label.set_tooltip_text(Some(&safe_title));
+    title_label.set_tooltip_text(Some(bounded_title.as_ref()));
     title_host.append(&title_label);
 
     // Lazily mount `gtk4::Entry` only when the user actually clicks the title to rename it,
     // avoiding per-card IM context and 3 event controllers during strip rendering/scrolling.
-    let original_title = Rc::new(RefCell::new(safe_title));
+    // Keep the untruncated title here so inline rename preserves long saved names intact.
+    let original_title = Rc::new(RefCell::new(full_title));
     {
         let host_weak = title_host.downgrade();
         let label_weak = title_label.downgrade();
@@ -1613,8 +1614,10 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts {
                         if let TitleEditDecision::Commit { title: new_title } =
                             decide_title_edit(&prev, &edited)
                         {
-                            label.set_text(&new_title);
-                            label.set_tooltip_text(Some(&new_title));
+                            let bounded =
+                                sanitize_bounded_gtk_label(&new_title, MAX_GTK_LABEL_DISPLAY_CHARS);
+                            label.set_text(bounded.as_ref());
+                            label.set_tooltip_text(Some(bounded.as_ref()));
                             *orig.borrow_mut() = new_title.clone();
                             rename_cb(paste_id, new_title);
                         }

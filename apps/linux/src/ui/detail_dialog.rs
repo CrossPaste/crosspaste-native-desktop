@@ -24,6 +24,7 @@ use crate::card_helpers::format_file_bytes;
 use crate::color::ArgbColor;
 use crate::icons::CrossPasteIcon;
 use crate::ui::icons::icon_image;
+use crate::ui::main_window::commands::copy_text_local_only_to_display;
 use crate::ui::main_window::widgets::apply_inline_css;
 use crate::ui::media_cache::{
     CachedCardImage, CachedSourceIcon, decode_card_image_uncropped, frame_to_texture,
@@ -749,6 +750,7 @@ fn build_url_detail_body(
         .or(detail.full_text.as_deref())
         .filter(|s| !s.trim().is_empty())
     {
+        let is_truncated = url.chars().nth(MAX_GTK_DETAIL_URL_LABEL_CHARS).is_some();
         let url_lbl = gtk4::Label::new(Some(&sanitize_bounded_gtk_label(
             url,
             MAX_GTK_DETAIL_URL_LABEL_CHARS,
@@ -757,16 +759,32 @@ fn build_url_detail_body(
         url_lbl.set_xalign(0.0);
         url_lbl.set_wrap(true);
         url_lbl.set_wrap_mode(pango::WrapMode::WordChar);
-        url_lbl.set_selectable(true);
+        // Disable text selection when the preview is truncated so users cannot inadvertently copy
+        // an ellipsis-truncated URL; provide a dedicated Copy button backed by the full URL.
+        url_lbl.set_selectable(!is_truncated);
         inner.append(&url_lbl);
+
+        let actions_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        actions_row.set_halign(gtk4::Align::Start);
 
         let open_btn = gtk4::Button::with_label(&(callbacks.translate)("open"));
         open_btn.add_css_class("cp-tonal-btn");
-        open_btn.set_halign(gtk4::Align::Start);
         let on_open = callbacks.on_open_url.clone();
         let url_owned = url.to_owned();
         open_btn.connect_clicked(move |_| on_open(url_owned.clone()));
-        inner.append(&open_btn);
+        actions_row.append(&open_btn);
+
+        if is_truncated {
+            let copy_url_btn = gtk4::Button::with_label(&(callbacks.translate)("copy"));
+            copy_url_btn.add_css_class("cp-tonal-btn");
+            let full_url = url.to_owned();
+            copy_url_btn.connect_clicked(move |btn| {
+                copy_text_local_only_to_display(&btn.display(), &full_url);
+            });
+            actions_row.append(&copy_url_btn);
+        }
+
+        inner.append(&actions_row);
     } else {
         let empty = gtk4::Label::new(Some(&(callbacks.translate)("no_text_preview_available")));
         empty.add_css_class("cp-muted");
