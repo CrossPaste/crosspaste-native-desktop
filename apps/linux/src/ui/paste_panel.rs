@@ -11,7 +11,7 @@
 //!   scrollbar, embedded toast overlay).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -173,6 +173,7 @@ pub struct PastePanelController {
     store: RefCell<PastePanelStore>,
     queue: Arc<PanelEventQueue>,
     highlighted_id: Cell<Option<i64>>,
+    rendered_rows: RefCell<Vec<(i64, gtk4::Button)>>,
     source_icon_cache: RefCell<HashMap<String, Option<gdk::Texture>>>,
     source_icon_order: RefCell<VecDeque<String>>,
 
@@ -213,6 +214,7 @@ impl PastePanelController {
             store: RefCell::new(PastePanelStore::new()),
             queue: PanelEventQueue::new(),
             highlighted_id: Cell::new(None),
+            rendered_rows: RefCell::new(Vec::new()),
             source_icon_cache: RefCell::new(HashMap::new()),
             source_icon_order: RefCell::new(VecDeque::new()),
             fullscreen_poll_source: RefCell::new(None),
@@ -1258,6 +1260,11 @@ impl PastePanelController {
             src.remove();
         }
         self.highlighted_id.set(None);
+        {
+            let mut rows = self.rendered_rows.borrow_mut();
+            rows.clear();
+            rows.shrink_to_fit();
+        }
         self.store.borrow_mut().detach_and_clear();
         if let Some(list_box) = self.panel_list_box.borrow().as_ref() {
             while let Some(child) = list_box.first_child() {
@@ -1461,6 +1468,7 @@ impl PastePanelController {
         while let Some(child) = list_box.first_child() {
             list_box.remove(&child);
         }
+        self.rendered_rows.borrow_mut().clear();
 
         let items = self.store.borrow().items().to_vec();
         if let Some(empty_lbl) = self.panel_empty_label.borrow().as_ref() {
@@ -1469,8 +1477,12 @@ impl PastePanelController {
 
         let palette = self.palette.get();
         let highlighted_id = self.highlighted_id.get();
+        let mut active_icon_paths = HashSet::new();
 
         for card in items {
+            if let Some(path) = card.source_icon_path.as_deref() {
+                active_icon_paths.insert(path.to_owned());
+            }
             let is_highlighted = highlighted_id == Some(card.id);
             let row_btn = gtk4::Button::new();
             row_btn.add_css_class("cp-paste-panel-row");
@@ -1510,8 +1522,46 @@ impl PastePanelController {
                 }
             });
 
+            self.rendered_rows
+                .borrow_mut()
+                .push((paste_id, row_btn.clone()));
             list_box.append(&row_btn);
         }
+        self.trim_inactive_source_icons(&active_icon_paths);
+    }
+
+    fn sync_row_highlight(&self) {
+        let highlighted_id = self.highlighted_id.get();
+        for (paste_id, row_btn) in self.rendered_rows.borrow().iter() {
+            if highlighted_id == Some(*paste_id) {
+                row_btn.add_css_class("highlighted");
+            } else {
+                row_btn.remove_css_class("highlighted");
+            }
+        }
+    }
+
+    fn trim_inactive_source_icons(&self, active_paths: &HashSet<String>) {
+        let mut cache = self.source_icon_cache.borrow_mut();
+        let mut order = self.source_icon_order.borrow_mut();
+        let mut inactive = cache
+            .keys()
+            .filter(|k| !active_paths.contains(k.as_str()))
+            .count();
+        if inactive <= MAX_PASTE_PANEL_ICON_CACHE {
+            return;
+        }
+        let mut retained = VecDeque::with_capacity(order.len());
+        while let Some(key) = order.pop_front() {
+            if inactive > MAX_PASTE_PANEL_ICON_CACHE && !active_paths.contains(key.as_str()) {
+                if cache.remove(&key).is_some() {
+                    inactive -= 1;
+                }
+            } else if cache.contains_key(&key) {
+                retained.push_back(key);
+            }
+        }
+        *order = retained;
     }
 
     fn build_row_icon(&self, card: &PasteCardViewModel, palette: ThemePalette) -> gtk4::Widget {
@@ -1557,12 +1607,6 @@ impl PastePanelController {
         let mut cache = self.source_icon_cache.borrow_mut();
         let mut order = self.source_icon_order.borrow_mut();
         if !cache.contains_key(path) {
-            while cache.len() >= MAX_PASTE_PANEL_ICON_CACHE {
-                let Some(oldest) = order.pop_front() else {
-                    break;
-                };
-                cache.remove(&oldest);
-            }
             order.push_back(path.to_owned());
         }
         cache.insert(path.to_owned(), loaded.clone());
@@ -1578,7 +1622,7 @@ impl PastePanelController {
             return;
         }
         self.highlighted_id.set(Some(paste_id));
-        self.render_panel_rows();
+        self.sync_row_highlight();
 
         let Some(host) = (self.callbacks.active_host)() else {
             return;

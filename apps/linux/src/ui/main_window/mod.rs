@@ -1009,7 +1009,9 @@ impl MainWindowController {
 
     fn reschedule_notification_time_refresh(self: &Rc<Self>) {
         self.stop_notification_time_refresh();
-        if self.router.borrow().current_route() != MainWindowRoute::NotificationCenter {
+        if self.should_skip_background_render()
+            || self.router.borrow().current_route() != MainWindowRoute::NotificationCenter
+        {
             return;
         }
         let newest_ms = self
@@ -2354,6 +2356,9 @@ impl MainWindowController {
     }
 
     fn render_sidebar(self: &Rc<Self>) -> Option<gtk4::Button> {
+        if self.should_skip_background_render() {
+            return None;
+        }
         clear_box(&self.sidebar_box);
         let mut active_sidebar_btn: Option<gtk4::Button> = None;
 
@@ -2540,6 +2545,9 @@ impl MainWindowController {
     }
 
     fn render_decoration_bar(self: &Rc<Self>) {
+        if self.should_skip_background_render() {
+            return;
+        }
         clear_box(&self.decoration_bar);
 
         let route = self.router.borrow().current_route();
