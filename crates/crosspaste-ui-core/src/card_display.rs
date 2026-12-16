@@ -1462,7 +1462,7 @@ pub fn truncate_rich_text_for_preview(
         if paragraphs.len() >= max_lines || remaining_chars == 0 {
             break;
         }
-        let mut runs = Vec::with_capacity(paragraph.runs.len());
+        let mut runs = Vec::with_capacity(paragraph.runs.len().min(remaining_chars));
         for run in paragraph.runs {
             if remaining_chars == 0 {
                 break;
@@ -3174,5 +3174,33 @@ mod tests {
 
         assert_eq!(clamp_url_input_for_ellipsis("abcdef", 3), "abc…");
         assert_eq!(clamp_url_input_for_ellipsis("abcdef", 0), "");
+
+        // Truncated rich-text previews must not retain original multi-thousand run capacity.
+        let mut many_runs_html = String::from("<p>");
+        for i in 0..3_600 {
+            if i % 2 == 0 {
+                many_runs_html.push_str("<b>a</b>");
+            } else {
+                many_runs_html.push_str("<i>b</i>");
+            }
+        }
+        many_runs_html.push_str("</p>");
+        let preview = parse_html_preview(
+            &many_runs_html,
+            CARD_RICH_TEXT_PREVIEW_MAX_LINES as usize,
+            CARD_RICH_TEXT_PREVIEW_MAX_CHARS as usize,
+        )
+        .expect("html preview");
+        assert_eq!(preview.paragraphs.len(), 1);
+        assert_eq!(
+            preview.paragraphs[0].runs.len(),
+            CARD_RICH_TEXT_PREVIEW_MAX_CHARS as usize
+        );
+        assert!(
+            preview.paragraphs[0].runs.capacity() <= CARD_RICH_TEXT_PREVIEW_MAX_CHARS as usize,
+            "retained run capacity {} should not exceed preview char budget {}",
+            preview.paragraphs[0].runs.capacity(),
+            CARD_RICH_TEXT_PREVIEW_MAX_CHARS
+        );
     }
 }

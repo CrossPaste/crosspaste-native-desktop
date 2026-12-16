@@ -360,6 +360,41 @@ public sealed class CardDisplayParityTests
         Assert.Contains("…", formatted, StringComparison.Ordinal);
         Assert.EndsWith("tail-segment", formatted, StringComparison.Ordinal);
         Assert.True(formatted.Length <= DisplayTextBounds.UrlEllipsisMaxInputChars);
+
+        // Local O(maxChars) C# implementations must match Rust FFI 1:1 on scalar, surrogate-pair, and NUL cases.
+        (string Input, int Cap)[] samples =
+        [
+            ("", 0),
+            ("abc", 0),
+            ("hello", 10),
+            ("你好世界", 4),
+            ("你好世界!", 4),
+            ("😀😀😀", 2),
+            ("a\0b\0cdef", 4),
+            ("a\0b", 10),
+        ];
+        foreach (var (input, cap) in samples)
+        {
+            Assert.Equal(
+                CrosspasteFfiMethods.SanitizeBoundedDisplayText(input, (uint)cap),
+                DisplayTextBounds.SanitizeBounded(input, cap));
+        }
+
+        (string Input, int Cap)[] urlSamples =
+        [
+            ("example.com/short", 64),
+            ("example.com/a\0b/tail", 64),
+            ("example.com/start/" + string.Concat(Enumerable.Repeat("😀", 40)) + "/end\0tail", 24),
+            ("abcdef", 4),
+            ("abcdef", 3),
+            ("abcdef", 0),
+        ];
+        foreach (var (input, cap) in urlSamples)
+        {
+            Assert.Equal(
+                CrosspasteFfiMethods.ClampUrlInputForEllipsis(input, (uint)cap),
+                DisplayTextBounds.ClampUrlInputForEllipsis(input, cap));
+        }
     }
 
     [Fact]

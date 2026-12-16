@@ -1135,9 +1135,10 @@ internal sealed partial class PasteCardControl : UserControl
                     {
                         return;
                     }
-                    _appliedDisplayTitle = savedTitle;
-                    _titleText.Text = savedTitle;
-                    ToolTipService.SetToolTip(_titleText, savedTitle);
+                    var boundedSavedTitle = DisplayTextBounds.BoundedLabel(savedTitle);
+                    _appliedDisplayTitle = boundedSavedTitle;
+                    _titleText.Text = boundedSavedTitle;
+                    ToolTipService.SetToolTip(_titleText, boundedSavedTitle);
                     EndInlineTitleEdit();
                 },
                 onFailure: () =>
