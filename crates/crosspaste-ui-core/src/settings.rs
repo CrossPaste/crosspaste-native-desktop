@@ -79,6 +79,7 @@ pub struct SettingsSnapshot {
     pub auto_download_update: bool,
     pub enable_debug_mode: bool,
     pub search_window_height: u32,
+    pub enable_search_window_animation: bool,
     pub search_window_cover_taskbar: bool,
     pub show_dock_icon: bool,
     pub show_paste_panel_button: bool,
@@ -145,6 +146,7 @@ pub struct SettingsPatch {
     pub auto_download_update: Option<bool>,
     pub enable_debug_mode: Option<bool>,
     pub search_window_height: Option<u32>,
+    pub enable_search_window_animation: Option<bool>,
     pub search_window_cover_taskbar: Option<bool>,
     pub show_dock_icon: Option<bool>,
     pub show_paste_panel_button: Option<bool>,
@@ -306,6 +308,9 @@ impl SettingsService {
         if let Some(height) = patch.search_window_height {
             let clamped = height.clamp(MIN_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT);
             updates.push(("searchWindowHeight", ConfigValue::Int(i64::from(clamped))));
+        }
+        if let Some(enabled) = patch.enable_search_window_animation {
+            updates.push(("enableSearchWindowAnimation", ConfigValue::Bool(enabled)));
         }
         if let Some(cover_taskbar) = patch.search_window_cover_taskbar {
             updates.push(("searchWindowCoverTaskbar", ConfigValue::Bool(cover_taskbar)));
@@ -721,6 +726,7 @@ fn snapshot_from_config(
         auto_download_update: cfg.auto_download_update,
         enable_debug_mode: cfg.enable_debug_mode,
         search_window_height,
+        enable_search_window_animation: cfg.enable_search_window_animation,
         search_window_cover_taskbar: cfg.search_window_cover_taskbar,
         show_dock_icon: cfg.show_dock_icon,
         show_paste_panel_button: cfg.show_paste_panel_button,
@@ -829,6 +835,7 @@ mod tests {
             .update(SettingsPatch {
                 theme_mode: Some(ThemeMode::Dark),
                 search_window_height: Some(999),
+                enable_search_window_animation: Some(false),
                 search_window_cover_taskbar: Some(true),
                 show_dock_icon: Some(false),
                 paste_panel_button_size: Some(PastePanelButtonSize::Small),
@@ -838,6 +845,7 @@ mod tests {
 
         assert_eq!(updated.theme_mode, ThemeMode::Dark);
         assert_eq!(updated.search_window_height, MAX_SEARCH_WINDOW_HEIGHT);
+        assert!(!updated.enable_search_window_animation);
         assert!(updated.search_window_cover_taskbar);
         assert!(!updated.show_dock_icon);
         assert_eq!(updated.paste_panel_button_size, PastePanelButtonSize::Small);

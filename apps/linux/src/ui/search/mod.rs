@@ -1462,12 +1462,30 @@ impl ShellController {
     fn set_window_visible(&self, visible: bool) {
         self.window_visible.set(visible);
         self.card_strip.set_window_visible(visible);
+        if !visible && let Some(root) = self.window.child() {
+            root.remove_css_class("cp-search-slide-in");
+        }
     }
 
     fn present(self: &Rc<Self>) {
+        let was_visible = self.window_visible.get();
         self.capture_prev_target_window();
         self.apply_window_size();
         self.set_window_visible(true);
+        if let Some(root) = self.window.child() {
+            root.remove_css_class("cp-search-slide-in");
+            let enable_animation = self
+                .stores
+                .settings
+                .borrow()
+                .snapshot()
+                .is_none_or(|s| s.enable_search_window_animation);
+            let system_animations =
+                gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
+            if !was_visible && enable_animation && system_animations {
+                root.add_css_class("cp-search-slide-in");
+            }
+        }
         self.render_epoch
             .set(self.render_epoch.get().wrapping_add(1));
         let focus_session_id = self.begin_focus_session();

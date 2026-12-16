@@ -2,6 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 import Combine
 import CrossPasteFFI
+import QuartzCore
 import SwiftUI
 
 /// Actions routed from panel-level keyboard shortcuts.
@@ -426,6 +427,32 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         return false
     }
 
+    public var enableSearchWindowAnimation: Bool = true
+    public static let slideInDurationSeconds: TimeInterval = 0.15
+
+    public func updateSearchWindowAnimation(_ enabled: Bool) {
+        enableSearchWindowAnimation = enabled
+    }
+
+    /// Computes the initial frame used when opening the Search Window: shifted below the bottom
+    /// edge by `targetFrame.height` when slide-in animation is enabled and Reduce Motion is off,
+    /// or snapped directly to `targetFrame` when animation is disabled (Kotlin `#5384`).
+    public static func slideInStartFrame(
+        for targetFrame: NSRect,
+        enableAnimation: Bool,
+        reduceMotion: Bool
+    ) -> NSRect {
+        guard enableAnimation && !reduceMotion else {
+            return targetFrame
+        }
+        return NSRect(
+            x: targetFrame.origin.x,
+            y: targetFrame.origin.y - targetFrame.height,
+            width: targetFrame.width,
+            height: targetFrame.height
+        )
+    }
+
     public func togglePanel() {
         if isVisible {
             hidePanel(restoreFocus: true)
@@ -443,7 +470,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         cancelIdleTeardown()
         isShowingHeightPreview = false
         let panel = ensurePanel()
-        if !panel.isVisible {
+        let wasVisible = panel.isVisible
+        if !wasVisible {
             // Reopening the Search Window interrupts any still-pending items from an earlier
             // sequential multi-paste batch so background pastes cannot overwrite the clipboard
             // or block a new paste submission.
@@ -457,10 +485,24 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         focusToken &+= 1
         rebuildContentView()
         applyPanelBackdrop()
-        positionPanelAtBottomOfActiveScreen(height: store.searchWindowHeight)
+
+        let shouldAnimateSlideIn = !wasVisible
+            && enableSearchWindowAnimation
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let targetFrame = positionPanelAtBottomOfActiveScreen(
+            height: store.searchWindowHeight,
+            prepareSlideIn: shouldAnimateSlideIn
+        )
 
         panel.orderFrontRegardless()
         panel.makeKey()
+        if shouldAnimateSlideIn, let targetFrame {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = Self.slideInDurationSeconds
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().setFrame(targetFrame, display: true)
+            }
+        }
         if store.focusedZone != .searchInput {
             panel.makeFirstResponder(nil)
         }
@@ -674,14 +716,24 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    public func applyBottomDockedFrame(screenFrame: NSRect, height: CGFloat) {
+    @discardableResult
+    public func applyBottomDockedFrame(
+        screenFrame: NSRect,
+        height: CGFloat,
+        prepareSlideIn: Bool = false
+    ) -> NSRect {
         let targetFrame = SearchWindowMetrics.bottomDockedFrame(
             screenFrame: screenFrame,
             searchWindowHeight: height
         )
         lastPanelFrame = targetFrame
         let panel = ensurePanel()
-        panel.setFrame(targetFrame, display: true)
+        let initialFrame = Self.slideInStartFrame(
+            for: targetFrame,
+            enableAnimation: prepareSlideIn,
+            reduceMotion: false
+        )
+        panel.setFrame(initialFrame, display: !prepareSlideIn)
         if let contentView = panel.contentView {
             contentView.frame = NSRect(origin: .zero, size: targetFrame.size)
         }
@@ -692,16 +744,25 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             let centerX = activeBubblePasteId.flatMap { cardCenterXResolver?($0) }
             bubbleController.updateAnchor(searchFrame: targetFrame, itemCenterX: centerX)
         }
+        return targetFrame
     }
 
-    private func positionPanelAtBottomOfActiveScreen(height: CGFloat) {
+    @discardableResult
+    private func positionPanelAtBottomOfActiveScreen(
+        height: CGFloat,
+        prepareSlideIn: Bool = false
+    ) -> NSRect? {
         let mouseLocation = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) })
             ?? NSScreen.main
             ?? NSScreen.screens.first
-        guard let screenFrame = screen?.frame else { return }
+        guard let screenFrame = screen?.frame else { return nil }
 
-        applyBottomDockedFrame(screenFrame: screenFrame, height: height)
+        return applyBottomDockedFrame(
+            screenFrame: screenFrame,
+            height: height,
+            prepareSlideIn: prepareSlideIn
+        )
     }
 
     private func rebuildContentView() {

@@ -257,6 +257,19 @@ window.cp-search-window {{
     color: {on_surface};
 }}
 
+@keyframes cp-search-slide-in {{
+    from {{
+        transform: translateY(100%);
+    }}
+    to {{
+        transform: translateY(0);
+    }}
+}}
+
+.cp-search-root.cp-search-slide-in {{
+    animation: cp-search-slide-in 150ms ease-out 1;
+}}
+
 /* Top Bar (64px) */
 .cp-top-bar {{
     min-height: 64px;

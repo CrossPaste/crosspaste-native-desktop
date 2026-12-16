@@ -109,6 +109,8 @@ public sealed partial class MainWindow : Window
     private ulong _renderedGeneration;
     private int _lastScrolledSelectionToken;
     private Storyboard? _cardRemovalSlideStoryboard;
+    private Storyboard? _panelSlideInStoryboard;
+    private TranslateTransform? _panelSlideInTransform;
     private readonly List<PasteCardControl> _animatingSlideCards = new();
     private bool _isToStartHovered;
     private string? _syncUnavailableReason;
@@ -422,6 +424,15 @@ public sealed partial class MainWindow : Window
         CardStripScrollViewer.ChangeView(0, null, null, disableAnimation: true);
         CardStripScrollbar.ResetVisibility();
 
+        var wasVisible = _isPanelVisible;
+        StopPanelSlideInAnimation();
+        var shouldAnimateSlideIn = !wasVisible && ShouldAnimateSearchWindowOpen();
+        if (shouldAnimateSlideIn)
+        {
+            var transform = EnsurePanelSlideInTransform();
+            transform.Y = EffectiveSearchWindowHeight;
+        }
+
         Win32Interop.ShowWindow(_hwnd, Win32Interop.SwShow);
         Activate();
         Win32Interop.SetForegroundWindow(_hwnd);
@@ -431,7 +442,85 @@ public sealed partial class MainWindow : Window
         }
         _isPanelVisible = true;
         UpdateCardControlsPanelVisibility(true);
+        if (shouldAnimateSlideIn)
+        {
+            StartPanelSlideInAnimation(EffectiveSearchWindowHeight);
+        }
         FocusSearchInput();
+    }
+
+    private bool EffectiveEnableSearchWindowAnimation =>
+        _settingsStore.IsAttached
+            ? _settingsStore.Snapshot.EnableSearchWindowAnimation
+            : _historyStore.EnableSearchWindowAnimation;
+
+    private bool ShouldAnimateSearchWindowOpen()
+    {
+        if (!EffectiveEnableSearchWindowAnimation)
+        {
+            return false;
+        }
+        try
+        {
+            return new UISettings().AnimationsEnabled;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private TranslateTransform EnsurePanelSlideInTransform()
+    {
+        if (_panelSlideInTransform is null)
+        {
+            _panelSlideInTransform = new TranslateTransform();
+            RootGrid.RenderTransform = _panelSlideInTransform;
+        }
+        return _panelSlideInTransform;
+    }
+
+    private void StartPanelSlideInAnimation(double startOffsetY)
+    {
+        var transform = EnsurePanelSlideInTransform();
+        transform.Y = startOffsetY;
+
+        var storyboard = new Storyboard();
+        var anim = new DoubleAnimation
+        {
+            From = startOffsetY,
+            To = 0.0,
+            Duration = new Duration(TimeSpan.FromMilliseconds(150)),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            EnableDependentAnimation = false,
+        };
+        Storyboard.SetTarget(anim, transform);
+        Storyboard.SetTargetProperty(anim, "Y");
+        storyboard.Children.Add(anim);
+        storyboard.Completed += (_, _) =>
+        {
+            if (ReferenceEquals(_panelSlideInStoryboard, storyboard))
+            {
+                _panelSlideInStoryboard = null;
+                transform.Y = 0.0;
+            }
+        };
+        _panelSlideInStoryboard = storyboard;
+        storyboard.Begin();
+    }
+
+    private void StopPanelSlideInAnimation()
+    {
+        if (_panelSlideInStoryboard is not null)
+        {
+            var sb = _panelSlideInStoryboard;
+            _panelSlideInStoryboard = null;
+            sb.Stop();
+        }
+        if (_panelSlideInTransform is not null)
+        {
+            _panelSlideInTransform.Y = 0.0;
+        }
     }
 
     public void HidePanel(bool restorePreviousFocus)
@@ -465,6 +554,7 @@ public sealed partial class MainWindow : Window
         _bubbleWindow?.HideBubble(restoreSearchFocus: false);
         CloseTypeFilterPopup(updateStore: false);
         _isPanelVisible = false;
+        StopPanelSlideInAnimation();
         StopSmoothWheelAnimation();
         _wheelScrollTranslator.Reset();
         UpdateCardControlsPanelVisibility(false);
