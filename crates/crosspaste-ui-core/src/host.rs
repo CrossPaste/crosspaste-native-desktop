@@ -2214,15 +2214,36 @@ impl AppHost {
     /// the host is stopped, shutting down, migrating storage, or still within the cooldown window.
     /// Never blocks the calling UI thread.
     pub fn release_idle_memory(&self) {
+        let _ = self.release_idle_memory_with_callback(|| {});
+    }
+
+    /// Non-blocking trigger for idle memory reclamation with a completion hook executed on the
+    /// Tokio blocking worker immediately after SQLite `PRAGMA shrink_memory` finishes.
+    ///
+    /// Returns `true` when a background reclaim task was dispatched (so `after_shrink` will run on
+    /// the blocking worker once `db.shrink_memory()` completes), or `false` when skipped (host
+    /// stopped, shutting down/migrating, or within `IDLE_MEMORY_RECLAIM_COOLDOWN_MS`), in which
+    /// case `after_shrink` is not invoked.
+    pub fn release_idle_memory_with_callback<F>(&self, after_shrink: F) -> bool
+    where
+        F: FnOnce() + Send + 'static,
+    {
         let now_ms = self
             .idle_reclaim_clock_origin
             .elapsed()
             .as_millis()
             .min(i64::MAX as u128) as i64;
-        let _ = self.release_idle_memory_at(now_ms);
+        self.release_idle_memory_at(now_ms, after_shrink).is_some()
     }
 
-    fn release_idle_memory_at(&self, now_ms: i64) -> Option<tokio::task::JoinHandle<()>> {
+    fn release_idle_memory_at<F>(
+        &self,
+        now_ms: i64,
+        after_shrink: F,
+    ) -> Option<tokio::task::JoinHandle<()>>
+    where
+        F: FnOnce() + Send + 'static,
+    {
         let guard = match self.service_host.try_read() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -2251,6 +2272,7 @@ impl AppHost {
         let db = app.database().clone();
         Some(runtime.spawn_blocking(move || {
             db.shrink_memory();
+            after_shrink();
         }))
     }
 
@@ -4450,22 +4472,39 @@ mod tests {
             )
         };
         let conn_guard = db.connection();
+        let after_first = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let after_first_flag = after_first.clone();
 
         let started = Instant::now();
         let first_handle = host
-            .release_idle_memory_at(0)
+            .release_idle_memory_at(0, move || {
+                after_first_flag.store(true, Ordering::SeqCst);
+            })
             .expect("first idle memory reclaim must dispatch");
         assert!(
             started.elapsed() < Duration::from_millis(200),
             "release_idle_memory must not block on SQLite connection lock"
         );
 
-        // Calls within the 3s cooldown window are debounced.
+        // Give the blocking worker a moment to block on the SQLite connection lock and verify the
+        // post-shrink callback does not run until `PRAGMA shrink_memory` completes.
+        std::thread::sleep(Duration::from_millis(30));
         assert!(
-            host.release_idle_memory_at(IDLE_MEMORY_RECLAIM_COOLDOWN_MS - 1)
-                .is_none(),
+            !after_first.load(Ordering::SeqCst),
+            "post-shrink callback must wait until SQLite shrink_memory finishes"
+        );
+
+        // Calls within the 3s cooldown window are debounced and do not invoke their callback.
+        let debounced_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let debounced_flag = debounced_ran.clone();
+        assert!(
+            host.release_idle_memory_at(IDLE_MEMORY_RECLAIM_COOLDOWN_MS - 1, move || {
+                debounced_flag.store(true, Ordering::SeqCst);
+            })
+            .is_none(),
             "repeat call inside cooldown must be debounced"
         );
+        assert!(!debounced_ran.load(Ordering::SeqCst));
         // Calling the public method immediately after is also safely debounced.
         host.release_idle_memory();
 
@@ -4473,33 +4512,48 @@ mod tests {
         runtime
             .block_on(first_handle)
             .expect("background shrink_memory task should finish cleanly");
+        assert!(
+            after_first.load(Ordering::SeqCst),
+            "post-shrink callback must run once SQLite shrink_memory finishes"
+        );
 
         // Once the cooldown elapses, another shrink is dispatched.
+        let after_second = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let after_second_flag = after_second.clone();
         let second_handle = host
-            .release_idle_memory_at(IDLE_MEMORY_RECLAIM_COOLDOWN_MS)
+            .release_idle_memory_at(IDLE_MEMORY_RECLAIM_COOLDOWN_MS, move || {
+                after_second_flag.store(true, Ordering::SeqCst);
+            })
             .expect("call after cooldown must dispatch again");
         runtime
             .block_on(second_handle)
             .expect("second shrink_memory task should finish cleanly");
+        assert!(after_second.load(Ordering::SeqCst));
 
         // While shutdown/migration holds the write lock, reclaim returns immediately as a no-op
         // without blocking or updating the debounce timestamp.
         {
             let _write_guard = host.service_host.write().unwrap();
             assert!(
-                host.release_idle_memory_at(IDLE_MEMORY_RECLAIM_COOLDOWN_MS * 2)
+                host.release_idle_memory_at(IDLE_MEMORY_RECLAIM_COOLDOWN_MS * 2, || {})
                     .is_none(),
                 "call while service_host write lock is held must return immediately"
             );
         }
 
-        // Shutdown makes subsequent calls safe no-ops.
+        // Shutdown makes subsequent calls safe no-ops without running the callback.
         host.shutdown();
+        let after_shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let after_shutdown_flag = after_shutdown.clone();
         assert!(
-            host.release_idle_memory_at(IDLE_MEMORY_RECLAIM_COOLDOWN_MS * 3)
-                .is_none(),
+            host.release_idle_memory_at(IDLE_MEMORY_RECLAIM_COOLDOWN_MS * 3, move || {
+                after_shutdown_flag.store(true, Ordering::SeqCst);
+            })
+            .is_none(),
             "call after shutdown must be a safe no-op"
         );
+        assert!(!after_shutdown.load(Ordering::SeqCst));
+        assert!(!host.release_idle_memory_with_callback(|| {}));
         host.release_idle_memory();
     }
 }
