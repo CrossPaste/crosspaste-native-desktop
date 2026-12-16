@@ -60,6 +60,16 @@ public enum PairingTokenCardLogic {
             lifetimeSeconds: lifetimeSeconds
         )
     }
+
+    /// Strips non-ASCII-digit characters and caps the PIN to 6 digits via `crosspaste-ui-core`.
+    public static func sanitizePinInput(_ raw: String) -> String {
+        CrossPasteFFI.sanitizePinInput(raw: raw)
+    }
+
+    /// Returns `true` only when `pin` consists of exactly 6 ASCII digits (`0`–`9`).
+    public static func isCompleteAsciiPin(_ pin: String) -> Bool {
+        pin.utf8.count == 6 && pin.utf8.allSatisfy { (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }
+    }
 }
 
 /// One-shot gate for auto-confirming a verification dialog the first time all 6 digits are

@@ -6854,5 +6854,24 @@ final class CrossPasteTests: XCTestCase {
         manualGate.markConsumed()
         XCTAssertTrue(manualGate.consumed)
         XCTAssertFalse(manualGate.tryConsume(canAutoConfirm: true))
+
+        // Regression (#289): pasting "12-345" (6 raw chars, 5 digits) must sanitize before
+        // checking completion so it neither submits an incomplete PIN nor consumes the gate.
+        var pasteGate = TokenAutoConfirmGate()
+        let pastedIncomplete = PairingTokenCardLogic.sanitizePinInput("12-345")
+        XCTAssertEqual(pastedIncomplete, "12345")
+        XCTAssertFalse(PairingTokenCardLogic.isCompleteAsciiPin(pastedIncomplete))
+        XCTAssertFalse(pasteGate.tryConsume(canAutoConfirm: PairingTokenCardLogic.isCompleteAsciiPin(pastedIncomplete)))
+        XCTAssertFalse(pasteGate.consumed)
+
+        let fullWidthDigits = PairingTokenCardLogic.sanitizePinInput("１２３４５６")
+        XCTAssertEqual(fullWidthDigits, "")
+        XCTAssertFalse(PairingTokenCardLogic.isCompleteAsciiPin("１２３４５６"))
+
+        let pastedComplete = PairingTokenCardLogic.sanitizePinInput("12-34 56")
+        XCTAssertEqual(pastedComplete, "123456")
+        XCTAssertTrue(PairingTokenCardLogic.isCompleteAsciiPin(pastedComplete))
+        XCTAssertTrue(pasteGate.tryConsume(canAutoConfirm: PairingTokenCardLogic.isCompleteAsciiPin(pastedComplete)))
+        XCTAssertTrue(pasteGate.consumed)
     }
 }
