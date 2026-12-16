@@ -2463,7 +2463,6 @@ fn build_image_body(ctx: &CardRenderContext<'_>, viewport_active: bool) -> CardB
 
     let mut anim_paintable = None;
     let mut loading_spinner = None;
-    let mut editing_title = Rc::new(Cell::new(false));
 
     match ctx.cached_image {
         Some(Some(cached_img)) if cached_img.first_texture().is_some() => {

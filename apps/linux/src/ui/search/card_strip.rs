@@ -142,8 +142,18 @@ fn compute_strip_window_for_adjustment(
     } else {
         0.0
     };
-    let effective_scroll_x = if is_rtl && upper <= page + 1.0 {
-        (content_width - effective_viewport).max(0.0)
+    let effective_scroll_x = if is_rtl {
+        let right_edge = content_width.max(effective_viewport);
+        if page <= 1.0 || upper <= page + 1.0 {
+            (right_edge - effective_viewport).max(0.0)
+        } else {
+            // GTK's GtkViewport preserves distance from the right edge in RTL when `upper`
+            // grows or shrinks; translate the measured offset from GTK's current `upper` into
+            // the modeled `content_width` space so appending items before GTK's next layout
+            // pass keeps the currently visible cards (and any active title editor) mounted.
+            let dist_from_right = (upper - (view_left + page)).max(0.0);
+            (right_edge - effective_viewport - dist_from_right).max(0.0)
+        }
     } else {
         view_left
     };
@@ -2853,6 +2863,31 @@ mod removal_slide_tests {
         assert_eq!(
             (rtl_unmeasured.mounted_start, rtl_unmeasured.mounted_end),
             (0, 12)
+        );
+        // RTL pagination append while GTK's `hadjustment` still carries the pre-append `upper`
+        // and `view_left = 0.0` (viewing logical cards 45..50): translating via distance from
+        // the right edge (`upper - (view_left + page)`) keeps 43..52 mounted instead of jumping
+        // to 93..100 and tearing down visible cards / an open inline title editor.
+        let (rtl_stale_append, _) = compute_strip_window_for_adjustment(
+            0.0,
+            page,
+            upper,
+            padding,
+            card_size,
+            stride,
+            100,
+            0.0,
+            VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS,
+            true,
+            true,
+        );
+        assert_eq!(
+            (rtl_stale_append.visible_start, rtl_stale_append.visible_end),
+            (45, 50)
+        );
+        assert_eq!(
+            (rtl_stale_append.mounted_start, rtl_stale_append.mounted_end),
+            (43, 52)
         );
     }
 
