@@ -20,7 +20,9 @@ use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::imageops::FilterType;
 
-use crate::card_helpers::{SmartImageDisplayStrategy, is_animated_image_path, is_video_file_path};
+use crate::card_helpers::{
+    ImageScaleMode, SmartImageDisplayStrategy, is_animated_image_path, is_video_file_path,
+};
 use crate::color::{ArgbColor, extract_dominant_icon_color_from_rgba};
 use crate::source_icon_cropper::{crop_for_side_card, rgba_to_cairo_argb32};
 
@@ -440,6 +442,31 @@ impl MediaCache {
             }
         });
         let new_bytes = cached.as_ref().map_or(0, |c| c.estimated_bytes);
+        let is_active = self.active_image_paths.contains(&path);
+        let prev_bytes = self
+            .images
+            .get(&path)
+            .and_then(|opt| opt.as_ref())
+            .map_or(0, |c| c.estimated_bytes);
+
+        if !is_active && new_bytes > 0 {
+            let projected_without_prev = self.total_image_bytes.saturating_sub(prev_bytes);
+            if projected_without_prev.saturating_add(new_bytes) > self.max_image_bytes {
+                let net_incoming = new_bytes.saturating_sub(prev_bytes);
+                self.evict_inactive_images_for_headroom(net_incoming, Some(path.as_str()));
+                let after_evict = self.total_image_bytes.saturating_sub(prev_bytes);
+                if after_evict.saturating_add(new_bytes) > self.max_image_bytes {
+                    if let Some(removed) = self.images.remove(&path) {
+                        let removed_bytes = removed.as_ref().map_or(0, |c| c.estimated_bytes);
+                        self.total_image_bytes =
+                            self.total_image_bytes.saturating_sub(removed_bytes);
+                        self.image_order.retain(|k| k != &path);
+                    }
+                    return;
+                }
+            }
+        }
+
         if let Some(prev) = self.images.insert(path.clone(), cached) {
             let prev_bytes = prev.as_ref().map_or(0, |c| c.estimated_bytes);
             self.total_image_bytes = self.total_image_bytes.saturating_sub(prev_bytes);
@@ -597,21 +624,32 @@ impl MediaCache {
     }
 
     fn evict_inactive_images(&mut self) {
+        self.evict_inactive_images_for_headroom(0, None);
+    }
+
+    fn evict_inactive_images_for_headroom(
+        &mut self,
+        incoming_bytes: usize,
+        exclude_key: Option<&str>,
+    ) {
         let mut inactive = self
             .images
             .keys()
             .filter(|k| !self.active_image_paths.contains(k.as_str()))
             .count();
         if inactive == 0
-            || (inactive <= MAX_INACTIVE_CACHE && self.total_image_bytes <= self.max_image_bytes)
+            || (inactive <= MAX_INACTIVE_CACHE
+                && self.total_image_bytes.saturating_add(incoming_bytes) <= self.max_image_bytes)
         {
             return;
         }
         let mut retained = VecDeque::with_capacity(self.image_order.len());
         while let Some(key) = self.image_order.pop_front() {
-            let over_budget =
-                inactive > MAX_INACTIVE_CACHE || self.total_image_bytes > self.max_image_bytes;
-            if over_budget && !self.active_image_paths.contains(key.as_str()) {
+            let over_budget = inactive > MAX_INACTIVE_CACHE
+                || self.total_image_bytes.saturating_add(incoming_bytes) > self.max_image_bytes;
+            let can_evict = !self.active_image_paths.contains(key.as_str())
+                && exclude_key.is_none_or(|ex| ex != key.as_str());
+            if over_budget && can_evict {
                 if let Some(removed) = self.images.remove(&key) {
                     let removed_bytes = removed.as_ref().map_or(0, |c| c.estimated_bytes);
                     self.total_image_bytes = self.total_image_bytes.saturating_sub(removed_bytes);
@@ -767,36 +805,48 @@ fn decode_card_image_inner(
             let intrinsic_height = img.height();
             let clamped_target_w = target_w.clamp(64, MAX_DECODE_DIM);
             let clamped_target_h = target_h.clamp(64, MAX_DECODE_DIM);
-            let (req_w, req_h) = SmartImageDisplayStrategy::default().compute_request_size(
+            let strategy = SmartImageDisplayStrategy::default();
+            let scale_mode = strategy.compute(
                 intrinsic_width as f32,
                 intrinsic_height as f32,
                 clamped_target_w as f32,
                 clamped_target_h as f32,
             );
-            // Cap tall FillWidth screenshots to their visible top slice so a 1000x12000 long
-            // screenshot decodes only the ~target_h top band instead of a 12 MiB+ texture.
+            let (req_w, req_h) = strategy.compute_request_size(
+                intrinsic_width as f32,
+                intrinsic_height as f32,
+                clamped_target_w as f32,
+                clamped_target_h as f32,
+            );
+            // Cap tall FillWidthTop screenshots to their visible top slice so a 1000x12000 long
+            // screenshot decodes only the ~target_h top band instead of a 12 MiB+ texture,
+            // while preserving centered cropping for ordinary CropCenter images.
             let max_slice_h = clamped_target_h.max(clamped_target_w);
-            let (resized, top_cropped) =
-                if crop_tall_top && req_h > max_slice_h && req_w > 0 && intrinsic_height > 0 {
-                    let crop_src_h = (((intrinsic_height as f64) * (max_slice_h as f64)
-                        / (req_h as f64))
-                        .ceil() as u32)
-                        .clamp(1, intrinsic_height);
-                    let cropped = img.crop_imm(0, 0, intrinsic_width, crop_src_h);
-                    let scaled = if req_w < intrinsic_width || max_slice_h < crop_src_h {
-                        cropped.resize_exact(req_w.max(1), max_slice_h.max(1), FilterType::Triangle)
-                    } else {
-                        cropped
-                    };
-                    (scaled, true)
-                } else if req_w < intrinsic_width || req_h < intrinsic_height {
-                    (
-                        img.resize_exact(req_w.max(1), req_h.max(1), FilterType::Triangle),
-                        false,
-                    )
+            let (resized, top_cropped) = if crop_tall_top
+                && scale_mode == ImageScaleMode::FillWidthTop
+                && req_h > max_slice_h
+                && req_w > 0
+                && intrinsic_height > 0
+            {
+                let crop_src_h = (((intrinsic_height as f64) * (max_slice_h as f64)
+                    / (req_h as f64))
+                    .ceil() as u32)
+                    .clamp(1, intrinsic_height);
+                let cropped = img.crop_imm(0, 0, intrinsic_width, crop_src_h);
+                let scaled = if req_w < intrinsic_width || max_slice_h < crop_src_h {
+                    cropped.resize_exact(req_w.max(1), max_slice_h.max(1), FilterType::Triangle)
                 } else {
-                    (img, false)
+                    cropped
                 };
+                (scaled, true)
+            } else if req_w < intrinsic_width || req_h < intrinsic_height {
+                (
+                    img.resize_exact(req_w.max(1), req_h.max(1), FilterType::Triangle),
+                    false,
+                )
+            } else {
+                (img, false)
+            };
             let rgba = resized.to_rgba8();
             let (w, h) = rgba.dimensions();
             let pixels = rgba.into_raw();
@@ -1463,5 +1513,58 @@ mod tests {
         assert!(cache.images.is_empty());
         assert!(cache.file_meta.is_empty());
         assert!(cache.source_icons.is_empty());
+    }
+
+    #[test]
+    fn decode_card_image_preserves_center_crop_for_ordinary_portrait_images() {
+        let path =
+            std::env::temp_dir().join(format!("crosspaste-crop-center-{}.png", std::process::id()));
+        let img = image::RgbaImage::from_pixel(1000, 1050, image::Rgba([40, 80, 120, 255]));
+        img.save(&path).expect("save crop-center image");
+
+        let decoded = decode_card_image(&path, 504, 384, false).expect("decoded portrait image");
+        let _ = fs::remove_file(&path);
+        assert_eq!(
+            (decoded.intrinsic_width, decoded.intrinsic_height),
+            (1000, 1050)
+        );
+        assert!(
+            !decoded.top_cropped,
+            "ordinary CropCenter image must not be top-cropped"
+        );
+        let frame = &decoded.frames[0];
+        assert!(frame.height > 504);
+    }
+
+    #[test]
+    fn image_cache_rejects_prefetched_entry_that_exceeds_byte_budget_with_mounted_entry() {
+        // 24 MiB budget with two 16 MiB animations: mounted stays pinned, prefetched is rejected.
+        let mut cache = MediaCache::with_image_byte_budget(24 * 1024 * 1024);
+        let make_16mb_anim = || DecodedCardImage {
+            intrinsic_width: 400,
+            intrinsic_height: 400,
+            file_size_bytes: 512_000,
+            has_transparency: false,
+            top_cropped: false,
+            frames: (0..25)
+                .map(|_| DecodedRgbaFrame {
+                    width: 400,
+                    height: 400,
+                    rowstride: 1600,
+                    pixels: vec![0x55; 400 * 400 * 4],
+                    delay: Duration::from_millis(50),
+                })
+                .collect(),
+        };
+
+        cache.set_active_image_paths(HashSet::from(["/mounted.gif".to_owned()]));
+        cache.insert_decoded_image("/mounted.gif".into(), Some(make_16mb_anim()));
+        assert_eq!(cache.total_image_bytes(), 16_000_000);
+
+        // Prefetched GIF is not in active (mounted) set and would push total to 32 MB > 24 MiB.
+        cache.insert_decoded_image("/prefetched.gif".into(), Some(make_16mb_anim()));
+        assert!(cache.total_image_bytes() <= 24 * 1024 * 1024);
+        assert!(cache.get_image("/mounted.gif").is_some());
+        assert!(cache.get_image("/prefetched.gif").is_none());
     }
 }

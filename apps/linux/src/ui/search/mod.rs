@@ -3125,15 +3125,22 @@ impl ShellController {
         let source_icon_request_px = self.source_icon_request_px(metrics);
         let win_start = start.min(items.len());
         let win_end = end.min(items.len());
+        let (mounted_start, mounted_end) = self.card_strip.mounted_range();
+        let mounted_start = mounted_start.min(items.len());
+        let mounted_end = mounted_end.min(items.len());
 
         let mut active_paths = HashSet::new();
         let mut active_source_icon_keys = HashSet::new();
         let mut active_source_icon_paths = HashSet::new();
 
         let mut cache = self.media_cache.borrow_mut();
-        for item in &items[win_start..win_end] {
+        for (offset, item) in items[win_start..win_end].iter().enumerate() {
+            let idx = win_start + offset;
+            let is_mounted = idx >= mounted_start && idx < mounted_end;
             if let Some(path) = item.thumbnail_path.as_deref() {
-                active_paths.insert(path.to_owned());
+                if is_mounted {
+                    active_paths.insert(path.to_owned());
+                }
                 if cache.mark_image_in_flight(path) {
                     let allow_anim = item.kind == PasteKind::Image;
                     let dst_h = if item.kind == PasteKind::Url {
@@ -3172,7 +3179,9 @@ impl ShellController {
                 if let Some(meta) = cache.get_file_meta(item.id) {
                     if let Some(vthumb) = meta.video_thumb_path.as_deref() {
                         let vthumb_owned = vthumb.to_owned();
-                        active_paths.insert(vthumb_owned.clone());
+                        if is_mounted {
+                            active_paths.insert(vthumb_owned.clone());
+                        }
                         if cache.mark_image_in_flight(&vthumb_owned) {
                             self.media_worker.request(MediaRequest::CardImage {
                                 path: vthumb_owned,

@@ -263,6 +263,7 @@ pub struct HorizontalCardStrip {
     window_visible: Cell<bool>,
     last_active_range: Cell<(usize, usize)>,
     last_prefetch_range: Cell<(usize, usize)>,
+    last_mounted_range: Cell<(usize, usize)>,
     last_click_paste_id: Cell<Option<i64>>,
     pending_drag: RefCell<Option<PendingCardDrag>>,
     active_drag_widget: RefCell<Option<glib::WeakRef<gtk4::Box>>>,
@@ -437,6 +438,7 @@ impl HorizontalCardStrip {
             window_visible: Cell::new(true),
             last_active_range: Cell::new((0, 0)),
             last_prefetch_range: Cell::new((0, 0)),
+            last_mounted_range: Cell::new((0, 0)),
             last_click_paste_id: Cell::new(None),
             pending_drag: RefCell::new(None),
             active_drag_widget: RefCell::new(None),
@@ -503,8 +505,8 @@ impl HorizontalCardStrip {
                 }
             });
         }
-        // Re-evaluate virtual window, trailing spinner & viewport activity whenever viewport
-        // `page_size` or content `upper` changes (e.g., window resize, pagination append, or slot show/hide).
+        // Re-evaluate virtual window, prefetch range, trailing spinner & viewport activity whenever
+        // viewport `page_size` or content `upper` changes (e.g., window resize, pagination append, or slot show/hide).
         {
             let strip_weak = Rc::downgrade(&strip);
             scrolled.hadjustment().connect_changed(move |_| {
@@ -512,6 +514,7 @@ impl HorizontalCardStrip {
                     s.sync_virtual_window();
                     s.sync_viewport_activity();
                     s.sync_trailing_spinner_state();
+                    s.sync_prefetch_range();
                 }
             });
         }
@@ -550,6 +553,13 @@ impl HorizontalCardStrip {
         } else {
             self.handles.borrow().len()
         }
+    }
+
+    /// Returns the `[start, end)` range of currently mounted card widget indices.
+    pub fn mounted_range(&self) -> (usize, usize) {
+        let start = self.mounted_start.get();
+        let end = start.saturating_add(self.handles.borrow().len());
+        (start, end)
     }
 
     /// Returns the number of currently mounted GTK card widget trees (O(visible) in virtual mode).
@@ -613,6 +623,7 @@ impl HorizontalCardStrip {
         *self.card_callbacks.borrow_mut() = None;
         self.last_active_range.set((0, 0));
         self.last_prefetch_range.set((0, 0));
+        self.last_mounted_range.set((0, 0));
         self.apply_virtual_spacers(0, 0, 0);
         self.trailing_spinner.stop();
         self.trailing_spinner_slot.set_visible(false);
@@ -662,6 +673,7 @@ impl HorizontalCardStrip {
             self.sync_virtual_window();
             self.sync_viewport_activity();
             self.sync_trailing_spinner_state();
+            self.sync_prefetch_range();
         }
     }
 
@@ -812,6 +824,7 @@ impl HorizontalCardStrip {
         self.mounted_start.set(0);
         self.last_active_range.set((0, 0));
         self.last_prefetch_range.set((0, 0));
+        self.last_mounted_range.set((0, 0));
 
         self.sync_virtual_window();
 
@@ -1089,6 +1102,7 @@ impl HorizontalCardStrip {
         // Force fresh viewport-active & prefetch diff on the newly mounted cards.
         self.last_active_range.set((0, 0));
         self.last_prefetch_range.set((0, 0));
+        self.last_mounted_range.set((0, 0));
         if let Some((target_idx, removed_slots)) = removal_slide {
             self.animate_removal_slide(target_idx, removed_slots);
         }
@@ -1747,6 +1761,22 @@ impl HorizontalCardStrip {
         }
     }
 
+    fn sync_prefetch_range(&self) {
+        if !self.window_visible.get() {
+            return;
+        }
+        let total = self.total_item_count();
+        if total > 0 {
+            let prefetch = self.current_prefetch_range(total);
+            let mounted = self.mounted_range();
+            let prefetch_changed = self.last_prefetch_range.replace(prefetch) != prefetch;
+            let mounted_changed = self.last_mounted_range.replace(mounted) != mounted;
+            if prefetch_changed || mounted_changed {
+                (self.callbacks.on_viewport_range_changed)(prefetch.0, prefetch.1);
+            }
+        }
+    }
+
     fn on_scroll_changed(&self) {
         self.sync_virtual_window();
 
@@ -1766,16 +1796,11 @@ impl HorizontalCardStrip {
 
         self.sync_viewport_activity();
         self.sync_trailing_spinner_state();
+        self.sync_prefetch_range();
 
         // Auto-pagination: when `items.len() - last_visible < visible_count`, load next page.
-        if total > 0 {
-            let prefetch = self.current_prefetch_range(total);
-            if self.last_prefetch_range.replace(prefetch) != prefetch {
-                (self.callbacks.on_viewport_range_changed)(prefetch.0, prefetch.1);
-            }
-            if total.saturating_sub(last_visible) < visible_count {
-                (self.callbacks.on_need_load_more)();
-            }
+        if total > 0 && total.saturating_sub(last_visible) < visible_count {
+            (self.callbacks.on_need_load_more)();
         }
 
         (self.callbacks.on_scrolled)();
