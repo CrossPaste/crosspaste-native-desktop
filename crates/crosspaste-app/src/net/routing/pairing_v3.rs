@@ -4,12 +4,10 @@
 //! via [`PairingVersionCoordinator`], and map refusals to `FailResponse`.
 
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use axum::Router;
-use axum::body::{Body, Bytes};
+use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{Extensions, HeaderMap};
 use axum::response::Response;
@@ -18,13 +16,13 @@ use crosspaste_core::dto::pairing_v3::{
     PairingCancelV3, PairingCommitV3, PairingIntentV3, PairingProofV3, PairingV3ErrorCode,
 };
 use crosspaste_core::net::sync_info_header;
-use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use serde::Serialize;
 
 use crate::net::response::{
     AppInstanceId, fail_response, receive_json, success_json, success_response,
 };
 use crate::net::routing::sync::SyncRouting;
+use crate::net::server::ResponseFlushHandle;
 use crate::pairing::error_mapping::to_standard_error_code;
 use crate::pairing::protocol_service::PairingProtocolV3Service;
 use crate::pairing::version_coordinator::PairingVersionCoordinator;
@@ -153,28 +151,34 @@ async fn commit(
     match result {
         Ok(ack) => {
             tracing::info!("pairing v3 commit accepted, trusting {caller}");
-            let response = success_json(ack);
             if let Some(sync_routing) = state.sync_routing.clone() {
                 let remote_address = extensions
                     .get::<ConnectInfo<SocketAddr>>()
                     .map(|peer| peer.0.ip().to_string());
-                // Write the commit ACK body before triggering `trust_peer_from_pairing` so the
-                // initiator receives the receipt before our new `SyncHandler` fires its immediate
-                // verification heartbeat. Still register on Drop if the response write fails so an
-                // idempotent commit retry still converges (Kotlin `#5385`).
-                let (parts, body) = response.into_parts();
-                let wrapped = AfterResponseBody::new(body, move || {
-                    sync_routing.trust_peer_from_pairing(
-                        &caller,
-                        remote_address.as_deref(),
-                        client_sync_info,
-                        remote_address.as_deref(),
-                    );
+                let flushed = extensions
+                    .get::<ResponseFlushHandle>()
+                    .map(ResponseFlushHandle::wait_for_response_flush);
+                // Keep peer registration (and its SQLite write + immediate SyncHandler startup)
+                // completely off the HTTP writer path and wait for the transport flush signal so
+                // the initiator receives the commit ACK before our verification heartbeat fires.
+                // If the transport closes/errors before flush, `flushed` still resolves on Drop
+                // so an idempotent commit retry converges (Kotlin `#5385`).
+                tokio::spawn(async move {
+                    if let Some(rx) = flushed {
+                        let _ = rx.await;
+                    }
+                    let _ = tokio::task::spawn_blocking(move || {
+                        sync_routing.trust_peer_from_pairing(
+                            &caller,
+                            remote_address.as_deref(),
+                            client_sync_info,
+                            remote_address.as_deref(),
+                        );
+                    })
+                    .await;
                 });
-                Response::from_parts(parts, Body::new(wrapped))
-            } else {
-                response
             }
+            success_json(ack)
         }
         Err(code) => refused(code),
     }
@@ -204,107 +208,4 @@ fn respond<T: Serialize>(result: Result<T, PairingV3ErrorCode>) -> Response {
 
 fn refused(code: PairingV3ErrorCode) -> Response {
     fail_response(to_standard_error_code(code))
-}
-
-/// Wraps a response [`Body`] so `on_finish` runs once after all response frames have been drained
-/// (or on [`Drop`] if the stream ends early due to a transport error), keeping the exact
-/// `size_hint` intact so HTTP/1.1 `Content-Length` is preserved.
-struct AfterResponseBody {
-    inner: Body,
-    on_finish: Option<Box<dyn FnOnce() + Send + 'static>>,
-}
-
-impl AfterResponseBody {
-    fn new(inner: Body, on_finish: impl FnOnce() + Send + 'static) -> Self {
-        Self {
-            inner,
-            on_finish: Some(Box::new(on_finish)),
-        }
-    }
-
-    fn fire(&mut self) {
-        if let Some(cb) = self.on_finish.take() {
-            cb();
-        }
-    }
-}
-
-impl HttpBody for AfterResponseBody {
-    type Data = Bytes;
-    type Error = axum::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        let poll = Pin::new(&mut self.inner).poll_frame(cx);
-        if matches!(poll, Poll::Ready(None)) {
-            self.fire();
-        }
-        poll
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.on_finish.is_none() && self.inner.is_end_stream()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
-    }
-}
-
-impl Drop for AfterResponseBody {
-    fn drop(&mut self) {
-        self.fire();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use http_body_util::BodyExt;
-
-    use super::*;
-
-    #[tokio::test]
-    async fn after_response_body_fires_after_payload_frame_is_read() {
-        let fired = Arc::new(AtomicBool::new(false));
-        let fired_cb = fired.clone();
-        let mut body = AfterResponseBody::new(Body::from("{\"ok\":true}"), move || {
-            fired_cb.store(true, Ordering::SeqCst);
-        });
-
-        assert!(!body.is_end_stream());
-        assert_eq!(body.size_hint().exact(), Some(11));
-
-        let frame = body.frame().await.expect("expected data frame").unwrap();
-        assert_eq!(
-            frame.into_data().unwrap(),
-            Bytes::from_static(b"{\"ok\":true}")
-        );
-        assert!(
-            !fired.load(Ordering::SeqCst),
-            "callback must not fire before the payload frame has been handed to the transport"
-        );
-
-        assert!(body.frame().await.is_none());
-        assert!(
-            fired.load(Ordering::SeqCst),
-            "callback must fire once body draining completes"
-        );
-    }
-
-    #[test]
-    fn after_response_body_fires_once_on_early_drop() {
-        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let count_cb = count.clone();
-        {
-            let _body = AfterResponseBody::new(Body::from("ack"), move || {
-                count_cb.fetch_add(1, Ordering::SeqCst);
-            });
-            assert_eq!(count.load(Ordering::SeqCst), 0);
-        }
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-    }
 }

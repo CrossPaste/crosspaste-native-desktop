@@ -1215,10 +1215,11 @@ impl SyncResolver {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if result.is_ok() {
-                // The peer verified our key on this heartbeat, so any pending Pairing v3 commit
-                // receipt no longer needs early-deletion protection.
-                self.mark_peer_authenticated(target_app_instance_id);
                 if advertise_sync_info.is_some() {
+                    // Only an encrypted `POST /sync/heartbeat/syncInfo` proves the peer holds our
+                    // current pairing key; a plain `GET /sync/heartbeat` only checks key existence
+                    // and must not clear unconfirmed Pairing v3 commit protection.
+                    self.mark_peer_authenticated(target_app_instance_id);
                     advertised.insert(target_app_instance_id.to_owned(), advertise_key);
                     self.pending_heartbeat_advertise
                         .lock()
@@ -2516,7 +2517,7 @@ mod tests {
         let desktop = Device::new("desktop");
         desktop.interfaces.lock().unwrap().clear();
         let phone = Device::new("phone");
-        desktop.trust("phone", &phone);
+        desktop.pair(&phone);
 
         let clock = ManualClock::default();
         let receipt_cache = Arc::new(PairingReceiptCache::new(60_000, 8, clock.clock()));
@@ -2546,9 +2547,10 @@ mod tests {
         receipt_cache.record_or_lookup("s1", "phone", "mac-1", &ack);
 
         // Configurable peer that returns `DECRYPT_FAIL` for the next `remaining_failures`
-        // heartbeats and `200 OK` afterwards.
+        // heartbeats and `200 OK` afterwards (serving both plain GET and encrypted POST routes).
         let remaining_failures = Arc::new(Mutex::new(1usize));
-        let failures_for_route = remaining_failures.clone();
+        let failures_for_get = remaining_failures.clone();
+        let failures_for_post = remaining_failures.clone();
         let peer = serve(
             Router::new()
                 .route(
@@ -2564,7 +2566,7 @@ mod tests {
                 .route(
                     "/sync/heartbeat",
                     get(move || {
-                        let failures = failures_for_route.clone();
+                        let failures = failures_for_get.clone();
                         async move {
                             let should_fail = {
                                 let mut remaining = failures.lock().unwrap();
@@ -2582,7 +2584,33 @@ mod tests {
                             }
                         }
                     }),
-                ),
+                )
+                .route(
+                    "/sync/heartbeat/syncInfo",
+                    axum::routing::post(move || {
+                        let failures = failures_for_post.clone();
+                        async move {
+                            let should_fail = {
+                                let mut remaining = failures.lock().unwrap();
+                                if *remaining > 0 {
+                                    *remaining -= 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if should_fail {
+                                fail_response(StandardErrorCode::DECRYPT_FAIL)
+                            } else {
+                                success_json(VERSION_FOR_TESTS).into_response()
+                            }
+                        }
+                    }),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    phone.secure_store.clone(),
+                    crate::net::plugin::server_encryption::server_encryption,
+                )),
         )
         .await;
 
@@ -2642,7 +2670,9 @@ mod tests {
         assert!(desktop.trusts("phone"));
 
         // 3. An authenticated commit retry (`Lookup::Hit`) re-arms the 15s burst-retry grace so a
-        //    transient DECRYPT_FAIL retries and connects without wiping the key.
+        //    transient DECRYPT_FAIL retries and connects without wiping the key. Because local
+        //    interfaces are empty here, this sends a plain `GET /sync/heartbeat`, which does NOT
+        //    prove possession of the new key — so unconfirmed-commit protection stays armed.
         assert_eq!(
             receipt_cache.lookup("s1", "phone", "mac-1"),
             Lookup::Hit(ack)
@@ -2666,10 +2696,61 @@ mod tests {
             sync_state::CONNECTED
         );
         assert!(desktop.trusts("phone"));
+        assert!(
+            pairing_v3.has_unconfirmed_commit("phone"),
+            "a plain GET heartbeat must not clear unconfirmed Pairing v3 commit protection"
+        );
 
-        // 4. Once the peer completes an authenticated heartbeat, unconfirmed-commit protection is
-        //    cleared immediately — a subsequent real DECRYPT_FAIL (e.g. peer unpaired) deletes
-        //    the key even while still inside receipt TTL.
+        // A subsequent DECRYPT_FAIL after only a plain GET heartbeat still preserves the key.
+        clock.advance(POST_PAIRING_COMMIT_GRACE_MILLIS + 1);
+        *remaining_failures.lock().unwrap() = 10;
+        desktop.know(
+            &phone,
+            peer.port,
+            Vec::new(),
+            sync_state::CONNECTING,
+            Some(LOOPBACK),
+        );
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::DISCONNECTED
+        );
+        assert!(desktop.trusts("phone"));
+
+        // 4. Once the peer completes an encrypted `POST /sync/heartbeat/syncInfo`, unconfirmed
+        //    commit protection is cleared immediately — a subsequent real DECRYPT_FAIL (e.g. peer
+        //    unpaired) deletes the key even while still inside receipt TTL.
+        desktop
+            .interfaces
+            .lock()
+            .unwrap()
+            .push(NetworkInterfaceInfo {
+                name: "lo0".into(),
+                network_prefix_length: 8,
+                host_address: LOOPBACK.into(),
+                is_likely_virtual: false,
+                kind: Default::default(),
+            });
+        *remaining_failures.lock().unwrap() = 0;
+        desktop.know(
+            &phone,
+            peer.port,
+            Vec::new(),
+            sync_state::CONNECTING,
+            Some(LOOPBACK),
+        );
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::CONNECTED
+        );
         assert!(!pairing_v3.has_unconfirmed_commit("phone"));
         assert!(!pairing_v3.is_within_commit_grace("phone", POST_PAIRING_COMMIT_GRACE_MILLIS));
         clock.advance(2_000);
