@@ -35,6 +35,9 @@ const MAX_SYNC_ATTEMPTS: usize = 3;
 const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const HTTP_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const RECENT_RECEIPT_LIMIT: usize = 4096;
+/// Bound on DNS/mDNS lookups during relay subnet filtering so a stalled hostname never hangs
+/// a relay batch (Kotlin `#5386`).
+const RELAY_HOSTNAME_RESOLVE_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub struct PasteSyncService {
     local_id: String,
@@ -557,7 +560,19 @@ impl PasteSyncService {
         else {
             return Ok(());
         };
-        let targets = peers
+        let source_is_extension = source.platform.is_extension();
+        let source_host_info = if source_is_extension {
+            None
+        } else {
+            resolve_relay_host_info(source, RELAY_HOSTNAME_RESOLVE_TIMEOUT, |h| async move {
+                crate::net::resolve_hostname_to_ipv4(&h).await
+            })
+            .await
+        };
+        if !source_is_extension && source_host_info.is_none() {
+            return Ok(());
+        }
+        let candidates: Vec<&SyncRuntimeInfo> = peers
             .iter()
             .filter(|peer| {
                 peer.app_instance_id != self.local_id
@@ -571,10 +586,30 @@ impl PasteSyncService {
                         .is_some_and(|handler| {
                             handler.current_version_relation() == VersionRelation::EqualTo
                         })
-                    && can_relay_to(source, peer)
             })
-            .cloned()
-            .collect::<Vec<_>>();
+            .collect();
+        let resolved_targets = futures_util::future::join_all(candidates.into_iter().map(|peer| {
+            let source_host_info = source_host_info.as_ref();
+            async move {
+                let allowed = if source_is_extension || peer.platform.is_extension() {
+                    true
+                } else {
+                    let target_host_info = resolve_relay_host_info(
+                        peer,
+                        RELAY_HOSTNAME_RESOLVE_TIMEOUT,
+                        |h| async move { crate::net::resolve_hostname_to_ipv4(&h).await },
+                    )
+                    .await;
+                    match (source_host_info, target_host_info) {
+                        (Some(src), Some(dst)) => !src.filter(&dst.host_address),
+                        _ => false,
+                    }
+                };
+                allowed.then(|| peer.clone())
+            }
+        }))
+        .await;
+        let targets: Vec<_> = resolved_targets.into_iter().flatten().collect();
         let mut seen = relay.seen;
         seen.extend([self.local_id.clone(), relay.source]);
         seen.extend(targets.iter().map(|peer| peer.app_instance_id.clone()));
@@ -808,28 +843,81 @@ fn http_address(peer: &SyncRuntimeInfo) -> Option<HostAndPort> {
     Some(HostAndPort::new(host, port))
 }
 
-fn can_relay_to(source: &SyncRuntimeInfo, target: &SyncRuntimeInfo) -> bool {
-    if source.platform.is_extension() {
-        return true;
+/// Resolves the numeric [`HostInfo`] used for same-subnet clipboard relay filtering
+/// (Kotlin `SyncPasteTaskExecutor.resolveRelayHostInfo`, `#5386`).
+///
+/// When a peer is connected via a manually-entered hostname, resolves that hostname to its active
+/// IPv4 address under `timeout` and pairs it with any matching advertised prefix so multi-homed
+/// peers are judged by their active link. Falls back to the single freshest advertised numeric IP
+/// if DNS fails or times out (avoiding a guess on multi-homed ambiguity).
+async fn resolve_relay_host_info<F, Fut>(
+    info: &SyncRuntimeInfo,
+    timeout: Duration,
+    resolve_hostname: F,
+) -> Option<HostInfo>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    let active_host = info
+        .connect_host_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty());
+    let active = active_host.and_then(|host| {
+        info.connect_network_prefix_length.map(|prefix| HostInfo {
+            network_prefix_length: prefix,
+            host_address: host.to_owned(),
+            last_seen: 0,
+        })
+    });
+    if let Some(ref host_info) = active
+        && !host_info.is_hostname()
+    {
+        return active;
     }
-    let (Some(source_host), Some(prefix)) = (
-        &source.connect_host_address,
-        source.connect_network_prefix_length,
-    ) else {
-        return false;
-    };
-    target.platform.is_extension()
-        || target
-            .connect_host_address
-            .as_deref()
-            .is_some_and(|target_host| {
-                !HostInfo {
-                    network_prefix_length: prefix,
-                    host_address: source_host.clone(),
-                    last_seen: 0,
-                }
-                .filter(target_host)
-            })
+    if let Some(host) = active_host {
+        let candidate = HostInfo {
+            network_prefix_length: info.connect_network_prefix_length.unwrap_or(32),
+            host_address: host.to_owned(),
+            last_seen: 0,
+        };
+        if !candidate.is_hostname() {
+            return Some(candidate);
+        }
+        if let Ok(Some(resolved_ip)) =
+            tokio::time::timeout(timeout, resolve_hostname(host.to_owned())).await
+        {
+            if let Some(matched) = info
+                .host_info_list
+                .iter()
+                .find(|entry| entry.host_address == resolved_ip)
+            {
+                return Some(matched.clone());
+            }
+            return Some(HostInfo {
+                network_prefix_length: 32,
+                host_address: resolved_ip,
+                last_seen: 0,
+            });
+        }
+    }
+    let numeric_hosts: Vec<&HostInfo> = info
+        .host_info_list
+        .iter()
+        .filter(|entry| !entry.host_address.trim().is_empty() && !entry.is_hostname())
+        .collect();
+    let freshest_last_seen = numeric_hosts.iter().map(|entry| entry.last_seen).max();
+    if let Some(max_seen) = freshest_last_seen {
+        let freshest: Vec<&HostInfo> = numeric_hosts
+            .into_iter()
+            .filter(|entry| entry.last_seen == max_seen)
+            .collect();
+        if freshest.len() == 1 {
+            return Some(freshest[0].clone());
+        }
+    }
+    active
 }
 
 fn is_eligible_local_target(
@@ -2165,5 +2253,74 @@ mod tests {
 
         initiator_ws.sessions().stop().await;
         responder_ws.sessions().stop().await;
+    }
+
+    #[tokio::test]
+    async fn resolve_relay_host_info_handles_hostnames_prefixes_and_timeouts() {
+        let mut peer = SyncRuntimeInfo {
+            app_instance_id: "peer-1".into(),
+            device_id: "dev-1".into(),
+            device_name: "Peer".into(),
+            platform: crate::platform_utils::platform().clone(),
+            port: 13129,
+            connect_host_address: Some("nas.local".into()),
+            connect_network_prefix_length: Some(32),
+            host_info_list: vec![
+                HostInfo {
+                    network_prefix_length: 32,
+                    host_address: "nas.local".into(),
+                    last_seen: 100,
+                },
+                HostInfo {
+                    network_prefix_length: 24,
+                    host_address: "192.168.1.20".into(),
+                    last_seen: 90,
+                },
+                HostInfo {
+                    network_prefix_length: 16,
+                    host_address: "10.0.1.20".into(),
+                    last_seen: 90,
+                },
+            ],
+            connect_state: sync_state::CONNECTED,
+            allow_send: true,
+            allow_receive: true,
+            note_name: None,
+            app_version: "3.0.0".into(),
+            user_name: "peer".into(),
+            create_time: 0,
+            modify_time: 0,
+        };
+
+        // 1. Resolved IPv4 matches an advertised interface entry and adopts its /24 prefix.
+        let resolved = resolve_relay_host_info(&peer, Duration::from_millis(250), |_| async {
+            Some("192.168.1.20".into())
+        })
+        .await
+        .unwrap();
+        assert_eq!(resolved.host_address, "192.168.1.20");
+        assert_eq!(resolved.network_prefix_length, 24);
+        assert!(resolved.filter("192.168.1.99"));
+        assert!(!resolved.filter("10.0.1.99"));
+
+        // 2. DNS timeout on a multi-homed peer (two freshest numeric IPs tied at last_seen=90)
+        //    must NOT guess one interface; falls back to the hostname entry so relay isn't wrongly suppressed.
+        let timed_out = resolve_relay_host_info(&peer, Duration::from_millis(20), |_| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Some("192.168.1.20".into())
+        })
+        .await
+        .unwrap();
+        assert_eq!(timed_out.host_address, "nas.local");
+        assert!(!timed_out.filter("192.168.1.99"));
+
+        // 3. DNS failure with a single unambiguous freshest numeric IP falls back to it.
+        peer.host_info_list[1].last_seen = 95;
+        let single_fallback =
+            resolve_relay_host_info(&peer, Duration::from_millis(250), |_| async { None })
+                .await
+                .unwrap();
+        assert_eq!(single_fallback.host_address, "192.168.1.20");
+        assert_eq!(single_fallback.network_prefix_length, 24);
     }
 }

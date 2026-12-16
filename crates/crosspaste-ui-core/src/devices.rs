@@ -18,10 +18,14 @@ use crosspaste_app::config::{ConfigManager, ConfigValue};
 use crosspaste_app::device::{
     device_id, device_name, is_same_app_instance_id, is_self_runtime_info, is_self_sync_info,
 };
-use crosspaste_app::net::HostAndPort;
 use crosspaste_app::net::client_api::sync::SyncClientApi;
 use crosspaste_app::net::mdns::MdnsDiscovery;
 use crosspaste_app::net::sync_api::VersionRelation;
+use crosspaste_app::net::{
+    HostAndPort, MAX_HOSTNAME_LENGTH, is_valid_host as app_is_valid_host,
+    is_valid_hostname as app_is_valid_hostname, is_valid_ip as app_is_valid_ip,
+    normalize_host as app_normalize_host, resolve_hostname_to_ipv4,
+};
 use crosspaste_app::pairing::acceptance_window::{
     DEFAULT_WINDOW_DURATION_MILLIS, WindowOpenSource,
 };
@@ -35,7 +39,7 @@ use crosspaste_app::platform_utils::platform;
 use crosspaste_app::sync::sync_manager::{SyncManager, UpsertUnpairedOutcome};
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::dto::pairing_v3::PairingV3ErrorCode;
-use crosspaste_core::dto::sync::SyncInfo;
+use crosspaste_core::dto::sync::{HostInfo, SyncInfo};
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::platform::Platform;
 use crosspaste_crypto::pairing::PakeRole as CryptoPakeRole;
@@ -583,6 +587,49 @@ pub fn format_ip_input(raw: &str) -> String {
         .collect()
 }
 
+/// Sanitizes a manual device IP/hostname input by stripping line breaks while preserving raw
+/// characters (so pasted `host:port` or URLs stay visibly invalid rather than being rewritten
+/// into a different hostname), capped to [`MAX_HOSTNAME_LENGTH`] trimmed characters
+/// (Kotlin `#5386`).
+pub fn sanitize_host_input(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|&c| c != '\r' && c != '\n').collect();
+    if cleaned.trim().chars().count() <= MAX_HOSTNAME_LENGTH {
+        return cleaned;
+    }
+    let mut out = String::with_capacity(cleaned.len());
+    let mut trimmed_count = 0usize;
+    let mut seen_non_ws = false;
+    for ch in cleaned.chars() {
+        if !seen_non_ws && ch.is_whitespace() {
+            out.push(ch);
+            continue;
+        }
+        seen_non_ws = true;
+        if trimmed_count >= MAX_HOSTNAME_LENGTH {
+            break;
+        }
+        out.push(ch);
+        trimmed_count += 1;
+    }
+    out
+}
+
+/// Validates an RFC 1123 hostname (not an IP literal, matching Kotlin `NetUtils.isValidHostname`).
+pub fn is_valid_hostname(input: &str) -> bool {
+    app_is_valid_hostname(input.trim())
+}
+
+/// Validates either an IPv4 literal or an RFC 1123 hostname (matching Kotlin `NetUtils.isValidHost`).
+pub fn is_valid_host(input: &str) -> bool {
+    app_is_valid_host(input.trim())
+}
+
+/// Canonicalizes a validated host string: strips leading zeros from IPv4 literals while preserving
+/// hostnames (matching Kotlin `NetUtils.normalizeHost`).
+pub fn normalize_host(input: &str) -> String {
+    app_normalize_host(input.trim())
+}
+
 /// Sanitizes a TCP port input field to ASCII digits, limited to 5 characters without rewriting
 /// out-of-range numbers into a different valid port; callers validate via [`parse_valid_port`].
 pub fn sanitize_port_input(raw: &str) -> String {
@@ -606,9 +653,9 @@ pub fn parse_valid_port(raw: &str) -> Option<u16> {
     trimmed.parse::<u16>().ok()
 }
 
-/// Returns `true` when both the IPv4 address and TCP port are valid for manual device addition.
-pub fn is_valid_add_device_input(ip: &str, port: &str) -> bool {
-    is_valid_ipv4(ip) && parse_valid_port(port).is_some()
+/// Returns `true` when both the IPv4/hostname and TCP port are valid for manual device addition.
+pub fn is_valid_add_device_input(host: &str, port: &str) -> bool {
+    is_valid_host(host) && parse_valid_port(port).is_some()
 }
 
 /// Validates an IPv4 address string (matching Kotlin `NetUtils.isValidIp`).
@@ -1198,9 +1245,9 @@ impl DevicesService {
         })
     }
 
-    /// Manually fetches `SyncInfo` from `ip:port` and adds the device if reachable and
-    /// discoverable, emitting localized error notifications on failure (matching Kotlin
-    /// `AddDeviceDialog.kt`).
+    /// Manually fetches `SyncInfo` from `host:port` (IPv4 or RFC 1123 hostname) and adds the
+    /// device if reachable and discoverable, emitting localized error notifications on failure
+    /// (matching Kotlin `AddDeviceDialog.kt`, `#5386`).
     ///
     /// - New peers are inserted and immediately queued for Pairing v3 verification.
     /// - Existing `UNVERIFIED` (not-yet-paired) peers have their stale endpoint replaced
@@ -1208,27 +1255,35 @@ impl DevicesService {
     /// - Existing paired peers merge the newly reachable endpoint via
     ///   `update_sync_info_and_reconnect` (without forcing `CONNECTED`) and immediately trigger
     ///   `fast_reconnect()` if currently `DISCONNECTED` (matching Kotlin `#5350`).
-    pub fn add_device_manually(&self, ip: &str, port: u16) -> Result<AddDeviceOutcome, UiError> {
-        let trimmed_ip = ip.trim();
-        let Ok(_parsed_ip) = trimmed_ip.parse::<Ipv4Addr>() else {
-            return Err(UiError::InvalidInput(
-                "invalid IP address or port".to_owned(),
-            ));
-        };
-        if port == 0 {
+    /// - When dialed by hostname, falls back to a resolved-IPv4 query for older discoverable peers
+    ///   (e.g. Kotlin `2.3.2.2845`) that only match literal IP `Host` headers, and prepends the
+    ///   dialed hostname ahead of advertised IPs once discoverability is confirmed.
+    pub fn add_device_manually(&self, host: &str, port: u16) -> Result<AddDeviceOutcome, UiError> {
+        let trimmed_host = host.trim();
+        if !app_is_valid_host(trimmed_host) || port == 0 {
             return Err(UiError::InvalidInput(
                 "invalid IP address or port".to_owned(),
             ));
         }
 
-        let target = HostAndPort::new(trimmed_ip, port);
+        let dialed_host = app_normalize_host(trimmed_host);
         let api = self.sync_client_api.clone();
-        let fetched = self
-            .runtime
-            .block_on(async move { api.sync_info(&target).await });
+        let local_app_id = self.app_info.app_instance_id.clone();
+        let local_device_id = self.sync_manager.local_device_id();
+        let fetched = self.runtime.block_on(fetch_manual_add_sync_info(
+            &dialed_host,
+            port,
+            &local_app_id,
+            &local_device_id,
+            move |target| {
+                let api = api.clone();
+                async move { api.sync_info(&target).await.ok() }
+            },
+            |name| async move { resolve_hostname_to_ipv4(&name).await },
+        ));
 
         match fetched {
-            Ok(sync_info)
+            Some(sync_info)
                 if is_self_sync_info(
                     &self.app_info.app_instance_id,
                     &self.sync_manager.local_device_id(),
@@ -1236,31 +1291,35 @@ impl DevicesService {
                 ) =>
             {
                 let title = self.localization.translate("add_device_failed", &[]);
+                let message = self.localization.translate("add_device_check_address", &[]);
                 self.notifications.send(
                     title,
-                    None,
+                    Some(message),
                     NotificationMessageType::Error,
                     Some(DEFAULT_NOTIFICATION_DURATION_MS),
                 );
                 Err(UiError::InvalidInput("cannot add this device".to_owned()))
             }
-            Ok(sync_info) if !sync_info.endpoint_info.host_info_list.is_empty() => {
-                let peer_id = sync_info.app_info.app_instance_id.clone();
-                let outcome = self
-                    .runtime
-                    .block_on(self.sync_manager.upsert_unpaired_sync_info(&sync_info));
+            Some(sync_info) if !sync_info.endpoint_info.host_info_list.is_empty() => {
+                let effective_sync_info = prepare_manual_add_sync_info(sync_info, &dialed_host);
+                let peer_id = effective_sync_info.app_info.app_instance_id.clone();
+                let outcome = self.runtime.block_on(
+                    self.sync_manager
+                        .upsert_unpaired_sync_info(&effective_sync_info),
+                );
                 match outcome {
                     UpsertUnpairedOutcome::Inserted | UpsertUnpairedOutcome::UpdatedUnverified => {
                         self.sync_manager.to_verify(&peer_id);
                     }
                     UpsertUnpairedOutcome::AlreadyPaired => {
-                        self.sync_manager.update_sync_info_and_reconnect(&sync_info);
+                        self.sync_manager
+                            .update_sync_info_and_reconnect(&effective_sync_info);
                     }
                     UpsertUnpairedOutcome::Skipped => {}
                 }
                 Ok(AddDeviceOutcome::Added)
             }
-            Ok(_) => {
+            Some(_) => {
                 let title = self.localization.translate("add_device_failed", &[]);
                 let message = self
                     .localization
@@ -1273,7 +1332,7 @@ impl DevicesService {
                 );
                 Ok(AddDeviceOutcome::NotDiscoverable)
             }
-            Err(_) => {
+            None => {
                 // Match Kotlin `AddDeviceDialog.kt`: the proactive banner already explains a
                 // likely-blocking Windows network, so only fall back to the generic IP/firewall
                 // toast when discovery does not look blocked.
@@ -1628,10 +1687,73 @@ fn pin_recovery(code: PairingV3ErrorCode) -> PairingV3Recovery {
     }
 }
 
+/// Fetches `/sync/syncInfo` for manual device add, with a resolved-IPv4 fallback for older peers
+/// (e.g. Kotlin `2.3.2.2845`) whose server only matches literal IPv4 `Host` headers and thus
+/// returns an empty `host_info_list` for hostname requests even when discovery is enabled.
+/// Discovery-off peers still return an empty list on the IPv4 query, preserving the `#5000` guard.
+async fn fetch_manual_add_sync_info<FFetch, FetchFut, FResolve, ResolveFut>(
+    dialed_host: &str,
+    dialed_port: u16,
+    local_app_instance_id: &str,
+    local_device_id: &str,
+    fetch_sync_info: FFetch,
+    resolve_ipv4: FResolve,
+) -> Option<SyncInfo>
+where
+    FFetch: Fn(HostAndPort) -> FetchFut,
+    FetchFut: std::future::Future<Output = Option<SyncInfo>>,
+    FResolve: FnOnce(String) -> ResolveFut,
+    ResolveFut: std::future::Future<Output = Option<String>>,
+{
+    let initial = fetch_sync_info(HostAndPort::new(dialed_host, dialed_port)).await?;
+    if is_self_sync_info(local_app_instance_id, local_device_id, &initial) {
+        return Some(initial);
+    }
+    if !initial.endpoint_info.host_info_list.is_empty() || app_is_valid_ip(dialed_host) {
+        return Some(initial);
+    }
+    let Some(resolved_ip) = resolve_ipv4(dialed_host.to_owned()).await else {
+        return Some(initial);
+    };
+    let Some(fallback) = fetch_sync_info(HostAndPort::new(resolved_ip, dialed_port)).await else {
+        return Some(initial);
+    };
+    if fallback.app_info.app_instance_id == initial.app_info.app_instance_id
+        && !fallback.endpoint_info.host_info_list.is_empty()
+    {
+        Some(fallback)
+    } else {
+        Some(initial)
+    }
+}
+
+/// When the user dialed a hostname, prepends it as a `/32` connect candidate so initial connect
+/// and reconnect try the stable name first (even when interface IPs change via DHCP). Only called
+/// after verifying the peer advertised at least one address, preserving the `#4996`/`#5000`
+/// discovery-off guard (Kotlin `#5386`).
+fn prepare_manual_add_sync_info(mut sync_info: SyncInfo, dialed_host: &str) -> SyncInfo {
+    if app_is_valid_ip(dialed_host) {
+        return sync_info;
+    }
+    let mut hosts = Vec::with_capacity(sync_info.endpoint_info.host_info_list.len() + 1);
+    hosts.push(HostInfo {
+        network_prefix_length: 32,
+        host_address: dialed_host.to_owned(),
+        last_seen: 0,
+    });
+    for existing in sync_info.endpoint_info.host_info_list {
+        if !existing.host_address.eq_ignore_ascii_case(dialed_host) {
+            hosts.push(existing);
+        }
+    }
+    sync_info.endpoint_info.host_info_list = hosts;
+    sync_info
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crosspaste_core::dto::sync::{EndpointInfo, HostInfo};
+    use crosspaste_core::dto::sync::EndpointInfo;
 
     fn make_paired(id: &str, state: DeviceConnectState) -> PairedDeviceViewModel {
         PairedDeviceViewModel {
@@ -1808,8 +1930,10 @@ mod tests {
         assert_eq!(parse_valid_port("0"), None);
         assert_eq!(parse_valid_port("99999"), None);
         assert!(is_valid_add_device_input("192.168.1.25", "13129"));
+        assert!(is_valid_add_device_input("myhost.local", "13129"));
         assert!(!is_valid_add_device_input("192.168.1.25", "0"));
-        assert!(!is_valid_add_device_input("bad", "13129"));
+        assert!(!is_valid_add_device_input("-bad", "13129"));
+        assert!(!is_valid_add_device_input("999.1.2.3", "13129"));
     }
 
     fn make_pairing_session(
@@ -1977,5 +2101,143 @@ mod tests {
             DevicePlatformKind::from_platform(&non_iphone),
             DevicePlatformKind::Ipad
         );
+    }
+
+    #[test]
+    fn manual_add_hostname_helpers_sanitize_validate_and_prepend() {
+        assert_eq!(sanitize_host_input("myhost.local\r\n"), "myhost.local");
+        assert_eq!(sanitize_host_input("nas.local:13129"), "nas.local:13129");
+        assert!(is_valid_host("myhost.local"));
+        assert!(is_valid_host("192.168.0.10"));
+        assert!(!is_valid_host("nas.local:13129"));
+        assert!(is_valid_add_device_input("myhost.local", "13129"));
+        assert!(!is_valid_add_device_input("nas.local:13129", "13129"));
+
+        let advertised_ip = HostInfo {
+            network_prefix_length: 24,
+            host_address: "192.168.1.20".into(),
+            last_seen: 0,
+        };
+        let existing_name = HostInfo {
+            network_prefix_length: 32,
+            host_address: "MYHOST.LOCAL".into(),
+            last_seen: 0,
+        };
+        let sample = SyncInfo {
+            app_info: AppInfo {
+                app_instance_id: "peer-1".into(),
+                app_version: "3.0.0".into(),
+                app_revision: "1".into(),
+                user_name: "peer".into(),
+                pairing_version: Some(3),
+            },
+            endpoint_info: EndpointInfo {
+                device_id: "dev-1".into(),
+                device_name: "Peer".into(),
+                platform: platform().clone(),
+                host_info_list: vec![advertised_ip.clone(), existing_name],
+                port: 13129,
+            },
+        };
+
+        let prepared = prepare_manual_add_sync_info(sample.clone(), "myhost.local");
+        assert_eq!(
+            prepared.endpoint_info.host_info_list,
+            vec![
+                HostInfo {
+                    network_prefix_length: 32,
+                    host_address: "myhost.local".into(),
+                    last_seen: 0,
+                },
+                advertised_ip.clone(),
+            ]
+        );
+
+        let unchanged = prepare_manual_add_sync_info(sample.clone(), "192.168.1.20");
+        assert_eq!(unchanged, sample);
+    }
+
+    #[tokio::test]
+    async fn fetch_manual_add_sync_info_falls_back_to_resolved_ipv4_for_legacy_peers() {
+        let make_info = |id: &str, hosts: Vec<HostInfo>| SyncInfo {
+            app_info: AppInfo {
+                app_instance_id: id.into(),
+                app_version: "2.3.2".into(),
+                app_revision: "2845".into(),
+                user_name: "peer".into(),
+                pairing_version: Some(3),
+            },
+            endpoint_info: EndpointInfo {
+                device_id: format!("dev-{id}"),
+                device_name: "Legacy".into(),
+                platform: platform().clone(),
+                host_info_list: hosts,
+                port: 13129,
+            },
+        };
+        let advertised = HostInfo {
+            network_prefix_length: 24,
+            host_address: "192.168.1.20".into(),
+            last_seen: 0,
+        };
+
+        // Legacy peer returns empty host list for hostname, then populated list for resolved IPv4.
+        let result = fetch_manual_add_sync_info(
+            "legacy.local",
+            13129,
+            "local-id",
+            "local-dev",
+            |target| {
+                let info = if target.host == "legacy.local" {
+                    make_info("peer-1", vec![])
+                } else {
+                    make_info("peer-1", vec![advertised.clone()])
+                };
+                async move { Some(info) }
+            },
+            |_| async { Some("192.168.1.20".into()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result.endpoint_info.host_info_list,
+            vec![advertised.clone()]
+        );
+
+        // Discovery-off peer still returns empty on resolved IPv4: guard preserved.
+        let discovery_off = fetch_manual_add_sync_info(
+            "private.local",
+            13129,
+            "local-id",
+            "local-dev",
+            |_| {
+                let info = make_info("peer-2", vec![]);
+                async move { Some(info) }
+            },
+            |_| async { Some("192.168.1.21".into()) },
+        )
+        .await
+        .unwrap();
+        assert!(discovery_off.endpoint_info.host_info_list.is_empty());
+
+        // Mismatched peer ID on fallback IP is ignored.
+        let mismatched = fetch_manual_add_sync_info(
+            "stale.local",
+            13129,
+            "local-id",
+            "local-dev",
+            |target| {
+                let info = if target.host == "stale.local" {
+                    make_info("peer-1", vec![])
+                } else {
+                    make_info("other-peer", vec![advertised.clone()])
+                };
+                async move { Some(info) }
+            },
+            |_| async { Some("192.168.1.22".into()) },
+        )
+        .await
+        .unwrap();
+        assert!(mismatched.endpoint_info.host_info_list.is_empty());
     }
 }

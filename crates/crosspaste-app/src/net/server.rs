@@ -9,9 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::Request;
+use axum::extract::connect_info::Connected;
+use axum::extract::{ConnectInfo, Request};
 use axum::middleware::{self, Next};
 use axum::response::Response;
+use axum::serve::IncomingStream;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
@@ -30,6 +32,27 @@ use crate::secure::SecureStore;
 /// How long `stop` waits for in-flight requests before dropping them (Ktor's default stop
 /// grace period plus timeout).
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Local TCP socket address that accepted a connection, attached to request extensions by
+/// [`PasteServer`] so `/sync/syncInfo` can identify which local interface a hostname-dialed
+/// request arrived on (Kotlin `#5386`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalAddr(pub SocketAddr);
+
+#[derive(Debug, Clone, Copy)]
+struct ConnectionAddrs {
+    remote: SocketAddr,
+    local: Option<SocketAddr>,
+}
+
+impl Connected<IncomingStream<'_, TcpListener>> for ConnectionAddrs {
+    fn connect_info(stream: IncomingStream<'_, TcpListener>) -> Self {
+        Self {
+            remote: *stream.remote_addr(),
+            local: stream.io().local_addr().ok(),
+        }
+    }
+}
 
 /// Every route the paste server serves, behind the body encryption (Kotlin's
 /// `ServerEncryptPlugin` and `ServerDecryptPlugin`, installed for every route).
@@ -59,7 +82,22 @@ pub fn server_module(
             secure_store,
             server_encryption,
         ))
+        .layer(middleware::from_fn(attach_connection_addrs))
         .layer(middleware::from_fn(log_request))
+}
+
+async fn attach_connection_addrs(mut request: Request, next: Next) -> Response {
+    if let Some(ConnectInfo(addrs)) = request
+        .extensions()
+        .get::<ConnectInfo<ConnectionAddrs>>()
+        .copied()
+    {
+        request.extensions_mut().insert(ConnectInfo(addrs.remote));
+        if let Some(local) = addrs.local {
+            request.extensions_mut().insert(LocalAddr(local));
+        }
+    }
+    next.run(request).await
 }
 
 async fn log_request(request: Request, next: Next) -> Response {
@@ -117,7 +155,7 @@ impl PasteServer {
         let service = self
             .router
             .clone()
-            .into_make_service_with_connect_info::<SocketAddr>();
+            .into_make_service_with_connect_info::<ConnectionAddrs>();
         let task = tokio::spawn(async move {
             let served = axum::serve(listener, service)
                 .with_graceful_shutdown(async {

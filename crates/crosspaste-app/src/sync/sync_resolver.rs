@@ -970,6 +970,7 @@ impl SyncResolver {
         let mut ordered = info.host_info_list.clone();
         ordered.sort_by_key(|host_info| {
             std::cmp::Reverse((
+                host_info.is_hostname(),
                 host_info.last_seen,
                 Some(&host_info.host_address) == info.connect_host_address.as_ref(),
             ))
