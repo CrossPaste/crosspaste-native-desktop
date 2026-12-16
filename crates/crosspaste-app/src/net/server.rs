@@ -561,11 +561,23 @@ mod tests {
             }
         );
 
-        let registered = acceptor
-            .sync_runtime_info_dao
-            .get_sync_runtime_info(INITIATOR_ID)
-            .unwrap()
-            .expect("acceptor must immediately register initiator SyncInfo on commit");
+        // Commit ACK is written before `trust_peer_from_pairing` runs on response-body completion;
+        // poll briefly so the server task finishes registering `SyncInfo` after the client reads
+        // the ACK.
+        let mut registered = None;
+        for _ in 0..50 {
+            if let Some(info) = acceptor
+                .sync_runtime_info_dao
+                .get_sync_runtime_info(INITIATOR_ID)
+                .unwrap()
+            {
+                registered = Some(info);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let registered =
+            registered.expect("acceptor must immediately register initiator SyncInfo on commit");
         assert_eq!(registered.port, 16789);
         assert_eq!(registered.host_info_list.len(), 1);
         assert_eq!(registered.host_info_list[0].host_address, "192.168.10.55");
