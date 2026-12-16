@@ -28,7 +28,10 @@ use crate::ui::main_window::widgets::apply_inline_css;
 use crate::ui::media_cache::{
     CachedCardImage, CachedSourceIcon, decode_card_image_uncropped, frame_to_texture,
 };
-use crate::ui::search::paste_card::{build_checkerboard_canvas, sanitize_for_gtk_label};
+use crate::ui::search::paste_card::{
+    MAX_GTK_DETAIL_URL_LABEL_CHARS, MAX_GTK_LABEL_DISPLAY_CHARS, build_checkerboard_canvas,
+    sanitize_bounded_gtk_label, sanitize_for_gtk_label,
+};
 
 const DETAIL_WINDOW_WIDTH: i32 = 600;
 const DETAIL_WINDOW_HEIGHT: i32 = 480;
@@ -88,7 +91,10 @@ pub fn open_paste_detail_dialog(
     let dlg = gtk4::Window::builder()
         .transient_for(parent)
         .modal(false)
-        .title(&*sanitize_for_gtk_label(&header_title))
+        .title(&*sanitize_bounded_gtk_label(
+            &header_title,
+            MAX_GTK_LABEL_DISPLAY_CHARS,
+        ))
         .default_width(DETAIL_WINDOW_WIDTH)
         .default_height(DETAIL_WINDOW_HEIGHT)
         .build();
@@ -150,7 +156,10 @@ pub fn open_paste_detail_dialog(
     header_text_col.set_hexpand(true);
     header_text_col.set_valign(gtk4::Align::Center);
 
-    let title_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(&header_title)));
+    let title_lbl = gtk4::Label::new(Some(&sanitize_bounded_gtk_label(
+        &header_title,
+        MAX_GTK_LABEL_DISPLAY_CHARS,
+    )));
     title_lbl.add_css_class("cp-detail-title");
     title_lbl.set_xalign(0.0);
     title_lbl.set_ellipsize(pango::EllipsizeMode::End);
@@ -723,7 +732,10 @@ fn build_url_detail_body(
     inner.set_margin_end(16);
 
     if let Some(title) = detail.url_title.as_deref().filter(|s| !s.trim().is_empty()) {
-        let title_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(title)));
+        let title_lbl = gtk4::Label::new(Some(&sanitize_bounded_gtk_label(
+            title,
+            MAX_GTK_LABEL_DISPLAY_CHARS,
+        )));
         title_lbl.add_css_class("cp-detail-url-title");
         title_lbl.set_xalign(0.0);
         title_lbl.set_wrap(true);
@@ -737,7 +749,10 @@ fn build_url_detail_body(
         .or(detail.full_text.as_deref())
         .filter(|s| !s.trim().is_empty())
     {
-        let url_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(url)));
+        let url_lbl = gtk4::Label::new(Some(&sanitize_bounded_gtk_label(
+            url,
+            MAX_GTK_DETAIL_URL_LABEL_CHARS,
+        )));
         url_lbl.add_css_class("cp-detail-url-raw");
         url_lbl.set_xalign(0.0);
         url_lbl.set_wrap(true);

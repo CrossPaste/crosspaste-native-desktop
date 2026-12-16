@@ -1532,7 +1532,8 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts {
         .title
         .clone()
         .unwrap_or_else(|| (ctx.callbacks.translate)(paste_kind_i18n_key(Some(card.kind))));
-    let safe_title = sanitize_for_gtk_label(&display_title).into_owned();
+    let safe_title =
+        sanitize_bounded_gtk_label(&display_title, MAX_GTK_LABEL_DISPLAY_CHARS).into_owned();
 
     let title_host = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     title_host.set_hexpand(true);
@@ -2312,7 +2313,9 @@ fn build_url_body(ctx: &CardRenderContext<'_>, viewport_active: bool) -> CardBod
         .as_deref()
         .filter(|t| !t.trim().is_empty())
     {
-        let title_lbl = gtk4::Label::new(Some(sanitize_for_gtk_label(title).as_ref()));
+        let title_lbl = gtk4::Label::new(Some(
+            sanitize_bounded_gtk_label(title, MAX_GTK_LABEL_DISPLAY_CHARS).as_ref(),
+        ));
         title_lbl.add_css_class("cp-bottom-solid-title");
         title_lbl.set_xalign(0.0);
         title_lbl.set_ellipsize(pango::EllipsizeMode::End);
@@ -2616,7 +2619,9 @@ fn build_file_body_parts(
     let subtitle = display_info.subtitle;
 
     if let Some(t) = title.as_deref().filter(|s| !s.is_empty()) {
-        let title_lbl = gtk4::Label::new(Some(sanitize_for_gtk_label(t).as_ref()));
+        let title_lbl = gtk4::Label::new(Some(
+            sanitize_bounded_gtk_label(t, MAX_GTK_LABEL_DISPLAY_CHARS).as_ref(),
+        ));
         title_lbl.add_css_class("cp-bottom-solid-title");
         title_lbl.set_xalign(0.0);
         title_lbl.set_ellipsize(pango::EllipsizeMode::End);
@@ -2624,7 +2629,9 @@ fn build_file_body_parts(
         inner_col.append(&title_lbl);
     }
 
-    let sub_lbl = gtk4::Label::new(Some(sanitize_for_gtk_label(&subtitle).as_ref()));
+    let sub_lbl = gtk4::Label::new(Some(
+        sanitize_bounded_gtk_label(&subtitle, MAX_GTK_LABEL_DISPLAY_CHARS).as_ref(),
+    ));
     sub_lbl.add_css_class("cp-bottom-solid-sub");
     sub_lbl.set_xalign(0.0);
     let max_lines = if title.is_none() { 2 } else { 1 };
@@ -3058,6 +3065,11 @@ fn build_smart_image_picture(
     (picture, paintable)
 }
 
+/// Maximum Unicode scalar values passed to single-line/compact `gtk4::Label` widgets.
+pub const MAX_GTK_LABEL_DISPLAY_CHARS: usize = 512;
+/// Maximum Unicode scalar values passed to wrapped URL `gtk4::Label` widgets in detail dialogs.
+pub const MAX_GTK_DETAIL_URL_LABEL_CHARS: usize = 2_048;
+
 /// Replaces embedded NUL bytes with U+FFFD before passing strings to GLib/GTK C APIs,
 /// preventing debug panics and C-string truncation while leaving stored clipboard payloads intact.
 pub fn sanitize_for_gtk_label(text: &str) -> Cow<'_, str> {
@@ -3065,6 +3077,41 @@ pub fn sanitize_for_gtk_label(text: &str) -> Cow<'_, str> {
         Cow::Owned(text.replace('\0', "\u{FFFD}"))
     } else {
         Cow::Borrowed(text)
+    }
+}
+
+/// Bounds and sanitizes display text before passing it to `gtk4::Label` / Pango layout.
+///
+/// Never scans beyond `max_chars + 1` Unicode scalar values so corrupted multi-megabyte legacy
+/// payloads cannot stall Pango shaping or explode heap usage on the GTK main thread.
+pub fn sanitize_bounded_gtk_label(text: &str, max_chars: usize) -> Cow<'_, str> {
+    if max_chars == 0 {
+        return Cow::Borrowed("");
+    }
+    let mut has_nul = false;
+    let mut cutoff_byte = None;
+    for (count, (byte_idx, ch)) in text.char_indices().enumerate() {
+        if count == max_chars {
+            cutoff_byte = Some(byte_idx);
+            break;
+        }
+        if ch == '\0' {
+            has_nul = true;
+        }
+    }
+    match cutoff_byte {
+        Some(end) => {
+            let prefix = &text[..end];
+            let mut out = if has_nul {
+                prefix.replace('\0', "\u{FFFD}")
+            } else {
+                prefix.to_owned()
+            };
+            out.push('…');
+            Cow::Owned(out)
+        }
+        None if has_nul => Cow::Owned(text.replace('\0', "\u{FFFD}")),
+        None => Cow::Borrowed(text),
     }
 }
 
