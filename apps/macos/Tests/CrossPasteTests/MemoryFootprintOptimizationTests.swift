@@ -1041,6 +1041,40 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
         XCTAssertEqual(cg.height, 180, "Long screenshot decode must materialize only the visible top slice")
     }
 
+    @MainActor
+    func testLongScreenshotResolveStaticDecodeRequestPreservesRetinaWidthInsteadOfShrinkingUnder2048Cap() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-longplan-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1000x8000 long screenshot on a 252x192 @2x (504x384 px) card:
+        // Under a naive 2048 px max-edge cap, width would shrink to ~256px (blurry).
+        // With LongScreenshotTopSlicePlan, scaled size is 504x4032 and cropped slice is 504x504.
+        let longURL = tempDir.appendingPathComponent("long_retina.png")
+        try makeSolidPNGData(width: 1000, height: 8000).write(to: longURL)
+
+        let decodeRequest = SmartImageDisplayStrategy.default.resolveStaticDecodeRequest(
+            sourcePixelSize: CGSize(width: 1000, height: 8000),
+            containerSize: CGSize(width: 252, height: 192),
+            displayScale: 2.0
+        )
+        XCTAssertEqual(decodeRequest.maxPixelSize, 4032)
+        XCTAssertEqual(decodeRequest.maxCropHeightPx, 504)
+
+        let cache = ImageCache()
+        let loaded = await cache.loadImage(
+            path: longURL.path,
+            maxPixelSize: decodeRequest.maxPixelSize,
+            transform: .none,
+            maxCropHeightPx: decodeRequest.maxCropHeightPx
+        )
+        let image = try XCTUnwrap(loaded)
+        let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        XCTAssertEqual(cg.width, 504, "Long screenshot top slice must preserve full 2x Retina card width")
+        XCTAssertEqual(cg.height, 504, "Long screenshot top slice must crop to plan.sliceHeight")
+    }
+
     func testSourceIconCropperMaterializeCroppedImageProducesStandaloneTightBitmap() throws {
         let pngData = try makeSolidPNGData(width: 256, height: 256)
         let source = try XCTUnwrap(CGImageSourceCreateWithData(pngData as CFData, nil))

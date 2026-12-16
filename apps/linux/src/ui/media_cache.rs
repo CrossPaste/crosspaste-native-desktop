@@ -20,9 +20,7 @@ use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::imageops::FilterType;
 
-use crate::card_helpers::{
-    ImageScaleMode, SmartImageDisplayStrategy, is_animated_image_path, is_video_file_path,
-};
+use crate::card_helpers::{SmartImageDisplayStrategy, is_animated_image_path, is_video_file_path};
 use crate::color::{ArgbColor, extract_dominant_icon_color_from_rgba};
 use crate::source_icon_cropper::{crop_for_side_card, rgba_to_cairo_argb32};
 
@@ -32,8 +30,10 @@ pub const MIN_ANIMATION_FRAME_MS: u64 = 20;
 const MAX_ANIMATED_FRAMES: usize = 120;
 /// Maximum total decoded thumbnail bytes retained for a single animated image (16 MiB).
 const MAX_ANIMATED_DECODED_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum pixel dimension allowed for off-thread decoded card images.
-const MAX_DECODE_DIM: u32 = 1024;
+/// Maximum pixel dimension allowed for off-thread decoded card images (unified 2048 px cap).
+const MAX_DECODE_DIM: u32 = crosspaste_ui_core::SMART_IMAGE_CARD_DECODE_MAX_CAP;
+/// Minimum target edge (`64 px`) when clamping card image decode targets.
+const MIN_DECODE_DIM: u32 = crosspaste_ui_core::SMART_IMAGE_MIN_TOP_SLICE_TARGET_PX;
 /// Maximum inactive image entries retained in the card image cache.
 const MAX_INACTIVE_CACHE: usize = 32;
 /// Maximum total decoded pixel bytes retained across card images (24 MiB).
@@ -803,49 +803,71 @@ fn decode_card_image_inner(
             img.apply_orientation(orientation);
             let intrinsic_width = img.width();
             let intrinsic_height = img.height();
-            let clamped_target_w = target_w.clamp(64, MAX_DECODE_DIM);
-            let clamped_target_h = target_h.clamp(64, MAX_DECODE_DIM);
-            let strategy = SmartImageDisplayStrategy::default();
-            let scale_mode = strategy.compute(
-                intrinsic_width as f32,
-                intrinsic_height as f32,
-                clamped_target_w as f32,
-                clamped_target_h as f32,
-            );
-            let (req_w, req_h) = strategy.compute_request_size(
-                intrinsic_width as f32,
-                intrinsic_height as f32,
-                clamped_target_w as f32,
-                clamped_target_h as f32,
-            );
-            // Cap tall FillWidthTop screenshots to their visible top slice so a 1000x12000 long
-            // screenshot decodes only the ~target_h top band instead of a 12 MiB+ texture,
-            // while preserving centered cropping for ordinary CropCenter images.
-            let max_slice_h = clamped_target_h.max(clamped_target_w);
-            let (resized, top_cropped) = if crop_tall_top
-                && scale_mode == ImageScaleMode::FillWidthTop
-                && req_h > max_slice_h
-                && req_w > 0
-                && intrinsic_height > 0
-            {
-                let crop_src_h = (((intrinsic_height as f64) * (max_slice_h as f64)
-                    / (req_h as f64))
-                    .ceil() as u32)
+            let clamped_target_w = target_w.clamp(MIN_DECODE_DIM, MAX_DECODE_DIM);
+            let clamped_target_h = target_h.clamp(MIN_DECODE_DIM, MAX_DECODE_DIM);
+            let core_strategy = crosspaste_ui_core::SmartImageDisplayStrategy::default();
+            // Cap tall FillWidth screenshots to their visible top slice using the shared Core plan
+            // so a 1000x12000 long screenshot decodes only the visible top band instead of a
+            // multi-megapixel texture, while preserving centered cropping for ordinary images.
+            let slice_plan = if crop_tall_top {
+                core_strategy.compute_long_screenshot_top_slice_plan(
+                    intrinsic_width,
+                    intrinsic_height,
+                    intrinsic_width,
+                    intrinsic_height,
+                    true, // EXIF orientation already applied to `img` above.
+                    clamped_target_w,
+                    clamped_target_h,
+                    MAX_DECODE_DIM,
+                    u32::MAX,
+                )
+            } else {
+                None
+            };
+            let (resized, top_cropped) = if let Some(plan) = slice_plan {
+                let crop_src_h = (((f64::from(intrinsic_height) * f64::from(plan.slice_height))
+                    / f64::from(plan.scaled_height))
+                .ceil() as u32)
                     .clamp(1, intrinsic_height);
                 let cropped = img.crop_imm(0, 0, intrinsic_width, crop_src_h);
-                let scaled = if req_w < intrinsic_width || max_slice_h < crop_src_h {
-                    cropped.resize_exact(req_w.max(1), max_slice_h.max(1), FilterType::Triangle)
+                let scaled = if plan.needs_scaling
+                    || plan.slice_width != cropped.width()
+                    || plan.slice_height != cropped.height()
+                {
+                    cropped.resize_exact(
+                        plan.slice_width.max(1),
+                        plan.slice_height.max(1),
+                        FilterType::Triangle,
+                    )
                 } else {
                     cropped
                 };
                 (scaled, true)
-            } else if req_w < intrinsic_width || req_h < intrinsic_height {
-                (
-                    img.resize_exact(req_w.max(1), req_h.max(1), FilterType::Triangle),
-                    false,
-                )
             } else {
-                (img, false)
+                let (req_w, req_h) = core_strategy.compute_bounded_decode_size(
+                    f64::from(intrinsic_width),
+                    f64::from(intrinsic_height),
+                    f64::from(clamped_target_w),
+                    f64::from(clamped_target_h),
+                );
+                // Enforce MAX_DECODE_DIM even on uncropped tall images (e.g. detail dialog).
+                let (req_w, req_h) = if req_w > MAX_DECODE_DIM || req_h > MAX_DECODE_DIM {
+                    let scale = f64::from(MAX_DECODE_DIM) / f64::from(req_w.max(req_h));
+                    (
+                        (f64::from(req_w) * scale).round().max(1.0) as u32,
+                        (f64::from(req_h) * scale).round().max(1.0) as u32,
+                    )
+                } else {
+                    (req_w, req_h)
+                };
+                if req_w < intrinsic_width || req_h < intrinsic_height {
+                    (
+                        img.resize_exact(req_w.max(1), req_h.max(1), FilterType::Triangle),
+                        false,
+                    )
+                } else {
+                    (img, false)
+                }
             };
             let rgba = resized.to_rgba8();
             let (w, h) = rgba.dimensions();
@@ -946,8 +968,8 @@ where
             SmartImageDisplayStrategy::default().compute_request_size(
                 iw as f32,
                 ih as f32,
-                target_w.clamp(64, MAX_DECODE_DIM) as f32,
-                target_h.clamp(64, MAX_DECODE_DIM) as f32,
+                target_w.clamp(MIN_DECODE_DIM, MAX_DECODE_DIM) as f32,
+                target_h.clamp(MIN_DECODE_DIM, MAX_DECODE_DIM) as f32,
             )
         });
 
@@ -1000,8 +1022,8 @@ fn decode_via_pixbuf(
 ) -> Option<DecodedCardImage> {
     let pixbuf = gdk_pixbuf::Pixbuf::from_file_at_scale(
         path,
-        target_w.clamp(64, MAX_DECODE_DIM) as i32,
-        target_h.clamp(64, MAX_DECODE_DIM) as i32,
+        target_w.clamp(MIN_DECODE_DIM, MAX_DECODE_DIM) as i32,
+        target_h.clamp(MIN_DECODE_DIM, MAX_DECODE_DIM) as i32,
         true,
     )
     .ok()?;
@@ -1461,6 +1483,26 @@ mod tests {
         assert!(frame.width <= 252 && frame.height <= 252);
         // Top-left pixel should reflect the red top band.
         assert!(frame.pixels[0] > 180 && frame.pixels[1] < 60);
+    }
+
+    #[test]
+    fn decode_card_image_uncropped_enforces_unified_2048_decode_cap() {
+        assert_eq!(MAX_DECODE_DIM, 2048);
+        let path = std::env::temp_dir().join(format!(
+            "crosspaste-uncropped-long-{}.png",
+            std::process::id()
+        ));
+        let img = image::RgbaImage::from_pixel(400, 4800, image::Rgba([20, 40, 60, 255]));
+        img.save(&path).expect("save long screenshot");
+
+        let decoded =
+            decode_card_image_uncropped(&path, 504, 400, false).expect("decoded uncropped image");
+        let _ = fs::remove_file(&path);
+        assert!(!decoded.top_cropped);
+        let frame = &decoded.frames[0];
+        assert!(frame.width <= MAX_DECODE_DIM as i32);
+        assert!(frame.height <= MAX_DECODE_DIM as i32);
+        assert_eq!(frame.height, MAX_DECODE_DIM as i32);
     }
 
     #[test]

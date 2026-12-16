@@ -27,7 +27,33 @@ public struct SmartImageDisplayStrategy: Equatable, Sendable {
         }
     }
 
+    public struct LongScreenshotTopSlicePlan: Equatable, Sendable {
+        public let scaledWidth: UInt32
+        public let scaledHeight: UInt32
+        public let needsScaling: Bool
+        public let boundsX: UInt32
+        public let boundsY: UInt32
+        public let sliceWidth: UInt32
+        public let sliceHeight: UInt32
+    }
+
+    public struct StaticImageDecodeRequest: Equatable, Sendable {
+        public let maxPixelSize: Int
+        public let maxCropHeightPx: Int?
+    }
+
     public static let `default` = SmartImageDisplayStrategy()
+
+    /// Unified static card decode cap (2048 px) exported from `crosspaste-ui-core`.
+    public static let cardDecodeMaxCap: Int = Int(CrossPasteFFI.smartImageCardDecodeMaxCap())
+
+    /// Minimum target edge (64 px) used when clamping long-screenshot top-slice targets.
+    public static let minTopSliceTargetPx: Int = Int(CrossPasteFFI.smartImageMinTopSliceTargetPx())
+
+    /// Upper bound for transient ImageIO thumbnail height before top-slice cropping on macOS.
+    /// Keeps full Retina display width on real long screenshots (up to ~1:32 on default cards)
+    /// while bounding transient decode memory on extreme degenerate aspect ratios.
+    public static let macOSMaxTopSliceScaledHeight: UInt32 = 16_384
 
     public let longScreenshotThreshold: CGFloat
     public let longScreenshotMinHeight: CGFloat
@@ -71,26 +97,25 @@ public struct SmartImageDisplayStrategy: Equatable, Sendable {
         return DisplayResult(contentScale: scaleMode, alignment: alignment)
     }
 
-    /// Exact port of Kotlin `SmartImageDisplayStrategy.computeRequestSize`.
+    /// Computes target request dimensions under `compute(srcSize:dstSize:)` (`fillWidth`, `crop`, or `fit`).
     public func computeRequestSize(srcSize: CGSize, dstSize: CGSize) -> CGSize {
         let size = CrossPasteFFI.smartImageComputeRequestSize(
             strategy: ffiConfig,
             srcWidth: Double(srcSize.width),
             srcHeight: Double(srcSize.height),
             dstWidth: Double(dstSize.width),
-            dstHeight: Double(dstSize.height),
-            includeFillWidth: false
+            dstHeight: Double(dstSize.height)
         )
         return CGSize(width: CGFloat(size.width), height: CGFloat(size.height))
     }
 
     /// Computes the ImageIO `kCGImageSourceThumbnailMaxPixelSize` needed for sharp Retina display
     /// under `compute(srcSize:dstSize:)`, including long screenshots rendered with `.fillWidth`,
-    /// without upscaling past native pixels or exceeding `maxCap`.
+    /// without upscaling past native pixels or exceeding `maxCap` (defaults to Core's 2048 px cap).
     public func computeDecodeMaxPixelSize(
         srcSize: CGSize?,
         targetSizePx: CGSize,
-        maxCap: Int = 4096,
+        maxCap: Int = SmartImageDisplayStrategy.cardDecodeMaxCap,
         unknownSourceScale: CGFloat = 1.5,
         unknownSourceMinPx: CGFloat = 512.0
     ) -> Int {
@@ -105,6 +130,127 @@ public struct SmartImageDisplayStrategy: Equatable, Sendable {
                 unknownSourceScale: Double(unknownSourceScale),
                 unknownSourceMinPx: Double(unknownSourceMinPx)
             )
+        )
+    }
+
+    /// Computes the shared long-screenshot scale + top-slice crop plan from `crosspaste-ui-core`.
+    public func computeLongScreenshotTopSlicePlan(
+        rawWidth: Int,
+        rawHeight: Int,
+        orientedWidth: Int,
+        orientedHeight: Int,
+        isNormalExifOrientation: Bool = true,
+        targetWidthPx: Int,
+        targetHeightPx: Int,
+        maxDimCapPx: Int = SmartImageDisplayStrategy.cardDecodeMaxCap,
+        maxScaledHeight: UInt32 = SmartImageDisplayStrategy.macOSMaxTopSliceScaledHeight
+    ) -> LongScreenshotTopSlicePlan? {
+        guard let rawW = UInt32(exactly: rawWidth),
+              let rawH = UInt32(exactly: rawHeight),
+              let orientedW = UInt32(exactly: orientedWidth),
+              let orientedH = UInt32(exactly: orientedHeight),
+              let targetW = UInt32(exactly: targetWidthPx),
+              let targetH = UInt32(exactly: targetHeightPx),
+              let capPx = UInt32(exactly: maxDimCapPx),
+              rawW > 0,
+              rawH > 0,
+              orientedW > 0,
+              orientedH > 0,
+              targetW > 0,
+              targetH > 0,
+              capPx > 0,
+              maxScaledHeight > 0
+        else {
+            return nil
+        }
+        guard let plan = CrossPasteFFI.smartImageComputeLongScreenshotTopSlicePlan(
+            strategy: ffiConfig,
+            rawWidth: rawW,
+            rawHeight: rawH,
+            orientedWidth: orientedW,
+            orientedHeight: orientedH,
+            isNormalExifOrientation: isNormalExifOrientation,
+            targetWidthPx: targetW,
+            targetHeightPx: targetH,
+            maxDimCapPx: capPx,
+            maxScaledHeight: maxScaledHeight
+        ) else {
+            return nil
+        }
+        return LongScreenshotTopSlicePlan(
+            scaledWidth: plan.scaledWidth,
+            scaledHeight: plan.scaledHeight,
+            needsScaling: plan.needsScaling,
+            boundsX: plan.boundsX,
+            boundsY: plan.boundsY,
+            sliceWidth: plan.sliceWidth,
+            sliceHeight: plan.sliceHeight
+        )
+    }
+
+    /// Resolves `(maxPixelSize, maxCropHeightPx)` for ImageIO static card decoding.
+    ///
+    /// For tall `.fillWidth` long screenshots with known oriented pixel dimensions, delegates to
+    /// `computeLongScreenshotTopSlicePlan` so ImageIO preserves full Retina display width (instead
+    /// of shrinking width under the 2048 px max-edge cap) and immediately materializes only the
+    /// visible top slice (`plan.sliceHeight`).
+    public func resolveStaticDecodeRequest(
+        sourcePixelSize: CGSize?,
+        containerSize: CGSize,
+        displayScale: CGFloat,
+        maxDecodeCap: Int = SmartImageDisplayStrategy.cardDecodeMaxCap,
+        maxTopSliceScaledHeight: UInt32 = SmartImageDisplayStrategy.macOSMaxTopSliceScaledHeight
+    ) -> StaticImageDecodeRequest {
+        let scale = max(displayScale, 1.0)
+        let targetPx = CGSize(
+            width: containerSize.width * scale,
+            height: containerSize.height * scale
+        )
+        let maxUInt32 = CGFloat(UInt32.max)
+        if let src = sourcePixelSize,
+           src.width.isFinite,
+           src.height.isFinite,
+           src.width > 0,
+           src.height > 0,
+           src.width <= maxUInt32,
+           src.height <= maxUInt32,
+           targetPx.width.isFinite,
+           targetPx.height.isFinite,
+           targetPx.width > 0,
+           targetPx.height > 0,
+           targetPx.width <= maxUInt32,
+           targetPx.height <= maxUInt32
+        {
+            let orientedW = Int(src.width.rounded())
+            let orientedH = Int(src.height.rounded())
+            let targetW = max(1, Int(ceil(targetPx.width)))
+            let targetH = max(1, Int(ceil(targetPx.height)))
+            if let plan = computeLongScreenshotTopSlicePlan(
+                rawWidth: orientedW,
+                rawHeight: orientedH,
+                orientedWidth: orientedW,
+                orientedHeight: orientedH,
+                isNormalExifOrientation: true,
+                targetWidthPx: targetW,
+                targetHeightPx: targetH,
+                maxDimCapPx: maxDecodeCap,
+                maxScaledHeight: maxTopSliceScaledHeight
+            ) {
+                return StaticImageDecodeRequest(
+                    maxPixelSize: Int(plan.scaledHeight),
+                    maxCropHeightPx: Int(plan.sliceHeight)
+                )
+            }
+        }
+
+        let decodeMaxPx = computeDecodeMaxPixelSize(
+            srcSize: sourcePixelSize,
+            targetSizePx: targetPx,
+            maxCap: maxDecodeCap
+        )
+        return StaticImageDecodeRequest(
+            maxPixelSize: decodeMaxPx,
+            maxCropHeightPx: nil
         )
     }
 
@@ -682,6 +828,7 @@ public struct StaticImageSidePreviewView: View {
     public let containerSize: CGSize
     public let displayScale: CGFloat
     public let strategy: SmartImageDisplayStrategy
+    public let maxDecodeCap: Int
     public let onImageResolved: ((NSImage) -> Void)?
 
     /// Cache-backed refresh token paired with a non-observable `VisibleImageBox` so visible cards
@@ -697,6 +844,7 @@ public struct StaticImageSidePreviewView: View {
         containerSize: CGSize,
         displayScale: CGFloat,
         strategy: SmartImageDisplayStrategy = .default,
+        maxDecodeCap: Int = SmartImageDisplayStrategy.cardDecodeMaxCap,
         onImageResolved: ((NSImage) -> Void)? = nil
     ) {
         self.path = path
@@ -704,26 +852,17 @@ public struct StaticImageSidePreviewView: View {
         self.containerSize = containerSize
         self.displayScale = displayScale
         self.strategy = strategy
+        self.maxDecodeCap = maxDecodeCap
         self.onImageResolved = onImageResolved
     }
 
-    private var maxPixelSize: Int {
-        let scale = max(displayScale, 1.0)
-        let targetPx = CGSize(width: containerSize.width * scale, height: containerSize.height * scale)
-        return strategy.computeDecodeMaxPixelSize(srcSize: sourcePixelSize, targetSizePx: targetPx)
-    }
-
-    /// For long screenshots rendered in `.fillWidth` + `.top`, crop the decoded bitmap to the
-    /// visible top slice (`containerSize.height * scale`) so we never retain an 8–16 MB full-length
-    /// vertical bitmap whose bottom 90% is clipped away.
-    private var maxCropHeightPx: Int? {
-        guard let src = sourcePixelSize, src.width > 0, src.height > 0 else { return nil }
-        let displayResult = strategy.compute(srcSize: src, dstSize: containerSize)
-        guard displayResult.contentScale == .fillWidth && displayResult.alignment == .top else {
-            return nil
-        }
-        let scale = max(displayScale, 1.0)
-        return max(1, Int(ceil(containerSize.height * scale)))
+    private var decodeRequest: SmartImageDisplayStrategy.StaticImageDecodeRequest {
+        strategy.resolveStaticDecodeRequest(
+            sourcePixelSize: sourcePixelSize,
+            containerSize: containerSize,
+            displayScale: displayScale,
+            maxDecodeCap: maxDecodeCap
+        )
     }
 
     @ViewBuilder
@@ -743,8 +882,9 @@ public struct StaticImageSidePreviewView: View {
 
     public var body: some View {
         let _ = loadRevision
-        let requestedPixels = maxPixelSize
-        let requestedCropHeight = maxCropHeightPx
+        let currentDecode = decodeRequest
+        let requestedPixels = currentDecode.maxPixelSize
+        let requestedCropHeight = currentDecode.maxCropHeightPx
         let taskKey = "\(path)#\(requestedPixels)#\(requestedCropHeight ?? 0)"
         let resolved = ImageCache.shared.cachedImage(
             forPath: path,
@@ -798,8 +938,8 @@ public struct StaticImageSidePreviewView: View {
                     guard !Task.isCancelled,
                           !visibleImageBox.isDisappeared,
                           path == expectedPath,
-                          maxPixelSize == expectedSize,
-                          maxCropHeightPx == expectedCropHeight
+                          decodeRequest.maxPixelSize == expectedSize,
+                          decodeRequest.maxCropHeightPx == expectedCropHeight
                     else {
                         return
                     }

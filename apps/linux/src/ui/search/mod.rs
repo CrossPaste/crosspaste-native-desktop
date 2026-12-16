@@ -3034,10 +3034,14 @@ impl ShellController {
                         && cache.mark_image_in_flight(thumb_path)
                     {
                         let metrics = self.metrics.get();
+                        let (target_w, target_h) = self.card_image_target_px(
+                            metrics.card_size,
+                            (metrics.card_content_height - 60).max(64),
+                        );
                         self.media_worker.request(MediaRequest::CardImage {
                             path: thumb_path.clone(),
-                            target_w: (metrics.card_size * 2) as u32,
-                            target_h: ((metrics.card_content_height - 60).max(64) * 2) as u32,
+                            target_w,
+                            target_h,
                             allow_animation: false,
                         });
                     } else if needs_slow_video_thumb {
@@ -3077,10 +3081,14 @@ impl ShellController {
                         && cache.mark_image_in_flight(thumb_path)
                     {
                         let metrics = self.metrics.get();
+                        let (target_w, target_h) = self.card_image_target_px(
+                            metrics.card_size,
+                            (metrics.card_content_height - 60).max(64),
+                        );
                         self.media_worker.request(MediaRequest::CardImage {
                             path: thumb_path.clone(),
-                            target_w: (metrics.card_size * 2) as u32,
-                            target_h: ((metrics.card_content_height - 60).max(64) * 2) as u32,
+                            target_w,
+                            target_h,
                             allow_animation: false,
                         });
                     }
@@ -3101,6 +3109,14 @@ impl ShellController {
                 }
             }
         }
+    }
+
+    fn card_image_target_px(&self, logical_w: i32, logical_h: i32) -> (u32, u32) {
+        let scale = self.window.scale_factor().clamp(1, 3) as u32;
+        (
+            (logical_w.max(1) as u32).saturating_mul(scale),
+            (logical_h.max(1) as u32).saturating_mul(scale),
+        )
     }
 
     fn source_icon_request_px(&self, metrics: SearchWindowMetrics) -> u32 {
@@ -3148,10 +3164,11 @@ impl ShellController {
                     } else {
                         metrics.card_content_height
                     };
+                    let (target_w, target_h) = self.card_image_target_px(metrics.card_size, dst_h);
                     self.media_worker.request(MediaRequest::CardImage {
                         path: path.to_owned(),
-                        target_w: (metrics.card_size * 2) as u32,
-                        target_h: (dst_h * 2) as u32,
+                        target_w,
+                        target_h,
                         allow_animation: allow_anim,
                     });
                 }
@@ -3183,10 +3200,14 @@ impl ShellController {
                             active_paths.insert(vthumb_owned.clone());
                         }
                         if cache.mark_image_in_flight(&vthumb_owned) {
+                            let (target_w, target_h) = self.card_image_target_px(
+                                metrics.card_size,
+                                (metrics.card_content_height - 60).max(64),
+                            );
                             self.media_worker.request(MediaRequest::CardImage {
                                 path: vthumb_owned,
-                                target_w: (metrics.card_size * 2) as u32,
-                                target_h: ((metrics.card_content_height - 60).max(64) * 2) as u32,
+                                target_w,
+                                target_h,
                                 allow_animation: false,
                             });
                         }
