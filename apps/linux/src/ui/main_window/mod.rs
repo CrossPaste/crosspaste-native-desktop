@@ -1373,6 +1373,12 @@ impl MainWindowController {
 
     fn drain_storage_progress_mailboxes(self: &Rc<Self>) {
         let export_view = self.stores.storage.borrow_mut().drain_export_progress();
+        let import_view = self.stores.storage.borrow_mut().drain_import_progress();
+
+        if self.should_skip_background_render() {
+            return;
+        }
+
         if let Some(view) = export_view
             && self.router.borrow().current_route() == MainWindowRoute::ExportData
         {
@@ -1387,7 +1393,6 @@ impl MainWindowController {
             }
         }
 
-        let import_view = self.stores.storage.borrow_mut().drain_import_progress();
         if let Some(view) = import_view
             && self.router.borrow().current_route() == MainWindowRoute::ImportData
         {
@@ -2029,7 +2034,9 @@ impl MainWindowController {
                             4_500,
                         );
                     }
-                    if self.router.borrow().current_route() == MainWindowRoute::ExportData {
+                    if self.router.borrow().current_route() == MainWindowRoute::ExportData
+                        && !self.should_skip_background_render()
+                    {
                         self.render_content();
                     }
                 }
@@ -2053,7 +2060,9 @@ impl MainWindowController {
                             self.show_toast(&message, None, NotificationMessageType::Error, 4_500);
                         }
                     }
-                    if self.router.borrow().current_route() == MainWindowRoute::ImportData {
+                    if self.router.borrow().current_route() == MainWindowRoute::ImportData
+                        && !self.should_skip_background_render()
+                    {
                         self.render_content();
                     }
                 }
@@ -2214,8 +2223,10 @@ impl MainWindowController {
                             (self.callbacks.on_quit)();
                         }
                         Err(err) => {
-                            self.render_sidebar();
-                            self.render_content();
+                            if !self.should_skip_background_render() {
+                                self.render_sidebar();
+                                self.render_content();
+                            }
                             self.show_toast(
                                 &self.translate("save_failed"),
                                 Some(&err.to_string()),
@@ -2664,6 +2675,9 @@ impl MainWindowController {
     }
 
     pub fn render_content(self: &Rc<Self>) {
+        if self.should_skip_background_render() {
+            return;
+        }
         self.active_storage_stats_table.borrow_mut().take();
         self.active_storage_counters.borrow_mut().take();
         self.active_network_counters.borrow_mut().take();
@@ -2891,18 +2905,20 @@ impl MainWindowController {
 
     fn rebuild_devices_modal_for_appearance(self: &Rc<Self>) {
         // Never tear down an open Pairing v3 input, SetShortcut capture modal, or busy AddDevice dialog.
-        if self.active_pairing_modal.borrow().is_some() {
-            if let Some(unverified) = self
+        // Still reconcile an existing pairing modal against the latest snapshot so an obsolete
+        // modal whose device is no longer unverified is torn down on reopen.
+        if let Some(modal) = self.active_pairing_modal.borrow().clone() {
+            let matching_unverified = self
                 .stores
                 .devices
                 .borrow()
                 .snapshot()
                 .and_then(|s| s.unverified_device.clone())
-                && let Some(modal) = self.active_pairing_modal.borrow().clone()
-            {
+                .filter(|dev| dev.app_instance_id == modal.peer_app_instance_id);
+            if let Some(unverified) = matching_unverified {
                 modal.update_from_snapshot(self, unverified);
+                return;
             }
-            return;
         }
         if self.is_add_device_busy() {
             return;
