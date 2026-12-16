@@ -260,7 +260,6 @@ impl PastePanelController {
             self.stop_fullscreen_polling();
             self.hide_menu();
             self.hide_panel();
-            self.clear_hidden_panel_state();
             if let Some(btn) = self.button_window.borrow().as_ref() {
                 btn.set_visible(false);
             }

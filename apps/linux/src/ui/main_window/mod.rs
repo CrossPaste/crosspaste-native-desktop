@@ -983,6 +983,12 @@ impl MainWindowController {
     /// Unmounts the rendered sidebar/content widget trees and reclaims freed allocator pages
     /// when the Main Window closes/hides so QR surfaces and settings pages do not stay resident.
     fn teardown_hidden_ui(&self) {
+        if let Some(src) = self.pairing_countdown_source.borrow_mut().take() {
+            src.remove();
+        }
+        self.active_token_popup.borrow_mut().take();
+        clear_box(&self.token_overlay_host);
+        self.token_overlay_host.set_visible(false);
         self.active_storage_stats_table.borrow_mut().take();
         self.active_storage_counters.borrow_mut().take();
         self.active_network_counters.borrow_mut().take();
@@ -2338,6 +2344,14 @@ impl MainWindowController {
         self.render_content();
         self.rebuild_devices_modal_for_appearance();
         self.render_token_overlay();
+        if self
+            .active_token_popup
+            .borrow()
+            .as_ref()
+            .is_some_and(devices_pages::ActiveTokenPopupStack::has_any_active_pin)
+        {
+            self.ensure_pairing_countdown_timer();
+        }
         // When entering/rendering Share without an open modal, keep initial window focus on the
         // active sidebar navigation button so GTK4 never auto-focuses and highlights the entire
         // selectable preview label on open, while keeping the label focusable for mouse drag + Ctrl+C.
