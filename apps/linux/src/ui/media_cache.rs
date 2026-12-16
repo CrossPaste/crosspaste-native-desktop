@@ -147,6 +147,8 @@ pub enum MediaRequest {
 pub enum MediaResult {
     CardImage {
         path: String,
+        target_w: u32,
+        target_h: u32,
         decoded: Option<DecodedCardImage>,
     },
     SourceIcon {
@@ -247,7 +249,12 @@ impl MediaWorker {
                                 target_h,
                                 allow_animation,
                             );
-                            MediaResult::CardImage { path, decoded }
+                            MediaResult::CardImage {
+                                path,
+                                target_w,
+                                target_h,
+                                decoded,
+                            }
                         }
                         MediaRequest::SourceIcon {
                             path,
@@ -314,10 +321,10 @@ impl MediaWorker {
 /// Main-thread media cache storing uploaded textures, extracted colors, and file metadata
 /// with deterministic byte & entry budgets.
 pub struct MediaCache {
-    images: HashMap<String, Option<CachedCardImage>>,
-    image_order: VecDeque<String>,
-    images_in_flight: HashSet<String>,
-    active_image_paths: HashSet<String>,
+    images: HashMap<(String, u32, u32), Option<CachedCardImage>>,
+    image_order: VecDeque<(String, u32, u32)>,
+    images_in_flight: HashSet<(String, u32, u32)>,
+    active_image_keys: HashSet<(String, u32, u32)>,
     total_image_bytes: usize,
     max_image_bytes: usize,
 
@@ -348,7 +355,7 @@ impl MediaCache {
             images: HashMap::new(),
             image_order: VecDeque::new(),
             images_in_flight: HashSet::new(),
-            active_image_paths: HashSet::new(),
+            active_image_keys: HashSet::new(),
             total_image_bytes: 0,
             max_image_bytes,
             source_icons: HashMap::new(),
@@ -374,7 +381,7 @@ impl MediaCache {
         self.image_order.clear();
         self.image_order.shrink_to_fit();
         self.images_in_flight.clear();
-        self.active_image_paths.clear();
+        self.active_image_keys.clear();
         self.total_image_bytes = 0;
 
         self.source_icons.clear();
@@ -402,24 +409,88 @@ impl MediaCache {
         self.total_image_bytes
     }
 
-    pub fn set_active_image_paths(&mut self, paths: HashSet<String>) {
-        self.active_image_paths = paths;
+    pub fn set_active_image_keys(&mut self, keys: HashSet<(String, u32, u32)>) {
+        self.active_image_keys = keys;
         self.evict_inactive_images();
     }
 
-    pub fn get_image(&self, path: &str) -> Option<Option<&CachedCardImage>> {
-        self.images.get(path).map(|opt| opt.as_ref())
+    /// Looks up a card image by exact `(path, target_w, target_h)` key without falling back to
+    /// other scale/size entries.
+    pub fn get_image_exact(
+        &self,
+        path: &str,
+        target_w: u32,
+        target_h: u32,
+    ) -> Option<Option<&CachedCardImage>> {
+        self.images
+            .get(&(path.to_owned(), target_w, target_h))
+            .map(|opt| opt.as_ref())
     }
 
-    pub fn mark_image_in_flight(&mut self, path: &str) -> bool {
-        if self.images.contains_key(path) {
+    /// Looks up a card image for `(path, target_w, target_h)`, falling back smoothly to the
+    /// closest cached non-empty variant for `path` while a new display scale or size decodes.
+    pub fn get_image(
+        &self,
+        path: &str,
+        target_w: u32,
+        target_h: u32,
+    ) -> Option<Option<&CachedCardImage>> {
+        if let Some(exact) = self.get_image_exact(path, target_w, target_h) {
+            return Some(exact);
+        }
+        self.images
+            .iter()
+            .filter_map(|((cached_path, cached_w, cached_h), entry)| {
+                if cached_path == path {
+                    entry.as_ref().map(|img| {
+                        let diff = cached_w
+                            .abs_diff(target_w)
+                            .saturating_add(cached_h.abs_diff(target_h));
+                        (diff, img)
+                    })
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|(diff, _)| *diff)
+            .map(|(_, img)| Some(img))
+    }
+
+    /// Returns the highest-resolution cached card image for `path` (used as an initial detail
+    /// preview before the full uncropped decode completes).
+    pub fn get_best_image_for_path(&self, path: &str) -> Option<&CachedCardImage> {
+        self.images
+            .iter()
+            .filter_map(|((cached_path, cached_w, cached_h), entry)| {
+                if cached_path == path {
+                    entry
+                        .as_ref()
+                        .map(|img| (u64::from(*cached_w) * u64::from(*cached_h), img))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|(area, _)| *area)
+            .map(|(_, img)| img)
+    }
+
+    pub fn mark_image_in_flight(&mut self, path: &str, target_w: u32, target_h: u32) -> bool {
+        let key = (path.to_owned(), target_w, target_h);
+        if self.images.contains_key(&key) {
             return false;
         }
-        self.images_in_flight.insert(path.to_owned())
+        self.images_in_flight.insert(key)
     }
 
-    pub fn insert_decoded_image(&mut self, path: String, decoded: Option<DecodedCardImage>) {
-        self.images_in_flight.remove(&path);
+    pub fn insert_decoded_image(
+        &mut self,
+        path: String,
+        target_w: u32,
+        target_h: u32,
+        decoded: Option<DecodedCardImage>,
+    ) {
+        let key = (path, target_w, target_h);
+        self.images_in_flight.remove(&key);
         let cached = decoded.map(|img| {
             let mut estimated_bytes = 0usize;
             let frames = img
@@ -442,10 +513,10 @@ impl MediaCache {
             }
         });
         let new_bytes = cached.as_ref().map_or(0, |c| c.estimated_bytes);
-        let is_active = self.active_image_paths.contains(&path);
+        let is_active = self.active_image_keys.contains(&key);
         let prev_bytes = self
             .images
-            .get(&path)
+            .get(&key)
             .and_then(|opt| opt.as_ref())
             .map_or(0, |c| c.estimated_bytes);
 
@@ -453,27 +524,27 @@ impl MediaCache {
             let projected_without_prev = self.total_image_bytes.saturating_sub(prev_bytes);
             if projected_without_prev.saturating_add(new_bytes) > self.max_image_bytes {
                 let net_incoming = new_bytes.saturating_sub(prev_bytes);
-                self.evict_inactive_images_for_headroom(net_incoming, Some(path.as_str()));
+                self.evict_inactive_images_for_headroom(net_incoming, Some(&key));
                 let after_evict = self.total_image_bytes.saturating_sub(prev_bytes);
                 if after_evict.saturating_add(new_bytes) > self.max_image_bytes {
-                    if let Some(removed) = self.images.remove(&path) {
+                    if let Some(removed) = self.images.remove(&key) {
                         let removed_bytes = removed.as_ref().map_or(0, |c| c.estimated_bytes);
                         self.total_image_bytes =
                             self.total_image_bytes.saturating_sub(removed_bytes);
-                        self.image_order.retain(|k| k != &path);
+                        self.image_order.retain(|k| k != &key);
                     }
                     return;
                 }
             }
         }
 
-        if let Some(prev) = self.images.insert(path.clone(), cached) {
+        if let Some(prev) = self.images.insert(key.clone(), cached) {
             let prev_bytes = prev.as_ref().map_or(0, |c| c.estimated_bytes);
             self.total_image_bytes = self.total_image_bytes.saturating_sub(prev_bytes);
-            self.image_order.retain(|k| k != &path);
+            self.image_order.retain(|k| k != &key);
         }
         self.total_image_bytes = self.total_image_bytes.saturating_add(new_bytes);
-        self.image_order.push_back(path);
+        self.image_order.push_back(key);
         self.evict_inactive_images();
     }
 
@@ -630,12 +701,12 @@ impl MediaCache {
     fn evict_inactive_images_for_headroom(
         &mut self,
         incoming_bytes: usize,
-        exclude_key: Option<&str>,
+        exclude_key: Option<&(String, u32, u32)>,
     ) {
         let mut inactive = self
             .images
             .keys()
-            .filter(|k| !self.active_image_paths.contains(k.as_str()))
+            .filter(|k| !self.active_image_keys.contains(*k))
             .count();
         if inactive == 0
             || (inactive <= MAX_INACTIVE_CACHE
@@ -647,8 +718,8 @@ impl MediaCache {
         while let Some(key) = self.image_order.pop_front() {
             let over_budget = inactive > MAX_INACTIVE_CACHE
                 || self.total_image_bytes.saturating_add(incoming_bytes) > self.max_image_bytes;
-            let can_evict = !self.active_image_paths.contains(key.as_str())
-                && exclude_key.is_none_or(|ex| ex != key.as_str());
+            let can_evict =
+                !self.active_image_keys.contains(&key) && exclude_key.is_none_or(|ex| ex != &key);
             if over_budget && can_evict {
                 if let Some(removed) = self.images.remove(&key) {
                     let removed_bytes = removed.as_ref().map_or(0, |c| c.estimated_bytes);
@@ -1380,7 +1451,7 @@ mod tests {
         assert_eq!(transitional.dominant_color, exact.dominant_color);
 
         // Thumbnail eviction never removes source icons.
-        cache.set_active_image_paths(HashSet::new());
+        cache.set_active_image_keys(HashSet::new());
         assert!(cache.get_source_icon("/icons/app.png", 93).is_some());
     }
 
@@ -1524,16 +1595,16 @@ mod tests {
             }],
         };
 
-        cache.insert_decoded_image("/a.png".into(), Some(make_decoded()));
-        cache.insert_decoded_image("/b.png".into(), Some(make_decoded()));
+        cache.insert_decoded_image("/a.png".into(), 252, 192, Some(make_decoded()));
+        cache.insert_decoded_image("/b.png".into(), 252, 192, Some(make_decoded()));
         assert_eq!(cache.total_image_bytes(), 80_000);
 
         // Third inactive image pushes total to 120 KB > 90 KB; oldest `/a.png` must evict.
-        cache.insert_decoded_image("/c.png".into(), Some(make_decoded()));
+        cache.insert_decoded_image("/c.png".into(), 252, 192, Some(make_decoded()));
         assert!(cache.total_image_bytes() <= 90_000);
-        assert!(cache.get_image("/a.png").is_none());
-        assert!(cache.get_image("/b.png").is_some());
-        assert!(cache.get_image("/c.png").is_some());
+        assert!(cache.get_image_exact("/a.png", 252, 192).is_none());
+        assert!(cache.get_image_exact("/b.png", 252, 192).is_some());
+        assert!(cache.get_image_exact("/c.png", 252, 192).is_some());
 
         // File meta cache is also bounded to MAX_FILE_META_CACHE.
         for id in 0..(MAX_FILE_META_CACHE as i64 + 10) {
@@ -1599,14 +1670,63 @@ mod tests {
                 .collect(),
         };
 
-        cache.set_active_image_paths(HashSet::from(["/mounted.gif".to_owned()]));
-        cache.insert_decoded_image("/mounted.gif".into(), Some(make_16mb_anim()));
+        cache.set_active_image_keys(HashSet::from([("/mounted.gif".to_owned(), 504, 384)]));
+        cache.insert_decoded_image("/mounted.gif".into(), 504, 384, Some(make_16mb_anim()));
         assert_eq!(cache.total_image_bytes(), 16_000_000);
 
         // Prefetched GIF is not in active (mounted) set and would push total to 32 MB > 24 MiB.
-        cache.insert_decoded_image("/prefetched.gif".into(), Some(make_16mb_anim()));
+        cache.insert_decoded_image("/prefetched.gif".into(), 504, 384, Some(make_16mb_anim()));
         assert!(cache.total_image_bytes() <= 24 * 1024 * 1024);
-        assert!(cache.get_image("/mounted.gif").is_some());
-        assert!(cache.get_image("/prefetched.gif").is_none());
+        assert!(cache.get_image_exact("/mounted.gif", 504, 384).is_some());
+        assert!(cache.get_image_exact("/prefetched.gif", 504, 384).is_none());
+    }
+
+    #[test]
+    fn image_cache_keys_by_target_size_so_scale_switch_triggers_fresh_2x_decode() {
+        let mut cache = MediaCache::with_image_byte_budget(4 * 1024 * 1024);
+        let make_decoded = |w: i32, h: i32| DecodedCardImage {
+            intrinsic_width: 1000,
+            intrinsic_height: 800,
+            file_size_bytes: 1024,
+            has_transparency: false,
+            top_cropped: false,
+            frames: vec![DecodedRgbaFrame {
+                width: w,
+                height: h,
+                rowstride: (w as usize) * 4,
+                pixels: vec![0xBB; (w as usize) * (h as usize) * 4],
+                delay: Duration::from_millis(100),
+            }],
+        };
+
+        // 1x decode populates (path, 252, 192).
+        assert!(cache.mark_image_in_flight("/photo.png", 252, 192));
+        cache.insert_decoded_image("/photo.png".into(), 252, 192, Some(make_decoded(252, 192)));
+        assert!(!cache.mark_image_in_flight("/photo.png", 252, 192));
+
+        // Moving to a 2x display requests (path, 504, 384): must NOT be blocked by the 1x cache entry,
+        // while `get_image` still returns the 1x entry as a flicker-free fallback until 2x completes.
+        assert!(cache.mark_image_in_flight("/photo.png", 504, 384));
+        assert!(cache.get_image_exact("/photo.png", 504, 384).is_none());
+        let fallback = cache
+            .get_image("/photo.png", 504, 384)
+            .flatten()
+            .expect("1x fallback while 2x decodes");
+        assert_eq!(fallback.first_texture().unwrap().width(), 252);
+
+        // Once 2x finishes, exact lookup returns the crisp 504px texture.
+        cache.insert_decoded_image("/photo.png".into(), 504, 384, Some(make_decoded(504, 384)));
+        let hi_dpi = cache
+            .get_image_exact("/photo.png", 504, 384)
+            .flatten()
+            .expect("2x decoded texture");
+        assert_eq!(hi_dpi.first_texture().unwrap().width(), 504);
+        assert_eq!(
+            cache
+                .get_best_image_for_path("/photo.png")
+                .and_then(|c| c.first_texture())
+                .map(|t| t.width()),
+            Some(504)
+        );
     }
 }

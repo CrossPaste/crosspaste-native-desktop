@@ -51,9 +51,12 @@ public struct SmartImageDisplayStrategy: Equatable, Sendable {
     public static let minTopSliceTargetPx: Int = Int(CrossPasteFFI.smartImageMinTopSliceTargetPx())
 
     /// Upper bound for transient ImageIO thumbnail height before top-slice cropping on macOS.
-    /// Keeps full Retina display width on real long screenshots (up to ~1:32 on default cards)
-    /// while bounding transient decode memory on extreme degenerate aspect ratios.
-    public static let macOSMaxTopSliceScaledHeight: UInt32 = 16_384
+    /// ImageIO's `CGImageSourceCreateThumbnailAtIndex` decodes the entire scaled thumbnail before
+    /// `cropTopSliceIfNeeded` runs (and drops subsampling above ~half source height), so bounding
+    /// scaled height to `cardDecodeMaxCap` (2048 px) keeps peak decode footprint low (~8–15 MiB)
+    /// even under 4 concurrent decodes while preserving full 2× Retina width on typical long
+    /// screenshots (e.g. 1080×4000 → 504×1867 → 504×504).
+    public static let macOSMaxTopSliceScaledHeight: UInt32 = UInt32(cardDecodeMaxCap)
 
     public let longScreenshotThreshold: CGFloat
     public let longScreenshotMinHeight: CGFloat
@@ -191,20 +194,25 @@ public struct SmartImageDisplayStrategy: Equatable, Sendable {
     /// Resolves `(maxPixelSize, maxCropHeightPx)` for ImageIO static card decoding.
     ///
     /// For tall `.fillWidth` long screenshots with known oriented pixel dimensions, delegates to
-    /// `computeLongScreenshotTopSlicePlan` so ImageIO preserves full Retina display width (instead
-    /// of shrinking width under the 2048 px max-edge cap) and immediately materializes only the
-    /// visible top slice (`plan.sliceHeight`).
+    /// `computeLongScreenshotTopSlicePlan` while bounding the transient ImageIO thumbnail height
+    /// by `min(maxTopSliceScaledHeight, maxDecodeCap)` (default 2048 px) so peak decode memory
+    /// stays strictly bounded and only the visible top slice (`plan.sliceHeight`) is retained.
     public func resolveStaticDecodeRequest(
         sourcePixelSize: CGSize?,
         containerSize: CGSize,
         displayScale: CGFloat,
         maxDecodeCap: Int = SmartImageDisplayStrategy.cardDecodeMaxCap,
-        maxTopSliceScaledHeight: UInt32 = SmartImageDisplayStrategy.macOSMaxTopSliceScaledHeight
+        maxTopSliceScaledHeight: UInt32? = nil
     ) -> StaticImageDecodeRequest {
         let scale = max(displayScale, 1.0)
         let targetPx = CGSize(
             width: containerSize.width * scale,
             height: containerSize.height * scale
+        )
+        let safeCapU32 = UInt32(clamping: max(maxDecodeCap, 1))
+        let effectiveMaxScaledHeight = min(
+            maxTopSliceScaledHeight ?? SmartImageDisplayStrategy.macOSMaxTopSliceScaledHeight,
+            safeCapU32
         )
         let maxUInt32 = CGFloat(UInt32.max)
         if let src = sourcePixelSize,
@@ -234,7 +242,7 @@ public struct SmartImageDisplayStrategy: Equatable, Sendable {
                 targetWidthPx: targetW,
                 targetHeightPx: targetH,
                 maxDimCapPx: maxDecodeCap,
-                maxScaledHeight: maxTopSliceScaledHeight
+                maxScaledHeight: effectiveMaxScaledHeight
             ) {
                 return StaticImageDecodeRequest(
                     maxPixelSize: Int(plan.scaledHeight),

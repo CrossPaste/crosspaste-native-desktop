@@ -97,12 +97,36 @@ final class ImageClipboardParityTests: XCTestCase {
         )
     }
 
-    func testLongScreenshotTopSlicePlanAndStaticDecodeRequestPreserveSharpRetinaWidth() {
+    func testLongScreenshotTopSlicePlanAndStaticDecodeRequestBoundPeakDecodeHeight() {
         let strategy = SmartImageDisplayStrategy.default
 
-        // 1000x15000 long screenshot in 252x192 @ 2x (504x384 px) card:
-        // must scale to 504x7560 and crop top 504x504 slice instead of shrinking width to ~137px under 2048 cap.
-        let plan = strategy.computeLongScreenshotTopSlicePlan(
+        // Typical long screenshot (1080x4000) in 252x192 @ 2x (504x384 px) card:
+        // fits within macOS 2048 px ImageIO cap -> full 504px Retina width and 504x504 top slice.
+        let typicalPlan = strategy.computeLongScreenshotTopSlicePlan(
+            rawWidth: 1080,
+            rawHeight: 4000,
+            orientedWidth: 1080,
+            orientedHeight: 4000,
+            targetWidthPx: 504,
+            targetHeightPx: 384
+        )
+        XCTAssertEqual(typicalPlan?.scaledWidth, 504)
+        XCTAssertEqual(typicalPlan?.scaledHeight, 1867)
+        XCTAssertEqual(typicalPlan?.needsScaling, true)
+        XCTAssertEqual(typicalPlan?.sliceWidth, 504)
+        XCTAssertEqual(typicalPlan?.sliceHeight, 504)
+
+        let typicalReq = strategy.resolveStaticDecodeRequest(
+            sourcePixelSize: CGSize(width: 1080, height: 4000),
+            containerSize: CGSize(width: 252, height: 192),
+            displayScale: 2.0
+        )
+        XCTAssertEqual(typicalReq.maxPixelSize, 1867)
+        XCTAssertEqual(typicalReq.maxCropHeightPx, 504)
+
+        // Extreme 1000x15000 long screenshot is clamped to cardDecodeMaxCap (2048 px) before ImageIO
+        // so transient decode footprint stays bounded instead of allocating a 504x7560 intermediate.
+        let extremePlan = strategy.computeLongScreenshotTopSlicePlan(
             rawWidth: 1000,
             rawHeight: 15_000,
             orientedWidth: 1000,
@@ -110,28 +134,30 @@ final class ImageClipboardParityTests: XCTestCase {
             targetWidthPx: 504,
             targetHeightPx: 384
         )
-        XCTAssertEqual(plan?.scaledWidth, 504)
-        XCTAssertEqual(plan?.scaledHeight, 7560)
-        XCTAssertEqual(plan?.needsScaling, true)
-        XCTAssertEqual(plan?.sliceWidth, 504)
-        XCTAssertEqual(plan?.sliceHeight, 504)
+        XCTAssertNotNil(extremePlan)
+        XCTAssertLessThanOrEqual(extremePlan?.scaledHeight ?? .max, UInt32(SmartImageDisplayStrategy.cardDecodeMaxCap))
+        XCTAssertEqual(extremePlan?.scaledWidth, 136)
+        XCTAssertEqual(extremePlan?.sliceWidth, 136)
+        XCTAssertEqual(extremePlan?.sliceHeight, 504)
 
-        let decodeReq = strategy.resolveStaticDecodeRequest(
+        let extremeReq = strategy.resolveStaticDecodeRequest(
             sourcePixelSize: CGSize(width: 1000, height: 15_000),
             containerSize: CGSize(width: 252, height: 192),
             displayScale: 2.0
         )
-        XCTAssertEqual(decodeReq.maxPixelSize, 7560)
-        XCTAssertEqual(decodeReq.maxCropHeightPx, 504)
+        XCTAssertLessThanOrEqual(extremeReq.maxPixelSize, SmartImageDisplayStrategy.cardDecodeMaxCap)
+        XCTAssertEqual(extremeReq.maxCropHeightPx, 504)
 
-        // Narrow long screenshot (400x4800) does not upscale past 400px native width.
+        // Narrow long screenshot (400x4800) with explicit high maxScaledHeight (e.g. WIC 65535)
+        // never upscales past 400px native width.
         let narrowPlan = strategy.computeLongScreenshotTopSlicePlan(
             rawWidth: 400,
             rawHeight: 4800,
             orientedWidth: 400,
             orientedHeight: 4800,
             targetWidthPx: 504,
-            targetHeightPx: 384
+            targetHeightPx: 384,
+            maxScaledHeight: 65_535
         )
         XCTAssertEqual(narrowPlan?.scaledWidth, 400)
         XCTAssertEqual(narrowPlan?.scaledHeight, 4800)
