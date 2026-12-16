@@ -573,6 +573,11 @@ impl SyncManager {
             .cloned()
     }
 
+    /// Returns the most recent observed routable IPv4 socket address for `app_instance_id`, if any.
+    pub fn observed_remote_ip(&self, app_instance_id: &str) -> Option<String> {
+        self.sync_resolver.observed_remote_ip(app_instance_id)
+    }
+
     /// The peer said it is going offline (e.g. via HTTP `/sync/notifyExit`). Captures any
     /// currently active WS session ID at arrival time so a queued notice cannot poison a newer
     /// reconnect session.
@@ -758,11 +763,14 @@ impl SyncManager {
                 }
             }
         };
-        if written
-            && should_fast_reconnect
-            && let Some(handler) = existing_handler
-        {
-            handler.fast_reconnect();
+        if written {
+            if let Some(ref remote) = normalized_remote {
+                self.sync_resolver
+                    .record_observed_remote_ip(app_instance_id, Some(remote));
+            }
+            if should_fast_reconnect && let Some(handler) = existing_handler {
+                handler.fast_reconnect();
+            }
         }
     }
 }

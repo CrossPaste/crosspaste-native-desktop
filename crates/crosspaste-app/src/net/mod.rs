@@ -18,7 +18,7 @@ pub mod ws;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::net::{Ipv4Addr, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::{Semaphore, watch};
@@ -28,7 +28,7 @@ pub const MAX_HOSTNAME_LENGTH: usize = 253;
 
 const MAX_CONCURRENT_DNS_LOOKUPS: usize = 4;
 
-type InFlightDnsMap = HashMap<String, watch::Receiver<Option<Option<String>>>>;
+type InFlightDnsMap = HashMap<String, watch::Receiver<Option<Vec<String>>>>;
 
 fn dns_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -133,34 +133,37 @@ pub fn normalize_routable_ipv4(address: Option<&str>) -> Option<String> {
     Some(ipv4.to_string())
 }
 
-/// Resolves `host` to a routable IPv4 literal with bounded concurrency (`4`) and in-flight
-/// deduplication per lowercase hostname, so stalled OS lookups cannot saturate blocking threads
-/// while callers wrapped in `tokio::time::timeout` unwind immediately (Kotlin `#5386`).
-pub async fn resolve_hostname_to_ipv4(host: &str) -> Option<String> {
-    resolve_hostname_to_ipv4_with(host, in_flight_dns_lookups(), dns_semaphore(), |target| {
+/// Resolves `host` to all distinct routable IPv4 literals returned by OS DNS (preserving order)
+/// with bounded concurrency (`4`) and in-flight deduplication per lowercase hostname, so stalled
+/// OS lookups cannot saturate blocking threads while callers wrapped in `tokio::time::timeout`
+/// unwind immediately (Kotlin `#5386`).
+pub async fn resolve_hostname_to_ipv4s(host: &str) -> Vec<String> {
+    resolve_hostname_to_ipv4s_with(host, in_flight_dns_lookups(), dns_semaphore(), |target| {
         let Ok(addrs) = (target.as_str(), 0u16).to_socket_addrs() else {
-            return None;
+            return Vec::new();
         };
+        let mut unique = Vec::new();
         for addr in addrs {
-            if let IpAddr::V4(v4) = addr.ip()
-                && let Some(routable) = normalize_routable_ipv4(Some(&v4.to_string()))
+            let ip_str = addr.ip().to_string();
+            if let Some(routable) = normalize_routable_ipv4(Some(&ip_str))
+                && !unique.contains(&routable)
             {
-                return Some(routable);
+                unique.push(routable);
             }
         }
-        None
+        unique
     })
     .await
 }
 
-pub(crate) async fn resolve_hostname_to_ipv4_with<F>(
+pub(crate) async fn resolve_hostname_to_ipv4s_with<F>(
     host: &str,
     in_flight: &Arc<Mutex<InFlightDnsMap>>,
     semaphore: &Arc<Semaphore>,
     lookup_blocking: F,
-) -> Option<String>
+) -> Vec<String>
 where
-    F: FnOnce(String) -> Option<String> + Send + 'static,
+    F: FnOnce(String) -> Vec<String> + Send + 'static,
 {
     let key = host.to_ascii_lowercase();
     let mut rx = {
@@ -178,9 +181,8 @@ where
                 let resolved = match semaphore.acquire_owned().await {
                     Ok(_permit) => tokio::task::spawn_blocking(move || lookup_blocking(target))
                         .await
-                        .ok()
-                        .flatten(),
-                    Err(_) => None,
+                        .unwrap_or_default(),
+                    Err(_) => Vec::new(),
                 };
                 let _ = tx.send(Some(resolved));
                 let mut map = in_flight.lock().unwrap_or_else(|e| e.into_inner());
@@ -200,7 +202,7 @@ where
             return value;
         }
         if rx.changed().await.is_err() {
-            return None;
+            return Vec::new();
         }
     }
 }
@@ -337,7 +339,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_hostname_to_ipv4_coalesces_in_flight_lookups_and_unwinds_on_timeout() {
+    async fn resolve_hostname_to_ipv4s_coalesces_in_flight_lookups_and_unwinds_on_timeout() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
@@ -358,7 +360,7 @@ mod tests {
             tasks.push(tokio::spawn(async move {
                 tokio::time::timeout(
                     Duration::from_millis(40),
-                    resolve_hostname_to_ipv4_with(
+                    resolve_hostname_to_ipv4s_with(
                         "coalesce-test.local",
                         &in_flight,
                         &sem,
@@ -369,7 +371,7 @@ mod tests {
                                 .lock()
                                 .unwrap()
                                 .recv_timeout(Duration::from_secs(5));
-                            Some("10.20.0.20".into())
+                            vec!["10.20.0.20".into(), "192.168.1.20".into()]
                         },
                     ),
                 )
@@ -387,13 +389,13 @@ mod tests {
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
 
         let _ = release_tx.send(());
-        let after = resolve_hostname_to_ipv4_with("coalesce-test.local", &in_flight, &sem, |_| {
-            Some("10.20.0.21".into())
+        let after = resolve_hostname_to_ipv4s_with("coalesce-test.local", &in_flight, &sem, |_| {
+            vec!["10.20.0.21".into()]
         })
         .await;
-        assert!(matches!(
-            after.as_deref(),
-            Some("10.20.0.20" | "10.20.0.21")
-        ));
+        assert!(
+            after == vec!["10.20.0.20", "192.168.1.20"] || after == vec!["10.20.0.21"],
+            "unexpected resolved list: {after:?}"
+        );
     }
 }

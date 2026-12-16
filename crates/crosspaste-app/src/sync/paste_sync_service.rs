@@ -561,12 +561,16 @@ impl PasteSyncService {
             return Ok(());
         };
         let source_is_extension = source.platform.is_extension();
+        let source_observed_ip = manager.observed_remote_ip(&source.app_instance_id);
         let source_host_info = if source_is_extension {
             None
         } else {
-            resolve_relay_host_info(source, RELAY_HOSTNAME_RESOLVE_TIMEOUT, |h| async move {
-                crate::net::resolve_hostname_to_ipv4(&h).await
-            })
+            resolve_relay_host_info(
+                source,
+                source_observed_ip.as_deref(),
+                RELAY_HOSTNAME_RESOLVE_TIMEOUT,
+                |h| async move { crate::net::resolve_hostname_to_ipv4s(&h).await },
+            )
             .await
         };
         if !source_is_extension && source_host_info.is_none() {
@@ -590,14 +594,16 @@ impl PasteSyncService {
             .collect();
         let resolved_targets = futures_util::future::join_all(candidates.into_iter().map(|peer| {
             let source_host_info = source_host_info.as_ref();
+            let target_observed_ip = manager.observed_remote_ip(&peer.app_instance_id);
             async move {
                 let allowed = if source_is_extension || peer.platform.is_extension() {
                     true
                 } else {
                     let target_host_info = resolve_relay_host_info(
                         peer,
+                        target_observed_ip.as_deref(),
                         RELAY_HOSTNAME_RESOLVE_TIMEOUT,
-                        |h| async move { crate::net::resolve_hostname_to_ipv4(&h).await },
+                        |h| async move { crate::net::resolve_hostname_to_ipv4s(&h).await },
                     )
                     .await;
                     match (source_host_info, target_host_info) {
@@ -843,21 +849,41 @@ fn http_address(peer: &SyncRuntimeInfo) -> Option<HostAndPort> {
     Some(HostAndPort::new(host, port))
 }
 
+fn match_advertised_host_or_slash32(info: &SyncRuntimeInfo, ip: String) -> HostInfo {
+    if let Some(matched) = info
+        .host_info_list
+        .iter()
+        .find(|entry| entry.host_address == ip)
+    {
+        matched.clone()
+    } else {
+        HostInfo {
+            network_prefix_length: 32,
+            host_address: ip,
+            last_seen: 0,
+        }
+    }
+}
+
 /// Resolves the numeric [`HostInfo`] used for same-subnet clipboard relay filtering
 /// (Kotlin `SyncPasteTaskExecutor.resolveRelayHostInfo`, `#5386`).
 ///
-/// When a peer is connected via a manually-entered hostname, resolves that hostname to its active
-/// IPv4 address under `timeout` and pairs it with any matching advertised prefix so multi-homed
-/// peers are judged by their active link. Falls back to the single freshest advertised numeric IP
-/// if DNS fails or times out (avoiding a guess on multi-homed ambiguity).
+/// When a peer is connected via a manually-entered hostname:
+/// 1. Prefers the observed routable IPv4 socket address from the active connection, if available.
+/// 2. Otherwise resolves the hostname under `timeout` and uses the IPv4 only when DNS yields a
+///    single unambiguous routable IPv4 (multiple distinct IPv4 answers are treated as ambiguous
+///    so relay is never suppressed on a guessed subnet).
+/// 3. Falls back to the single freshest advertised numeric IP only when DNS fails or times out
+///    (avoiding a guess on multi-homed ambiguity).
 async fn resolve_relay_host_info<F, Fut>(
     info: &SyncRuntimeInfo,
+    observed_remote_ip: Option<&str>,
     timeout: Duration,
     resolve_hostname: F,
 ) -> Option<HostInfo>
 where
     F: FnOnce(String) -> Fut,
-    Fut: std::future::Future<Output = Option<String>>,
+    Fut: std::future::Future<Output = Vec<String>>,
 {
     let active_host = info
         .connect_host_address
@@ -885,21 +911,24 @@ where
         if !candidate.is_hostname() {
             return Some(candidate);
         }
-        if let Ok(Some(resolved_ip)) =
+        if let Some(observed_ip) = crate::net::normalize_routable_ipv4(observed_remote_ip) {
+            return Some(match_advertised_host_or_slash32(info, observed_ip));
+        }
+        if let Ok(resolved_ips) =
             tokio::time::timeout(timeout, resolve_hostname(host.to_owned())).await
         {
-            if let Some(matched) = info
-                .host_info_list
-                .iter()
-                .find(|entry| entry.host_address == resolved_ip)
-            {
-                return Some(matched.clone());
+            match resolved_ips.as_slice() {
+                [single_ip] => {
+                    return Some(match_advertised_host_or_slash32(info, single_ip.clone()));
+                }
+                [_, _, ..] => {
+                    // Multiple distinct IPv4 records without an observed socket IP: subnet
+                    // membership is ambiguous, so preserve the hostname entry and do not
+                    // suppress relay.
+                    return active;
+                }
+                [] => {}
             }
-            return Some(HostInfo {
-                network_prefix_length: 32,
-                host_address: resolved_ip,
-                last_seen: 0,
-            });
         }
     }
     let numeric_hosts: Vec<&HostInfo> = info
@@ -2292,34 +2321,67 @@ mod tests {
             modify_time: 0,
         };
 
-        // 1. Resolved IPv4 matches an advertised interface entry and adopts its /24 prefix.
-        let resolved = resolve_relay_host_info(&peer, Duration::from_millis(250), |_| async {
-            Some("192.168.1.20".into())
-        })
+        // 1. Observed connection IP wins over DNS and adopts the matching advertised prefix.
+        let observed = resolve_relay_host_info(
+            &peer,
+            Some("10.0.1.20"),
+            Duration::from_millis(250),
+            |_| async { panic!("DNS must not run when observed connection IP is available") },
+        )
         .await
         .unwrap();
+        assert_eq!(observed.host_address, "10.0.1.20");
+        assert_eq!(observed.network_prefix_length, 16);
+        assert!(observed.filter("10.0.2.99"));
+        assert!(!observed.filter("192.168.1.99"));
+
+        // 2. Single unambiguous resolved IPv4 matches an advertised interface entry and adopts its /24 prefix.
+        let resolved =
+            resolve_relay_host_info(&peer, None, Duration::from_millis(250), |_| async {
+                vec!["192.168.1.20".into()]
+            })
+            .await
+            .unwrap();
         assert_eq!(resolved.host_address, "192.168.1.20");
         assert_eq!(resolved.network_prefix_length, 24);
         assert!(resolved.filter("192.168.1.99"));
         assert!(!resolved.filter("10.0.1.99"));
 
-        // 2. DNS timeout on a multi-homed peer (two freshest numeric IPs tied at last_seen=90)
+        // 3. Multiple distinct DNS IPv4 records without an observed IP are treated as ambiguous
+        //    so relay to the first record's subnet is not suppressed (even if one advertised entry
+        //    has a fresher last_seen).
+        let mut fresher_peer = peer.clone();
+        fresher_peer.host_info_list[1].last_seen = 95;
+        let ambiguous_dns =
+            resolve_relay_host_info(&fresher_peer, None, Duration::from_millis(250), |_| async {
+                vec!["192.168.1.20".into(), "10.0.1.20".into()]
+            })
+            .await
+            .unwrap();
+        assert_eq!(ambiguous_dns.host_address, "nas.local");
+        assert!(!ambiguous_dns.filter("192.168.1.99"));
+        assert!(!ambiguous_dns.filter("10.0.1.99"));
+
+        // 4. DNS timeout on a multi-homed peer (two freshest numeric IPs tied at last_seen=90)
         //    must NOT guess one interface; falls back to the hostname entry so relay isn't wrongly suppressed.
-        let timed_out = resolve_relay_host_info(&peer, Duration::from_millis(20), |_| async {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            Some("192.168.1.20".into())
-        })
-        .await
-        .unwrap();
+        let timed_out =
+            resolve_relay_host_info(&peer, None, Duration::from_millis(20), |_| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                vec!["192.168.1.20".into()]
+            })
+            .await
+            .unwrap();
         assert_eq!(timed_out.host_address, "nas.local");
         assert!(!timed_out.filter("192.168.1.99"));
 
-        // 3. DNS failure with a single unambiguous freshest numeric IP falls back to it.
+        // 5. DNS failure with a single unambiguous freshest numeric IP falls back to it.
         peer.host_info_list[1].last_seen = 95;
         let single_fallback =
-            resolve_relay_host_info(&peer, Duration::from_millis(250), |_| async { None })
-                .await
-                .unwrap();
+            resolve_relay_host_info(&peer, None, Duration::from_millis(250), |_| async {
+                Vec::new()
+            })
+            .await
+            .unwrap();
         assert_eq!(single_fallback.host_address, "192.168.1.20");
         assert_eq!(single_fallback.network_prefix_length, 24);
     }

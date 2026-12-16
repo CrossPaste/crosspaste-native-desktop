@@ -9,7 +9,7 @@
 //!   and `AddDeviceDialog`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,7 +24,7 @@ use crosspaste_app::net::sync_api::VersionRelation;
 use crosspaste_app::net::{
     HostAndPort, MAX_HOSTNAME_LENGTH, is_valid_host as app_is_valid_host,
     is_valid_hostname as app_is_valid_hostname, is_valid_ip as app_is_valid_ip,
-    normalize_host as app_normalize_host, resolve_hostname_to_ipv4,
+    normalize_host as app_normalize_host, normalize_routable_ipv4, resolve_hostname_to_ipv4s,
 };
 use crosspaste_app::pairing::acceptance_window::{
     DEFAULT_WINDOW_DURATION_MILLIS, WindowOpenSource,
@@ -1277,9 +1277,9 @@ impl DevicesService {
             &local_device_id,
             move |target| {
                 let api = api.clone();
-                async move { api.sync_info(&target).await.ok() }
+                async move { api.sync_info_with_remote_addr(&target).await.ok() }
             },
-            |name| async move { resolve_hostname_to_ipv4(&name).await },
+            |name| async move { resolve_hostname_to_ipv4s(&name).await },
         ));
 
         match fetched {
@@ -1687,9 +1687,9 @@ fn pin_recovery(code: PairingV3ErrorCode) -> PairingV3Recovery {
     }
 }
 
-/// Fetches `/sync/syncInfo` for manual device add, with a resolved-IPv4 fallback for older peers
-/// (e.g. Kotlin `2.3.2.2845`) whose server only matches literal IPv4 `Host` headers and thus
-/// returns an empty `host_info_list` for hostname requests even when discovery is enabled.
+/// Fetches `/sync/syncInfo` for manual device add, with a connected/resolved-IPv4 fallback for
+/// older peers (e.g. Kotlin `2.3.2.2845`) whose server only matches literal IPv4 `Host` headers
+/// and thus returns an empty `host_info_list` for hostname requests even when discovery is enabled.
 /// Discovery-off peers still return an empty list on the IPv4 query, preserving the `#5000` guard.
 async fn fetch_manual_add_sync_info<FFetch, FetchFut, FResolve, ResolveFut>(
     dialed_host: &str,
@@ -1697,34 +1697,48 @@ async fn fetch_manual_add_sync_info<FFetch, FetchFut, FResolve, ResolveFut>(
     local_app_instance_id: &str,
     local_device_id: &str,
     fetch_sync_info: FFetch,
-    resolve_ipv4: FResolve,
+    resolve_ipv4s: FResolve,
 ) -> Option<SyncInfo>
 where
     FFetch: Fn(HostAndPort) -> FetchFut,
-    FetchFut: std::future::Future<Output = Option<SyncInfo>>,
+    FetchFut: std::future::Future<Output = Option<(SyncInfo, Option<SocketAddr>)>>,
     FResolve: FnOnce(String) -> ResolveFut,
-    ResolveFut: std::future::Future<Output = Option<String>>,
+    ResolveFut: std::future::Future<Output = Vec<String>>,
 {
-    let initial = fetch_sync_info(HostAndPort::new(dialed_host, dialed_port)).await?;
+    let (initial, remote_addr) =
+        fetch_sync_info(HostAndPort::new(dialed_host, dialed_port)).await?;
     if is_self_sync_info(local_app_instance_id, local_device_id, &initial) {
         return Some(initial);
     }
     if !initial.endpoint_info.host_info_list.is_empty() || app_is_valid_ip(dialed_host) {
         return Some(initial);
     }
-    let Some(resolved_ip) = resolve_ipv4(dialed_host.to_owned()).await else {
-        return Some(initial);
-    };
-    let Some(fallback) = fetch_sync_info(HostAndPort::new(resolved_ip, dialed_port)).await else {
-        return Some(initial);
-    };
-    if fallback.app_info.app_instance_id == initial.app_info.app_instance_id
-        && !fallback.endpoint_info.host_info_list.is_empty()
-    {
-        Some(fallback)
+
+    // Prefer the exact IPv4 socket address that answered the initial hostname request so
+    // multi-homed hostnames (e.g. unreachable LAN + reachable VPN) retry the reachable peer
+    // instead of guessing the first DNS record.
+    let connected_ip =
+        remote_addr.and_then(|addr| normalize_routable_ipv4(Some(&addr.ip().to_string())));
+    let candidates = if let Some(ip) = connected_ip {
+        vec![ip]
     } else {
-        Some(initial)
+        resolve_ipv4s(dialed_host.to_owned()).await
+    };
+
+    for candidate_ip in candidates.into_iter().take(4) {
+        let Some((fallback, _)) =
+            fetch_sync_info(HostAndPort::new(candidate_ip, dialed_port)).await
+        else {
+            continue;
+        };
+        if fallback.app_info.app_instance_id == initial.app_info.app_instance_id {
+            if !fallback.endpoint_info.host_info_list.is_empty() {
+                return Some(fallback);
+            }
+            return Some(initial);
+        }
     }
+    Some(initial)
 }
 
 /// When the user dialed a hostname, prepends it as a `/32` connect candidate so initial connect
@@ -2181,30 +2195,68 @@ mod tests {
             last_seen: 0,
         };
 
-        // Legacy peer returns empty host list for hostname, then populated list for resolved IPv4.
-        let result = fetch_manual_add_sync_info(
+        // 1. Legacy peer returns empty host list for hostname over the second (VPN) address while
+        //    the first DNS address (LAN) is unreachable: retry uses the connected remote_addr.
+        let vpn_advertised = HostInfo {
+            network_prefix_length: 24,
+            host_address: "100.64.0.20".into(),
+            last_seen: 0,
+        };
+        let connected_retry = fetch_manual_add_sync_info(
+            "dual-homed.local",
+            13129,
+            "local-id",
+            "local-dev",
+            |target| {
+                let response = match target.host.as_str() {
+                    "dual-homed.local" => Some((
+                        make_info("peer-1", vec![]),
+                        Some("100.64.0.20:13129".parse::<SocketAddr>().unwrap()),
+                    )),
+                    "192.168.1.99" => None, // Unreachable first DNS address
+                    "100.64.0.20" => Some((
+                        make_info("peer-1", vec![vpn_advertised.clone()]),
+                        Some("100.64.0.20:13129".parse::<SocketAddr>().unwrap()),
+                    )),
+                    _ => None,
+                };
+                async move { response }
+            },
+            |_| async { panic!("DNS must not override connected remote_addr") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            connected_retry.endpoint_info.host_info_list,
+            vec![vpn_advertised.clone()]
+        );
+
+        // 2. When remote_addr is absent (e.g. IPv6 socket), fallback iterates all resolved IPv4s
+        //    and reaches the second address when the first is unreachable.
+        let dns_fallback = fetch_manual_add_sync_info(
             "legacy.local",
             13129,
             "local-id",
             "local-dev",
             |target| {
-                let info = if target.host == "legacy.local" {
-                    make_info("peer-1", vec![])
-                } else {
-                    make_info("peer-1", vec![advertised.clone()])
+                let response = match target.host.as_str() {
+                    "legacy.local" => Some((make_info("peer-1", vec![]), None)),
+                    "192.168.1.99" => None,
+                    "192.168.1.20" => Some((make_info("peer-1", vec![advertised.clone()]), None)),
+                    _ => None,
                 };
-                async move { Some(info) }
+                async move { response }
             },
-            |_| async { Some("192.168.1.20".into()) },
+            |_| async { vec!["192.168.1.99".into(), "192.168.1.20".into()] },
         )
         .await
         .unwrap();
         assert_eq!(
-            result.endpoint_info.host_info_list,
+            dns_fallback.endpoint_info.host_info_list,
             vec![advertised.clone()]
         );
 
-        // Discovery-off peer still returns empty on resolved IPv4: guard preserved.
+        // 3. Discovery-off peer still returns empty on connected IPv4: guard preserved.
         let discovery_off = fetch_manual_add_sync_info(
             "private.local",
             13129,
@@ -2212,29 +2264,31 @@ mod tests {
             "local-dev",
             |_| {
                 let info = make_info("peer-2", vec![]);
-                async move { Some(info) }
+                let remote = Some("192.168.1.21:13129".parse::<SocketAddr>().unwrap());
+                async move { Some((info, remote)) }
             },
-            |_| async { Some("192.168.1.21".into()) },
+            |_| async { vec!["192.168.1.21".into()] },
         )
         .await
         .unwrap();
         assert!(discovery_off.endpoint_info.host_info_list.is_empty());
 
-        // Mismatched peer ID on fallback IP is ignored.
+        // 4. Mismatched peer ID on fallback IP is ignored.
         let mismatched = fetch_manual_add_sync_info(
             "stale.local",
             13129,
             "local-id",
             "local-dev",
             |target| {
+                let remote = Some("192.168.1.22:13129".parse::<SocketAddr>().unwrap());
                 let info = if target.host == "stale.local" {
                     make_info("peer-1", vec![])
                 } else {
                     make_info("other-peer", vec![advertised.clone()])
                 };
-                async move { Some(info) }
+                async move { Some((info, remote)) }
             },
-            |_| async { Some("192.168.1.22".into()) },
+            |_| async { vec!["192.168.1.22".into()] },
         )
         .await
         .unwrap();
