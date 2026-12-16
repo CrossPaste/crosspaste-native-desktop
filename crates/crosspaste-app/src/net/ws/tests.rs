@@ -1533,8 +1533,15 @@ async fn lifecycle_notices_reach_the_peer_over_its_session() {
     wait_until(|| client.sessions.is_connected("server") && server.sessions.is_connected("client"))
         .await;
 
+    let server_session_id = server.sessions.current_session_id("client").unwrap();
     for (kind, expected) in [
-        (message_type::NOTIFY_EXIT, PeerNotice::Exit("client".into())),
+        (
+            message_type::NOTIFY_EXIT,
+            PeerNotice::Exit {
+                peer: "client".into(),
+                session_id: server_session_id,
+            },
+        ),
         (
             message_type::NOTIFY_REMOVE,
             PeerNotice::Remove("client".into()),
@@ -1563,14 +1570,23 @@ async fn lifecycle_notices_beyond_the_queue_bound_are_dropped() {
     let sessions = WsSessionManager::default();
     let mut notices = sessions.take_notices().unwrap();
     for i in 0..65 {
-        sessions.notice(PeerNotice::Exit(format!("peer-{i}")));
+        sessions.notice(PeerNotice::Exit {
+            peer: format!("peer-{i}"),
+            session_id: i as u64,
+        });
     }
     let mut received = Vec::new();
     while let Ok(notice) = notices.try_recv() {
         received.push(notice);
     }
     assert_eq!(received.len(), 64);
-    assert_eq!(received[63], PeerNotice::Exit("peer-63".into()));
+    assert_eq!(
+        received[63],
+        PeerNotice::Exit {
+            peer: "peer-63".into(),
+            session_id: 63,
+        }
+    );
     // Draining makes room again.
     sessions.notice(PeerNotice::Remove("peer".into()));
     assert_eq!(notices.try_recv(), Ok(PeerNotice::Remove("peer".into())));
@@ -1878,6 +1894,7 @@ async fn simultaneous_opposite_direction_collision_tie_breaks_deterministically(
     assert!(inbound.register(
         SessionCapabilities::default(),
         inbound_tx,
+        Arc::new(SessionActivity::default()),
         SessionDirection::Inbound,
         "session-zzz".into(),
         true,
@@ -1888,6 +1905,7 @@ async fn simultaneous_opposite_direction_collision_tie_breaks_deterministically(
     assert!(!outbound.register(
         SessionCapabilities::default(),
         outbound_tx,
+        Arc::new(SessionActivity::default()),
         SessionDirection::Outbound,
         "session-aaa".into(),
         true,
@@ -1908,6 +1926,7 @@ async fn simultaneous_opposite_direction_collision_tie_breaks_deterministically(
     assert!(outbound_first.register(
         SessionCapabilities::default(),
         tx1,
+        Arc::new(SessionActivity::default()),
         SessionDirection::Outbound,
         "session-aaa".into(),
         true,
@@ -1919,6 +1938,7 @@ async fn simultaneous_opposite_direction_collision_tie_breaks_deterministically(
     assert!(inbound_second.register(
         SessionCapabilities::default(),
         tx2,
+        Arc::new(SessionActivity::default()),
         SessionDirection::Inbound,
         "session-zzz".into(),
         true,
@@ -1937,6 +1957,7 @@ async fn simultaneous_opposite_direction_collision_tie_breaks_deterministically(
     assert!(inbound_reconn.register(
         SessionCapabilities::default(),
         tx3,
+        Arc::new(SessionActivity::default()),
         SessionDirection::Inbound,
         "session-000".into(),
         true,
@@ -1955,6 +1976,7 @@ async fn simultaneous_opposite_direction_collision_tie_breaks_deterministically(
     assert!(post_window_out.register(
         SessionCapabilities::default(),
         tx4,
+        Arc::new(SessionActivity::default()),
         SessionDirection::Outbound,
         "session-aaa".into(),
         true,
@@ -2004,6 +2026,67 @@ async fn is_session_alive_probes_heartbeat_ack_and_closes_unresponsive_session()
     heartbeat_round_trip(&mut silent, &mut auth).await;
     assert!(server_ws.sessions.is_connected(client.id()));
 
+    assert!(
+        !server_ws
+            .sessions
+            .is_session_alive_with_timeout(client.id(), Duration::from_millis(120))
+            .await
+    );
+    wait_until(|| !server_ws.sessions.is_connected(client.id())).await;
+    server_ws.sessions.stop().await;
+}
+
+#[tokio::test]
+async fn is_session_alive_keeps_busy_session_streaming_chunks_when_heartbeat_ack_is_delayed() {
+    let client = Device::new("client");
+    let server = Device::new("server");
+    client.pair(&server);
+    let server_ws = connector(&server);
+    let listening = serve(ws_routing(server_ws.clone())).await;
+
+    let mut peer_socket = dial(
+        listening.port,
+        "appInstanceId=client&targetAppInstanceId=server&authVersion=1",
+    )
+    .await;
+    let mut auth = authenticate(&mut peer_socket, &connector(&client), server.id()).await;
+    heartbeat_round_trip(&mut peer_socket, &mut auth).await;
+    assert!(server_ws.sessions.is_connected(client.id()));
+
+    // Start streaming a 3-chunk envelope without answering the probe's HEARTBEAT_ACK within
+    // the 150ms probe window: active inbound chunk traffic proves the link is busy, not dead.
+    let probe_sessions = server_ws.sessions.clone();
+    let probe = tokio::spawn(async move {
+        probe_sessions
+            .is_session_alive_with_timeout("client", Duration::from_millis(150))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let mut chunked_hdr = WsEnvelopeHeader::new(message_type::PASTE_PUSH);
+    chunked_hdr.has_payload = true;
+    chunked_hdr.payload_chunk_count = 3;
+    let full_payload = b"chunk-1-chunk-2-chunk-3";
+    assert!(auth.sign(&mut chunked_hdr, full_payload));
+    peer_socket
+        .send(Message::Text(
+            serde_json::to_string(&chunked_hdr).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    peer_socket
+        .send(Message::Binary(Bytes::from_static(b"chunk-1-")))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    peer_socket
+        .send(Message::Binary(Bytes::from_static(b"chunk-2-")))
+        .await
+        .unwrap();
+
+    assert!(probe.await.unwrap());
+    assert!(server_ws.sessions.is_connected(client.id()));
+
+    // Once the peer stops streaming and stays completely silent, the next probe closes it.
     assert!(
         !server_ws
             .sessions

@@ -1,6 +1,7 @@
 //! Tracks pending handshakes and the current authenticated connection per peer.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,11 +36,37 @@ pub struct WsSessionManager {
     on_opened_listeners: Mutex<Vec<OpenedListener>>,
 }
 
+/// Tracks authenticated inbound frames and outgoing data-transfer progress on a live session
+/// so heartbeat liveness probes can distinguish a busy link from a stalled/dead socket.
+#[derive(Default)]
+pub(super) struct SessionActivity {
+    inbound_frames: AtomicU64,
+    outbound_transfer_chunks: AtomicU64,
+}
+
+impl SessionActivity {
+    pub(super) fn record_inbound(&self) {
+        self.inbound_frames.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn record_outbound_transfer(&self) {
+        self.outbound_transfer_chunks
+            .fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn snapshot(&self) -> (u64, u64) {
+        (
+            self.inbound_frames.load(Ordering::Acquire),
+            self.outbound_transfer_chunks.load(Ordering::Acquire),
+        )
+    }
+}
+
 /// A device lifecycle message an authenticated peer sent over its session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerNotice {
-    /// `notify_exit`: the peer is going offline.
-    Exit(String),
+    /// `notify_exit`: the peer is going offline on `session_id`.
+    Exit { peer: String, session_id: u64 },
     /// `notify_remove`: the peer removed this device.
     Remove(String),
 }
@@ -75,6 +102,7 @@ pub(super) struct Session {
     pub(super) id: u64,
     pub(super) capabilities: SessionCapabilities,
     pub(super) outgoing: mpsc::Sender<OutgoingPaste>,
+    pub(super) activity: Arc<SessionActivity>,
     direction: SessionDirection,
     handshake_session_id: String,
     registered_at: Instant,
@@ -337,10 +365,15 @@ pub(super) struct Connection {
 }
 
 impl Connection {
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
     pub(super) fn register(
         &self,
         capabilities: SessionCapabilities,
         outgoing: mpsc::Sender<OutgoingPaste>,
+        activity: Arc<SessionActivity>,
         direction: SessionDirection,
         handshake_session_id: String,
         replace_existing: bool,
@@ -378,6 +411,7 @@ impl Connection {
                 id: self.id,
                 capabilities,
                 outgoing,
+                activity,
                 direction,
                 handshake_session_id,
                 registered_at: now,

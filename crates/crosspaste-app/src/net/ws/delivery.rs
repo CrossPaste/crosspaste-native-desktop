@@ -169,7 +169,8 @@ impl WsSessionManager {
         if !session.capabilities.heartbeat_ack {
             return true;
         }
-        let alive = self
+        let activity_before = session.activity.snapshot();
+        match self
             .send_session_request(
                 &session,
                 message_type::HEARTBEAT,
@@ -178,11 +179,27 @@ impl WsSessionManager {
                 deadline,
             )
             .await
-            .is_ok();
-        if !alive {
-            self.close_session_if_id(peer, session.id);
+        {
+            Ok(_) => true,
+            Err(ClientApiError::RequestTimeout) => {
+                if self.current_session_id(peer) == Some(session.id)
+                    && session.activity.snapshot() != activity_before
+                {
+                    tracing::debug!(
+                        peer,
+                        session_id = session.id,
+                        "WebSocket heartbeat probe timed out while session showed active traffic; keeping session"
+                    );
+                    return true;
+                }
+                self.close_session_if_id(peer, session.id);
+                false
+            }
+            Err(_) => {
+                self.close_session_if_id(peer, session.id);
+                false
+            }
         }
-        alive
     }
 
     /// Kotlin `wsSessionManager.request`: a correlated message whose answer is a `reply`
@@ -293,6 +310,7 @@ impl PendingRequests {
         if !auth.sign(&mut command.header, &command.payload) {
             return Err(super::WsError::Policy("WebSocket sequence exhausted"));
         }
+        let is_data_transfer = command.header.kind != message_type::HEARTBEAT;
         let writer = EnvelopeWriter::new(command.header, command.payload, command.mode)?;
         // Track before writing the last frame. A full-duplex peer can answer as soon
         // as the transport accepts it.
@@ -302,7 +320,11 @@ impl PendingRequests {
         } else {
             Some(command.response)
         };
-        Ok(Some(SendingPaste { writer, response }))
+        Ok(Some(SendingPaste {
+            writer,
+            response,
+            is_data_transfer,
+        }))
     }
 
     pub(super) fn sent(&mut self, batch: SendingPaste) {
@@ -334,9 +356,14 @@ impl PendingRequests {
 pub(super) struct SendingPaste {
     writer: EnvelopeWriter,
     response: Option<Reply>,
+    is_data_transfer: bool,
 }
 
 impl SendingPaste {
+    pub(super) fn is_data_transfer(&self) -> bool {
+        self.is_data_transfer
+    }
+
     pub(super) async fn send_next(&mut self, socket: &mut impl Socket) -> super::Result<bool> {
         self.writer.send_next(socket).await
     }

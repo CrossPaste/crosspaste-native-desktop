@@ -571,15 +571,27 @@ impl SyncResolver {
                 self.cancel_ws_fallback(&info.app_instance_id);
                 self.sync_device_manager.notify_exit(&info).await;
             }
-            SyncEvent::MarkExit { .. } => {
+            SyncEvent::MarkExit { ws_session_id, .. } => {
+                let current_session = self.ws_sessions().current_session_id(&info.app_instance_id);
+                if let Some(exited_id) = *ws_session_id
+                    && current_session.is_some_and(|current_id| current_id != exited_id)
+                {
+                    tracing::debug!(
+                        peer = %info.app_instance_id,
+                        exited_session_id = exited_id,
+                        current_session_id = ?current_session,
+                        "Ignoring stale MarkExit from replaced WebSocket session"
+                    );
+                    return Ok(());
+                }
                 // No heartbeat will come to clear this entry, so a graceful exit leaves
                 // nothing behind and a reconnect advertises again.
                 self.cancel_ws_fallback(&info.app_instance_id);
-                if let Some(session_id) =
-                    self.ws_sessions().current_session_id(&info.app_instance_id)
+                if let Some(exited_id) = *ws_session_id
+                    && current_session == Some(exited_id)
                 {
                     crate::pairing::lock(&self.exited_ws_sessions)
-                        .insert(info.app_instance_id.clone(), session_id);
+                        .insert(info.app_instance_id.clone(), exited_id);
                 }
                 self.forget_advertised(&info.app_instance_id);
                 self.sync_device_manager.mark_exit(&info)?;
@@ -1070,6 +1082,20 @@ impl SyncResolver {
                     return;
                 };
                 if latest_info.connect_state != sync_state::CONNECTED {
+                    return;
+                }
+                let latest_address = latest_info
+                    .connect_host_address
+                    .as_deref()
+                    .zip(u16::try_from(latest_info.port).ok().filter(|&p| p > 0))
+                    .map(|(host, port)| HostAndPort::new(host, port));
+                if latest_address.as_ref() != Some(&dial_address) {
+                    tracing::debug!(
+                        peer = %peer_owned,
+                        scheduled = %dial_address,
+                        current = ?latest_address,
+                        "WebSocket: skipping stale grace-period dial because peer endpoint changed"
+                    );
                     return;
                 }
                 if !is_still_latest()
@@ -2851,6 +2877,7 @@ mod tests {
         resolver
             .emit_event(SyncEvent::MarkExit {
                 sync_runtime_info: local.stored(peer.id()),
+                ws_session_id: None,
             })
             .await;
         assert!(resolver.pending_ws_fallback_address(peer.id()).is_none());
@@ -2937,5 +2964,169 @@ mod tests {
 
         peer_ws_1.sessions().stop().await;
         peer_ws_2.sessions().stop().await;
+    }
+
+    #[tokio::test]
+    async fn stale_mark_exit_from_replaced_session_does_not_block_new_session_recovery() {
+        let responder = Device::new("responder");
+        let initiator = Device::new("initiator");
+        responder.pair(&initiator);
+
+        let responder_ws = WsClientConnector::new(
+            responder.app_info.clone(),
+            responder.secure_store.clone(),
+            Arc::default(),
+        );
+        let responder_server = responder
+            .serve_routes(
+                responder.sync_manager(),
+                crate::net::ws::ws_routing(responder_ws.clone()),
+            )
+            .await;
+
+        let init_ws_old = WsClientConnector::new(
+            initiator.app_info.clone(),
+            initiator.secure_store.clone(),
+            Arc::default(),
+        );
+        init_ws_old.connect_now(
+            responder.id(),
+            HostAndPort::new(LOOPBACK, responder_server.port),
+        );
+        crate::sync::test_support::wait_until(|| {
+            responder_ws.sessions().is_connected(initiator.id())
+        })
+        .await;
+        let old_session_id = responder_ws
+            .sessions()
+            .current_session_id(initiator.id())
+            .unwrap();
+
+        // Peer reconnects with a fresh session before the queued MarkExit from `old_session_id`
+        // reaches the resolver.
+        let init_ws_new = WsClientConnector::new(
+            initiator.app_info.clone(),
+            initiator.secure_store.clone(),
+            Arc::default(),
+        );
+        init_ws_new.connect_now(
+            responder.id(),
+            HostAndPort::new(LOOPBACK, responder_server.port),
+        );
+        crate::sync::test_support::wait_until(|| {
+            responder_ws
+                .sessions()
+                .current_session_id(initiator.id())
+                .is_some_and(|id| id != old_session_id)
+        })
+        .await;
+
+        let dead_port = closed_port().await;
+        responder.know(
+            &initiator,
+            dead_port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        let resolver = responder.resolver_with_websocket(responder_ws.clone());
+
+        // Stale MarkExit referencing old_session_id must be ignored and must not disconnect or
+        // mark the new session as exited.
+        resolver
+            .emit_event(SyncEvent::MarkExit {
+                sync_runtime_info: responder.stored(initiator.id()),
+                ws_session_id: Some(old_session_id),
+            })
+            .await;
+        assert_eq!(
+            responder.stored(initiator.id()).connect_state,
+            sync_state::CONNECTED
+        );
+
+        // Even if the peer record is DISCONNECTED with an unreachable HTTP port, the new
+        // session remains eligible for inbound WS reverse-channel recovery.
+        responder.know(
+            &initiator,
+            dead_port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::DISCONNECTED,
+            Some(LOOPBACK),
+        );
+        let cb = Callback::new();
+        assert_eq!(
+            resolver
+                .resolve(&responder.stored(initiator.id()), &cb.manual())
+                .await
+                .unwrap(),
+            sync_state::CONNECTED
+        );
+        assert_eq!(cb.version_relation(), VersionRelation::EqualTo);
+
+        init_ws_old.sessions().stop().await;
+        init_ws_new.sessions().stop().await;
+        responder_ws.sessions().stop().await;
+    }
+
+    #[tokio::test]
+    async fn grace_period_dial_skips_stale_address_when_db_endpoint_changed() {
+        let local = Device::new("z-local");
+        let peer = Device::new("a-peer");
+        local.pair(&peer);
+
+        let peer_ws_old = WsClientConnector::new(
+            peer.app_info.clone(),
+            peer.secure_store.clone(),
+            Arc::default(),
+        );
+        let peer_server_old = peer
+            .serve_routes(
+                peer.sync_manager(),
+                crate::net::ws::ws_routing(peer_ws_old.clone()),
+            )
+            .await;
+        let new_port = closed_port().await;
+
+        let local_ws = WsClientConnector::new(
+            local.app_info.clone(),
+            local.secure_store.clone(),
+            Arc::default(),
+        );
+        let resolver = local
+            .resolver_with_websocket(local_ws.clone())
+            .with_ws_fallback_grace(Duration::from_millis(80));
+
+        local.know(
+            &peer,
+            peer_server_old.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        resolver.attempt_websocket_upgrade(&local.stored(peer.id()), LOOPBACK);
+        assert_eq!(
+            resolver.pending_ws_fallback_address(peer.id()),
+            Some(HostAndPort::new(LOOPBACK, peer_server_old.port))
+        );
+
+        // Simulate DB endpoint updating to a new port before the resolver re-verifies and
+        // installs a replacement fallback timer.
+        local.know(
+            &peer,
+            new_port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+
+        // Wait past the grace window: the stale timer must observe the DB endpoint mismatch and
+        // skip dialing peer_server_old.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!peer_ws_old.sessions().is_connected(local.id()));
+        assert!(!local_ws.sessions().is_connected(peer.id()));
+        assert_eq!(resolver.pending_ws_fallback_address(peer.id()), None);
+
+        peer_ws_old.sessions().stop().await;
+        local_ws.sessions().stop().await;
     }
 }
