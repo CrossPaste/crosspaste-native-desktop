@@ -145,7 +145,7 @@ public enum DisplayTextBounds {
         maxChars: Int = Int(limits.urlEllipsisMaxInputChars)
     ) -> String {
         let strippedSlice: Substring
-        if let range = url.range(of: "://") {
+        if let range = url.range(of: "://", options: .literal) {
             strippedSlice = url[range.upperBound...]
         } else {
             strippedSlice = url[...]
@@ -187,13 +187,15 @@ public enum DisplayTextBounds {
 
         if let cutoff {
             let prefix = String(scalars[..<cutoff])
-            let sanitized = hasNul ? prefix.replacingOccurrences(of: "\0", with: "\u{FFFD}") : prefix
+            let sanitized = hasNul
+                ? prefix.replacingOccurrences(of: "\0", with: "\u{FFFD}", options: .literal)
+                : prefix
             return UiBoundedDisplayText(text: sanitized + "…", wasTruncated: true)
         }
         let full = originalText ?? String(scalars)
         if hasNul {
             return UiBoundedDisplayText(
-                text: full.replacingOccurrences(of: "\0", with: "\u{FFFD}"),
+                text: full.replacingOccurrences(of: "\0", with: "\u{FFFD}", options: .literal),
                 wasTruncated: false
             )
         }
@@ -230,7 +232,9 @@ public enum DisplayTextBounds {
 
         if !exceedsLimit {
             let full = originalText ?? String(scalars)
-            return hasNulInPrefix ? full.replacingOccurrences(of: "\0", with: "\u{FFFD}") : full
+            return hasNulInPrefix
+                ? full.replacingOccurrences(of: "\0", with: "\u{FFFD}", options: .literal)
+                : full
         }
 
         let available = maxChars - 1 // 1 scalar for '…'
@@ -251,8 +255,8 @@ public enum DisplayTextBounds {
         let headStr = String(scalars[..<headEnd])
         let tailStr = tailLen > 0 ? String(scalars[tailStart...]) : ""
         let combined = headStr + "…" + tailStr
-        return combined.contains("\0")
-            ? combined.replacingOccurrences(of: "\0", with: "\u{FFFD}")
+        return combined.unicodeScalars.contains("\0")
+            ? combined.replacingOccurrences(of: "\0", with: "\u{FFFD}", options: .literal)
             : combined
     }
 }
