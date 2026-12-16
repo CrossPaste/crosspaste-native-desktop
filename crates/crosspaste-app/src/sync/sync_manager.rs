@@ -293,6 +293,7 @@ impl SyncManager {
 
     /// Stops the event loop, the device-list watcher, and every handler.
     pub fn stop(&self) {
+        self.sync_resolver.cancel_all_ws_fallbacks();
         let mut tasks = lock(&self.tasks);
         if !self.started.swap(false, Ordering::SeqCst) {
             return;

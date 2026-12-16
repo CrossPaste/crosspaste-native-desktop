@@ -2,12 +2,27 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
+use tokio::time::Instant;
 
 use crate::pairing::lock;
 
 use super::delivery::{OutgoingPaste, SessionCapabilities};
+
+/// Window during which simultaneous opposite-direction handshakes for the same peer are
+/// resolved deterministically by comparing handshake `session_id`s (Kotlin `#5388`).
+pub(super) const SIMULTANEOUS_HANDSHAKE_WINDOW: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionDirection {
+    Inbound,
+    Outbound,
+}
+
+type PauseListener = Box<dyn Fn() -> bool + Send + Sync>;
+type OpenedListener = Box<dyn Fn(&str) -> bool + Send + Sync>;
 
 pub struct WsSessionManager {
     state: Mutex<State>,
@@ -16,6 +31,8 @@ pub struct WsSessionManager {
     probe_tx: watch::Sender<u64>,
     notices: mpsc::Sender<PeerNotice>,
     notice_receiver: Mutex<Option<mpsc::Receiver<PeerNotice>>>,
+    on_paused_listeners: Mutex<Vec<PauseListener>>,
+    on_opened_listeners: Mutex<Vec<OpenedListener>>,
 }
 
 /// A device lifecycle message an authenticated peer sent over its session.
@@ -47,15 +64,20 @@ impl Default for WsSessionManager {
             probe_tx,
             notices,
             notice_receiver: Mutex::new(Some(notice_receiver)),
+            on_paused_listeners: Mutex::default(),
+            on_opened_listeners: Mutex::default(),
         }
     }
 }
 
 #[derive(Clone)]
 pub(super) struct Session {
-    id: u64,
+    pub(super) id: u64,
     pub(super) capabilities: SessionCapabilities,
     pub(super) outgoing: mpsc::Sender<OutgoingPaste>,
+    direction: SessionDirection,
+    handshake_session_id: String,
+    registered_at: Instant,
 }
 
 #[derive(Default)]
@@ -69,6 +91,34 @@ struct State {
 }
 
 impl WsSessionManager {
+    /// Registers a listener invoked synchronously when the manager pauses or stops.
+    /// Return `false` from the callback once its target has been dropped so it is pruned.
+    pub(crate) fn add_on_paused_listener(
+        &self,
+        listener: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        lock(&self.on_paused_listeners).push(Box::new(listener));
+    }
+
+    /// Registers a listener invoked synchronously when an authenticated session opens for a peer.
+    /// Return `false` from the callback once its target has been dropped so it is pruned.
+    pub(crate) fn add_on_session_opened_listener(
+        &self,
+        listener: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) {
+        lock(&self.on_opened_listeners).push(Box::new(listener));
+    }
+
+    fn notify_paused(&self) {
+        let mut listeners = lock(&self.on_paused_listeners);
+        listeners.retain(|listener| listener());
+    }
+
+    fn notify_opened(&self, peer: &str) {
+        let mut listeners = lock(&self.on_opened_listeners);
+        listeners.retain(|listener| listener(peer));
+    }
+
     /// Whether new handshakes and session registrations are currently accepted.
     pub fn is_accepting_sessions(&self) -> bool {
         let state = lock(&self.state);
@@ -121,6 +171,7 @@ impl WsSessionManager {
                 let _ = stop.send(());
             }
         }
+        self.notify_paused();
         loop {
             let finished = self.finished.notified();
             if lock(&self.state).connections.is_empty() {
@@ -146,6 +197,7 @@ impl WsSessionManager {
                 let _ = stop.send(());
             }
         }
+        self.notify_paused();
         loop {
             let finished = self.finished.notified();
             if lock(&self.state).connections.is_empty() {
@@ -157,6 +209,15 @@ impl WsSessionManager {
 
     pub fn is_connected(&self, peer: &str) -> bool {
         lock(&self.state).current.contains_key(peer)
+    }
+
+    /// Returns a monotonic local identifier for the peer's currently active session, if any.
+    /// Changes whenever the session drops or is replaced.
+    pub fn current_session_id(&self, peer: &str) -> Option<u64> {
+        lock(&self.state)
+            .current
+            .get(peer)
+            .map(|session| session.id)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<SessionChange> {
@@ -188,6 +249,26 @@ impl WsSessionManager {
         lock(&self.state).current.get(peer).cloned()
     }
 
+    pub(super) fn close_session_if_id(&self, peer: &str, session_id: u64) {
+        let mut state = lock(&self.state);
+        let matches = state
+            .current
+            .get(peer)
+            .is_some_and(|session| session.id == session_id);
+        if !matches {
+            return;
+        }
+        state.current.remove(peer);
+        if let Some(stop) = state
+            .connections
+            .get_mut(&session_id)
+            .and_then(Option::take)
+        {
+            let _ = stop.send(());
+        }
+        let _ = self.changes.send(SessionChange::Closed(peer.to_owned()));
+    }
+
     pub fn close_peer(&self, peer: &str) {
         let mut state = lock(&self.state);
         let current = state.current.remove(peer);
@@ -210,6 +291,43 @@ impl WsSessionManager {
         let state = lock(&self.state);
         (state.connections.len(), state.outbound.len())
     }
+
+    #[cfg(test)]
+    pub(super) fn current_handshake_session_id(&self, peer: &str) -> Option<String> {
+        lock(&self.state)
+            .current
+            .get(peer)
+            .map(|session| session.handshake_session_id.clone())
+    }
+}
+
+/// Deterministic tie-breaker for simultaneous opposite-direction handshakes (e.g. when a
+/// non-preferred peer's grace-period fallback crosses the preferred initiator's handshake).
+/// Both sides observe identical handshake `session_id`s on both connections, so keeping the
+/// lexicographically larger ID guarantees both peers retain the same socket instead of each
+/// closing the one the other kept. Same-direction reconnects and stale sessions outside
+/// [`SIMULTANEOUS_HANDSHAKE_WINDOW`] always replace cleanly.
+fn should_prefer_existing_on_collision(
+    state: &State,
+    existing: &Session,
+    incoming_direction: SessionDirection,
+    incoming_handshake_session_id: &str,
+    now: Instant,
+) -> bool {
+    if !state
+        .connections
+        .get(&existing.id)
+        .is_some_and(Option::is_some)
+    {
+        return false;
+    }
+    if existing.direction == incoming_direction {
+        return false;
+    }
+    if now.saturating_duration_since(existing.registered_at) > SIMULTANEOUS_HANDSHAKE_WINDOW {
+        return false;
+    }
+    existing.handshake_session_id.as_str() > incoming_handshake_session_id
 }
 
 pub(super) struct Connection {
@@ -223,30 +341,58 @@ impl Connection {
         &self,
         capabilities: SessionCapabilities,
         outgoing: mpsc::Sender<OutgoingPaste>,
+        direction: SessionDirection,
+        handshake_session_id: String,
         replace_existing: bool,
     ) -> bool {
-        let mut state = lock(&self.sessions.state);
-        if state.stopped
-            || state.paused
-            || !state.connections.get(&self.id).is_some_and(Option::is_some)
-            || (!replace_existing && state.current.contains_key(&self.peer))
         {
-            return false;
+            let mut state = lock(&self.sessions.state);
+            if state.stopped
+                || state.paused
+                || !state.connections.get(&self.id).is_some_and(Option::is_some)
+            {
+                return false;
+            }
+            let now = Instant::now();
+            if let Some(current) = state.current.get(&self.peer) {
+                if !replace_existing {
+                    return false;
+                }
+                if should_prefer_existing_on_collision(
+                    &state,
+                    current,
+                    direction,
+                    &handshake_session_id,
+                    now,
+                ) {
+                    tracing::info!(
+                        peer = %self.peer,
+                        existing_session_id = %current.handshake_session_id,
+                        incoming_session_id = %handshake_session_id,
+                        "Rejected duplicate concurrent WebSocket session registration"
+                    );
+                    return false;
+                }
+            }
+            let session = Session {
+                id: self.id,
+                capabilities,
+                outgoing,
+                direction,
+                handshake_session_id,
+                registered_at: now,
+            };
+            if let Some(old) = state.current.insert(self.peer.clone(), session)
+                && let Some(stop) = state.connections.get_mut(&old.id).and_then(Option::take)
+            {
+                let _ = stop.send(());
+            }
+            let _ = self
+                .sessions
+                .changes
+                .send(SessionChange::Opened(self.peer.clone()));
         }
-        let session = Session {
-            id: self.id,
-            capabilities,
-            outgoing,
-        };
-        if let Some(old) = state.current.insert(self.peer.clone(), session)
-            && let Some(stop) = state.connections.get_mut(&old.id).and_then(Option::take)
-        {
-            let _ = stop.send(());
-        }
-        let _ = self
-            .sessions
-            .changes
-            .send(SessionChange::Opened(self.peer.clone()));
+        self.sessions.notify_opened(&self.peer);
         true
     }
 }
