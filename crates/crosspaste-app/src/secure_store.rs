@@ -68,6 +68,40 @@ pub fn load_or_create_tls_identity(
     )
 }
 
+fn acquire_identity_lock(path: &Path) -> io::Result<fs::File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("failed to create the parent of {}: {e}", path.display()),
+            )
+        })?;
+    }
+    let mut lock_name = path.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    let lock_path = PathBuf::from(lock_name);
+    let mut options = fs::OpenOptions::new();
+    options.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&lock_path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("failed to open lock file {}: {e}", lock_path.display()),
+        )
+    })?;
+    file.lock().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("failed to lock {}: {e}", lock_path.display()),
+        )
+    })?;
+    Ok(file)
+}
+
 fn load_or_create_protected<T, E: std::fmt::Display>(
     persist: &OneFilePersist,
     protector: &dyn Protector,
@@ -76,14 +110,19 @@ fn load_or_create_protected<T, E: std::fmt::Display>(
     generate: impl FnOnce() -> T,
     encode: impl FnOnce(&T) -> Zeroizing<Vec<u8>>,
 ) -> io::Result<T> {
+    // Serialize load/quarantine/create across processes (for example, the long-lived service
+    // starting concurrently with lock-free CLI commands `pair` / `send-file`). Keep the lock
+    // file in place across unlocks to avoid inode-unlink races.
+    let _lock = acquire_identity_lock(persist.path())?;
+
     if persist.exists() {
         tracing::info!("Found {label} encrypt file");
-        let data = fs::read(persist.path()).map_err(|e| {
+        let data = Zeroizing::new(fs::read(persist.path()).map_err(|e| {
             io::Error::new(
                 e.kind(),
                 format!("failed to read {}: {e}", persist.path().display()),
             )
-        })?;
+        })?);
         match protector.unprotect(&data)? {
             Some(plain) => {
                 let plain = Zeroizing::new(plain);
@@ -104,7 +143,8 @@ fn load_or_create_protected<T, E: std::fmt::Display>(
     tracing::info!("Generate {label}");
     let value = generate();
     let encoded = encode(&value);
-    persist.save_private_bytes(&protector.protect(&encoded)?)?;
+    let protected = Zeroizing::new(protector.protect(&encoded)?);
+    persist.save_private_bytes(&protected)?;
     Ok(value)
 }
 
@@ -394,6 +434,58 @@ mod tests {
         );
         let reloaded = load_or_create_tls_identity(&persist, &PlainProtector).unwrap();
         assert_eq!(reloaded.spki_sha256(), fresh.spki_sha256());
+    }
+
+    #[test]
+    fn concurrent_tls_identity_initialization_converges_on_one_fingerprint() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        struct SlowPlainProtector {
+            protect_calls: Arc<AtomicUsize>,
+        }
+
+        impl Protector for SlowPlainProtector {
+            fn unprotect(&self, data: &[u8]) -> io::Result<Option<Vec<u8>>> {
+                Ok(Some(data.to_vec()))
+            }
+
+            fn protect(&self, data: &[u8]) -> io::Result<Vec<u8>> {
+                self.protect_calls.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(data.to_vec())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let workers = 4;
+        let barrier = Arc::new(Barrier::new(workers));
+        let protect_calls = Arc::new(AtomicUsize::new(0));
+
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let path = dir.path().to_path_buf();
+                let barrier = barrier.clone();
+                let protect_calls = protect_calls.clone();
+                std::thread::spawn(move || {
+                    let persist = tls_persist(&path);
+                    let protector = SlowPlainProtector { protect_calls };
+                    barrier.wait();
+                    load_or_create_tls_identity(&persist, &protector).unwrap()
+                })
+            })
+            .collect();
+
+        let identities: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let persisted =
+            load_or_create_tls_identity(&tls_persist(dir.path()), &PlainProtector).unwrap();
+
+        assert_eq!(protect_calls.load(Ordering::SeqCst), 1);
+        for identity in &identities {
+            assert_eq!(identity.spki_sha256(), persisted.spki_sha256());
+            assert_eq!(identity.certificate_der(), persisted.certificate_der());
+        }
     }
 
     #[test]
