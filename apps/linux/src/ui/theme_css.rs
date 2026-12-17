@@ -253,6 +253,11 @@ window.cp-search-window {{
     border-radius: 0;
 }}
 
+window.cp-search-window.cp-search-window-composited {{
+    background-color: transparent;
+    background-image: none;
+}}
+
 .cp-search-root {{
     background-color: {general_bg};
     color: {on_surface};
@@ -3888,11 +3893,15 @@ mod tests {
         assert!(tall_css.contains(".cp-card-header-title {\n    font-size: 20.24px;"));
         assert!(tall_css.contains(".cp-card-header-time {\n    font-size: 16.19px;"));
         assert!(tall_css.contains("min-height: 32px;\n    font-size: 20.24px;"));
-        // GTK4 translateY() only accepts CSS length units (not percentage).
+        // GTK4 translateY() only accepts CSS length units (not percentage), and composited
+        // windows keep the outer window transparent so the background slides in with .cp-search-root.
         assert!(default_css.contains("transform: translateY(332px);"));
         assert!(default_css.contains("transform: translateY(0px);"));
         assert!(tall_css.contains("transform: translateY(420px);"));
         assert!(!default_css.contains("translateY(100%)"));
+        assert!(default_css.contains(
+            "window.cp-search-window.cp-search-window-composited {\n    background-color: transparent;\n    background-image: none;\n}"
+        ));
     }
 
     #[test]

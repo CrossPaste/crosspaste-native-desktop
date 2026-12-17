@@ -553,6 +553,17 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
     app.run_with_args(raw_args)
 }
 
+fn sync_composited_window_class(window: &gtk4::ApplicationWindow) -> bool {
+    let display = window.display();
+    let supports_transparent = display.is_composited() && display.is_rgba();
+    if supports_transparent {
+        window.add_css_class("cp-search-window-composited");
+    } else {
+        window.remove_css_class("cp-search-window-composited");
+    }
+    supports_transparent
+}
+
 struct ShellController {
     app: gtk4::Application,
     window: gtk4::ApplicationWindow,
@@ -657,6 +668,7 @@ impl ShellController {
             .resizable(false)
             .build();
         window.add_css_class("cp-search-window");
+        sync_composited_window_class(&window);
         let layer_shell_active = wayland_layer_shell::configure_bottom_docked_search_window(
             &window,
             capabilities.display_server,
@@ -1472,6 +1484,7 @@ impl ShellController {
 
     fn present(self: &Rc<Self>) {
         let was_visible = self.window.is_visible();
+        let supports_transparent = sync_composited_window_class(&self.window);
         self.capture_prev_target_window();
         self.apply_window_size();
         self.set_window_visible(true);
@@ -1487,7 +1500,7 @@ impl ShellController {
                 });
             let system_animations =
                 gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
-            if !was_visible && enable_animation && system_animations {
+            if !was_visible && supports_transparent && enable_animation && system_animations {
                 root.add_css_class("cp-search-slide-in");
             }
         }
