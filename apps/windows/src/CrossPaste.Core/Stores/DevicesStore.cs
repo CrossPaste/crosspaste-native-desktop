@@ -129,8 +129,17 @@ public static class DevicesInputValidation
     public static string FormatIpInput(string? raw) =>
         string.IsNullOrEmpty(raw) ? string.Empty : CrosspasteFfiMethods.FormatIpInput(raw);
 
+    public static string SanitizeHostInput(string? raw) =>
+        string.IsNullOrEmpty(raw) ? string.Empty : CrosspasteFfiMethods.SanitizeHostInput(raw);
+
     public static bool IsValidIpv4(string? raw) =>
         !string.IsNullOrWhiteSpace(raw) && CrosspasteFfiMethods.IsValidIpv4(raw);
+
+    public static bool IsValidHostname(string? raw) =>
+        !string.IsNullOrWhiteSpace(raw) && CrosspasteFfiMethods.IsValidHostname(raw);
+
+    public static bool IsValidHost(string? raw) =>
+        !string.IsNullOrWhiteSpace(raw) && CrosspasteFfiMethods.IsValidHost(raw);
 
     /// <summary>
     /// Filters non-digit characters and limits length to 5 digits without rewriting out-of-range
@@ -144,6 +153,33 @@ public static class DevicesInputValidation
 
     public static string SanitizePinInput(string? raw) =>
         string.IsNullOrEmpty(raw) ? string.Empty : CrosspasteFfiMethods.SanitizePinInput(raw);
+}
+
+/// <summary>
+/// One-shot gate for auto-confirming a verification dialog the first time all 6 digits are
+/// entered. Once consumed (by auto-confirm or a complete manual submission), retries after
+/// failure, digit edits, PIN refreshes, or session restarts require manually clicking Confirm
+/// (Kotlin #5382).
+/// </summary>
+public sealed class TokenAutoConfirmGate
+{
+    public bool Consumed { get; private set; }
+
+    public bool TryConsume(bool canAutoConfirm)
+    {
+        if (!canAutoConfirm || Consumed)
+        {
+            return false;
+        }
+
+        Consumed = true;
+        return true;
+    }
+
+    public void MarkConsumed()
+    {
+        Consumed = true;
+    }
 }
 
 public static class PairingExtensions

@@ -521,7 +521,7 @@ internal sealed partial class DevicesModalOverlay : Grid
 
         void UpdateButtons()
         {
-            var valid = DevicesInputValidation.IsValidIpv4(ipValue)
+            var valid = DevicesInputValidation.IsValidHost(ipValue)
                 && DevicesInputValidation.ParseValidPort(portValue) is not null;
             if (cancelHandle is not null)
             {
@@ -545,18 +545,19 @@ internal sealed partial class DevicesModalOverlay : Grid
         async void Submit()
         {
             if (isLoading
-                || !DevicesInputValidation.IsValidIpv4(ipValue)
+                || !DevicesInputValidation.IsValidHost(ipValue)
                 || DevicesInputValidation.ParseValidPort(portValue) is not ushort portNum)
             {
                 return;
             }
 
+            var dialedHost = ipValue.Trim();
             isLoading = true;
             _busyAddDeviceDialog = ownerDialog;
             UpdateButtons();
             try
             {
-                var outcome = await _devicesStore.AddDeviceManuallyAsync(ipValue.Trim(), portNum);
+                var outcome = await _devicesStore.AddDeviceManuallyAsync(dialedHost, portNum);
                 if (_detached)
                 {
                     return;
@@ -616,8 +617,8 @@ internal sealed partial class DevicesModalOverlay : Grid
         ipHandle = DialogComponents.CreateDialogTextField(
             palette: _palette,
             fontUri: _fontUri,
-            label: "IP",
-            placeholder: "192.168.0.10",
+            label: _localeStore.T("ip_or_host"),
+            placeholder: "192.168.0.10 / myhost.local",
             initialText: ipValue,
             isMonospaced: true,
             onTextChanged: raw =>
@@ -627,7 +628,7 @@ internal sealed partial class DevicesModalOverlay : Grid
                     return;
                 }
 
-                var formatted = DevicesInputValidation.FormatIpInput(raw);
+                var formatted = DevicesInputValidation.SanitizeHostInput(raw);
                 if (!string.Equals(formatted, raw, StringComparison.Ordinal))
                 {
                     suppressIp = true;
@@ -992,6 +993,7 @@ internal sealed partial class DevicesModalOverlay : Grid
         private bool _isLoading;
         private PairingV3UiError? _uiError;
         private PairingV3Recovery _recovery = PairingV3Recovery.None;
+        private readonly TokenAutoConfirmGate _autoConfirmGate = new();
         private bool _pinFocused;
         private bool _suppressPinChange;
         private long? _lastTokenGeneration;
@@ -1250,6 +1252,7 @@ internal sealed partial class DevicesModalOverlay : Grid
         private bool CanRetry => _recovery != PairingV3Recovery.None && (_recovery == PairingV3Recovery.RetryStart || HasSession);
         private bool ShowConfirm => !IsTerminal && _uiError is null;
         private bool CanSubmit => HasSession && !IsTerminal && _uiError is null && _recovery == PairingV3Recovery.None && PinComplete;
+        private bool CanAutoSubmit => CanSubmit && !_isLoading;
         private bool InputLocked => _isLoading || !HasSession || _uiError is not null || _recovery != PairingV3Recovery.None;
 
         public void UpdateFromSnapshot(DevicesSnapshot snapshot, PairedDeviceViewModel updatedDevice)
@@ -1272,6 +1275,7 @@ internal sealed partial class DevicesModalOverlay : Grid
             }
 
             SyncAllVisuals();
+            TryAutoSubmit();
         }
 
         public void UpdateAppearance(ThemePalette palette, string? fontUri)
@@ -1365,6 +1369,7 @@ internal sealed partial class DevicesModalOverlay : Grid
 
             _pinInput = sanitized;
             SyncAllVisuals();
+            TryAutoSubmit();
         }
 
         private void OnHiddenPinKeyDown(object sender, KeyRoutedEventArgs e)
@@ -1456,6 +1461,14 @@ internal sealed partial class DevicesModalOverlay : Grid
             FocusPinInput();
         }
 
+        private void TryAutoSubmit()
+        {
+            if (!_disposed && _autoConfirmGate.TryConsume(CanAutoSubmit))
+            {
+                SubmitPin();
+            }
+        }
+
         private async void SubmitPin()
         {
             var sessionId = CurrentSession?.SessionId;
@@ -1464,6 +1477,7 @@ internal sealed partial class DevicesModalOverlay : Grid
                 return;
             }
 
+            _autoConfirmGate.MarkConsumed();
             _isLoading = true;
             _uiError = null;
             var submittedPin = _pinInput;
