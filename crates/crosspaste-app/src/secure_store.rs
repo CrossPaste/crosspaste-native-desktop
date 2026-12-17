@@ -10,11 +10,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crosspaste_crypto::SecureKeyPair;
+use crosspaste_crypto::{SecureKeyPair, TlsIdentity};
+use zeroize::Zeroizing;
 
 use crate::persist::OneFilePersist;
 
 pub const SECURE_DATA_FILE_NAME: &str = "secure.data";
+pub const TLS_IDENTITY_FILE_NAME: &str = "tls-identity.data";
 
 /// Kotlin: `AppFileType.ENCRYPT`.
 pub fn encrypt_dir(user_dir: &Path) -> PathBuf {
@@ -38,8 +40,44 @@ pub fn load_or_create(
     persist: &OneFilePersist,
     protector: &dyn Protector,
 ) -> io::Result<SecureKeyPair> {
+    load_or_create_protected(
+        persist,
+        protector,
+        "secureKeyPair",
+        SecureKeyPair::from_bytes,
+        SecureKeyPair::generate,
+        |key_pair| Zeroizing::new(key_pair.to_bytes()),
+    )
+}
+
+/// Loads this device's long-lived self-signed TLS identity from `encrypt/tls-identity.data`,
+/// or generates and protects a fresh one using the same platform [`Protector`] as `secure.data`.
+/// Corrupt or unrecoverable files are quarantined to `tls-identity.data.corrupt`; platform key
+/// store errors (such as keychain access denied) fail startup without modifying disk.
+pub fn load_or_create_tls_identity(
+    persist: &OneFilePersist,
+    protector: &dyn Protector,
+) -> io::Result<TlsIdentity> {
+    load_or_create_protected(
+        persist,
+        protector,
+        "tlsIdentity",
+        TlsIdentity::from_bytes,
+        TlsIdentity::generate,
+        TlsIdentity::to_bytes,
+    )
+}
+
+fn load_or_create_protected<T, E: std::fmt::Display>(
+    persist: &OneFilePersist,
+    protector: &dyn Protector,
+    label: &str,
+    decode: impl FnOnce(&[u8]) -> Result<T, E>,
+    generate: impl FnOnce() -> T,
+    encode: impl FnOnce(&T) -> Zeroizing<Vec<u8>>,
+) -> io::Result<T> {
     if persist.exists() {
-        tracing::info!("Found secureKeyPair encrypt file");
+        tracing::info!("Found {label} encrypt file");
         let data = fs::read(persist.path()).map_err(|e| {
             io::Error::new(
                 e.kind(),
@@ -47,23 +85,27 @@ pub fn load_or_create(
             )
         })?;
         match protector.unprotect(&data)? {
-            Some(plain) => match SecureKeyPair::from_bytes(&plain) {
-                Ok(key_pair) => return Ok(key_pair),
-                Err(e) => tracing::error!("Failed to decode secureKeyPair: {e}"),
-            },
-            None => tracing::error!("Failed to decrypt secureKeyPair"),
+            Some(plain) => {
+                let plain = Zeroizing::new(plain);
+                match decode(&plain) {
+                    Ok(value) => return Ok(value),
+                    Err(e) => tracing::error!("Failed to decode {label}: {e}"),
+                }
+            }
+            None => tracing::error!("Failed to decrypt {label}"),
         }
         if let Some(backup) = persist.quarantine()? {
-            tracing::warn!("Moved secureKeyPair encrypt file to {}", backup.display());
+            tracing::warn!("Moved {label} encrypt file to {}", backup.display());
         }
     } else {
-        tracing::info!("Not found secureKeyPair encrypt file");
+        tracing::info!("Not found {label} encrypt file");
     }
 
-    tracing::info!("Generate secureKeyPair");
-    let key_pair = SecureKeyPair::generate();
-    persist.save_private_bytes(&protector.protect(&key_pair.to_bytes())?)?;
-    Ok(key_pair)
+    tracing::info!("Generate {label}");
+    let value = generate();
+    let encoded = encode(&value);
+    persist.save_private_bytes(&protector.protect(&encoded)?)?;
+    Ok(value)
 }
 
 /// The protector for this platform.
@@ -307,6 +349,51 @@ mod tests {
 
     fn persist(dir: &Path) -> OneFilePersist {
         OneFilePersist::new(encrypt_dir(dir).join(SECURE_DATA_FILE_NAME))
+    }
+
+    fn tls_persist(dir: &Path) -> OneFilePersist {
+        OneFilePersist::new(encrypt_dir(dir).join(TLS_IDENTITY_FILE_NAME))
+    }
+
+    #[test]
+    fn tls_identity_first_start_generates_and_second_start_reuses_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let persist = tls_persist(dir.path());
+
+        let first = load_or_create_tls_identity(&persist, &PlainProtector).unwrap();
+        let second = load_or_create_tls_identity(&persist, &PlainProtector).unwrap();
+
+        assert_eq!(second.spki_sha256(), first.spki_sha256());
+        assert_eq!(second.certificate_der(), first.certificate_der());
+        assert_eq!(
+            second.private_key_pkcs8_der(),
+            first.private_key_pkcs8_der()
+        );
+    }
+
+    #[test]
+    fn corrupt_tls_identity_is_quarantined_and_replaced_while_key_store_error_preserves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let persist = tls_persist(dir.path());
+        persist.save_bytes(b"corrupt tls identity").unwrap();
+
+        // Key store denial stops startup and leaves the file untouched.
+        assert!(load_or_create_tls_identity(&persist, &Failing).is_err());
+        assert_eq!(fs::read(persist.path()).unwrap(), b"corrupt tls identity");
+        assert!(
+            !encrypt_dir(dir.path())
+                .join("tls-identity.data.corrupt")
+                .exists()
+        );
+
+        // Undecodable decrypted bytes are quarantined and replaced with a valid identity.
+        let fresh = load_or_create_tls_identity(&persist, &PlainProtector).unwrap();
+        assert_eq!(
+            fs::read(encrypt_dir(dir.path()).join("tls-identity.data.corrupt")).unwrap(),
+            b"corrupt tls identity"
+        );
+        let reloaded = load_or_create_tls_identity(&persist, &PlainProtector).unwrap();
+        assert_eq!(reloaded.spki_sha256(), fresh.spki_sha256());
     }
 
     #[test]
