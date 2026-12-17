@@ -171,6 +171,22 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrackedIo<S> {
         poll
     }
 
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = poll {
+            self.flush_handle.record_bytes_written(n);
+        }
+        poll
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let poll = Pin::new(&mut self.inner).poll_flush(cx);
         if let Poll::Ready(Ok(())) = poll {
@@ -890,6 +906,52 @@ mod tests {
             Some(40),
             "post-response registration must observe the full flushed HTTP ACK bytes"
         );
+    }
+
+    #[tokio::test]
+    async fn tracked_io_preserves_vectored_writes_and_tracks_flush() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (server_res, client_res) = tokio::join!(listener.accept(), TcpStream::connect(addr));
+        let (mut server_stream, _) = server_res.unwrap();
+        let client_stream = client_res.unwrap();
+        let inner_vectored = client_stream.is_write_vectored();
+
+        let handle = ResponseFlushHandle::new();
+        let mut tracked = TrackedIo::new(client_stream, handle.clone());
+        assert_eq!(
+            tracked.is_write_vectored(),
+            inner_vectored,
+            "TrackedIo must forward is_write_vectored from inner transport"
+        );
+
+        let rx = handle.wait_for_response_flush();
+        let slices = [
+            io::IoSlice::new(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"),
+            io::IoSlice::new(b"{}"),
+        ];
+        let mut written = 0usize;
+        let expected = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        while written < expected.len() {
+            let n = if written < slices[0].len() {
+                let remaining = [io::IoSlice::new(&slices[0][written..]), slices[1]];
+                tracked.write_vectored(&remaining).await.unwrap()
+            } else {
+                let remaining = [io::IoSlice::new(&slices[1][written - slices[0].len()..])];
+                tracked.write_vectored(&remaining).await.unwrap()
+            };
+            assert!(n > 0);
+            written += n;
+        }
+        tracked.flush().await.unwrap();
+        rx.await
+            .expect("vectored write + flush must notify flush waiter");
+
+        let mut received = vec![0u8; expected.len()];
+        server_stream.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, expected);
     }
 
     #[tokio::test]
