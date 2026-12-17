@@ -83,21 +83,23 @@ impl TlsIdentity {
     /// Generates a new ECDSA P-256 key pair and signs a long-lived X.509 v3 end-entity
     /// certificate for both TLS server and mTLS client authentication.
     pub fn generate() -> Self {
-        Self::from_key_pair(&EcKeyPair::generate())
+        Self::from_secret_key(&EcKeyPair::generate().secret)
     }
 
-    /// Builds a self-signed X.509 v3 device identity backed by `key_pair`.
-    pub fn from_key_pair(key_pair: &EcKeyPair) -> Self {
+    /// Builds a self-signed X.509 v3 device identity backed by `secret`, deriving the
+    /// certificate's public key directly from `secret` so key and certificate always match.
+    pub fn from_secret_key(secret: &SecretKey) -> Self {
         let mut serial = random_bytes(SERIAL_NUMBER_LEN);
         // RFC 5280 §4.1.2.2: positive minimal DER INTEGER (MSB clear, leading byte non-zero).
         serial[0] = (serial[0] & 0x7F) | 0x01;
-        Self::from_key_pair_with_serial(key_pair, &serial)
+        Self::from_secret_key_with_serial(secret, &serial)
     }
 
-    fn from_key_pair_with_serial(key_pair: &EcKeyPair, serial: &[u8]) -> Self {
-        let spki_der = encode_public_key(&key_pair.public);
+    fn from_secret_key_with_serial(secret: &SecretKey, serial: &[u8]) -> Self {
+        let public = secret.public_key();
+        let spki_der = encode_public_key(&public);
         let tbs_der = build_tbs_certificate(serial, &spki_der);
-        let sig_der = sign_data(&key_pair.secret, &tbs_der);
+        let sig_der = sign_data(secret, &tbs_der);
 
         let mut cert_body = Vec::with_capacity(tbs_der.len() + sig_der.len() + 32);
         cert_body.extend_from_slice(&tbs_der);
@@ -109,8 +111,7 @@ impl TlsIdentity {
 
         // Encode PKCS#8 with the embedded SEC1 public key so both `aws-lc-rs` and `ring`
         // crypto providers accept the private key without conversion.
-        let pkcs8_doc = key_pair
-            .secret
+        let pkcs8_doc = secret
             .to_pkcs8_der()
             .expect("P-256 secret key encodes as PKCS#8 DER");
         let private_key_pkcs8_der = Zeroizing::new(pkcs8_doc.as_bytes().to_vec());
@@ -175,6 +176,13 @@ impl TlsIdentity {
         let secret = SecretKey::from_pkcs8_der(key_der)
             .map_err(|_| Error::InvalidKey("TLS PKCS#8 private key"))?;
         let parsed = parse_certificate_parts(cert_der)?;
+        let mut expected_sig_alg = Vec::with_capacity(OID_ECDSA_WITH_SHA256.len() + 4);
+        write_ecdsa_sha256_alg_id(&mut expected_sig_alg);
+        if parsed.signature_algorithm_der != expected_sig_alg.as_slice() {
+            return Err(Error::InvalidCertificate(
+                "unsupported TLS certificate signature algorithm",
+            ));
+        }
         let expected_spki = encode_public_key(&secret.public_key());
         if parsed.spki_der != expected_spki.as_slice() {
             return Err(Error::InvalidCertificate(
@@ -412,6 +420,7 @@ fn write_der_length(out: &mut Vec<u8>, len: usize) {
 
 struct ParsedCertificate<'a> {
     tbs_der: &'a [u8],
+    signature_algorithm_der: &'a [u8],
     spki_der: &'a [u8],
     signature_der: &'a [u8],
 }
@@ -426,7 +435,7 @@ fn parse_certificate_parts(cert_der: &[u8]) -> Result<ParsedCertificate<'_>, Err
 
     // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
     let (tbs_tlv, rest) = read_tlv(cert_tlv.value, TAG_SEQUENCE, "tbsCertificate")?;
-    let (_sig_alg_tlv, rest) = read_tlv(rest, TAG_SEQUENCE, "signatureAlgorithm")?;
+    let (sig_alg_tlv, rest) = read_tlv(rest, TAG_SEQUENCE, "signatureAlgorithm")?;
     let (sig_val_tlv, rest) = read_tlv(rest, TAG_BIT_STRING, "signatureValue")?;
     if !rest.is_empty() {
         return Err(Error::InvalidCertificate(
@@ -463,7 +472,13 @@ fn parse_certificate_parts(cert_der: &[u8]) -> Result<ParsedCertificate<'_>, Err
         cursor = next;
     }
     let (_serial, cursor) = read_tlv(cursor, TAG_INTEGER, "serialNumber")?;
-    let (_tbs_sig, cursor) = read_tlv(cursor, TAG_SEQUENCE, "tbs signature")?;
+    let (tbs_sig_tlv, cursor) = read_tlv(cursor, TAG_SEQUENCE, "tbs signature")?;
+    // RFC 5280 §4.1.1.2: Certificate.signatureAlgorithm must match TBSCertificate.signature.
+    if sig_alg_tlv.full != tbs_sig_tlv.full {
+        return Err(Error::InvalidCertificate(
+            "signatureAlgorithm does not match TBSCertificate.signature",
+        ));
+    }
     let (_issuer, cursor) = read_tlv(cursor, TAG_SEQUENCE, "issuer")?;
     let (_validity, cursor) = read_tlv(cursor, TAG_SEQUENCE, "validity")?;
     let (_subject, cursor) = read_tlv(cursor, TAG_SEQUENCE, "subject")?;
@@ -487,6 +502,7 @@ fn parse_certificate_parts(cert_der: &[u8]) -> Result<ParsedCertificate<'_>, Err
 
     Ok(ParsedCertificate {
         tbs_der: tbs_tlv.full,
+        signature_algorithm_der: sig_alg_tlv.full,
         spki_der: spki_tlv.full,
         signature_der,
     })
@@ -731,7 +747,7 @@ mod tests {
         // Verify that a 67-byte PKCS#8 private key (without embedded public key) also loads
         // cleanly and normalizes on deserialization.
         let key_pair = EcKeyPair::generate();
-        let identity = TlsIdentity::from_key_pair(&key_pair);
+        let identity = TlsIdentity::from_secret_key(&key_pair.secret);
         let minimal_pkcs8 = crate::key_pair::encode_private_key(&key_pair.secret);
         assert_eq!(minimal_pkcs8.len(), 67);
 
@@ -746,6 +762,82 @@ mod tests {
             decoded.private_key_pkcs8_der(),
             identity.private_key_pkcs8_der()
         );
+    }
+
+    #[test]
+    fn rejects_mismatched_and_unsupported_certificate_signature_algorithms() {
+        let key_pair = EcKeyPair::generate();
+        let identity = TlsIdentity::from_secret_key(&key_pair.secret);
+
+        // Mutate only the outer Certificate.signatureAlgorithm OID (ecdsa-with-SHA256 -> SHA384)
+        // while keeping TBSCertificate and signatureValue intact.
+        let mut outer_mismatch = identity.certificate_der().to_vec();
+        let needle = OID_ECDSA_WITH_SHA256;
+        let last_pos = outer_mismatch
+            .windows(needle.len())
+            .rposition(|window| window == needle)
+            .expect("outer signatureAlgorithm OID present");
+        outer_mismatch[last_pos + needle.len() - 1] = 0x03; // 1.2.840.10045.4.3.3 (SHA384)
+
+        assert!(matches!(
+            extract_spki_der(&outer_mismatch),
+            Err(Error::InvalidCertificate(_))
+        ));
+        assert!(matches!(
+            extract_spki_sha256(&outer_mismatch),
+            Err(Error::InvalidCertificate(_))
+        ));
+        let mut mismatch_container = Vec::new();
+        mismatch_container.extend_from_slice(&IDENTITY_CONTAINER_VERSION.to_be_bytes());
+        write_segment(&mut mismatch_container, &outer_mismatch);
+        write_segment(&mut mismatch_container, identity.private_key_pkcs8_der());
+        assert!(matches!(
+            TlsIdentity::from_bytes(&mismatch_container),
+            Err(Error::InvalidCertificate(_))
+        ));
+
+        // Build a structurally valid cert whose inner and outer signatureAlgorithm both declare
+        // ecdsa-with-SHA384 (matching each other, but not ECDSA-SHA256): generic SPKI extraction
+        // accepts it, while local TlsIdentity::from_bytes rejects the unsupported algorithm.
+        const OID_ECDSA_WITH_SHA384: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03];
+        let mut alg_sha384_inner = Vec::new();
+        write_tlv(&mut alg_sha384_inner, TAG_OID, OID_ECDSA_WITH_SHA384);
+        let mut alg_sha384 = Vec::new();
+        write_tlv(&mut alg_sha384, TAG_SEQUENCE, &alg_sha384_inner);
+
+        let spki_der = encode_public_key(&key_pair.public);
+        let mut tbs_body = Vec::new();
+        write_tlv(&mut tbs_body, TAG_INTEGER, &[0x01]);
+        tbs_body.extend_from_slice(&alg_sha384);
+        let name = build_common_name("sha384-peer");
+        tbs_body.extend_from_slice(&name);
+        let mut validity = Vec::new();
+        write_tlv(&mut validity, TAG_UTC_TIME, NOT_BEFORE_UTC);
+        write_tlv(&mut validity, TAG_GENERALIZED_TIME, NOT_AFTER_GENERALIZED);
+        write_tlv(&mut tbs_body, TAG_SEQUENCE, &validity);
+        tbs_body.extend_from_slice(&name);
+        tbs_body.extend_from_slice(&spki_der);
+        let mut tbs = Vec::new();
+        write_tlv(&mut tbs, TAG_SEQUENCE, &tbs_body);
+
+        let sig = sign_data(&key_pair.secret, &tbs);
+        let mut cert_body = Vec::new();
+        cert_body.extend_from_slice(&tbs);
+        cert_body.extend_from_slice(&alg_sha384);
+        write_bit_string(&mut cert_body, 0, &sig);
+        let mut cert = Vec::new();
+        write_tlv(&mut cert, TAG_SEQUENCE, &cert_body);
+
+        assert_eq!(extract_spki_der(&cert).unwrap(), spki_der.as_slice());
+
+        let mut unsupported_container = Vec::new();
+        unsupported_container.extend_from_slice(&IDENTITY_CONTAINER_VERSION.to_be_bytes());
+        write_segment(&mut unsupported_container, &cert);
+        write_segment(&mut unsupported_container, identity.private_key_pkcs8_der());
+        assert!(matches!(
+            TlsIdentity::from_bytes(&unsupported_container),
+            Err(Error::InvalidCertificate(_))
+        ));
     }
 
     #[test]
