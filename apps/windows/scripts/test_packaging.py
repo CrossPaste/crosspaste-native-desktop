@@ -471,6 +471,7 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             crlf: bool = False,
             include_resources_pri: bool = True,
             include_sparkle_pub: bool = False,
+            extra_entries: int = 0,
         ) -> Path:
             manifest = (
                 template.replace("__VERSION__", manifest_version)
@@ -487,6 +488,8 @@ class WindowsPackagingConfigTests(unittest.TestCase):
                     zf.writestr("resources.pri", b"PRI-DATA")
                 if include_sparkle_pub:
                     zf.writestr("NetSparkle_Ed25519.pub", "AAAA\n")
+                for i in range(extra_entries):
+                    zf.writestr(f"payload/runtime-assemblies/lib-component-{i:04d}.dll", b"")
             return path
 
         def make_bundle(
@@ -944,6 +947,48 @@ class WindowsPackagingConfigTests(unittest.TestCase):
                 f"Bundle manifest verified: Version={base_ver}.0, Architectures=x64,arm64",
                 unzip_good_proc.stdout,
             )
+            # Large inner MSIX (>1500 entries so unzip -Z1 output exceeds OS pipe buffer) must not
+            # fail with SIGPIPE (141) under pipefail in the unzip-only fallback.
+            large_arm64_msix = make_msix(
+                tmp_dir / f"crosspaste-{base_ver}-large.arm64.msix",
+                manifest_version=f"{base_ver}.0",
+                arch="arm64",
+                extra_entries=1500,
+            )
+            large_bundle = make_bundle(
+                tmp_dir / f"crosspaste-{base_ver}-large.msixbundle",
+                bundle_version=f"{base_ver}.0",
+                packages=[
+                    ("x64", f"{base_ver}.0", x64_msix),
+                    ("arm64", f"{base_ver}.0", large_arm64_msix),
+                ],
+            )
+            unzip_large_proc = subprocess.run(
+                [
+                    str(unzip_only_bin / "bash"),
+                    str(script),
+                    f"{base_ver}.1",
+                    "--package",
+                    str(large_bundle),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                env={"PATH": str(unzip_only_bin)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                unzip_large_proc.returncode,
+                0,
+                f"stderr={unzip_large_proc.stderr}\nstdout={unzip_large_proc.stdout}",
+            )
+            self.assertIn(
+                f"Bundle manifest verified: Version={base_ver}.0, Architectures=x64,arm64",
+                unzip_large_proc.stdout,
+            )
+
             unzip_bad_proc = subprocess.run(
                 [
                     str(unzip_only_bin / "bash"),

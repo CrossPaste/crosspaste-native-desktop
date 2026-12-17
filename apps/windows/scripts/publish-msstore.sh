@@ -403,10 +403,9 @@ find_zip_entry_unzip() {
       orig = $0
       norm = $0
       gsub(/\\/, "/", norm)
-      if (tolower(norm) == t) {
+      if (!found && tolower(norm) == t) {
         print orig
         found = 1
-        exit
       }
     }
     END { exit(found ? 0 : 1) }

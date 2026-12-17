@@ -101,12 +101,12 @@ gh workflow run macos-release.yml \
   -f emit_legacy_rss=true \
   -f notarize=true
 
-# 2. Windows x64 signed Portable ZIP + Inno Setup installer + unsigned Store MSIX + appcasts
+# 2. Windows x64 + ARM64 signed Portable ZIP + Inno Setup installers + unsigned Store MSIX / multi-arch .msixbundle + appcasts
 gh workflow run windows-release.yml \
   -f version="${VER}" \
   -f revision="${REV}" \
   -f publish_mode=SelfContained \
-  -f build_arm64=false \
+  -f build_arm64=true \
   -f download_base_url="${PREVIEW_DL_URL}" \
   -f run_installer_e2e=true
 
@@ -156,7 +156,7 @@ gh run watch "${STAGE_DRY_RUN_ID}" --exit-status
 Download the `release-staging-native-preview-3.0.0.1` artifact from `${STAGE_DRY_RUN_ID}` and verify:
 
 - [ ] `macos-release.yml`: Developer ID signing, `xcrun notarytool` notarization, `stapler`, and `spctl` succeeded; `appcast-macos.xml`, `appcast-aarch64.rss`, and `appcast-amd64.rss` all reference `https://oss.crosspaste.com/native-releases/3.0.0.1/...` and carry valid Ed25519 signatures.
-- [ ] `windows-release.yml`: Desktop Authenticode signatures applied to `CrossPaste.exe`, `crosspaste-cli.exe`, `crosspaste_ffi.dll`, and `CrossPaste-3.0.0-windows-x64-setup.exe`; silent Inno Setup install/uninstall E2E passed; `appcast-windows.xml`, `appcast-windows-portable.xml`, `crosspaste-3.0.0-1-windows-amd64.zip`, and `CrossPaste-3.0.0-windows-x64-setup.exe` carry valid Ed25519 signatures; `crosspaste-3.0.0-store.x64.msix` is present in `checksum.txt` and **intentionally left unsigned** (for Microsoft Store signing; `apps/windows/scripts/build.ps1` only signs MSIX when a separate MSIX certificate matching `AppxManifest` `Publisher` is provided).
+- [ ] `windows-release.yml`: Desktop Authenticode signatures applied to `CrossPaste.exe`, `crosspaste-cli.exe`, `crosspaste_ffi.dll`, and `CrossPaste-3.0.0-windows-{x64,arm64}-setup.exe`; silent Inno Setup install/uninstall E2E passed on x64; `appcast-windows.xml`, `appcast-windows-portable.xml`, `crosspaste-3.0.0-1-windows-{amd64,arm64}.zip`, and `CrossPaste-3.0.0-windows-{x64,arm64}-setup.exe` carry valid Ed25519 signatures; `crosspaste-3.0.0-store.msixbundle` (and per-arch `crosspaste-3.0.0-store.{x64,arm64}.msix`) are present in `checksum.txt` and **intentionally left unsigned** (for Microsoft Store signing; `apps/windows/scripts/build.ps1` only signs MSIX when a separate MSIX certificate matching `AppxManifest` `Publisher` is provided).
 - [ ] `linux-release.yml`: `.deb`, `.rpm`, `.tar.gz`, `.AppImage` built for `amd64` + `arm64`; APT `dists/stable/InRelease` / `Release.gpg` and DNF `repodata/repomd.xml.asc` signed with `APT_SIGNING_KEY` / `RPM_SIGNING_KEY`, and embedded repo configs point at `site-native/`.
 - [ ] `stage-release.yml` dry-run: `release/checksum.txt`, `site-staging/meta/metadata.properties`, and `site-staging/meta/manifest.json` (`channel == "native-preview"`, all 3 platforms listed) pass `assemble_release.py verify-staging`.
 
@@ -316,7 +316,7 @@ Run this stage only after Section 5 has upgraded test machines onto `3.0.0.1`.
 
    gh workflow run windows-release.yml \
      -f version="${VER}" -f revision="${REV}" -f publish_mode=SelfContained \
-     -f build_arm64=false -f download_base_url="${PREVIEW_DL_URL}" -f run_installer_e2e=true
+     -f build_arm64=true -f download_base_url="${PREVIEW_DL_URL}" -f run_installer_e2e=true
 
    gh workflow run linux-release.yml \
      -f version="${VER}" -f revision="${REV}" -f build_arm64=true \
