@@ -229,6 +229,12 @@ impl SyncManager {
         self.sync_resolver.local_device_id()
     }
 
+    pub(crate) fn close_plaintext_ws(&self, app_instance_id: &str) -> bool {
+        self.sync_resolver
+            .ws_sessions()
+            .close_plaintext_peer(app_instance_id)
+    }
+
     fn is_self_sync_info(&self, info: &SyncInfo) -> bool {
         is_self_sync_info(self.local_app_instance_id(), &self.local_device_id(), info)
     }

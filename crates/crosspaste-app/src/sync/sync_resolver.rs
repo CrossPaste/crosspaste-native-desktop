@@ -407,25 +407,11 @@ impl SyncResolver {
                 );
                 TlsBootstrapOutcome::Upgraded
             }
-            Err(ClientApiError::Failure(fail))
-                if fail.error_code == StandardErrorCode::DECRYPT_FAIL.code() =>
-            {
-                tracing::info!(
-                    peer = %app_instance_id,
-                    endpoint = %to,
-                    "TLS bootstrap reported DECRYPT_FAIL; peer no longer shares pairing key"
-                );
-                TlsBootstrapOutcome::KeyMismatch
-            }
-            Err(ClientApiError::EncryptFail) => {
-                tracing::info!(
-                    peer = %app_instance_id,
-                    endpoint = %to,
-                    "TLS bootstrap failed to load local pairing key"
-                );
-                TlsBootstrapOutcome::KeyMismatch
-            }
             Err(err) => {
+                // Never treat an unauthenticated bootstrap error (including `DECRYPT_FAIL` from
+                // an unpinned endpoint) as a confirmed pairing-key mismatch. Keep local pairing
+                // keys intact; when no WebSocket is active, the regular heartbeat path decides
+                // whether an unratcheted peer truly lost its key.
                 tracing::debug!(
                     peer = %app_instance_id,
                     endpoint = %to,
@@ -1018,37 +1004,38 @@ impl SyncResolver {
             {
                 self.mark_peer_authenticated(&info.app_instance_id);
                 self.cancel_ws_fallback(&info.app_instance_id);
-                if self.ws_sessions().is_session_tls(&info.app_instance_id) == Some(false)
-                    && self.needs_v4_bootstrap(&info.app_instance_id)
-                    && let Some(host) = &info.connect_host_address
-                    && !self.is_self_endpoint(host, port(info))
-                {
-                    match self
-                        .try_tls_bootstrap(&info.app_instance_id, host, port(info))
-                        .await
-                    {
-                        TlsBootstrapOutcome::Upgraded | TlsBootstrapOutcome::AlreadyUpgraded => {
-                            if self
-                                .ws_sessions()
-                                .close_plaintext_peer(&info.app_instance_id)
-                            {
-                                self.attempt_websocket_upgrade(info, host);
-                            }
-                            return Ok(info.connect_state);
-                        }
-                        TlsBootstrapOutcome::KeyMismatch
-                            if !self.has_unconfirmed_pairing_commit(&info.app_instance_id)
-                                && !self.is_within_pairing_commit_grace(&info.app_instance_id) =>
+                if self.ws_sessions().is_session_tls(&info.app_instance_id) == Some(false) {
+                    let already_ratcheted = self
+                        .secure_store
+                        .peer_min_transport_version(&info.app_instance_id)
+                        .is_ok_and(|v| v >= MAX_TRANSPORT_VERSION);
+                    if already_ratcheted {
+                        if self
+                            .ws_sessions()
+                            .close_plaintext_peer(&info.app_instance_id)
+                            && let Some(host) = &info.connect_host_address
+                            && !self.is_self_endpoint(host, port(info))
                         {
-                            self.ws_sessions().close_peer(&info.app_instance_id);
-                            self.secure_store
-                                .delete_crypt_public_key(&info.app_instance_id)?;
-                            return self
-                                .to_unverified(info, host, info.connect_network_prefix_length)
-                                .await;
+                            self.attempt_websocket_upgrade(info, host);
                         }
-                        TlsBootstrapOutcome::KeyMismatch | TlsBootstrapOutcome::FailedTransient => {
+                        return Ok(info.connect_state);
+                    }
+                    if self.needs_v4_bootstrap(&info.app_instance_id)
+                        && let Some(host) = &info.connect_host_address
+                        && !self.is_self_endpoint(host, port(info))
+                        && matches!(
+                            self.try_tls_bootstrap(&info.app_instance_id, host, port(info))
+                                .await,
+                            TlsBootstrapOutcome::Upgraded | TlsBootstrapOutcome::AlreadyUpgraded
+                        )
+                    {
+                        if self
+                            .ws_sessions()
+                            .close_plaintext_peer(&info.app_instance_id)
+                        {
+                            self.attempt_websocket_upgrade(info, host);
                         }
+                        return Ok(info.connect_state);
                     }
                 }
                 if self.is_pending_heartbeat_advertise(&info.app_instance_id)
@@ -1361,20 +1348,13 @@ impl SyncResolver {
         let mut proactive_bootstrap_tried = false;
         if self.needs_v4_bootstrap(target_app_instance_id) {
             proactive_bootstrap_tried = true;
-            match self
-                .try_tls_bootstrap(target_app_instance_id, host, port)
-                .await
-            {
-                TlsBootstrapOutcome::Upgraded => {
-                    self.ws_sessions()
-                        .close_plaintext_peer(target_app_instance_id);
-                }
-                TlsBootstrapOutcome::KeyMismatch => {
-                    self.forget_last_advertised(target_app_instance_id);
-                    self.clear_observed_outbound_ip(target_app_instance_id);
-                    return sync_state::UNMATCHED;
-                }
-                TlsBootstrapOutcome::AlreadyUpgraded | TlsBootstrapOutcome::FailedTransient => {}
+            if matches!(
+                self.try_tls_bootstrap(target_app_instance_id, host, port)
+                    .await,
+                TlsBootstrapOutcome::Upgraded
+            ) {
+                self.ws_sessions()
+                    .close_plaintext_peer(target_app_instance_id);
             }
         }
 
@@ -1401,6 +1381,13 @@ impl SyncResolver {
             _ => false,
         };
         if should_reactive_bootstrap {
+            let had_pinned_server_spki = self
+                .secure_store
+                .get_peer_transport_security(target_app_instance_id)
+                .ok()
+                .flatten()
+                .and_then(|entry| entry.pinned_spki_sha256)
+                .is_some();
             self.note_peer_v4_capable(target_app_instance_id);
             tracing::info!(
                 peer = %target_app_instance_id,
@@ -1425,8 +1412,12 @@ impl SyncResolver {
                         .await;
                 }
                 Err(ClientApiError::Failure(fail))
-                    if fail.error_code == StandardErrorCode::DECRYPT_FAIL.code() =>
+                    if had_pinned_server_spki
+                        && fail.error_code == StandardErrorCode::DECRYPT_FAIL.code() =>
                 {
+                    // `bootstrap_tls_pin` verified the server certificate against the local pin
+                    // before parsing the response, so `DECRYPT_FAIL` is authenticated by the
+                    // pinned peer itself.
                     self.forget_last_advertised(target_app_instance_id);
                     self.clear_observed_outbound_ip(target_app_instance_id);
                     return sync_state::UNMATCHED;
@@ -1484,23 +1475,14 @@ impl SyncResolver {
                             .secure_store
                             .peer_min_transport_version(target_app_instance_id)
                             .is_ok_and(|v| v < MAX_TRANSPORT_VERSION)
+                        && matches!(
+                            self.try_tls_bootstrap(target_app_instance_id, host, port)
+                                .await,
+                            TlsBootstrapOutcome::Upgraded
+                        )
                     {
-                        match self
-                            .try_tls_bootstrap(target_app_instance_id, host, port)
-                            .await
-                        {
-                            TlsBootstrapOutcome::Upgraded => {
-                                self.ws_sessions()
-                                    .close_plaintext_peer(target_app_instance_id);
-                            }
-                            TlsBootstrapOutcome::KeyMismatch => {
-                                self.forget_last_advertised(target_app_instance_id);
-                                self.clear_observed_outbound_ip(target_app_instance_id);
-                                return sync_state::UNMATCHED;
-                            }
-                            TlsBootstrapOutcome::AlreadyUpgraded
-                            | TlsBootstrapOutcome::FailedTransient => {}
-                        }
+                        self.ws_sessions()
+                            .close_plaintext_peer(target_app_instance_id);
                     }
                 }
                 if version_relation == VersionRelation::EqualTo {
@@ -1783,7 +1765,6 @@ impl Drop for DiscoveryProbe<'_> {
 enum TlsBootstrapOutcome {
     AlreadyUpgraded,
     Upgraded,
-    KeyMismatch,
     FailedTransient,
 }
 

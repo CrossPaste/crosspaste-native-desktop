@@ -120,6 +120,7 @@ struct Step6Peer {
     sync_runtime_dao: Arc<SqlSyncRuntimeInfoDao>,
     sync_resolver: Arc<SyncResolver>,
     sync_manager: Arc<SyncManager>,
+    ws_connector: WsClientConnector,
     ws_sessions: Arc<WsSessionManager>,
     server: Option<PasteServer>,
     port: u16,
@@ -308,7 +309,7 @@ impl Step6Peer {
             sync_routing,
             pull,
             paste,
-            ws_connector,
+            ws_connector.clone(),
         );
         let server = PasteServer::new(0, router, port_tx);
         let server = if enable_tls {
@@ -329,6 +330,7 @@ impl Step6Peer {
             sync_runtime_dao,
             sync_resolver,
             sync_manager,
+            ws_connector,
             ws_sessions,
             server: Some(server),
             port,
@@ -1646,4 +1648,236 @@ async fn qr_token_service_embeds_tls_spki_and_trust_route_enforces_qr_tls_bindin
     );
 
     desktop.stop().await;
+}
+
+#[tokio::test]
+async fn unauthenticated_bootstrap_decrypt_fail_preserves_live_ws_and_pinned_keys() {
+    // Subcase 1: Peer A has a live authenticated plaintext WS to legacy Peer B, while A's cached
+    // endpoint points to a rogue/stale v4 server returning DECRYPT_FAIL on bootstrap challenge.
+    let peer_a = Step6Peer::start("peer-z-guard", true).await;
+    let peer_b = Step6Peer::start("peer-a-guard", false).await;
+    pair_v3_mutually(&peer_a, &peer_b);
+
+    let state = peer_a.resolve_peer(&peer_b.id, false).await;
+    assert_eq!(state, sync_state::CONNECTED);
+    wait_until(|| peer_a.ws_sessions.is_session_tls(&peer_b.id) == Some(false)).await;
+
+    // Spin up a rogue TLS server returning `DECRYPT_FAIL` on `/sync/tls/bootstrap/challenge`.
+    let rogue_store = Arc::new(SecureStore::in_memory());
+    let rogue_router = Router::new().route(
+        TLS_BOOTSTRAP_CHALLENGE_PATH,
+        get(|| async { crate::net::response::fail_response(StandardErrorCode::DECRYPT_FAIL) }),
+    );
+    let (rogue_port_tx, _rogue_port_rx) = watch::channel(0u16);
+    let rogue_server = PasteServer::new(0, rogue_router, rogue_port_tx)
+        .with_tls(rogue_store)
+        .unwrap();
+    let rogue_port = rogue_server.start().await.unwrap();
+
+    // Point A's stored port for B at the rogue server (simulating a stale endpoint while the
+    // existing authenticated WS to real B is still alive) and mark B as v4-capable.
+    let mut stale_info = peer_b.sync_info_for_peer();
+    stale_info.endpoint_info.port = i32::from(rogue_port);
+    peer_a
+        .sync_runtime_dao
+        .insert_or_update_sync_info(&stale_info, None)
+        .unwrap();
+    peer_a.sync_resolver.note_peer_v4_capable(&peer_b.id);
+
+    // `verify_connection` tries bootstrap -> receives unauthenticated DECRYPT_FAIL -> MUST keep
+    // the live authenticated WS open and MUST NOT delete the pairing key!
+    let verified_state = peer_a.resolve_peer(&peer_b.id, false).await;
+    assert_eq!(verified_state, sync_state::CONNECTED);
+    assert!(
+        peer_a.ws_sessions.is_connected(&peer_b.id),
+        "live authenticated WS must stay open after unauthenticated bootstrap DECRYPT_FAIL"
+    );
+    assert!(
+        peer_a
+            .secure_store
+            .exist_crypt_public_key(&peer_b.id)
+            .unwrap(),
+        "valid pairing key must not be deleted on unauthenticated bootstrap DECRYPT_FAIL"
+    );
+
+    // Subcase 2: When Peer A ALREADY pinned Peer B's SPKI, hitting a rogue server presenting a
+    // different certificate that returns DECRYPT_FAIL must fail with UNTRUSTED_IDENTITY BEFORE
+    // parsing the error body, preserving the pairing key and TLS pin.
+    peer_a
+        .secure_store
+        .save_peer_tls_pin(&peer_b.id, &peer_b.spki(), MAX_TRANSPORT_VERSION)
+        .unwrap();
+    let rogue_err = peer_a
+        .sync_client_api
+        .bootstrap_tls_pin(&peer_b.id, &HostAndPort::new(LOOPBACK, rogue_port))
+        .await
+        .unwrap_err();
+    match rogue_err {
+        ClientApiError::Failure(fail) => {
+            assert_eq!(
+                fail.error_code,
+                StandardErrorCode::UNTRUSTED_IDENTITY.code(),
+                "mismatched server cert must be rejected as UNTRUSTED_IDENTITY before parsing DECRYPT_FAIL"
+            );
+        }
+        other => panic!("expected UNTRUSTED_IDENTITY, got {other:?}"),
+    }
+    assert!(
+        peer_a
+            .secure_store
+            .exist_crypt_public_key(&peer_b.id)
+            .unwrap()
+    );
+    assert_eq!(
+        pinned_spki(&peer_a.secure_store, &peer_b.id),
+        Some(peer_b.spki())
+    );
+
+    rogue_server.stop().await;
+    peer_a.stop().await;
+    peer_b.stop().await;
+}
+
+#[tokio::test]
+async fn server_confirm_closes_existing_plaintext_ws_after_v4_ratchet() {
+    let client = Step6Peer::start("ws-close-client", true).await;
+    let server = Step6Peer::start("ws-close-server", true).await;
+    pair_v3_mutually(&client, &server);
+
+    // Open a legacy plaintext ws:// session before either side ratchets to v4.
+    client
+        .ws_connector
+        .connect_now(&server.id, server.endpoint());
+    wait_until(|| {
+        client.ws_sessions.is_session_tls(&server.id) == Some(false)
+            && server.ws_sessions.is_session_tls(&client.id) == Some(false)
+    })
+    .await;
+
+    // Execute raw Step 1 + Step 2 directly against server without closing client's WS (simulating
+    // confirm response loss where only server persisted min_transport_version = 4).
+    let challenge_url = server
+        .endpoint()
+        .https_url(TLS_BOOTSTRAP_CHALLENGE_PATH.trim_start_matches('/'));
+    let confirm_url = server
+        .endpoint()
+        .https_url(TLS_BOOTSTRAP_CONFIRM_PATH.trim_start_matches('/'));
+    let (challenge_resp, observed_server_spki) = client
+        .paste_client
+        .get_recording_mtls(&server.id, &challenge_url, DEFAULT_TIMEOUT)
+        .await
+        .unwrap();
+    let challenge: TlsBootstrapChallengeResponse =
+        serde_json::from_slice(&challenge_resp.body).unwrap();
+    let processor = client
+        .secure_store
+        .get_message_processor(&server.id)
+        .unwrap();
+    let client_nonce = random_bytes(TLS_BOOTSTRAP_NONCE_SIZE);
+    let transcript = TlsBootstrapTranscript {
+        initiator_app_instance_id: &client.id,
+        responder_app_instance_id: &server.id,
+        client_spki_sha256: &client.spki(),
+        server_spki_sha256: &observed_server_spki,
+        challenge_id: &challenge.challenge_id,
+        client_nonce: &client_nonce,
+        server_nonce: &challenge.server_nonce,
+    };
+    let client_mac = compute_client_bootstrap_mac(&processor, &transcript).to_vec();
+    let confirm_req = TlsBootstrapConfirmRequest {
+        challenge_id: challenge.challenge_id,
+        client_nonce,
+        client_spki_sha256: client.spki().to_vec(),
+        client_mac,
+    };
+    let confirm_resp = client
+        .paste_client
+        .post_session_pinned_mtls(
+            &confirm_req,
+            observed_server_spki,
+            Some(&server.id),
+            reqwest::header::HeaderMap::new(),
+            &confirm_url,
+            DEFAULT_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(confirm_resp.status, reqwest::StatusCode::OK);
+    assert_eq!(
+        server
+            .secure_store
+            .peer_min_transport_version(&client.id)
+            .unwrap(),
+        MAX_TRANSPORT_VERSION
+    );
+
+    // Server must immediately close the pre-existing plaintext ws:// session upon ratcheting to v4.
+    wait_until(|| !server.ws_sessions.is_connected(&client.id)).await;
+    wait_until(|| !client.ws_sessions.is_connected(&server.id)).await;
+
+    client.stop().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn v4_acceptor_rejects_plaintext_intent_carrying_initiator_tls_spki_while_allowing_legacy_v3()
+{
+    let acceptor = Step6Peer::start("v4-acc-downgrade", true).await;
+    let init_keys = SecureKeyPair::generate();
+    let ciphersuite = Spake2PakeProvider::new().ciphersuite().to_owned();
+
+    let make_intent = |caller_id: &str, spki: Option<Vec<u8>>| {
+        let mut intent = PairingIntentV3 {
+            protocol_version: 3,
+            request_id: random_bytes(REQUEST_ID_SIZE),
+            initiator_app_instance_id: caller_id.into(),
+            target_app_instance_id: acceptor.id.clone(),
+            initiator_display_name: "Peer".into(),
+            initiator_sign_public_key: init_keys.sign_public_key_bytes(),
+            initiator_crypt_public_key: init_keys.crypt_public_key_bytes(),
+            initiator_nonce: random_bytes(NONCE_SIZE),
+            supported_ciphersuites: vec![ciphersuite.clone()],
+            signature: Vec::new(),
+            initiator_tls_spki_sha256: spki,
+        };
+        intent.signature = sign_data(
+            &init_keys.sign.secret,
+            &encode_intent_signature_payload(&intent),
+        );
+        intent
+    };
+
+    // 1. A v4 initiator intent carrying `initiatorTlsSpkiSha256` arriving over plaintext HTTP on
+    // a v4 acceptor must be rejected instead of silently downgrading to unpinned v3 pairing.
+    let v4_plain_intent = make_intent("v4-plain-init", Some([0x33u8; 32].to_vec()));
+    let err = acceptor
+        .pairing_service
+        .handle_intent_with_tls(
+            &v4_plain_intent,
+            "v4-plain-init",
+            Some("127.0.0.1"),
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, PairingV3ErrorCode::PairingIdentityInvalid);
+
+    // 2. A legacy v3 initiator intent (no `initiatorTlsSpkiSha256`) over plaintext HTTP still
+    // succeeds cleanly without TLS binding.
+    let legacy_intent = make_intent("legacy-v3-init", None);
+    let offer = acceptor
+        .pairing_service
+        .handle_intent_with_tls(
+            &legacy_intent,
+            "legacy-v3-init",
+            Some("127.0.0.1"),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(offer.acceptor_tls_spki_sha256, None);
+
+    acceptor.stop().await;
 }

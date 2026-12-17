@@ -40,6 +40,7 @@ use crate::net::response::{
 };
 use crate::net::sync_api::MAX_TRANSPORT_VERSION;
 use crate::net::tls::TransportContext;
+use crate::net::ws::WsSessionManager;
 use crate::secure::{MessageProcessorError, SecureStore};
 
 const DEFAULT_CHALLENGE_TTL: Duration = Duration::from_secs(30);
@@ -144,16 +145,19 @@ impl TlsBootstrapChallengeStore {
 struct BootstrapState {
     local_app_instance_id: String,
     secure_store: Arc<SecureStore>,
+    ws_sessions: Arc<WsSessionManager>,
     challenges: Arc<TlsBootstrapChallengeStore>,
 }
 
 pub fn tls_bootstrap_routing(
     local_app_instance_id: String,
     secure_store: Arc<SecureStore>,
+    ws_sessions: Arc<WsSessionManager>,
 ) -> Router {
     let state = BootstrapState {
         local_app_instance_id,
         secure_store,
+        ws_sessions,
         challenges: Arc::new(TlsBootstrapChallengeStore::default()),
     };
     Router::new()
@@ -346,6 +350,15 @@ async fn confirm(
     {
         tracing::warn!(peer = %caller, "Failed to persist peer TLS pin during bootstrap: {e}");
         return untrusted("Failed to persist TLS pin");
+    }
+
+    // Drop any pre-existing plaintext WebSocket for this peer now that the server-side ratchet
+    // requires Protocol v4 TLS, even if the confirm response is lost in transit.
+    if state.ws_sessions.close_plaintext_peer(&caller) {
+        tracing::info!(
+            peer = %caller,
+            "Closed legacy plaintext WebSocket session after upgrading peer to Protocol v4"
+        );
     }
 
     let server_mac = compute_server_bootstrap_mac(&processor, &transcript);

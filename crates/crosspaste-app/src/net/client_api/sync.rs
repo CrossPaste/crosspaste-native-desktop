@@ -163,27 +163,20 @@ impl SyncClientApi {
             })?;
 
         // Step 1: Unpinned mTLS GET `/sync/tls/bootstrap/challenge` capturing the server SPKI.
+        let existing_pin = secure_store
+            .get_peer_transport_security(target_app_instance_id)
+            .map_err(|_| ClientApiError::UnknownError)?
+            .and_then(|entry| entry.pinned_spki_sha256);
         let challenge_url = to.https_url(TLS_BOOTSTRAP_CHALLENGE_PATH.trim_start_matches('/'));
         let (challenge_resp, observed_server_spki) = self
             .paste_client
             .get_recording_mtls(target_app_instance_id, &challenge_url, DEFAULT_TIMEOUT)
             .await?;
-        let challenge: TlsBootstrapChallengeResponse = request_json(Ok(challenge_resp))?;
-        if challenge.challenge_id.len() != TLS_BOOTSTRAP_CHALLENGE_ID_SIZE
-            || challenge.server_nonce.len() != TLS_BOOTSTRAP_NONCE_SIZE
-        {
-            return Err(ClientApiError::with_code(
-                StandardErrorCode::UNTRUSTED_IDENTITY,
-                "Malformed TLS bootstrap challenge",
-            ));
-        }
 
-        // Anti-overwrite guard: if we already pinned a different certificate for this peer, refuse
-        // to replace it via bootstrap.
-        if let Some(existing) = secure_store
-            .get_peer_transport_security(target_app_instance_id)
-            .map_err(|_| ClientApiError::UnknownError)?
-            .and_then(|entry| entry.pinned_spki_sha256)
+        // Anti-overwrite & peer-identity guard BEFORE parsing any server response or error:
+        // if we already pinned a different certificate for this peer, refuse immediately so a
+        // rogue server or stale IP cannot inject spoofed errors (e.g., DECRYPT_FAIL).
+        if let Some(existing) = existing_pin
             && existing != observed_server_spki
         {
             tracing::warn!(
@@ -193,6 +186,16 @@ impl SyncClientApi {
             return Err(ClientApiError::with_code(
                 StandardErrorCode::UNTRUSTED_IDENTITY,
                 "Server certificate does not match existing peer pin",
+            ));
+        }
+
+        let challenge: TlsBootstrapChallengeResponse = request_json(Ok(challenge_resp))?;
+        if challenge.challenge_id.len() != TLS_BOOTSTRAP_CHALLENGE_ID_SIZE
+            || challenge.server_nonce.len() != TLS_BOOTSTRAP_NONCE_SIZE
+        {
+            return Err(ClientApiError::with_code(
+                StandardErrorCode::UNTRUSTED_IDENTITY,
+                "Malformed TLS bootstrap challenge",
             ));
         }
 

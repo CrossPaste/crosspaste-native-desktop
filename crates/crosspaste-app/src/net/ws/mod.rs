@@ -638,6 +638,17 @@ impl WsClientConnector {
         // while buffered handshake messages are being dispatched) is never missed.
         let mut probe_rx = self.sessions.subscribe_probe();
         probe_rx.borrow_and_update();
+        // Reject plaintext registration once the peer has ratcheted to Protocol v4 TLS.
+        if !start.is_tls
+            && self
+                .secure_store
+                .peer_min_transport_version(peer)
+                .is_ok_and(|v| v >= MAX_TRANSPORT_VERSION)
+        {
+            return Err(WsError::Policy(
+                "Plaintext WebSocket rejected for TLS-ratcheted peer",
+            ));
+        }
         // Discovery must preserve a normal session that connected during its probe, and
         // simultaneous opposite-direction handshakes defer to the lexicographically larger ID.
         if !connection.register(
@@ -650,6 +661,21 @@ impl WsClientConnector {
             start.replace_existing,
         ) {
             return Ok(());
+        }
+        // Re-check after registration under mutual exclusion with `close_plaintext_peer`: if a
+        // concurrent TLS bootstrap ratcheted this peer and swept existing plaintext sessions just
+        // before `register` acquired the session lock, close this plaintext session immediately
+        // before exchanging any business frames.
+        if !start.is_tls
+            && self
+                .secure_store
+                .peer_min_transport_version(peer)
+                .is_ok_and(|v| v >= MAX_TRANSPORT_VERSION)
+        {
+            self.sessions.close_session_if_id(peer, connection.id());
+            return Err(WsError::Policy(
+                "Plaintext WebSocket closed after concurrent Protocol v4 ratchet",
+            ));
         }
         let mut socket = KeepAlive::new(socket);
 

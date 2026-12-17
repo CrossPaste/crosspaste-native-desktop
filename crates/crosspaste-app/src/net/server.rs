@@ -280,11 +280,13 @@ pub fn server_module(
         .version_coordinator
         .clone()
         .unwrap_or_else(|| Arc::new(PairingVersionCoordinator::new()));
+    let ws_sessions = ws_connector.sessions().clone();
     Router::new()
         .merge(sync_routing(sync.clone()))
         .merge(tls_bootstrap_routing(
             sync.app_info.app_instance_id.clone(),
             secure_store.clone(),
+            ws_sessions,
         ))
         .merge(pairing_v3_routing_with_sync(
             pairing_protocol_v3_service,

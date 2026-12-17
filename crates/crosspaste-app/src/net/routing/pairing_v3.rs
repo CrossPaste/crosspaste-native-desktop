@@ -167,6 +167,9 @@ async fn commit(
         Ok(ack) => {
             tracing::info!("pairing v3 commit accepted, trusting {caller}");
             if let Some(sync_routing) = state.sync_routing.clone() {
+                if observed_client_spki.is_some() {
+                    sync_routing.sync_manager.close_plaintext_ws(&caller);
+                }
                 let remote_address = extensions
                     .get::<ConnectInfo<SocketAddr>>()
                     .map(|peer| peer.0.ip().to_string());

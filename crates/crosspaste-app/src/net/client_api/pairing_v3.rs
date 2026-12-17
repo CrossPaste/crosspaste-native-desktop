@@ -19,6 +19,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use super::{ClientApiResult, request_json, request_unit};
 use crate::net::HostAndPort;
 use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, PasteResponse, TlsProbeError};
+use crate::net::sync_api::MAX_TRANSPORT_VERSION;
 use crate::net::sync_info_advertiser::SyncInfoAdvertiser;
 
 /// Port of Kotlin `PairingV3ClientApi.COMMIT_ADVERTISE_TIMEOUT`.
@@ -224,7 +225,15 @@ impl PairingV3Transport for PairingV3ClientApi {
                         observed_server_spki: Some(observed_spki),
                     })
                 }
-                Err(TlsProbeError::FallbackEligible(_)) => {
+                Err(TlsProbeError::FallbackEligible(err)) => {
+                    if self
+                        .paste_client
+                        .secure_store()
+                        .peer_min_transport_version(&intent.target_app_instance_id)
+                        .is_ok_and(|v| v >= MAX_TRANSPORT_VERSION)
+                    {
+                        return Err(err);
+                    }
                     let offer = request_json(self.post(intent, to, "intent").await)?;
                     Ok(PairingIntentResponse {
                         offer,

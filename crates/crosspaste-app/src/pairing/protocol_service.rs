@@ -362,6 +362,21 @@ impl PairingProtocolV3Service {
         is_tls: bool,
     ) -> Result<Option<SpkiSha256>, PairingV3ErrorCode> {
         if !is_tls {
+            // A v4 initiator always attaches `initiatorTlsSpkiSha256`. Rejecting that field over
+            // plaintext HTTP on a v4 acceptor prevents two v4 devices from silently downgrading to
+            // unpinned v3 on a transient TLS error while keeping legacy v3 initiators compatible.
+            if self
+                .app_info
+                .max_transport_version
+                .is_some_and(|v| v >= MAX_TRANSPORT_VERSION)
+                && intent.initiator_tls_spki_sha256.is_some()
+            {
+                tracing::warn!(
+                    caller = %caller_app_instance_id,
+                    "Rejected plaintext pairing v3 intent carrying initiatorTlsSpkiSha256 on v4 acceptor"
+                );
+                return Err(PairingIdentityInvalid);
+            }
             return Ok(None);
         }
         let Some(claimed) = intent.initiator_tls_spki_sha256.as_deref() else {

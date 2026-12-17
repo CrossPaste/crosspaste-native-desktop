@@ -670,6 +670,9 @@ async fn trust(
         tracing::error!("Trust request failed saving key for {app_instance_id}: {e}");
         return fail_response(StandardErrorCode::TRUST_FAIL);
     }
+    if bound_client_spki.is_some() {
+        routing.sync_manager.close_plaintext_ws(&app_instance_id);
+    }
 
     let current_timestamp = crosspaste_core::time::now_epoch_millis();
     let key_pair = routing.secure_store.secure_key_pair();
