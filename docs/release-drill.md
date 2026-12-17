@@ -277,15 +277,15 @@ Released Kotlin `2.3.2` (`PRODUCTION`) builds in `WindowsZipUpdater.kt` only acc
 ### 5.3 Windows Inno Setup (`3.0.0.1`) & Locally Signed Sideloaded Store MSIX
 
 - [ ] Download and install `CrossPaste-3.0.0-windows-x64-setup.exe` (`3.0.0.1`, Authenticode publisher verified) to establish the `3.0.0.1` Inno baseline for Section 6.2.
-- [ ] **MSIX sideload upgrade check** (`crosspaste-3.0.0-store.x64.msix` from `windows-release.yml` is intentionally unsigned for Store signing and cannot be installed with `Add-AppxPackage` until signed):
-  1. On the Windows test machine, sign the downloaded `crosspaste-3.0.0-store.x64.msix` with a test-machine-trusted certificate (installed in `LocalMachine\TrustedPeople` / `LocalMachine\Root`) whose `Subject` matches the package `AppxManifest.xml` `Publisher` exactly:
+- [ ] **MSIX / MSIX Bundle sideload upgrade check** (`crosspaste-3.0.0-store.msixbundle` and per-arch `.msix` packages from `windows-release.yml` are intentionally unsigned for Store signing and cannot be installed with `Add-AppxPackage` until signed; only the outer `.msixbundle` needs signing for local sideload testing):
+  1. On the Windows test machine (x64 or ARM64), sign the downloaded `crosspaste-3.0.0-store.msixbundle` with a test-machine-trusted certificate (installed in `LocalMachine\TrustedPeople` / `LocalMachine\Root`) whose `Subject` matches the package `AppxManifest.xml` `Publisher` exactly:
      ```powershell
      & .\apps\windows\scripts\sign-binaries.ps1 `
-       -Files @("C:\path\to\crosspaste-3.0.0-store.x64.msix") `
+       -Files @("C:\path\to\crosspaste-3.0.0-store.msixbundle") `
        -CertPath "C:\path\to\msix-sideload-test.pfx" `
        -CertPassword "<pfx-password>"
      ```
-  2. Sideload with `Add-AppxPackage C:\path\to\crosspaste-3.0.0-store.x64.msix` (note: an in-place upgrade over a real Microsoft Store-signed Kotlin `2.3.x` install requires matching Store signature, so validate real Store-to-Store upgrade via a private Partner Center Package Flight when ready; local sideload verifies MSIX manifest, identity, DPAPI data directory compatibility, and runtime launch).
+  2. Sideload with `Add-AppxPackage C:\path\to\crosspaste-3.0.0-store.msixbundle` (note: an in-place upgrade over a real Microsoft Store-signed Kotlin `2.3.x` install requires matching Store signature, so validate real Store-to-Store upgrade and side-by-side x64/ARM64 selection via a private Partner Center Package Flight when ready; local sideload verifies bundle architecture selection, MSIX manifest, identity, DPAPI data directory compatibility, and runtime launch).
 
 ### 5.4 Linux APT & DNF — Kotlin `2.3.x -> 3.0.0.1`
 
