@@ -554,7 +554,7 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
 }
 
 fn sync_composited_window_class(window: &gtk4::ApplicationWindow) -> bool {
-    let display = window.display();
+    let display = WidgetExt::display(window);
     let supports_transparent = display.is_composited() && display.is_rgba();
     if supports_transparent {
         window.add_css_class("cp-search-window-composited");
