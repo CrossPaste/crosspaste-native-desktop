@@ -561,7 +561,7 @@ impl PasteSyncService {
             return Ok(());
         };
         let source_is_extension = source.platform.is_extension();
-        let source_observed_ip = manager.observed_remote_ip(&source.app_instance_id);
+        let source_observed_ip = observed_outbound_ip_for(&manager, source);
         let source_host_info = if source_is_extension {
             None
         } else {
@@ -594,7 +594,7 @@ impl PasteSyncService {
             .collect();
         let resolved_targets = futures_util::future::join_all(candidates.into_iter().map(|peer| {
             let source_host_info = source_host_info.as_ref();
-            let target_observed_ip = manager.observed_remote_ip(&peer.app_instance_id);
+            let target_observed_ip = observed_outbound_ip_for(&manager, peer);
             async move {
                 let allowed = if source_is_extension || peer.platform.is_extension() {
                     true
@@ -847,6 +847,16 @@ fn http_address(peer: &SyncRuntimeInfo) -> Option<HostAndPort> {
         .as_deref()
         .filter(|host| !host.is_empty())?;
     Some(HostAndPort::new(host, port))
+}
+
+fn observed_outbound_ip_for(manager: &SyncManager, peer: &SyncRuntimeInfo) -> Option<String> {
+    let host = peer
+        .connect_host_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())?;
+    let port = u16::try_from(peer.port).ok()?;
+    manager.observed_outbound_ip(&peer.app_instance_id, host, port)
 }
 
 fn match_advertised_host_or_slash32(info: &SyncRuntimeInfo, ip: String) -> HostInfo {
