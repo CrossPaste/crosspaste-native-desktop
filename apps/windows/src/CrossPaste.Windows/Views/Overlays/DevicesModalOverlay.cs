@@ -993,6 +993,7 @@ internal sealed partial class DevicesModalOverlay : Grid
         private bool _isLoading;
         private PairingV3UiError? _uiError;
         private PairingV3Recovery _recovery = PairingV3Recovery.None;
+        private readonly TokenAutoConfirmGate _autoConfirmGate = new();
         private bool _pinFocused;
         private bool _suppressPinChange;
         private long? _lastTokenGeneration;
@@ -1251,6 +1252,7 @@ internal sealed partial class DevicesModalOverlay : Grid
         private bool CanRetry => _recovery != PairingV3Recovery.None && (_recovery == PairingV3Recovery.RetryStart || HasSession);
         private bool ShowConfirm => !IsTerminal && _uiError is null;
         private bool CanSubmit => HasSession && !IsTerminal && _uiError is null && _recovery == PairingV3Recovery.None && PinComplete;
+        private bool CanAutoSubmit => CanSubmit && !_isLoading;
         private bool InputLocked => _isLoading || !HasSession || _uiError is not null || _recovery != PairingV3Recovery.None;
 
         public void UpdateFromSnapshot(DevicesSnapshot snapshot, PairedDeviceViewModel updatedDevice)
@@ -1273,6 +1275,7 @@ internal sealed partial class DevicesModalOverlay : Grid
             }
 
             SyncAllVisuals();
+            TryAutoSubmit();
         }
 
         public void UpdateAppearance(ThemePalette palette, string? fontUri)
@@ -1366,6 +1369,7 @@ internal sealed partial class DevicesModalOverlay : Grid
 
             _pinInput = sanitized;
             SyncAllVisuals();
+            TryAutoSubmit();
         }
 
         private void OnHiddenPinKeyDown(object sender, KeyRoutedEventArgs e)
@@ -1457,6 +1461,14 @@ internal sealed partial class DevicesModalOverlay : Grid
             FocusPinInput();
         }
 
+        private void TryAutoSubmit()
+        {
+            if (!_disposed && _autoConfirmGate.TryConsume(CanAutoSubmit))
+            {
+                SubmitPin();
+            }
+        }
+
         private async void SubmitPin()
         {
             var sessionId = CurrentSession?.SessionId;
@@ -1465,6 +1477,7 @@ internal sealed partial class DevicesModalOverlay : Grid
                 return;
             }
 
+            _autoConfirmGate.MarkConsumed();
             _isLoading = true;
             _uiError = null;
             var submittedPin = _pinInput;
