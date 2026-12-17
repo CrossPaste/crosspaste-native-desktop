@@ -898,3 +898,328 @@ async fn tls_response_flush_handle_fires_after_tls_record_flushes() {
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn stalled_request_body_times_out_and_releases_connection_permit() {
+    use tokio::sync::watch;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let secure_io = Arc::new(SqlSecureDao::new(db.clone()));
+    let secure_store = Arc::new(SecureStore::with_tls_identity(
+        Arc::new(SecureKeyPair::generate()),
+        Arc::new(TlsIdentity::generate()),
+        secure_io,
+    ));
+    let server_spki = *secure_store.tls_identity().spki_sha256();
+    let transport = Arc::new(crate::net::client_api::pairing_v3::PairingV3ClientApi::new(
+        Arc::new(PasteClient::new(SERVER_ID.into(), secure_store.clone())),
+    ));
+    let (pairing_service, _, _) = service(SERVER_ID, Options::default(), transport);
+    let sync = crate::net::routing::sync::test_support::fixture_with_pairing(
+        SERVER_ID,
+        secure_store.clone(),
+        true,
+        true,
+        pairing_service.acceptance_window().clone(),
+    );
+    let paths = Arc::new(UserDataPathProvider::new(temp_dir.path().to_path_buf()));
+    let paste_dao = Arc::new(SqlPasteDao::new(
+        sync.routing.app_info.clone(),
+        db,
+        paths.clone(),
+    ));
+    let pull = Arc::new(PullRouting::new(
+        SERVER_ID.into(),
+        paste_dao.clone(),
+        sync.routing.sync_manager.clone(),
+        PasteSyncConfig::default(),
+    ));
+    let paste = Arc::new(PasteRouting::new(
+        SERVER_ID.into(),
+        sync.routing.sync_manager.clone(),
+        paste_dao.clone(),
+        8,
+        Arc::new(PushSessionManager::new(
+            paste_dao,
+            paths,
+            secure_store.secure_key_pair().clone(),
+            &AppConfig::default(),
+        )),
+    ));
+    let ws_connector = WsClientConnector::new(
+        sync.routing.app_info.clone(),
+        secure_store.clone(),
+        Arc::default(),
+    );
+    let router = server_module(
+        pairing_service,
+        secure_store.clone(),
+        sync.routing,
+        pull,
+        paste,
+        ws_connector,
+    );
+
+    let (port_tx, _port_rx) = watch::channel(0u16);
+    let server = PasteServer::new(0, router, port_tx)
+        .with_tls(secure_store)
+        .unwrap()
+        .with_max_connections(1)
+        .with_body_idle_timeout(Duration::from_millis(80));
+    let port = server.start().await.unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+
+    // Send complete HTTP headers for a public pairing route with Content-Length: 100, then stall
+    // without transmitting the body.
+    let mut stalled = TcpStream::connect(addr).await.unwrap();
+    stalled
+        .write_all(
+            b"POST /sync/pairing/v3/intent HTTP/1.1\r\n\
+              Host: 127.0.0.1\r\n\
+              appInstanceId: stalled-peer\r\n\
+              Content-Type: application/json\r\n\
+              Content-Length: 100\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+    // Wait briefly so the server accepts and begins waiting on the stalled body.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // With max_connections = 1 occupied by the stalled connection, a second connection is dropped.
+    let mut blocked = TcpStream::connect(addr).await.unwrap();
+    let mut probe_buf = [0u8; 8];
+    let blocked_res =
+        tokio::time::timeout(Duration::from_millis(40), blocked.read(&mut probe_buf)).await;
+    assert!(
+        matches!(blocked_res, Ok(Ok(0)) | Ok(Err(_))),
+        "second connection must be rejected while single permit is held, got {blocked_res:?}"
+    );
+
+    // Drain the stalled socket until the server closes it after body_idle_timeout.
+    let mut drain = Vec::new();
+    let drained = tokio::time::timeout(Duration::from_secs(2), stalled.read_to_end(&mut drain))
+        .await
+        .expect("stalled body connection must close after idle timeout");
+    let closed_cleanly = match &drained {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => true,
+        Err(_) => false,
+    };
+    assert!(
+        closed_cleanly,
+        "unexpected error waiting for stalled socket closure: {drained:?}"
+    );
+    drop(stalled);
+
+    // Once the stalled connection closes, the permit is released and normal requests succeed.
+    let anon_client = https_reqwest_client(server_spki, None);
+    let mut recovered = false;
+    for _ in 0..30 {
+        if let Ok(resp) = anon_client
+            .get(format!("https://127.0.0.1:{port}/sync/telnet"))
+            .send()
+            .await
+            && resp.status() == StatusCode::OK
+        {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        recovered,
+        "connection permit must be reclaimed after stalled request body times out"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn streaming_request_body_resets_idle_timeout_on_progress() {
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use tokio::sync::watch;
+
+    let router = Router::new().route(
+        "/upload",
+        post(|body: Bytes| async move { (StatusCode::OK, body.len().to_string()).into_response() }),
+    );
+    let (port_tx, _port_rx) = watch::channel(0u16);
+    let server =
+        PasteServer::new(0, router, port_tx).with_body_idle_timeout(Duration::from_millis(80));
+    let port = server.start().await.unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let chunks = [
+        b"chunk-01",
+        b"chunk-02",
+        b"chunk-03",
+        b"chunk-04",
+        b"chunk-05",
+    ];
+    let total_len: usize = chunks.iter().map(|c| c.len()).sum();
+    let headers = format!(
+        "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(headers.as_bytes()).await.unwrap();
+
+    // Send 5 chunks spaced 30ms apart (total 150ms > 80ms idle timeout, each gap < 80ms).
+    for chunk in chunks {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        stream.write_all(chunk).await.unwrap();
+    }
+
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+        .await
+        .expect("streaming upload response timed out")
+        .unwrap();
+    let text = String::from_utf8_lossy(&response);
+    assert!(
+        text.starts_with("HTTP/1.1 200 OK") && text.ends_with(&total_len.to_string()),
+        "active streaming body should not trigger idle timeout, got: {text:?}"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn upgraded_websocket_holds_connection_permit_until_closed() {
+    use tokio::sync::watch;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let secure_io = Arc::new(SqlSecureDao::new(db.clone()));
+    let secure_store = Arc::new(SecureStore::with_tls_identity(
+        Arc::new(SecureKeyPair::generate()),
+        Arc::new(TlsIdentity::generate()),
+        secure_io,
+    ));
+    let server_spki = *secure_store.tls_identity().spki_sha256();
+    let peer_a_keys = SecureKeyPair::generate();
+    let peer_a_tls = TlsIdentity::generate();
+    secure_store
+        .save_crypt_public_key(PEER_A_ID, &peer_a_keys.crypt_public_key_bytes())
+        .unwrap();
+    secure_store
+        .save_peer_tls_pin(PEER_A_ID, peer_a_tls.spki_sha256(), MAX_TRANSPORT_VERSION)
+        .unwrap();
+
+    let transport = Arc::new(crate::net::client_api::pairing_v3::PairingV3ClientApi::new(
+        Arc::new(PasteClient::new(SERVER_ID.into(), secure_store.clone())),
+    ));
+    let (pairing_service, _, _) = service(SERVER_ID, Options::default(), transport);
+    let sync = crate::net::routing::sync::test_support::fixture_with_pairing(
+        SERVER_ID,
+        secure_store.clone(),
+        true,
+        true,
+        pairing_service.acceptance_window().clone(),
+    );
+    let paths = Arc::new(UserDataPathProvider::new(temp_dir.path().to_path_buf()));
+    let paste_dao = Arc::new(SqlPasteDao::new(
+        sync.routing.app_info.clone(),
+        db,
+        paths.clone(),
+    ));
+    let pull = Arc::new(PullRouting::new(
+        SERVER_ID.into(),
+        paste_dao.clone(),
+        sync.routing.sync_manager.clone(),
+        PasteSyncConfig::default(),
+    ));
+    let paste = Arc::new(PasteRouting::new(
+        SERVER_ID.into(),
+        sync.routing.sync_manager.clone(),
+        paste_dao.clone(),
+        8,
+        Arc::new(PushSessionManager::new(
+            paste_dao,
+            paths,
+            secure_store.secure_key_pair().clone(),
+            &AppConfig::default(),
+        )),
+    ));
+    let ws_connector = WsClientConnector::new(
+        sync.routing.app_info.clone(),
+        secure_store.clone(),
+        Arc::default(),
+    );
+    let router = server_module(
+        pairing_service,
+        secure_store.clone(),
+        sync.routing,
+        pull,
+        paste,
+        ws_connector,
+    );
+
+    let (port_tx, _port_rx) = watch::channel(0u16);
+    let server = PasteServer::new(0, router, port_tx)
+        .with_tls(secure_store)
+        .unwrap()
+        .with_max_connections(1);
+    let port = server.start().await.unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+
+    // Upgrade to WSS and receive the first auth_challenge frame so Hyper's HTTP/1 connection has
+    // already finished and handed the underlying TLS/TrackedIo socket to the WS task.
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let connector = TlsConnector::from(Arc::new(tls_client_config(
+        server_spki,
+        Some(&peer_a_tls),
+        &[&rustls::version::TLS13],
+    )));
+    let tls_stream = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let ws_url = format!(
+        "wss://127.0.0.1:{port}/ws/sync?appInstanceId={PEER_A_ID}&targetAppInstanceId={SERVER_ID}&authVersion=1"
+    );
+    let (mut ws, resp) = tokio_tungstenite::client_async(&ws_url, tls_stream)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let first = ws.next().await.unwrap().unwrap();
+    assert!(matches!(first, TungsteniteMessage::Text(_)));
+
+    // While the upgraded WSS socket remains open, the single permit must still be occupied.
+    let mut blocked = TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0u8; 8];
+    let blocked_res = tokio::time::timeout(Duration::from_millis(200), blocked.read(&mut buf))
+        .await
+        .expect("server must immediately drop excess connection while WS holds the only permit");
+    assert!(
+        matches!(blocked_res, Ok(0) | Err(_)),
+        "expected closed/reset socket while WS holds permit, got {blocked_res:?}"
+    );
+
+    // Close the upgraded WSS connection; the permit must be released promptly.
+    drop(ws);
+    let anon_client = https_reqwest_client(server_spki, None);
+    let mut recovered = false;
+    for _ in 0..50 {
+        if let Ok(resp) = anon_client
+            .get(format!("https://127.0.0.1:{port}/sync/telnet"))
+            .send()
+            .await
+            && resp.status() == StatusCode::OK
+        {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        recovered,
+        "connection permit must be released once the upgraded WebSocket closes"
+    );
+
+    server.stop().await;
+}

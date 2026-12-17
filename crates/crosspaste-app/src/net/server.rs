@@ -3,29 +3,32 @@
 //!
 //! Pairing v3, sync liveness, paste transfers, and authenticated WebSockets.
 
+use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, HttpBody};
 use axum::extract::{ConnectInfo, Request};
+use axum::http::{HeaderValue, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use crosspaste_crypto::SpkiSha256;
 use crosspaste_crypto::tls_identity::extract_spki_sha256;
-use hyper::body::Incoming;
+use hyper::body::{Bytes, Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{Instant, Sleep};
 use tokio_rustls::TlsAcceptor;
 use tower_service::Service;
 
@@ -51,6 +54,10 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 const DEFAULT_PEEK_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum time allowed to finish reading HTTP/1.1 request headers after protocol detection.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum idle interval allowed between HTTP request body frames before timing out the read.
+/// Resets on every received frame so continuous large file uploads complete normally while
+/// stalled request bodies cannot pin connection permits indefinitely.
+const DEFAULT_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum time allowed to complete the TLS 1.3 handshake after peeking a ClientHello.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound on concurrent inbound connections handled by [`PasteServer`].
@@ -166,13 +173,30 @@ impl ResponseFlushHandle {
 struct TrackedIo<S> {
     inner: S,
     flush_handle: ResponseFlushHandle,
+    /// Connection slot permit held for the full lifetime of the underlying TCP socket (including
+    /// after HTTP -> WebSocket upgrade, when Hyper hands `TrackedIo` to the upgraded WS task).
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl<S> TrackedIo<S> {
+    #[cfg(test)]
     fn new(inner: S, flush_handle: ResponseFlushHandle) -> Self {
         Self {
             inner,
             flush_handle,
+            _permit: None,
+        }
+    }
+
+    fn with_permit(
+        inner: S,
+        flush_handle: ResponseFlushHandle,
+        permit: OwnedSemaphorePermit,
+    ) -> Self {
+        Self {
+            inner,
+            flush_handle,
+            _permit: Some(permit),
         }
     }
 }
@@ -286,6 +310,95 @@ async fn log_request(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
+/// Wraps an incoming HTTP request body so that reading stalls longer than `idle_timeout` fail
+/// with `TimedOut`, while active streams reset the deadline on every frame.
+struct IdleTimeoutBody<B> {
+    inner: B,
+    idle_timeout: Duration,
+    sleep: Option<Pin<Box<Sleep>>>,
+    timed_out: Arc<AtomicBool>,
+}
+
+impl<B> IdleTimeoutBody<B> {
+    fn new(inner: B, idle_timeout: Duration, timed_out: Arc<AtomicBool>) -> Self {
+        Self {
+            inner,
+            idle_timeout,
+            sleep: None,
+            timed_out,
+        }
+    }
+}
+
+impl<B> HttpBody for IdleTimeoutBody<B>
+where
+    B: HttpBody<Data = Bytes> + Unpin,
+    B::Error: Into<axum::BoxError>,
+{
+    type Data = Bytes;
+    type Error = axum::BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                self.sleep = None;
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                self.sleep = None;
+                Poll::Ready(Some(Err(err.into())))
+            }
+            Poll::Ready(None) => {
+                self.sleep = None;
+                Poll::Ready(None)
+            }
+            Poll::Pending => {
+                let timeout = self.idle_timeout;
+                let sleep = self.sleep.get_or_insert_with(|| {
+                    Box::pin(tokio::time::sleep_until(Instant::now() + timeout))
+                });
+                if sleep.as_mut().poll(cx).is_ready() {
+                    self.timed_out.store(true, Ordering::Release);
+                    Poll::Ready(Some(Err(Box::new(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "request body read timed out",
+                    )))))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ConnectionLimits {
+    max_connections: usize,
+    peek_timeout: Duration,
+    body_idle_timeout: Duration,
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: MAX_CONCURRENT_CONNECTIONS,
+            peek_timeout: DEFAULT_PEEK_TIMEOUT,
+            body_idle_timeout: DEFAULT_BODY_IDLE_TIMEOUT,
+        }
+    }
+}
+
 struct Running {
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
@@ -295,7 +408,7 @@ pub struct PasteServer {
     configured_port: i32,
     router: Router,
     tls: Option<ServerTlsState>,
-    peek_timeout: Duration,
+    limits: ConnectionLimits,
     /// Kotlin `portFlow`: the bound port, published once the server listens.
     port: watch::Sender<u16>,
     running: Mutex<Option<Running>>,
@@ -307,7 +420,7 @@ impl PasteServer {
             configured_port,
             router,
             tls: None,
-            peek_timeout: DEFAULT_PEEK_TIMEOUT,
+            limits: ConnectionLimits::default(),
             port,
             running: Mutex::default(),
         }
@@ -326,7 +439,19 @@ impl PasteServer {
 
     #[cfg(test)]
     pub(crate) fn with_peek_timeout(mut self, timeout: Duration) -> Self {
-        self.peek_timeout = timeout;
+        self.limits.peek_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_body_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.limits.body_idle_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_connections(mut self, max_connections: usize) -> Self {
+        self.limits.max_connections = max_connections;
         self
     }
 
@@ -351,9 +476,9 @@ impl PasteServer {
         let (shutdown, shutdown_rx) = watch::channel(false);
         let router = self.router.clone();
         let tls = self.tls.clone();
-        let peek_timeout = self.peek_timeout;
+        let limits = self.limits;
         let task = tokio::spawn(async move {
-            run_accept_loop(listener, router, tls, peek_timeout, shutdown_rx).await;
+            run_accept_loop(listener, router, tls, limits, shutdown_rx).await;
         });
         let previous = lock(&self.running).replace(Running { shutdown, task });
         debug_assert!(previous.is_none(), "the paste server was started twice");
@@ -381,10 +506,10 @@ async fn run_accept_loop(
     listener: TcpListener,
     router: Router,
     tls: Option<ServerTlsState>,
-    peek_timeout: Duration,
+    limits: ConnectionLimits,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let connection_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let connection_slots = Arc::new(Semaphore::new(limits.max_connections));
     let mut connections = JoinSet::new();
 
     loop {
@@ -414,8 +539,7 @@ async fn run_accept_loop(
         let tls = tls.clone();
         let conn_shutdown = shutdown.clone();
         connections.spawn(async move {
-            let _permit = permit;
-            handle_connection(stream, remote, router, tls, peek_timeout, conn_shutdown).await;
+            handle_connection(stream, remote, router, tls, limits, permit, conn_shutdown).await;
         });
     }
 
@@ -464,7 +588,8 @@ async fn handle_connection(
     remote: SocketAddr,
     router: Router,
     tls: Option<ServerTlsState>,
-    peek_timeout: Duration,
+    limits: ConnectionLimits,
+    permit: OwnedSemaphorePermit,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let local = stream.local_addr().ok();
@@ -473,13 +598,14 @@ async fn handle_connection(
     if let Some(tls_state) = tls {
         let outcome = tokio::select! {
             _ = wait_for_shutdown(&mut shutdown) => return,
-            outcome = peek_protocol(&stream, peek_timeout) => outcome,
+            outcome = peek_protocol(&stream, limits.peek_timeout) => outcome,
         };
         match outcome {
             Ok(PeekOutcome::Tls) => {
-                // Wrap the raw TCP stream in `TrackedIo` underneath TLS so `ResponseFlushHandle`
-                // fires only after encrypted TLS records are flushed to the socket.
-                let tracked = TrackedIo::new(stream, flush_handle.clone());
+                // Wrap the raw TCP stream in `TrackedIo` underneath TLS so both
+                // `ResponseFlushHandle` and the connection slot permit stay bound to the real
+                // socket until close (including across HTTP -> WSS upgrades).
+                let tracked = TrackedIo::with_permit(stream, flush_handle.clone(), permit);
                 let handshake = tokio::select! {
                     _ = wait_for_shutdown(&mut shutdown) => return,
                     res = tokio::time::timeout(
@@ -510,6 +636,7 @@ async fn handle_connection(
                     remote,
                     local,
                     flush_handle,
+                    limits.body_idle_timeout,
                     Some((peer_spki_sha256, tls_state.secure_store)),
                     shutdown,
                 )
@@ -525,16 +652,28 @@ async fn handle_connection(
         }
     }
 
-    let tracked = TrackedIo::new(stream, flush_handle.clone());
-    serve_http1_connection(tracked, router, remote, local, flush_handle, None, shutdown).await;
+    let tracked = TrackedIo::with_permit(stream, flush_handle.clone(), permit);
+    serve_http1_connection(
+        tracked,
+        router,
+        remote,
+        local,
+        flush_handle,
+        limits.body_idle_timeout,
+        None,
+        shutdown,
+    )
+    .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_http1_connection<I>(
     io: I,
     router: Router,
     remote: SocketAddr,
     local: Option<SocketAddr>,
     flush_handle: ResponseFlushHandle,
+    body_idle_timeout: Duration,
     tls_peer: Option<(Option<SpkiSha256>, Arc<SecureStore>)>,
     mut shutdown: watch::Receiver<bool>,
 ) where
@@ -549,7 +688,14 @@ async fn serve_http1_connection<I>(
         let flush_handle = flush_handle.clone();
         let tls_peer = tls_peer.clone();
         async move {
-            let mut request = req.map(Body::new);
+            let body_timed_out = Arc::new(AtomicBool::new(false));
+            let mut request = req.map(|incoming| {
+                Body::new(IdleTimeoutBody::new(
+                    incoming,
+                    body_idle_timeout,
+                    body_timed_out.clone(),
+                ))
+            });
             request.extensions_mut().insert(ConnectInfo(remote));
             if let Some(local) = local {
                 request.extensions_mut().insert(LocalAddr(local));
@@ -580,7 +726,14 @@ async fn serve_http1_connection<I>(
                     request.extensions_mut().insert(TransportContext::Plaintext);
                 }
             }
-            router.call(request).await
+            let mut response = router.call(request).await?;
+            if body_timed_out.load(Ordering::Acquire) {
+                tracing::debug!(%remote, "closing connection after request body idle timeout");
+                response
+                    .headers_mut()
+                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            }
+            Ok::<_, std::convert::Infallible>(response)
         }
     });
 
