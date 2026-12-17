@@ -260,7 +260,7 @@ impl TelnetHelper {
 
         let pinned_peer =
             expected_app_instance_id.filter(|peer| self.paste_client.peer_uses_tls(peer));
-        let (response, used_tls) = if let Some(peer) = pinned_peer {
+        let (response, used_tls, from_tls_fallback) = if let Some(peer) = pinned_peer {
             // Ratcheted/pinned peer: strictly TLS with SPKI pin, never fall back to plaintext.
             self.forget_plaintext(&host_and_port);
             let https_url = host_and_port.https_url("sync/telnet");
@@ -269,7 +269,7 @@ impl TelnetHelper {
                 .get_pinned_tls_with_headers(peer, headers, &https_url, timeout)
                 .await
             {
-                Ok(response) => (response, true),
+                Ok(response) => (response, true, false),
                 Err(e) => {
                     tracing::debug!("pinned TLS telnet {host_address} fail: {e:?}");
                     return None;
@@ -287,7 +287,7 @@ impl TelnetHelper {
                     .await
                 {
                     Ok(response) if response.status != StatusCode::UPGRADE_REQUIRED => {
-                        (response, false)
+                        (response, false, false)
                     }
                     Err(
                         crate::net::client_api::ClientApiError::ConnectionRefused
@@ -308,7 +308,7 @@ impl TelnetHelper {
                             .get_unpinned_tls_probe(headers, &https_url, remaining)
                             .await
                         {
-                            Ok(response) => (response, true),
+                            Ok(response) => (response, true, false),
                             Err(e) => {
                                 tracing::debug!("telnet {host_address} TLS retry fail: {e:?}");
                                 return None;
@@ -322,7 +322,7 @@ impl TelnetHelper {
                     .get_unpinned_tls_probe(headers.clone(), &https_url, timeout)
                     .await
                 {
-                    Ok(response) => (response, true),
+                    Ok(response) => (response, true, false),
                     Err(TlsProbeError::FallbackEligible(tls_err)) => {
                         tracing::debug!(
                             "telnet TLS-First {host_address} fell back to plaintext: {tls_err:?}"
@@ -337,7 +337,7 @@ impl TelnetHelper {
                             .get_with_headers(None, headers, &http_url, remaining)
                             .await
                         {
-                            Ok(response) => (response, false),
+                            Ok(response) => (response, false, true),
                             Err(e) => {
                                 tracing::debug!("telnet {host_address} plaintext fail: {e:?}");
                                 return None;
@@ -396,7 +396,9 @@ impl TelnetHelper {
 
         if used_tls || max_transport_version.is_some_and(|v| v >= MAX_TRANSPORT_VERSION) {
             self.forget_plaintext(&host_and_port);
-        } else {
+        } else if from_tls_fallback {
+            // Set the TTL only on an actual TLS-First -> HTTP fallback; cache hits must preserve
+            // the original deadline so continuous polling still re-probes TLS after TTL expiry.
             self.remember_plaintext(host_and_port.clone(), tokio::time::Instant::now());
         }
 

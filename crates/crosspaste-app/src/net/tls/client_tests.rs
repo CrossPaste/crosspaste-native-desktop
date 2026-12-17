@@ -1099,3 +1099,178 @@ async fn telnet_parses_max_transport_version_and_evicts_plaintext_cache_on_upgra
         "endpoint advertising v4 capability must be evicted from plaintext cache"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn telnet_plaintext_cache_does_not_extend_ttl_on_hit_and_reprobes_tls_after_expiry() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    let server_identity = TlsIdentity::generate();
+    let tls_acceptor =
+        TlsAcceptor::from(crate::net::tls::build_server_config(&server_identity).unwrap());
+    let accept_tls = Arc::new(AtomicBool::new(false));
+
+    let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept_flag = accept_tls.clone();
+    let server_task = tokio::spawn(async move {
+        let ok_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n{HEADER_APP_INSTANCE_ID}: peer-ttl\r\nConnection: close\r\n\r\n{VERSION}"
+        );
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let acceptor = tls_acceptor.clone();
+            let tls_enabled = accept_flag.load(Ordering::SeqCst);
+            let resp = ok_response.clone();
+            tokio::spawn(async move {
+                let mut peek_buf = [0u8; 3];
+                let Ok(n) = stream.peek(&mut peek_buf).await else {
+                    return;
+                };
+                let is_tls_client_hello = n >= 2 && peek_buf[0] == 0x16 && peek_buf[1] == 0x03;
+                if is_tls_client_hello {
+                    if !tls_enabled {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    if let Ok(mut tls_stream) = acceptor.accept(stream).await {
+                        let mut req_buf = [0u8; 1024];
+                        let _ = tls_stream.read(&mut req_buf).await;
+                        let _ = tls_stream.write_all(resp.as_bytes()).await;
+                        let _ = tls_stream.shutdown().await;
+                    }
+                } else {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf).await;
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let desktop = Device::new("desktop");
+    let telnet = TelnetHelper::new(
+        desktop.network_interface_service.clone(),
+        Arc::new(PasteClient::new(
+            desktop.id().to_owned(),
+            desktop.secure_store.clone(),
+        )),
+        desktop.sync_info_factory.clone(),
+    );
+    let ep = HostAndPort::new(LOOPBACK, port);
+
+    // t = 0s: peer only accepts plaintext -> TLS-First falls back to HTTP and caches for 60s.
+    let first = telnet.telnet(LOOPBACK, port, FAST_TIMEOUT).await.unwrap();
+    assert!(!first.used_tls);
+    assert!(telnet.is_plaintext_cached(&ep));
+
+    // t = 35s: peer upgrades in place to dual-stack (no capability header yet). Poll hits cache
+    // and succeeds over HTTP, but MUST NOT slide/extend the original 60s TTL.
+    tokio::time::advance(std::time::Duration::from_secs(35)).await;
+    accept_tls.store(true, Ordering::SeqCst);
+    let second = telnet.telnet(LOOPBACK, port, FAST_TIMEOUT).await.unwrap();
+    assert!(!second.used_tls);
+    assert!(telnet.is_plaintext_cached(&ep));
+
+    // t = 61s (26s after the cache hit, >60s after initial fallback): cache must have expired
+    // so the probe retries TLS-First and discovers TLS immediately.
+    tokio::time::advance(std::time::Duration::from_secs(26)).await;
+    let third = telnet.telnet(LOOPBACK, port, FAST_TIMEOUT).await.unwrap();
+    assert!(
+        third.used_tls,
+        "continuous polling must not slide plaintext cache TTL; probe after 60s must re-probe TLS"
+    );
+    assert!(!telnet.is_plaintext_cached(&ep));
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn tls_first_does_not_fallback_to_http_after_tls_handshake_succeeds() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    let server_identity = TlsIdentity::generate();
+    let tls_acceptor =
+        TlsAcceptor::from(crate::net::tls::build_server_config(&server_identity).unwrap());
+    let tls_requests = Arc::new(AtomicUsize::new(0));
+    let plaintext_requests = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tls_hits = tls_requests.clone();
+    let plain_hits = plaintext_requests.clone();
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let acceptor = tls_acceptor.clone();
+            let tls_hits = tls_hits.clone();
+            let plain_hits = plain_hits.clone();
+            tokio::spawn(async move {
+                let mut peek_buf = [0u8; 3];
+                let Ok(n) = stream.peek(&mut peek_buf).await else {
+                    return;
+                };
+                let is_tls = n >= 2 && peek_buf[0] == 0x16 && peek_buf[1] == 0x03;
+                if is_tls {
+                    if let Ok(mut tls_stream) = acceptor.accept(stream).await {
+                        // Read the decrypted HTTP request, then drop the connection before writing
+                        // any response headers to simulate a post-handshake server failure.
+                        let mut req_buf = [0u8; 1024];
+                        if tls_stream.read(&mut req_buf).await.unwrap_or(0) > 0 {
+                            tls_hits.fetch_add(1, Ordering::SeqCst);
+                        }
+                        drop(tls_stream);
+                    }
+                } else {
+                    plain_hits.fetch_add(1, Ordering::SeqCst);
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n3",
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let desktop = Device::new("desktop");
+    let paste_client = Arc::new(PasteClient::new(
+        desktop.id().to_owned(),
+        desktop.secure_store.clone(),
+    ));
+    let sync_api = SyncClientApi::new(paste_client.clone());
+    let telnet = TelnetHelper::new(
+        desktop.network_interface_service.clone(),
+        paste_client,
+        desktop.sync_info_factory.clone(),
+    );
+    let addr = HostAndPort::new(LOOPBACK, port);
+
+    // 1. `showPairingCode` must NOT replay over plaintext HTTP after TLS handshake succeeded and
+    //    delivered the HTTPS request.
+    assert!(sync_api.show_pairing_code(&addr).await.is_err());
+    assert_eq!(tls_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        plaintext_requests.load(Ordering::SeqCst),
+        0,
+        "post-handshake TLS failure must not fall back to plaintext HTTP"
+    );
+
+    // 2. `TelnetHelper::telnet` must also treat post-handshake TLS drop as terminal (no HTTP fallback).
+    assert_eq!(telnet.telnet(LOOPBACK, port, FAST_TIMEOUT).await, None);
+    assert_eq!(tls_requests.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        plaintext_requests.load(Ordering::SeqCst),
+        0,
+        "post-handshake TLS drop on /sync/telnet must not fall back to plaintext HTTP"
+    );
+    assert!(!telnet.is_plaintext_cached(&addr));
+
+    server_task.abort();
+}

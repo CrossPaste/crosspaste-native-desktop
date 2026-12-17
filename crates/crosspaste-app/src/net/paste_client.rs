@@ -658,11 +658,12 @@ fn ensure_https_parsed_url(mut url: reqwest::Url) -> ClientApiResult<reqwest::Ur
     Ok(url)
 }
 
-/// Returns `true` when a TLS request failed during connection/TLS handshake on a reachable host
-/// (e.g. dialing a legacy v3 plaintext HTTP server), excluding timeouts, builder errors,
-/// TCP-level refusal/unreachable errors, and DNS lookup failures.
+/// Returns `true` only when a TLS request failed during the connection/TLS handshake phase on a
+/// reachable host (e.g. dialing a legacy v3 plaintext HTTP server), excluding post-handshake
+/// request/response errors (`!error.is_connect()`), timeouts, builder errors, TCP-level
+/// refusal/unreachable errors, and DNS lookup failures.
 fn is_tls_fallback_eligible(error: &reqwest::Error) -> bool {
-    if error.is_timeout() || error.is_builder() {
+    if !error.is_connect() || error.is_timeout() || error.is_builder() {
         return false;
     }
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
