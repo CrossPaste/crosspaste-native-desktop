@@ -770,7 +770,9 @@ dependencies = [
  "base64 0.22.1",
  "crosspaste-core",
  "crosspaste-crypto",
+ "crosspaste-mcp",
  "crosspaste-platform",
+ "crosspaste-plugin",
  "crosspaste-storage",
  "encoding_rs",
  "form_urlencoded",
@@ -901,6 +903,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "crosspaste-mcp"
+version = "3.0.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "crosspaste-core",
+ "crosspaste-platform",
+ "crosspaste-storage",
+ "futures-util",
+ "indexmap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "crosspaste-platform"
 version = "3.0.0"
 dependencies = [
@@ -927,6 +949,21 @@ dependencies = [
  "windows",
  "windows-sys 0.101.0",
  "x11rb",
+]
+
+[[package]]
+name = "crosspaste-plugin"
+version = "3.0.0"
+dependencies = [
+ "crosspaste-core",
+ "crosspaste-platform",
+ "crosspaste-storage",
+ "indexmap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

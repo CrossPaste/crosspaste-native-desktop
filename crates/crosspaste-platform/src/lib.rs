@@ -17,6 +17,7 @@ pub(crate) mod linux;
 pub(crate) mod macos;
 pub mod network_profile;
 pub mod pasteboard;
+pub mod process;
 #[cfg(windows)]
 pub(crate) mod windows;
 #[cfg(windows)]

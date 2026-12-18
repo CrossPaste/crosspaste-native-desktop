@@ -16,7 +16,9 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 base64 = { workspace = true }
 crosspaste-core = { path = "../crosspaste-core" }
 crosspaste-crypto = { path = "../crosspaste-crypto" }
+crosspaste-mcp = { path = "../crosspaste-mcp" }
 crosspaste-platform = { path = "../crosspaste-platform" }
+crosspaste-plugin = { path = "../crosspaste-plugin" }
 crosspaste-storage = { path = "../crosspaste-storage" }
 encoding_rs = "0.8"
 form_urlencoded = "1"
