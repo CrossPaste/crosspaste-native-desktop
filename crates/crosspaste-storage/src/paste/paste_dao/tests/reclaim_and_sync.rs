@@ -1273,7 +1273,11 @@ fn managed_file_reclaim_plan_separates_sql_planning_from_disk_execution() {
     // Mark the reference deleted and plan reclamation without mutating disk or SQLite rows.
     f.dao.mark_delete_paste_data(ref_id).unwrap();
     let deleted_ref = f.dao.get_delete_paste_data(ref_id).unwrap().unwrap();
-    let plan = f.dao.plan_managed_file_reclaim(&deleted_ref, None).unwrap();
+    let plan = f
+        .dao
+        .plan_managed_file_reclaim(&deleted_ref, None)
+        .unwrap()
+        .unwrap();
     assert!(plan.protected_paths.is_empty());
     assert_eq!(plan.orphan_reclaims.len(), 1);
     assert_eq!(plan.orphan_reclaims[0].ref_path, owner_file);
@@ -1376,6 +1380,7 @@ fn plan_cancel_execute_interleaving_preserves_file_while_cut_is_preparing() {
         let plan_a = f
             .dao
             .plan_managed_file_reclaim(&deleted_ref_a, use_cache.then_some(&mut cache))
+            .unwrap()
             .unwrap();
         assert!(
             plan_a.orphan_reclaims.is_empty(),
@@ -1409,6 +1414,7 @@ fn plan_cancel_execute_interleaving_preserves_file_while_cut_is_preparing() {
         let owner_plan = f
             .dao
             .plan_managed_file_reclaim(&deleted_owner, use_cache.then_some(&mut cache))
+            .unwrap()
             .unwrap();
         assert!(
             !owner_plan.protected_paths.is_empty(),
@@ -1438,6 +1444,7 @@ fn plan_cancel_execute_interleaving_preserves_file_while_cut_is_preparing() {
         let pre_claim_plan = f
             .dao
             .plan_managed_file_reclaim(&deleted_ref_b, use_cache.then_some(&mut cache))
+            .unwrap()
             .unwrap();
         assert!(pre_claim_plan.orphan_reclaims.is_empty());
 
@@ -1457,6 +1464,7 @@ fn plan_cancel_execute_interleaving_preserves_file_while_cut_is_preparing() {
         let post_claim_plan = f
             .dao
             .plan_managed_file_reclaim(&deleted_ref_b, use_cache.then_some(&mut cache))
+            .unwrap()
             .unwrap();
         assert_eq!(
             post_claim_plan.orphan_reclaims.len(),
@@ -1546,4 +1554,154 @@ fn plan_managed_file_reclaim_preserves_symlinked_alias_paths_outside_db_lock() {
     f.dao.delete_paste_data(ref_id).unwrap();
     assert!(!owner_file.exists());
     assert!(alias_dir.symlink_metadata().is_ok());
+}
+
+#[test]
+fn reclaim_plan_retries_and_protects_reference_created_during_off_lock_resolution() {
+    for use_cache in [false, true] {
+        let f = fixture();
+        let day = 1_700_000_000_000_i64;
+
+        let mut owner = PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::FILE.code,
+            size: 6,
+            hash: "h-concurrent-ref-owner".into(),
+            create_time: day,
+            ..PasteData::default()
+        };
+        let owner_id = f
+            .dao
+            .create_paste_data(&owner, Some(paste_state::DELETED))
+            .unwrap();
+        owner.id = owner_id;
+        let owner_rel =
+            crate::path::create_paste_relative_path(&owner.paste_coordinate(), "report.pdf");
+        let owner_file = f
+            .dao
+            .user_data_path_provider
+            .resolve(AppFileType::File)
+            .join(&owner_rel);
+        let owner_dir = owner_file.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&owner_dir).unwrap();
+        std::fs::write(&owner_file, b"report").unwrap();
+        owner.paste_appear_item = Some(PasteItem::Files(create::files(
+            Vec::new(),
+            None,
+            vec![owner_rel],
+            Default::default(),
+            None,
+        )));
+        f.dao.update_file_path(&owner).unwrap();
+
+        // Seed an unrelated external file reference so the resolved-row cache is exercised across
+        // the retry.
+        let external_dir = tempfile::tempdir().unwrap();
+        let external_file = external_dir.path().join("other.txt");
+        std::fs::write(&external_file, b"ext").unwrap();
+        let external_paste = PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::FILE.code,
+            size: 3,
+            hash: "h-external".into(),
+            create_time: day + 500,
+            paste_appear_item: Some(PasteItem::Files(create::files(
+                Vec::new(),
+                Some(external_dir.path().to_string_lossy().into_owned()),
+                vec!["other.txt".into()],
+                Default::default(),
+                None,
+            ))),
+            ..PasteData::default()
+        };
+        f.dao
+            .create_paste_data(&external_paste, Some(paste_state::LOADED))
+            .unwrap();
+
+        let deleted_owner = f.dao.get_delete_paste_data(owner_id).unwrap().unwrap();
+        let mut cache = DeleteReclaimCache::new();
+        let mut attempts = 0usize;
+        let mut inserted_ref_id = None;
+
+        // Simulate a user copying `owner_file` from the file manager right after the DB snapshot
+        // lock is released and while off-lock path canonicalization is running.
+        let plan = f
+            .dao
+            .plan_managed_file_reclaim_with_hook(
+                &deleted_owner,
+                use_cache.then_some(&mut cache),
+                |attempt| {
+                    attempts += 1;
+                    if attempt == 0 {
+                        let ref_paste = PasteData {
+                            app_instance_id: "local".into(),
+                            paste_type: PasteType::FILE.code,
+                            size: 6,
+                            hash: "h-concurrent-ref".into(),
+                            create_time: day + 1_000,
+                            paste_appear_item: Some(PasteItem::Files(create::files(
+                                Vec::new(),
+                                Some(owner_dir.to_string_lossy().into_owned()),
+                                vec!["report.pdf".into()],
+                                Default::default(),
+                                None,
+                            ))),
+                            ..PasteData::default()
+                        };
+                        inserted_ref_id = Some(
+                            f.dao
+                                .create_paste_data(&ref_paste, Some(paste_state::LOADED))
+                                .unwrap(),
+                        );
+                    }
+                },
+            )
+            .unwrap()
+            .expect("reclaim planning should converge on retry");
+
+        assert_eq!(
+            attempts, 2,
+            "revision mismatch during off-lock resolution must trigger a retry (use_cache={use_cache})"
+        );
+        assert!(
+            plan.protected_paths.contains(&owner_file),
+            "re-planned protected_paths must include newly created reference (use_cache={use_cache})"
+        );
+
+        plan.execute(&deleted_owner, f.dao.user_data_path_provider());
+        assert!(
+            owner_file.exists(),
+            "target file of concurrently added LOADED reference must survive owner reclamation (use_cache={use_cache})"
+        );
+        assert!(
+            f.dao
+                .get_loaded_paste_data(inserted_ref_id.unwrap())
+                .unwrap()
+                .is_some()
+        );
+
+        // Also verify that if the deleted row itself is restored to LOADED during off-lock
+        // resolution, retry detects it and returns `None` instead of executing reclamation.
+        let mut restored_attempts = 0usize;
+        let restored_plan = f
+            .dao
+            .plan_managed_file_reclaim_with_hook(
+                &deleted_owner,
+                use_cache.then_some(&mut cache),
+                |attempt| {
+                    restored_attempts += 1;
+                    if attempt == 0 {
+                        f.dao
+                            .update_paste_state(owner_id, paste_state::LOADED)
+                            .unwrap();
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(restored_attempts, 1);
+        assert!(
+            restored_plan.is_none(),
+            "reclaim planning must abort when the target paste is restored before retry (use_cache={use_cache})"
+        );
+    }
 }

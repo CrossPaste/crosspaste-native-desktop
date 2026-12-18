@@ -3,14 +3,15 @@
 //!
 //! Physical deletion separates three phases so filesystem I/O never runs while holding a SQLite
 //! connection lock:
-//! 1. **Pre-resolve & SQL read** ([`SqlPasteDao::plan_managed_file_reclaim`]): resolves candidate
-//!    owner paths before locking, reads only SQLite reference JSON and owner/task protection state
-//!    while holding the connection lock, then resolves/canonicalizes protected paths after
-//!    releasing the lock.
+//! 1. **Pre-resolve, SQL read & optimistic validation** ([`SqlPasteDao::plan_managed_file_reclaim`]):
+//!    resolves candidate owner paths before locking, reads SQLite reference JSON, owner/task
+//!    protection state, and [`crate::Database::paste_change_revision`] while holding the lock,
+//!    resolves/canonicalizes protected paths after releasing the lock (reusing already-resolved
+//!    rows across retries), and re-plans if `paste_change_revision` advanced in the meantime.
 //! 2. **Execute** ([`ManagedFileReclaimPlan::execute`]): removes unprotected managed files and
 //!    orphaned owner references from disk with no database handle held.
 //! 3. **Commit** ([`delete_paste_row`]): removes `PasteTagEntity` and `PasteDataEntity` rows in
-//!    an `IMMEDIATE` transaction.
+//!    an `IMMEDIATE` transaction if the row is still `DELETED`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -35,6 +36,10 @@ use crate::path::{
     AppFileType, UserDataPathProvider, create_paste_relative_path, delete_path_under_except,
 };
 use crate::task::{PasteTaskExtraInfo, TaskBuilder, task_status, task_type};
+
+/// Maximum optimistic re-plan attempts when concurrent `PasteDataEntity` commits advance
+/// `Database::paste_change_revision()` during off-lock path canonicalization.
+const MAX_RECLAIM_PLAN_RETRIES: usize = 16;
 
 /// Protection state derived from the latest delete task (`DELETE_PASTE_TASK` or
 /// `DELAYED_DELETE_PASTE_TASK`, ordered by `taskId DESC`) for a `PasteState::DELETED` row.
@@ -226,7 +231,7 @@ pub(super) struct ManagedFileReclaimPlan {
     pub(super) orphan_reclaims: Vec<OrphanManagedRef>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct OrphanManagedRef {
     pub(super) root: PathBuf,
     pub(super) ref_path: PathBuf,
@@ -449,14 +454,33 @@ LIMIT ?3",
     pub(super) fn plan_managed_file_reclaim(
         &self,
         paste_data: &PasteData,
+        reclaim_cache: Option<&mut DeleteReclaimCache>,
+    ) -> Result<Option<ManagedFileReclaimPlan>> {
+        self.plan_managed_file_reclaim_inner(paste_data, reclaim_cache, |_| {})
+    }
+
+    #[cfg(test)]
+    pub(super) fn plan_managed_file_reclaim_with_hook(
+        &self,
+        paste_data: &PasteData,
+        reclaim_cache: Option<&mut DeleteReclaimCache>,
+        on_after_snapshot: impl FnMut(usize),
+    ) -> Result<Option<ManagedFileReclaimPlan>> {
+        self.plan_managed_file_reclaim_inner(paste_data, reclaim_cache, on_after_snapshot)
+    }
+
+    fn plan_managed_file_reclaim_inner(
+        &self,
+        paste_data: &PasteData,
         mut reclaim_cache: Option<&mut DeleteReclaimCache>,
-    ) -> Result<ManagedFileReclaimPlan> {
+        mut on_after_snapshot: impl FnMut(usize),
+    ) -> Result<Option<ManagedFileReclaimPlan>> {
         // Resolve filesystem-dependent candidate paths before acquiring the SQLite connection lock.
         let managed_refs = managed_reference_file_paths(paste_data, &self.user_data_path_provider);
         let touches_managed = !managed_refs.is_empty()
             || paste_touches_managed_paths(paste_data, &self.user_data_path_provider);
         if !touches_managed {
-            return Ok(ManagedFileReclaimPlan::default());
+            return Ok(Some(ManagedFileReclaimPlan::default()));
         }
 
         let mut candidate_orphans: Vec<(i64, OrphanManagedRef)> = Vec::new();
@@ -479,90 +503,125 @@ LIMIT ?3",
             ));
         }
 
-        // Hold the database connection lock strictly for SQL reads and in-memory task filtering
-        // with zero filesystem syscalls (`canonicalize` / `symlink_metadata`).
-        let (raw_protected_rows, orphan_reclaims) = {
-            let conn = self.database.connection();
-            let raw_protected_rows = collect_protected_reference_rows(
-                &conn,
-                paste_data.id,
-                reclaim_cache.as_deref_mut(),
-            )?;
+        // Reuse canonicalized paths for unchanged `(appear_json, collection_json)` rows across
+        // retries so re-planning after a concurrent write only canonicalizes newly added/changed
+        // rows while keeping all filesystem I/O outside the database connection lock.
+        let mut resolved_row_cache: HashMap<(Option<String>, String), Vec<PathBuf>> =
+            HashMap::new();
 
-            let mut orphan_reclaims = Vec::new();
-            if !candidate_orphans.is_empty() {
-                let mut owner_states: HashMap<i64, Option<i32>> = HashMap::new();
-                let mut deleted_owner_ids = Vec::new();
-                for &(owner_id, _) in &candidate_orphans {
-                    if let std::collections::hash_map::Entry::Vacant(entry) =
-                        owner_states.entry(owner_id)
-                    {
-                        let state: Option<i32> = conn
-                            .query_row(
-                                "SELECT pasteState FROM PasteDataEntity WHERE id = ?1",
-                                [owner_id],
-                                |row| row.get(0),
-                            )
-                            .optional()?;
-                        if state == Some(paste_state::DELETED) {
-                            deleted_owner_ids.push(owner_id);
-                        }
-                        entry.insert(state);
+        for attempt in 0..MAX_RECLAIM_PLAN_RETRIES {
+            // Hold the database connection lock strictly for SQL reads and in-memory task
+            // filtering with zero filesystem syscalls (`canonicalize` / `symlink_metadata`).
+            let (snapshot_revision, raw_protected_rows, orphan_reclaims) = {
+                let conn = self.database.connection();
+                if attempt > 0 {
+                    let still_deleted: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState = ?2)",
+                        params![paste_data.id, paste_state::DELETED],
+                        |row| row.get(0),
+                    )?;
+                    if !still_deleted {
+                        return Ok(None);
                     }
                 }
+                let snapshot_revision = self.database.paste_change_revision();
+                let raw_protected_rows = collect_protected_reference_rows(
+                    &conn,
+                    paste_data.id,
+                    reclaim_cache.as_deref_mut(),
+                )?;
 
-                let now = now_epoch_millis();
-                let uncached_owner_states = if !deleted_owner_ids.is_empty() {
-                    if let Some(cache) = reclaim_cache.as_deref_mut() {
-                        cache.refresh(&conn)?;
-                        None
-                    } else {
-                        Some(pending_delayed_delete_states(&conn, &deleted_owner_ids)?)
-                    }
-                } else {
-                    None
-                };
-
-                for (owner_id, orphan) in candidate_orphans {
-                    let owner_still_holds_files =
-                        match owner_states.get(&owner_id).copied().flatten() {
-                            Some(state) if state != paste_state::DELETED => true,
-                            Some(_) => {
-                                if let Some(cache) = reclaim_cache.as_deref() {
-                                    cache.is_protected(owner_id, now)
-                                } else {
-                                    uncached_owner_states
-                                        .as_ref()
-                                        .and_then(|states| states.get(&owner_id))
-                                        .is_some_and(|state| state.is_protected(now))
-                                }
+                let mut orphan_reclaims = Vec::new();
+                if !candidate_orphans.is_empty() {
+                    let mut owner_states: HashMap<i64, Option<i32>> = HashMap::new();
+                    let mut deleted_owner_ids = Vec::new();
+                    for &(owner_id, _) in &candidate_orphans {
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            owner_states.entry(owner_id)
+                        {
+                            let state: Option<i32> = conn
+                                .query_row(
+                                    "SELECT pasteState FROM PasteDataEntity WHERE id = ?1",
+                                    [owner_id],
+                                    |row| row.get(0),
+                                )
+                                .optional()?;
+                            if state == Some(paste_state::DELETED) {
+                                deleted_owner_ids.push(owner_id);
                             }
-                            None => false,
-                        };
-                    if !owner_still_holds_files {
-                        orphan_reclaims.push(orphan);
+                            entry.insert(state);
+                        }
+                    }
+
+                    let now = now_epoch_millis();
+                    let uncached_owner_states = if !deleted_owner_ids.is_empty() {
+                        if let Some(cache) = reclaim_cache.as_deref_mut() {
+                            cache.refresh(&conn)?;
+                            None
+                        } else {
+                            Some(pending_delayed_delete_states(&conn, &deleted_owner_ids)?)
+                        }
+                    } else {
+                        None
+                    };
+
+                    for (owner_id, orphan) in &candidate_orphans {
+                        let owner_still_holds_files =
+                            match owner_states.get(owner_id).copied().flatten() {
+                                Some(state) if state != paste_state::DELETED => true,
+                                Some(_) => {
+                                    if let Some(cache) = reclaim_cache.as_deref() {
+                                        cache.is_protected(*owner_id, now)
+                                    } else {
+                                        uncached_owner_states
+                                            .as_ref()
+                                            .and_then(|states| states.get(owner_id))
+                                            .is_some_and(|state| state.is_protected(now))
+                                    }
+                                }
+                                None => false,
+                            };
+                        if !owner_still_holds_files {
+                            orphan_reclaims.push(orphan.clone());
+                        }
                     }
                 }
+
+                (snapshot_revision, raw_protected_rows, orphan_reclaims)
+            };
+
+            on_after_snapshot(attempt);
+
+            // Decode candidate JSON and canonicalize paths after releasing the database lock.
+            let mut protected_paths = Vec::new();
+            for row_key in raw_protected_rows {
+                let paths = resolved_row_cache.entry(row_key).or_insert_with_key(
+                    |(appear_json, collection_json)| {
+                        let mut resolved = Vec::new();
+                        collect_managed_reference_paths(
+                            appear_json.as_deref(),
+                            collection_json,
+                            &self.user_data_path_provider,
+                            &mut resolved,
+                        );
+                        resolved
+                    },
+                );
+                protected_paths.extend(paths.iter().cloned());
             }
 
-            (raw_protected_rows, orphan_reclaims)
-        };
-
-        // Decode candidate JSON and canonicalize paths after releasing the database lock.
-        let mut protected_paths = Vec::new();
-        for (appear_json, collection_json) in raw_protected_rows {
-            collect_managed_reference_paths(
-                appear_json.as_deref(),
-                &collection_json,
-                &self.user_data_path_provider,
-                &mut protected_paths,
-            );
+            if self.database.paste_change_revision() == snapshot_revision {
+                return Ok(Some(ManagedFileReclaimPlan {
+                    protected_paths,
+                    orphan_reclaims,
+                }));
+            }
         }
 
-        Ok(ManagedFileReclaimPlan {
-            protected_paths,
-            orphan_reclaims,
-        })
+        Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("paste history changed concurrently during managed file reclaim planning".into()),
+        ))
     }
 
     fn delete_paste_data_inner(
@@ -573,7 +632,11 @@ LIMIT ?3",
         let Some(paste_data) = self.get_delete_paste_data(id)? else {
             return Ok(());
         };
-        let plan = self.plan_managed_file_reclaim(&paste_data, reclaim_cache.as_deref_mut())?;
+        let Some(plan) =
+            self.plan_managed_file_reclaim(&paste_data, reclaim_cache.as_deref_mut())?
+        else {
+            return Ok(());
+        };
         plan.execute(&paste_data, &self.user_data_path_provider);
         delete_paste_row(&mut self.database.connection(), id)?;
         if let Some(cache) = reclaim_cache {
@@ -585,8 +648,15 @@ LIMIT ?3",
 
 fn delete_paste_row(conn: &mut Connection, id: i64) -> Result<()> {
     let tx = immediate(conn)?;
-    tx.execute("DELETE FROM PasteTagEntity WHERE pasteId IN (?1)", [id])?;
-    tx.execute("DELETE FROM PasteDataEntity\nWHERE id IN (?1)", [id])?;
+    let still_deleted: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState = ?2)",
+        params![id, paste_state::DELETED],
+        |row| row.get(0),
+    )?;
+    if still_deleted {
+        tx.execute("DELETE FROM PasteTagEntity WHERE pasteId IN (?1)", [id])?;
+        tx.execute("DELETE FROM PasteDataEntity\nWHERE id IN (?1)", [id])?;
+    }
     tx.commit()
 }
 
