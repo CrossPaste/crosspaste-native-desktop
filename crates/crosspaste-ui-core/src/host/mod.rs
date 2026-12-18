@@ -376,6 +376,47 @@ impl AppHost {
         {
             handle.abort();
         }
+        if let Some(plugins) = self
+            .plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            plugins.shutdown();
+        }
+        if let Some(devices) = self
+            .devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            devices.stop();
+        }
+        self.network_interfaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(network_profile) = self
+            .network_profile
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            network_profile.shutdown();
+        }
+        if let Some(sync_progress) = self
+            .sync_progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            sync_progress.shutdown();
+        }
+        self.localization.shutdown();
+        self.guide
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         if let Some(history) = self
             .history
             .lock()

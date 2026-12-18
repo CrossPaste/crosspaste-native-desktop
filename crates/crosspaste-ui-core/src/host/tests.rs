@@ -2417,3 +2417,44 @@ fn legacy_transport_flag_tracks_connect_state_and_live_v4_pin_upgrade() {
     );
     host.shutdown();
 }
+
+#[test]
+fn shutdown_releases_presentation_services_and_database_while_host_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = start_test_host(dir.path(), 0);
+    let db_weak = {
+        let guard = host.service_host.read().unwrap();
+        let app = guard.as_ref().unwrap().app().unwrap();
+        Arc::downgrade(app.database())
+    };
+    assert!(db_weak.upgrade().is_some());
+
+    host.shutdown();
+
+    // Keep `host` alive across every assertion so shutdown—not Drop—must release services and DB.
+    assert!(!host.is_running());
+    assert!(matches!(host.current_plugins(), Err(UiError::HostStopped)));
+    assert!(matches!(host.current_devices(), Err(UiError::HostStopped)));
+    assert!(matches!(
+        host.current_network_interfaces(),
+        Err(UiError::HostStopped)
+    ));
+    assert!(matches!(
+        host.current_network_profile(),
+        Err(UiError::HostStopped)
+    ));
+    assert!(matches!(
+        host.current_sync_progress(),
+        Err(UiError::HostStopped)
+    ));
+    assert!(matches!(
+        host.query_history_page(HistoryQuery::default()),
+        Err(UiError::HostStopped)
+    ));
+    assert!(host.guide.lock().unwrap().is_none());
+    assert!(
+        db_weak.upgrade().is_none(),
+        "SQLite Database Arc must be dropped during shutdown() before AppHost is dropped"
+    );
+    drop(host);
+}
