@@ -21,12 +21,16 @@
 
 use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::extract::Request;
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use crosspaste_app::config::{AppConfig, PasteSyncConfig};
 use crosspaste_app::endpoint_info_factory::EndpointInfoFactory;
 use crosspaste_app::net::HostAndPort;
+use crosspaste_app::net::client_api::ClientApiError;
 use crosspaste_app::net::client_api::pairing_v3::PairingV3ClientApi;
 use crosspaste_app::net::client_api::pull::PullClientApi;
 use crosspaste_app::net::client_api::push::PushClientApi;
@@ -165,6 +169,54 @@ fn make_app_config(port: u16, enable_encrypt_sync: bool) -> AppConfig {
     }
 }
 
+/// Records every HTTP/WebSocket request that reaches a test server's Axum router (after TCP
+/// accept and TLS handshake, before route handlers). Used to prove that client-side protections
+/// (SPKI pinning, per-peer pool isolation, anti-downgrade ratchet) block disallowed traffic
+/// before any request reaches the peer's router.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+struct ObservedRequest {
+    method: String,
+    path: String,
+    app_instance_id: Option<String>,
+    target_app_instance_id: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct RequestObserver {
+    entries: Arc<Mutex<Vec<ObservedRequest>>>,
+}
+
+impl RequestObserver {
+    fn record(&self, req: &Request) {
+        let header_str = |name: &str| {
+            req.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        let entry = ObservedRequest {
+            method: req.method().as_str().to_owned(),
+            path: req.uri().path().to_owned(),
+            app_instance_id: header_str(HEADER_APP_INSTANCE_ID),
+            target_app_instance_id: header_str(HEADER_TARGET_APP_INSTANCE_ID),
+        };
+        self.entries.lock().unwrap().push(entry);
+    }
+
+    fn reset(&self) {
+        self.entries.lock().unwrap().clear();
+    }
+
+    fn requests(&self) -> Vec<ObservedRequest> {
+        self.entries.lock().unwrap().clone()
+    }
+
+    fn count(&self) -> usize {
+        self.entries.lock().unwrap().len()
+    }
+}
+
 /// Complete real peer node backed by an on-disk SQLite DB and full production sync/network stack.
 ///
 /// Can run either in Protocol v4 dual-stack TLS 1.3/mTLS mode (`enable_tls = true`) or pure legacy
@@ -196,6 +248,7 @@ struct FullNode {
     sync_manager: Arc<SyncManager>,
     ws_connector: WsClientConnector,
     ws_sessions: Arc<WsSessionManager>,
+    observer: RequestObserver,
     sync_worker: Option<JoinHandle<()>>,
     server: Option<PasteServer>,
     port: u16,
@@ -489,6 +542,8 @@ impl FullNode {
             nearby_devices: None,
         });
 
+        let observer = RequestObserver::default();
+        let observer_layer = observer.clone();
         let router = server_module(
             pairing_service.clone(),
             secure_store.clone(),
@@ -496,7 +551,15 @@ impl FullNode {
             pull_routing,
             paste_routing,
             ws_connector.clone(),
-        );
+        )
+        .layer(middleware::from_fn(move |req: Request, next: Next| {
+            let observer = observer_layer.clone();
+            async move {
+                observer.record(&req);
+                let resp: Response = next.run(req).await;
+                resp
+            }
+        }));
         let mut server = PasteServer::new(i32::from(port), router, port_tx);
         if enable_tls {
             server = server.with_tls(secure_store.clone()).expect("with_tls");
@@ -532,6 +595,7 @@ impl FullNode {
             sync_manager,
             ws_connector,
             ws_sessions,
+            observer,
             sync_worker: Some(sync_worker),
             server: Some(server),
             port: bound_port,
@@ -750,12 +814,12 @@ async fn pair_v4_via_pairing_v3(initiator: &FullNode, acceptor: &FullNode) {
 
     wait_until(
         TEST_TIMEOUT,
-        "both v4 peers CONNECTED with wss://",
+        "both v4 peers CONNECTED with bidirectional wss:// session",
         || async {
             initiator.connect_state_of(&acceptor.id) == Some(sync_state::CONNECTED)
                 && acceptor.connect_state_of(&initiator.id) == Some(sync_state::CONNECTED)
-                && (initiator.ws_sessions.is_connected(&acceptor.id)
-                    || acceptor.ws_sessions.is_connected(&initiator.id))
+                && initiator.ws_sessions.is_connected(&acceptor.id)
+                && acceptor.ws_sessions.is_connected(&initiator.id)
         },
     )
     .await;
@@ -930,8 +994,8 @@ async fn v4_to_v4_full_data_and_control_plane_over_mtls_and_wss() {
 
     pair_v4_via_pairing_v3(&node_a, &node_b).await;
 
-    // 1a. Bidirectional real-time text sync over wss:// (no AES-CBC).
-    let text_a_to_b = "hello-v4-mtls-wss-a-to-b";
+    // 1a. Bidirectional real-time text sync over HTTPS mTLS (`POST /sync/paste`, no AES-CBC).
+    let text_a_to_b = "hello-v4-mtls-http-a-to-b";
     let _id_a = node_a
         .paste_release_service
         .create_local_paste_data(&node_a.id, text_item(text_a_to_b), "TextAppA")
@@ -940,7 +1004,7 @@ async fn v4_to_v4_full_data_and_control_plane_over_mtls_and_wss() {
 
     wait_until(
         TEST_TIMEOUT,
-        "node B receives text from A over wss://",
+        "node B receives text from A over mTLS",
         || async {
             node_b
                 .paste_dao
@@ -952,7 +1016,7 @@ async fn v4_to_v4_full_data_and_control_plane_over_mtls_and_wss() {
     )
     .await;
 
-    let text_b_to_a = "hello-v4-mtls-wss-b-to-a";
+    let text_b_to_a = "hello-v4-mtls-http-b-to-a";
     let _id_b = node_b
         .paste_release_service
         .create_local_paste_data(&node_b.id, text_item(text_b_to_a), "TextAppB")
@@ -961,7 +1025,7 @@ async fn v4_to_v4_full_data_and_control_plane_over_mtls_and_wss() {
 
     wait_until(
         TEST_TIMEOUT,
-        "node A receives text from B over wss://",
+        "node A receives text from B over mTLS",
         || async {
             node_a
                 .paste_dao
@@ -972,6 +1036,98 @@ async fn v4_to_v4_full_data_and_control_plane_over_mtls_and_wss() {
         },
     )
     .await;
+
+    // 1a-ws. Explicit bidirectional text delivery over `wss://` data frames (`encrypted = false`),
+    //        asserting zero HTTP `/sync/paste` requests reach either peer's HTTP router.
+    node_a.observer.reset();
+    node_b.observer.reset();
+
+    let ws_text_a_to_b = "hello-v4-wss-frame-a-to-b";
+    let ws_paste_ab = PasteData {
+        id: 900_001,
+        app_instance_id: node_a.id.clone(),
+        paste_type: PasteType::TEXT.code,
+        hash: sha256_hex(ws_text_a_to_b.as_bytes()),
+        size: ws_text_a_to_b.len() as i64,
+        paste_appear_item: Some(text_item(ws_text_a_to_b)),
+        paste_collection: crosspaste_core::paste::PasteCollection {
+            paste_items: vec![text_item(ws_text_a_to_b)],
+        },
+        source: Some("WssAppA".into()),
+        ..PasteData::default()
+    };
+    node_a
+        .ws_sessions
+        .send_paste(&node_b.id, &ws_paste_ab, Vec::new(), false, false)
+        .await
+        .expect("A->B paste_push over wss://");
+
+    wait_until(
+        TEST_TIMEOUT,
+        "node B persists text delivered over wss://",
+        || async {
+            node_b
+                .paste_dao
+                .get_paste_data_list(20)
+                .unwrap()
+                .iter()
+                .any(|p| p.remote && read_text_from_paste(p).as_deref() == Some(ws_text_a_to_b))
+        },
+    )
+    .await;
+
+    let ws_text_b_to_a = "hello-v4-wss-frame-b-to-a";
+    let ws_paste_ba = PasteData {
+        id: 900_002,
+        app_instance_id: node_b.id.clone(),
+        paste_type: PasteType::TEXT.code,
+        hash: sha256_hex(ws_text_b_to_a.as_bytes()),
+        size: ws_text_b_to_a.len() as i64,
+        paste_appear_item: Some(text_item(ws_text_b_to_a)),
+        paste_collection: crosspaste_core::paste::PasteCollection {
+            paste_items: vec![text_item(ws_text_b_to_a)],
+        },
+        source: Some("WssAppB".into()),
+        ..PasteData::default()
+    };
+    node_b
+        .ws_sessions
+        .send_paste(&node_a.id, &ws_paste_ba, Vec::new(), false, false)
+        .await
+        .expect("B->A paste_push over wss://");
+
+    wait_until(
+        TEST_TIMEOUT,
+        "node A persists text delivered over wss://",
+        || async {
+            node_a
+                .paste_dao
+                .get_paste_data_list(20)
+                .unwrap()
+                .iter()
+                .any(|p| p.remote && read_text_from_paste(p).as_deref() == Some(ws_text_b_to_a))
+        },
+    )
+    .await;
+
+    assert!(
+        !node_a
+            .observer
+            .requests()
+            .iter()
+            .any(|r| r.path == "/sync/paste"),
+        "B->A wss:// delivery must not hit HTTP /sync/paste: {:?}",
+        node_a.observer.requests()
+    );
+    assert!(
+        !node_b
+            .observer
+            .requests()
+            .iter()
+            .any(|r| r.path == "/sync/paste"),
+        "A->B wss:// delivery must not hit HTTP /sync/paste: {:?}",
+        node_b.observer.requests()
+    );
 
     // 1b. Image paste sync over mTLS.
     let img_paste_id = node_a.create_local_binary_paste("shot.png", TINY_PNG, true);
@@ -1398,10 +1554,20 @@ async fn anti_downgrade_ratchet_blocks_plaintext_across_all_protected_routes_and
         other => panic!("expected HTTP 426 rejection on plaintext ws://, got: {other:?}"),
     }
 
-    // Client-side ratchet: if the peer's port is replaced by a plaintext-only server, a ratcheted
-    // client must NEVER fall back to HTTP or ws:// (telnet, heartbeat, and WS all fail closed).
+    // Client-side ratchet: if the peer's port is replaced by a plaintext-only server (with its
+    // server-side ratchet cleared so a misbehaving plaintext client would actually succeed instead
+    // of getting 426), a ratcheted client must NEVER emit any plaintext HTTP or ws:// request.
     let b_port = node_b.port;
     let b_downgraded_v3 = node_b.restart(false, b_port).await;
+    b_downgraded_v3
+        .secure_store
+        .delete_peer_transport_security(&node_a.id)
+        .unwrap();
+    // Stop node_a's background polling so only the explicit probes below run against the observer.
+    node_a.sync_manager.stop();
+    node_a.ws_sessions.stop().await;
+    b_downgraded_v3.observer.reset();
+
     assert!(
         node_a
             .telnet_helper
@@ -1430,6 +1596,11 @@ async fn anti_downgrade_ratchet_blocks_plaintext_across_all_protected_routes_and
     assert!(
         !node_a.ws_sessions.is_connected(&b_downgraded_v3.id),
         "ratcheted peer ws connector must fail closed against plaintext server"
+    );
+    assert!(
+        b_downgraded_v3.observer.requests().is_empty(),
+        "ratcheted client must never reach plaintext server routes, observed: {:?}",
+        b_downgraded_v3.observer.requests()
     );
 
     node_a.shutdown().await;
@@ -1646,26 +1817,50 @@ async fn ghost_ip_connection_pool_isolation_on_port_reuse() {
     let peer_2 = peer_2.restart(true, shared_port).await;
     assert_eq!(peer_2.port, shared_port);
 
-    // Calling `shared_addr` as `peer_1` MUST be rejected immediately by `PinnedSpkiServerVerifier`
-    // (and must never bleed into `peer_2`'s TLS session or identity).
+    // Stop client's background polling so the router observer sees only our explicit probes, then
+    // warm up `(peer_2, spki_2)` on the reused `shared_port` BEFORE probing `peer_1`. This
+    // guarantees an active keep-alive TLS connection to `127.0.0.1:shared_port` already exists in
+    // `peer_2`'s pool when `peer_1` is contacted.
+    client.sync_manager.stop();
+    client
+        .sync_client_api
+        .heartbeat(None, &peer_2.id, &shared_addr)
+        .await
+        .expect("warm up peer_2's isolated mTLS pool on reused IP:port");
+    peer_2.observer.reset();
+
+    // Calling `shared_addr` as `peer_1` MUST be rejected at TLS handshake by
+    // `PinnedSpkiServerVerifier` — it must NEVER reuse `peer_2`'s pooled connection and ZERO
+    // HTTP requests may reach `peer_2`'s router.
     let ghost_err = client
         .sync_client_api
         .heartbeat(None, "ghost-peer-1", &shared_addr)
         .await
         .expect_err("Ghost IP certificate mismatch for peer_1 must be rejected");
-    assert_ne!(
-        ghost_err,
-        crosspaste_app::net::client_api::ClientApiError::DecryptFail,
-        "certificate mismatch must not masquerade as DecryptFail"
+    assert!(
+        !matches!(
+            ghost_err,
+            ClientApiError::Failure(_) | ClientApiError::DecryptFail
+        ),
+        "Ghost IP must fail at client TLS handshake, not via server application error: {ghost_err:?}"
+    );
+    assert!(
+        peer_2.observer.requests().is_empty(),
+        "Ghost IP request for peer_1 must never reach peer_2's HTTP router, observed: {:?}",
+        peer_2.observer.requests()
     );
 
-    // Simultaneously calling the exact same `shared_addr` as `peer_2` hits peer_2's isolated
-    // `(peer_2, spki_2)` TLS pool and succeeds cleanly over mTLS.
+    // Confirm `peer_2`'s own isolated `(peer_2, spki_2)` pool still delivers requests cleanly.
     client
         .sync_client_api
         .heartbeat(None, &peer_2.id, &shared_addr)
         .await
         .expect("peer_2's own isolated mTLS pool succeeds on the reused IP:port");
+    assert_eq!(
+        peer_2.observer.count(),
+        1,
+        "peer_2 should observe exactly the legitimate peer_2 heartbeat"
+    );
 
     client.shutdown().await;
     peer_2.shutdown().await;
@@ -1677,21 +1872,64 @@ async fn ghost_ip_connection_pool_isolation_on_port_reuse() {
 
 #[tokio::test]
 async fn simultaneous_upgrade_concurrent_bootstrap_and_disconnect_self_healing() {
-    // 7a. Both previously v3-paired nodes upgrade to v4 simultaneously and initiate connections
-    //     at the exact same time; concurrent A->B and B->A Bootstrap converges deterministically
-    //     without deadlock or key loss, and bidirectional sync works immediately afterward.
+    // 7a-race. Direct concurrent A->B and B->A `bootstrap_tls_pin` calls (no background polling)
+    //          must both succeed and deterministically converge to matching mutual SPKI pins.
+    let race_a = FullNode::start_v4("simul-race-a").await;
+    let race_b = FullNode::start_v4("simul-race-b").await;
+    race_a
+        .secure_store
+        .save_crypt_public_key(&race_b.id, &race_b.crypt_pub_bytes())
+        .unwrap();
+    race_b
+        .secure_store
+        .save_crypt_public_key(&race_a.id, &race_a.crypt_pub_bytes())
+        .unwrap();
+    let race_a_addr = race_a.host_port();
+    let race_b_addr = race_b.host_port();
+    let (res_ab, res_ba) = tokio::join!(
+        race_a
+            .sync_client_api
+            .bootstrap_tls_pin(&race_b.id, &race_b_addr),
+        race_b
+            .sync_client_api
+            .bootstrap_tls_pin(&race_a.id, &race_a_addr),
+    );
+    assert_eq!(
+        res_ab.expect("concurrent A->B bootstrap must succeed"),
+        race_b.spki()
+    );
+    assert_eq!(
+        res_ba.expect("concurrent B->A bootstrap must succeed"),
+        race_a.spki()
+    );
+    assert_eq!(race_a.min_transport_version(&race_b.id), 4);
+    assert_eq!(race_b.min_transport_version(&race_a.id), 4);
+    assert_eq!(race_a.pinned_spki(&race_b.id), Some(race_b.spki()));
+    assert_eq!(race_b.pinned_spki(&race_a.id), Some(race_a.spki()));
+    race_a.shutdown().await;
+    race_b.shutdown().await;
+
+    // 7a. Full `SyncManager` simultaneous upgrade: wait until both sides have materialized their
+    //     `SyncHandler`s, then concurrently invoke `refresh_one` and assert both succeed.
     let node_a = FullNode::start_v4("simul-a").await;
     let node_b = FullNode::start_v4("simul-b").await;
     seed_legacy_v3_pairing(&node_a, &node_b);
-
-    let ((), ()) = tokio::join!(
-        async {
-            let _ = node_a.sync_manager.refresh_one(&node_b.id).await;
+    wait_until(
+        TEST_TIMEOUT,
+        "both nodes materialize SyncHandler before concurrent refresh",
+        || async {
+            node_a.sync_manager.get_sync_handler(&node_b.id).is_some()
+                && node_b.sync_manager.get_sync_handler(&node_a.id).is_some()
         },
-        async {
-            let _ = node_b.sync_manager.refresh_one(&node_a.id).await;
-        }
+    )
+    .await;
+
+    let (ok_a, ok_b) = tokio::join!(
+        node_a.sync_manager.refresh_one(&node_b.id),
+        node_b.sync_manager.refresh_one(&node_a.id),
     );
+    assert!(ok_a, "node_a refresh_one must succeed after handler exists");
+    assert!(ok_b, "node_b refresh_one must succeed after handler exists");
 
     wait_until(
         TEST_TIMEOUT,
