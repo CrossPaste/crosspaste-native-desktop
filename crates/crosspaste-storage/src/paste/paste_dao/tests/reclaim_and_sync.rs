@@ -969,7 +969,7 @@ fn reclaim_cache_skips_unrelated_pastes_uses_pk_delta_scan_and_tracks_concurrent
     // Verify incremental delta query uses INTEGER PRIMARY KEY range lookup with no temp sort.
     let delta_plan_sql = format!(
         "EXPLAIN QUERY PLAN
-         SELECT taskId, pasteDataId, taskType, extraInfo
+         SELECT taskId, pasteDataId, taskType, status, extraInfo
          FROM PasteTaskEntity
          WHERE taskId > ?1
            AND taskType IN ({}, {})
@@ -1291,4 +1291,259 @@ fn managed_file_reclaim_plan_separates_sql_planning_from_disk_execution() {
         f.dao.get_delete_paste_data(ref_id).unwrap().is_some(),
         "plan execution must remain decoupled from SQLite row deletion"
     );
+}
+
+#[test]
+fn plan_cancel_execute_interleaving_preserves_file_while_cut_is_preparing() {
+    for use_cache in [false, true] {
+        let f = fixture();
+        let task_dao = SqlTaskDao::new(f.database.clone());
+        let day = 1_700_000_000_000_i64;
+
+        // 1. Seed owner paste + managed file and a reference copy pointing into owner's directory.
+        let mut owner = PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::FILE.code,
+            size: 7,
+            hash: "h-cut-race-owner".into(),
+            create_time: day,
+            ..PasteData::default()
+        };
+        let owner_id = f
+            .dao
+            .create_paste_data(&owner, Some(paste_state::LOADED))
+            .unwrap();
+        owner.id = owner_id;
+        let owner_rel =
+            crate::path::create_paste_relative_path(&owner.paste_coordinate(), "important.bin");
+        let owner_file = f
+            .dao
+            .user_data_path_provider
+            .resolve(AppFileType::File)
+            .join(&owner_rel);
+        let owner_dir = owner_file.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&owner_dir).unwrap();
+        std::fs::write(&owner_file, b"precious").unwrap();
+        owner.paste_appear_item = Some(PasteItem::Files(create::files(
+            Vec::new(),
+            None,
+            vec![owner_rel],
+            Default::default(),
+            None,
+        )));
+        f.dao.update_file_path(&owner).unwrap();
+
+        let make_ref = |hash: &str, offset: i64| PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::FILE.code,
+            size: 7,
+            hash: hash.into(),
+            create_time: day + offset,
+            paste_appear_item: Some(PasteItem::Files(create::files(
+                Vec::new(),
+                Some(owner_dir.to_string_lossy().into_owned()),
+                vec!["important.bin".into()],
+                Default::default(),
+                None,
+            ))),
+            ..PasteData::default()
+        };
+        let ref_a = f
+            .dao
+            .create_paste_data(
+                &make_ref("h-cut-race-ref-a", 1_000),
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+        let ref_b = f
+            .dao
+            .create_paste_data(
+                &make_ref("h-cut-race-ref-b", 2_000),
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+
+        // 2. Cut owner with an already-elapsed deadline (`delay_millis = -1_000`), leaving its
+        //    delayed-delete task in `PREPARING` so `cancel_delayed_delete_and_restore_paste`
+        //    can still succeed (mirroring a user undo racing past `execute_after`).
+        let owner_cut_tasks = f.dao.cut_paste_data(owner_id, -1_000).unwrap();
+        assert_eq!(owner_cut_tasks.len(), 1);
+
+        // Mark ref_a deleted and plan its reclamation BEFORE undo runs.
+        f.dao.mark_delete_paste_data(ref_a).unwrap();
+        let deleted_ref_a = f.dao.get_delete_paste_data(ref_a).unwrap().unwrap();
+        let mut cache = DeleteReclaimCache::new();
+        let plan_a = f
+            .dao
+            .plan_managed_file_reclaim(&deleted_ref_a, use_cache.then_some(&mut cache))
+            .unwrap();
+        assert!(
+            plan_a.orphan_reclaims.is_empty(),
+            "owner with PREPARING delayed-delete task must not be scheduled for orphan reclaim (use_cache={use_cache})"
+        );
+
+        // User cancels the Cut between planning and plan execution.
+        assert!(
+            task_dao
+                .cancel_delayed_delete_and_restore_paste(owner_id)
+                .unwrap(),
+            "PREPARING cut task must still cancel and restore owner to LOADED"
+        );
+        assert!(f.dao.get_loaded_paste_data(owner_id).unwrap().is_some());
+
+        // Executing the precomputed plan must leave the restored owner's file intact.
+        plan_a.execute(&deleted_ref_a, f.dao.user_data_path_provider());
+        assert!(
+            owner_file.exists(),
+            "restored LOADED owner's managed file must survive plan execution (use_cache={use_cache})"
+        );
+        f.dao.delete_paste_data(ref_a).unwrap();
+        assert!(owner_file.exists());
+
+        // 3. Symmetric direction: Cut ref_b with an already-elapsed `PREPARING` task, mark owner
+        //    deleted, plan owner reclamation, then undo ref_b before executing owner's plan.
+        let ref_b_cut_tasks = f.dao.cut_paste_data(ref_b, -1_000).unwrap();
+        assert_eq!(ref_b_cut_tasks.len(), 1);
+        f.dao.mark_delete_paste_data(owner_id).unwrap();
+        let deleted_owner = f.dao.get_delete_paste_data(owner_id).unwrap().unwrap();
+        let owner_plan = f
+            .dao
+            .plan_managed_file_reclaim(&deleted_owner, use_cache.then_some(&mut cache))
+            .unwrap();
+        assert!(
+            !owner_plan.protected_paths.is_empty(),
+            "PREPARING delayed-delete reference copy must keep owner file protected (use_cache={use_cache})"
+        );
+        assert!(
+            task_dao
+                .cancel_delayed_delete_and_restore_paste(ref_b)
+                .unwrap()
+        );
+        owner_plan.execute(&deleted_owner, f.dao.user_data_path_provider());
+        assert!(
+            owner_file.exists(),
+            "restored LOADED reference copy's target file must survive owner reclamation (use_cache={use_cache})"
+        );
+
+        // 4. Re-cut owner (already-elapsed), observe it via cache, then claim it in-place to
+        //    `EXECUTING`: once claimed, undo fails and both cached and uncached plans reclaim it.
+        f.dao
+            .update_paste_state(owner_id, paste_state::LOADED)
+            .unwrap();
+        let claimed_task_id = f.dao.cut_paste_data(owner_id, -1_000).unwrap()[0];
+        f.dao.mark_delete_paste_data(ref_b).unwrap();
+        let deleted_ref_b = f.dao.get_delete_paste_data(ref_b).unwrap().unwrap();
+
+        // Prime cache while still `PREPARING`.
+        let pre_claim_plan = f
+            .dao
+            .plan_managed_file_reclaim(&deleted_ref_b, use_cache.then_some(&mut cache))
+            .unwrap();
+        assert!(pre_claim_plan.orphan_reclaims.is_empty());
+
+        // Claim delayed delete in-place (`PREPARING -> EXECUTING`).
+        assert!(
+            task_dao
+                .claim_delayed_delete_task(claimed_task_id, owner_id)
+                .unwrap()
+        );
+        assert!(
+            !task_dao
+                .cancel_delayed_delete_and_restore_paste(owner_id)
+                .unwrap(),
+            "claimed EXECUTING cut task can no longer be cancelled"
+        );
+
+        let post_claim_plan = f
+            .dao
+            .plan_managed_file_reclaim(&deleted_ref_b, use_cache.then_some(&mut cache))
+            .unwrap();
+        assert_eq!(
+            post_claim_plan.orphan_reclaims.len(),
+            1,
+            "expired EXECUTING cut owner must be reclaimable once no longer cancellable (use_cache={use_cache})"
+        );
+        post_claim_plan.execute(&deleted_ref_b, f.dao.user_data_path_provider());
+        assert!(!owner_file.exists());
+        assert!(!owner_dir.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn plan_managed_file_reclaim_preserves_symlinked_alias_paths_outside_db_lock() {
+    let f = fixture();
+    let day = 1_700_000_000_000_i64;
+
+    let mut owner = PasteData {
+        app_instance_id: "local".into(),
+        paste_type: PasteType::FILE.code,
+        size: 4,
+        hash: "h-symlink-owner".into(),
+        create_time: day,
+        ..PasteData::default()
+    };
+    let owner_id = f
+        .dao
+        .create_paste_data(&owner, Some(paste_state::DELETED))
+        .unwrap();
+    owner.id = owner_id;
+    let owner_rel =
+        crate::path::create_paste_relative_path(&owner.paste_coordinate(), "aliased.bin");
+    let owner_file = f
+        .dao
+        .user_data_path_provider
+        .resolve(AppFileType::File)
+        .join(&owner_rel);
+    let owner_dir = owner_file.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&owner_dir).unwrap();
+    std::fs::write(&owner_file, b"link").unwrap();
+    owner.paste_appear_item = Some(PasteItem::Files(create::files(
+        Vec::new(),
+        None,
+        vec![owner_rel],
+        Default::default(),
+        None,
+    )));
+    f.dao.update_file_path(&owner).unwrap();
+
+    // Create a symlink alias pointing to `owner_dir` so both `provider.contains` and
+    // `extract_managed_owner_paste_dir` must resolve through canonicalization.
+    let alias_root = tempfile::tempdir().unwrap();
+    let alias_dir = alias_root.path().join("owner-alias");
+    std::os::unix::fs::symlink(&owner_dir, &alias_dir).unwrap();
+
+    let ref_paste = PasteData {
+        app_instance_id: "local".into(),
+        paste_type: PasteType::FILE.code,
+        size: 4,
+        hash: "h-symlink-ref".into(),
+        create_time: day + 1_000,
+        paste_appear_item: Some(PasteItem::Files(create::files(
+            Vec::new(),
+            Some(alias_dir.to_string_lossy().into_owned()),
+            vec!["aliased.bin".into()],
+            Default::default(),
+            None,
+        ))),
+        ..PasteData::default()
+    };
+    let ref_id = f
+        .dao
+        .create_paste_data(&ref_paste, Some(paste_state::LOADED))
+        .unwrap();
+
+    // Deleting owner must preserve `owner_file` via the symlinked reference.
+    f.dao.delete_paste_data(owner_id).unwrap();
+    assert!(
+        owner_file.exists(),
+        "symlinked alias reference must protect managed owner file"
+    );
+
+    // Deleting the symlinked reference once owner is gone must reclaim `owner_file` without
+    // removing the caller's external symlink alias itself.
+    f.dao.mark_delete_paste_data(ref_id).unwrap();
+    f.dao.delete_paste_data(ref_id).unwrap();
+    assert!(!owner_file.exists());
+    assert!(alias_dir.symlink_metadata().is_ok());
 }
