@@ -330,11 +330,7 @@ impl ProcessPluginRunner {
                         };
                     }
                 };
-                if self
-                    .paste_sink
-                    .write_clipboard(paste_id, paste_item)
-                    .await
-                {
+                if self.paste_sink.write_clipboard(paste_id, paste_item).await {
                     PluginExecutionOutcome::ReplacedClipboard {
                         plugin_name,
                         paste_id,

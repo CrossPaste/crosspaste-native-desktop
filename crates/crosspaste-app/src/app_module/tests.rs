@@ -238,7 +238,12 @@ async fn files_from_an_extension_are_pulled_over_its_session() {
     app.sync_runtime_info_dao()
         .insert_or_update_sync_info(&info, None)
         .unwrap();
-    wait_until(|| app.sync_manager().get_sync_handler(extension.id()).is_some()).await;
+    wait_until(|| {
+        app.sync_manager()
+            .get_sync_handler(extension.id())
+            .is_some()
+    })
+    .await;
 
     let mut session = ExtensionSession::connect(port, &extension, "module-test").await;
     wait_until(|| {

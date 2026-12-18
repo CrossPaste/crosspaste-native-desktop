@@ -145,15 +145,10 @@ impl AppModule {
             image_writer.clone(),
             pasteboard,
         );
-        let sync = SyncSubsystem::finalize(sync_core, &app_info, &storage, &paste, &bootstrap.config);
-        let control = ControlSubsystem::new(
-            &bootstrap,
-            &app_info,
-            &storage,
-            &paste,
-            &sync,
-            image_writer,
-        );
+        let sync =
+            SyncSubsystem::finalize(sync_core, &app_info, &storage, &paste, &bootstrap.config);
+        let control =
+            ControlSubsystem::new(&bootstrap, &app_info, &storage, &paste, &sync, image_writer);
 
         Ok(Self {
             app_info,
@@ -358,7 +353,9 @@ impl AppModule {
         paste_id: i64,
         peer: &str,
     ) -> ClientApiResult<FileSendOutcome> {
-        self.sync.send_file_paste(&self.storage, paste_id, peer).await
+        self.sync
+            .send_file_paste(&self.storage, paste_id, peer)
+            .await
     }
 
     /// Kotlin `startApplication()`. Its order: pasteboard service, sync manager, pull trigger,

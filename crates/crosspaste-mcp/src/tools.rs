@@ -484,11 +484,7 @@ fn build_paste_data(
 ) -> Result<PasteData, String> {
     let (paste_item, paste_type) = match item_type {
         "url" => (
-            PasteItem::Url(create::url(
-                vec![type_ids::URL.to_owned()],
-                content,
-                None,
-            )),
+            PasteItem::Url(create::url(vec![type_ids::URL.to_owned()], content, None)),
             PasteType::URL,
         ),
         "html" => {

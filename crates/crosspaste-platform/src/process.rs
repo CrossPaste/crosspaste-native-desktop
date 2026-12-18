@@ -38,9 +38,7 @@ pub fn is_process_alive(pid: u32) -> bool {
 #[cfg(windows)]
 pub fn force_terminate_process(pid: u32) {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_TERMINATE, TerminateProcess,
-    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 
     // SAFETY: Standard Win32 termination on the target PID; handle is always closed before returning.
     unsafe {

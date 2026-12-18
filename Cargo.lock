@@ -783,7 +783,6 @@ dependencies = [
  "hyper-util",
  "if-addrs",
  "indexmap",
- "libc",
  "mdns-sd",
  "reqwest",
  "rustls",
@@ -802,7 +801,6 @@ dependencies = [
  "url",
  "uuid",
  "webp",
- "windows-sys 0.101.0",
  "zeroize",
  "zip",
 ]
