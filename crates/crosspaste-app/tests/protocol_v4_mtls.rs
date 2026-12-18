@@ -85,7 +85,7 @@ use crosspaste_core::dto::sync::{EndpointInfo, HostInfo, SyncInfo};
 use crosspaste_core::dto::tls::{TLS_BOOTSTRAP_CHALLENGE_PATH, TLS_BOOTSTRAP_CONFIRM_PATH};
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::net::fail::FailResponse;
-use crosspaste_core::paste::{FileInfoTree, PasteData, PasteItem, PasteType, create};
+use crosspaste_core::paste::{FileInfoTree, PasteData, PasteItem, PasteType, create, paste_state};
 use crosspaste_core::platform::Platform;
 use crosspaste_crypto::pairing::Spake2PakeProvider;
 use crosspaste_crypto::{SecureKeyPair, SpkiSha256, TlsIdentity};
@@ -656,7 +656,9 @@ impl FullNode {
             .map(|r| r.connect_state)
     }
 
-    /// Inserts a local file or image paste into managed storage and releases it into `PasteDao`.
+    /// Inserts a local file or image paste directly into managed storage and `PasteDao` as
+    /// `LOADED` without enqueueing background auto-sync, so explicit `push_files` / `pull_file`
+    /// tests never race a concurrent background push of the same paste ID.
     fn create_local_binary_paste(&self, file_name: &str, bytes: &[u8], is_image: bool) -> i64 {
         let storage_root = if is_image {
             self.paths.resolve(AppFileType::Image)
@@ -680,15 +682,26 @@ impl FullNode {
         );
         let relative = format!("{folder_name}/{file_name}");
         let files_item = create::files(Vec::new(), None, vec![relative], tree, None);
-        let item = if is_image {
-            PasteItem::Images(files_item)
+        let paste_hash = files_item.hash.clone();
+        let paste_size = files_item.size;
+        let (paste_type, item) = if is_image {
+            (PasteType::IMAGE.code, PasteItem::Images(files_item))
         } else {
-            PasteItem::Files(files_item)
+            (PasteType::FILE.code, PasteItem::Files(files_item))
         };
-        self.paste_release_service
-            .create_local_paste_data(&self.id, item, "E2ETestApp")
-            .expect("create_local_paste_data")
-            .expect("released paste id")
+        let paste = PasteData {
+            app_instance_id: self.id.clone(),
+            paste_appear_item: Some(item),
+            paste_type,
+            hash: paste_hash,
+            size: paste_size,
+            source: Some("E2ETestApp".into()),
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+        self.paste_dao
+            .create_paste_data(&paste, Some(paste_state::LOADED))
+            .expect("create_paste_data")
     }
 
     /// Reads the stored bytes of the first file/image item in `paste`.
