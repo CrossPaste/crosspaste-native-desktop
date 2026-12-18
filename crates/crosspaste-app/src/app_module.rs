@@ -13,7 +13,7 @@ use crosspaste_crypto::pairing::{PROTOCOL_VERSION, Spake2PakeProvider};
 
 use crate::app_info_factory::{PAIRING_VERSION, create_app_info};
 use crate::bootstrap::Bootstrap;
-use crate::clean::CleanScheduler;
+use crate::clean::{CleanScheduler, DelayedDeleteCoordinator};
 use crate::cli::{
     CliEndpointFile, CliPairingService, CliRouterState, CliServer, dev_cli_endpoint_pointer_path,
 };
@@ -187,6 +187,7 @@ pub struct AppModule {
     /// `None` on platforms without a clipboard reader yet.
     pasteboard_service: Option<Arc<MacosPasteboardService>>,
     clean_scheduler: CleanScheduler,
+    delayed_delete: Arc<DelayedDeleteCoordinator>,
     pid_file: DesktopPidFileService,
 }
 
@@ -552,6 +553,10 @@ impl AppModule {
         };
 
         let task_dao = Arc::new(SqlTaskDao::new(database.clone()));
+        let delayed_delete = Arc::new(DelayedDeleteCoordinator::new(
+            paste_dao.clone(),
+            task_dao.clone(),
+        ));
         let clean_scheduler =
             CleanScheduler::new(paste_dao.clone(), task_dao, config_manager.clone());
         let mcp_image_writer = system_image_writer();
@@ -640,6 +645,7 @@ impl AppModule {
             open_graph_scheduler,
             pasteboard_service,
             clean_scheduler,
+            delayed_delete,
             pid_file: DesktopPidFileService::new(&bootstrap.user_dir),
         })
     }
@@ -812,6 +818,14 @@ impl AppModule {
 
     pub fn clean_delete_drain_notifier(&self) -> Arc<tokio::sync::Notify> {
         self.clean_scheduler.drain_notifier()
+    }
+
+    pub fn clear_untagged_pastes(&self) -> Result<u64, crosspaste_storage::Error> {
+        self.clean_scheduler.clear_untagged_pastes()
+    }
+
+    pub fn delayed_delete(&self) -> &Arc<DelayedDeleteCoordinator> {
+        &self.delayed_delete
     }
 
     #[cfg(test)]
@@ -1028,6 +1042,8 @@ impl AppModule {
         }
         self.open_graph_scheduler.start();
         self.clean_scheduler.start();
+        self.delayed_delete
+            .resume_pending(&tokio::runtime::Handle::current());
         let bundled_installer = self.bundled_plugin_installer.clone();
         let plugin_repository = self.plugin_repository.clone();
         self.plugin_init_task = Some(tokio::spawn(async move {
@@ -1054,6 +1070,7 @@ impl AppModule {
             let _ = task.await;
         }
         self.open_graph_scheduler.stop().await;
+        self.delayed_delete.abort_all();
         self.clean_scheduler.stop().await;
         self.qr_token_service.stop();
         self.pid_file.stop();
