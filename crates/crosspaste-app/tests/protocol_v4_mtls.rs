@@ -1563,9 +1563,15 @@ async fn anti_downgrade_ratchet_blocks_plaintext_across_all_protected_routes_and
         .secure_store
         .delete_peer_transport_security(&node_a.id)
         .unwrap();
-    // Stop node_a's background polling so only the explicit probes below run against the observer.
+    // Stop node_a's background polling and drain existing WS sessions while keeping
+    // `ws_sessions` accepting new dials so `connect_now` actually attempts the WebSocket dial.
     node_a.sync_manager.stop();
-    node_a.ws_sessions.stop().await;
+    node_a.ws_sessions.pause().await;
+    node_a.ws_sessions.resume();
+    assert!(
+        node_a.ws_sessions.is_accepting_sessions(),
+        "ws_sessions must remain accepting so connect_now exercises real dial logic"
+    );
     b_downgraded_v3.observer.reset();
 
     assert!(
