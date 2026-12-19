@@ -38,24 +38,35 @@ public static class MainWindowDropHelper
         bool onImportPage,
         Func<string, bool>? isRegularFile = null)
     {
-        if (onImportPage)
+        var hasNonFileContent = !string.IsNullOrEmpty(payload.Text)
+            || !string.IsNullOrEmpty(payload.Html)
+            || !string.IsNullOrEmpty(payload.Rtf)
+            || !string.IsNullOrEmpty(payload.Url)
+            || (payload.ImageBytes is { Length: > 0 });
+        var singleFileIsRegular = false;
+        if (payload.FilePaths.Length == 1 && !string.IsNullOrWhiteSpace(payload.FilePaths[0]))
         {
-            var archivePath = ResolveSingleImportArchivePath(payload.FilePaths, isRegularFile);
-            if (archivePath is not null)
-            {
-                return new MainWindowDropAction(
-                    MainWindowDropActionKind.SelectImportArchive,
-                    ImportArchivePath: archivePath);
-            }
-
-            return HasAnyContent(payload)
-                ? new MainWindowDropAction(MainWindowDropActionKind.RejectImportDrop)
-                : new MainWindowDropAction(MainWindowDropActionKind.None);
+            var checkFile = isRegularFile ?? File.Exists;
+            singleFileIsRegular = checkFile(payload.FilePaths[0]);
         }
 
-        return HasAnyContent(payload)
-            ? new MainWindowDropAction(MainWindowDropActionKind.ConsumePaste, PastePayload: payload)
-            : new MainWindowDropAction(MainWindowDropActionKind.None);
+        return CrosspasteFfiMethods.DecideMainWindowDrop(
+            hasNonFileContent: hasNonFileContent,
+            filePaths: payload.FilePaths,
+            singleFileIsRegular: singleFileIsRegular,
+            onImportPage: onImportPage,
+            allowImportOutsideImportPage: false) switch
+        {
+            UiMainWindowDropDecision.SelectImportArchive selected => new MainWindowDropAction(
+                MainWindowDropActionKind.SelectImportArchive,
+                ImportArchivePath: selected.Path),
+            UiMainWindowDropDecision.RejectImportDrop => new MainWindowDropAction(
+                MainWindowDropActionKind.RejectImportDrop),
+            UiMainWindowDropDecision.ConsumePaste => new MainWindowDropAction(
+                MainWindowDropActionKind.ConsumePaste,
+                PastePayload: payload),
+            _ => new MainWindowDropAction(MainWindowDropActionKind.None),
+        };
     }
 
     public static string? ResolveSingleImportArchivePath(
