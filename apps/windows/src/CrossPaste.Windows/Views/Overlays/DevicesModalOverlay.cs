@@ -1020,19 +1020,25 @@ internal sealed partial class DevicesModalOverlay : Grid
             var fontFamily = ThemeBrushHelper.ResolveFontFamily(fontUri);
 
             // Title row (`PairingV3DialogTitle`: headlineSmall 24px Regular, 16px icon spacing)
-            var header = new StackPanel
+            // Use a 2-column Grid with wrapping so long translations (e.g. French/Spanish) wrap
+            // cleanly inside the 360px dialog width instead of overflowing a horizontal StackPanel.
+            var header = new Grid
             {
-                Orientation = Orientation.Horizontal,
-                Spacing = 16,
+                ColumnSpacing = 16,
                 Margin = new Thickness(0, 4, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            header.Children.Add(new CrossPasteIconView
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var keyIcon = new CrossPasteIconView
             {
                 Icon = CrossPasteIcon.Key,
                 IconSize = 24,
                 Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Primary),
-            });
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            Grid.SetColumn(keyIcon, 0);
+            header.Children.Add(keyIcon);
             _titleText = new TextBlock
             {
                 Text = localeStore.T("pairing_v3_enter_pin_title"),
@@ -1040,7 +1046,10 @@ internal sealed partial class DevicesModalOverlay : Grid
                 FontSize = 24,
                 FontWeight = FontWeights.Normal,
                 Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurface),
+                TextWrapping = TextWrapping.Wrap,
+                VerticalAlignment = VerticalAlignment.Center,
             };
+            Grid.SetColumn(_titleText, 1);
             header.Children.Add(_titleText);
 
             // Description (`bodyMedium`: 14px Regular)

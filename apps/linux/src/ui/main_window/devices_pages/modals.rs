@@ -958,6 +958,7 @@ pub fn build_pairing_v3_trust_modal(
     header_row.set_valign(gtk4::Align::Center);
     header_row.set_margin_top(4);
     let key_ic = icon_image(CrossPasteIcon::Key, 24);
+    key_ic.set_valign(gtk4::Align::Center);
     apply_inline_css(
         &key_ic,
         &format!(
@@ -972,7 +973,9 @@ pub fn build_pairing_v3_trust_modal(
     title_lbl.add_css_class("cp-pairing-dialog-title");
     title_lbl.set_xalign(0.0);
     title_lbl.set_hexpand(true);
-    title_lbl.set_ellipsize(pango::EllipsizeMode::End);
+    title_lbl.set_valign(gtk4::Align::Center);
+    title_lbl.set_wrap(true);
+    title_lbl.set_wrap_mode(pango::WrapMode::WordChar);
     header_row.append(&title_lbl);
     stack.append(&header_row);
 

@@ -453,6 +453,7 @@ struct PairingV3TrustDeviceSheet: View {
                 Text(localeStore.t("pairing_v3_enter_pin_title"))
                     .font(theme.font(size: 24, weight: .regular))
                     .foregroundStyle(theme.onSurface)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.top, 4)
 

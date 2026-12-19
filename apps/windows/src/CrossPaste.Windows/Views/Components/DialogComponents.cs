@@ -181,14 +181,21 @@ internal static class DialogComponents
         CrossPasteDialogButtonType type,
         Action onClick,
         bool isEnabled = true,
-        bool isLoading = false)
+        bool isLoading = false,
+        bool compact = false)
     {
+        var buttonHeight = compact ? 34.0 : 40.0;
+        var horizontalPadding = compact
+            ? (type == CrossPasteDialogButtonType.Text ? 14.0 : 18.0)
+            : (type == CrossPasteDialogButtonType.Text ? 12.0 : 24.0);
         var label = new TextBlock
         {
             Text = title,
             FontFamily = ThemeBrushHelper.ResolveFontFamily(fontUri),
-            FontSize = 14,
-            FontWeight = FontWeights.Medium,
+            FontSize = compact ? 13 : 14,
+            FontWeight = compact && type != CrossPasteDialogButtonType.Text
+                ? FontWeights.SemiBold
+                : FontWeights.Medium,
             MaxLines = 1,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
@@ -211,11 +218,10 @@ internal static class DialogComponents
         var button = new Button
         {
             MinWidth = type == CrossPasteDialogButtonType.Text ? 56 : 72,
-            MinHeight = 40,
-            Height = 40,
-            Padding = new Thickness(type == CrossPasteDialogButtonType.Text ? 12 : 24, 0,
-                type == CrossPasteDialogButtonType.Text ? 12 : 24, 0),
-            CornerRadius = new CornerRadius(20),
+            MinHeight = buttonHeight,
+            Height = buttonHeight,
+            Padding = new Thickness(horizontalPadding, 0, horizontalPadding, 0),
+            CornerRadius = new CornerRadius(buttonHeight / 2.0),
             BorderThickness = new Thickness(0),
             Content = contentGrid,
         };
