@@ -1039,10 +1039,7 @@ impl X11XdndHeartbeat {
             else {
                 continue;
             };
-            if attrs.map_state != MapState::VIEWABLE
-                || attrs.class != WindowClass::INPUT_OUTPUT
-                || attrs.override_redirect
-            {
+            if attrs.map_state != MapState::VIEWABLE || attrs.class != WindowClass::INPUT_OUTPUT {
                 continue;
             }
             let Some(geom) = self
@@ -1064,7 +1061,7 @@ impl X11XdndHeartbeat {
 
             let rel_x = px - gx - border;
             let rel_y = py - gy - border;
-            match self.inspect_top_level_window(top, rel_x, rel_y) {
+            match self.inspect_top_level_window(top, attrs.override_redirect, rel_x, rel_y) {
                 TopLevelHit::ExternalXdnd(target, send_to) => return Some((target, send_to)),
                 TopLevelHit::Occluded => return None,
                 TopLevelHit::PassThrough => continue,
@@ -1073,20 +1070,39 @@ impl X11XdndHeartbeat {
         None
     }
 
-    fn inspect_top_level_window(&self, top: Window, rel_x: i32, rel_y: i32) -> TopLevelHit {
-        if self.is_own_process_window(top) {
-            return TopLevelHit::Occluded;
-        }
-        if let Some((target, send_to)) = self.resolve_xdnd_target(top) {
-            return TopLevelHit::ExternalXdnd(target, send_to);
-        }
-        if self.has_wm_state(top) {
-            return TopLevelHit::Occluded;
+    fn inspect_top_level_window(
+        &self,
+        top: Window,
+        top_override_redirect: bool,
+        rel_x: i32,
+        rel_y: i32,
+    ) -> TopLevelHit {
+        if top_override_redirect {
+            // Override-redirect top-level windows owned by our own process (such as GTK4's
+            // floating `GtkDragIcon` directly under the cursor) must pass through without
+            // occluding the real drop target beneath them.
+            if self.is_own_process_window(top) {
+                return TopLevelHit::PassThrough;
+            }
+            // Other override-redirect top-level windows may be reparenting WM frames (e.g. i3,
+            // AwesomeWM, Mutter/Openbox frames) hosting a managed client child, or unmanaged
+            // popups/tooltips. Never treat the override-redirect shell itself as a drop target
+            // or occluder; descend into its children to check for a managed client window.
+        } else {
+            if self.is_own_process_window(top) {
+                return TopLevelHit::Occluded;
+            }
+            if let Some((target, send_to)) = self.resolve_xdnd_target(top) {
+                return TopLevelHit::ExternalXdnd(target, send_to);
+            }
+            if self.has_wm_state(top) {
+                return TopLevelHit::Occluded;
+            }
         }
 
-        // Reparenting WMs (Mutter, KWin X11, Openbox, Xfwm4) host the real client window inside a
-        // frame window; BFS viewable children top-to-bottom containing `(rel_x, rel_y)` so direct
-        // client windows at depth 1 are found before deeper subwindows.
+        // Reparenting WMs (Mutter, KWin X11, Openbox, Xfwm4, i3, AwesomeWM) host the real client
+        // window inside a frame window; BFS viewable children top-to-bottom containing
+        // `(rel_x, rel_y)` so direct client windows at depth 1 are found before deeper subwindows.
         let mut queue = VecDeque::from([(top, rel_x, rel_y, 0u8)]);
         let mut visited = 0usize;
         let mut saw_client = false;
@@ -1137,14 +1153,18 @@ impl X11XdndHeartbeat {
                 if px < cx || px >= cx + cw || py < cy || py >= cy + ch {
                     continue;
                 }
-                if self.is_own_process_window(child) {
-                    return TopLevelHit::Occluded;
-                }
-                if let Some((target, send_to)) = self.resolve_xdnd_target(child) {
-                    return TopLevelHit::ExternalXdnd(target, send_to);
-                }
-                if self.has_wm_state(child) {
-                    saw_client = true;
+                if !attrs.override_redirect {
+                    if self.is_own_process_window(child) {
+                        return TopLevelHit::Occluded;
+                    }
+                    if let Some((target, send_to)) = self.resolve_xdnd_target(child) {
+                        return TopLevelHit::ExternalXdnd(target, send_to);
+                    }
+                    if self.has_wm_state(child) {
+                        saw_client = true;
+                        continue;
+                    }
+                } else if self.is_own_process_window(child) {
                     continue;
                 }
                 queue.push_back((child, px - cx - cborder, py - cy - cborder, depth + 1));

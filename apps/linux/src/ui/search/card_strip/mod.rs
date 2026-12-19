@@ -438,6 +438,7 @@ impl HorizontalCardStrip {
         self.smooth_wheel.cancel();
         self.removal_anim_epoch
             .set(self.removal_anim_epoch.get().wrapping_add(1));
+        self.stop_xdnd_heartbeat();
         self.clear_dragging_visual();
         self.pending_drag.borrow_mut().take();
         self.pending_scroll_anchor.borrow_mut().take();
