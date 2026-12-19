@@ -366,8 +366,10 @@ impl PasteService {
         Ok(self.paste_dao.get_loaded_paste_data(paste_id)?)
     }
 
-    pub fn paste_count(&self, include_deleted: bool) -> Result<i64, PasteServiceError> {
-        Ok(self.paste_dao.get_size(include_deleted)?)
+    /// Total byte size across all non-deleted paste records (matching Kotlin
+    /// `PasteDao.getSize(true)`).
+    pub fn active_paste_size_bytes(&self) -> Result<i64, PasteServiceError> {
+        Ok(self.paste_dao.get_size(true)?)
     }
 
     pub fn insert_loaded_paste(&self, paste: &PasteData) -> Result<i64, PasteServiceError> {

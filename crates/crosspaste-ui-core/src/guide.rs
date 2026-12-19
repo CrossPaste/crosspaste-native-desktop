@@ -65,7 +65,7 @@ impl DesktopGuidePasteDataService {
         if !self.first_launch {
             return;
         }
-        match self.paste_service.paste_count(true) {
+        match self.paste_service.active_paste_size_bytes() {
             Ok(0) => {
                 if let Err(error) = self.save_data() {
                     tracing::error!(%error, "Failed to seed guide paste data");

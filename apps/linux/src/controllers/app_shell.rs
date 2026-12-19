@@ -779,8 +779,7 @@ mod tests {
                 continue;
             }
             let source = std::fs::read_to_string(&file).expect("read ui source");
-            let prod = source.split("#[cfg(test)]").next().unwrap_or(&source);
-            for (idx, line) in prod.lines().enumerate() {
+            for (idx, line) in source.lines().enumerate() {
                 let trimmed = line.trim_start();
                 if trimmed.starts_with("//") {
                     continue;
