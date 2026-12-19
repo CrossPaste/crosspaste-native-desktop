@@ -187,8 +187,8 @@ internal static class DialogComponents
         {
             Text = title,
             FontFamily = ThemeBrushHelper.ResolveFontFamily(fontUri),
-            FontSize = 13,
-            FontWeight = type == CrossPasteDialogButtonType.Text ? FontWeights.Medium : FontWeights.SemiBold,
+            FontSize = 14,
+            FontWeight = FontWeights.Medium,
             MaxLines = 1,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
@@ -211,11 +211,11 @@ internal static class DialogComponents
         var button = new Button
         {
             MinWidth = type == CrossPasteDialogButtonType.Text ? 56 : 72,
-            MinHeight = 34,
-            Height = 34,
-            Padding = new Thickness(type == CrossPasteDialogButtonType.Text ? 14 : 18, 0,
-                type == CrossPasteDialogButtonType.Text ? 14 : 18, 0),
-            CornerRadius = new CornerRadius(17),
+            MinHeight = 40,
+            Height = 40,
+            Padding = new Thickness(type == CrossPasteDialogButtonType.Text ? 12 : 24, 0,
+                type == CrossPasteDialogButtonType.Text ? 12 : 24, 0),
+            CornerRadius = new CornerRadius(20),
             BorderThickness = new Thickness(0),
             Content = contentGrid,
         };
@@ -449,16 +449,19 @@ internal static class DialogComponents
         ThemePalette palette,
         UIElement content,
         double width = StandardDialogWidth,
-        uint? backgroundArgb = null)
+        uint? backgroundArgb = null,
+        double cornerRadius = DialogCornerRadius,
+        double padding = 20.0,
+        bool showBorder = true)
     {
         var card = new Border
         {
             Width = width,
-            Padding = new Thickness(20),
-            CornerRadius = new CornerRadius(DialogCornerRadius),
+            Padding = new Thickness(padding),
+            CornerRadius = new CornerRadius(cornerRadius),
             Background = ThemeBrushHelper.BrushFromArgb(backgroundArgb ?? palette.Scheme.Surface),
             BorderBrush = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OutlineVariant, palette.IsDark ? 0.6 : 0.35),
-            BorderThickness = new Thickness(1),
+            BorderThickness = new Thickness(showBorder ? 1 : 0),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
             Child = content,
