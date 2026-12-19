@@ -3,7 +3,7 @@
 //! along discover (telnet) → authenticate (heartbeat) → connected, one device at a time.
 //!
 //! Pure candidate scoring, connection state transitions, Protocol v4 TLS bootstrap rules, and
-//! WebSocket upgrade policies live in [`candidate`] and [`state_machine`] (Sans-I/O); this module
+//! WebSocket upgrade policies live in `candidate` and `state_machine` (Sans-I/O); this module
 //! and its async siblings (`discovery`, `handshake`, `heartbeat`, `websocket`) orchestrate I/O,
 //! locks, persistence, and timers around them.
 

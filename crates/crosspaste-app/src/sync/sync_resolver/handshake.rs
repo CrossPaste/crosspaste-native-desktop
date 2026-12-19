@@ -398,19 +398,36 @@ impl SyncResolver {
                 self.cancel_ws_fallback(&info.app_instance_id);
             }
             let ws_is_tls = self.ws_sessions().is_session_tls(&info.app_instance_id);
-            let min_transport_version = self
-                .secure_store
-                .peer_min_transport_version(&info.app_instance_id)
-                .ok();
-            let non_self_http_host = info
-                .connect_host_address
-                .as_deref()
-                .filter(|host| !self.is_self_endpoint(host, port(info)));
+            let (min_transport_version, needs_bootstrap, non_self_http_host) =
+                if has_key && ws_is_tls == Some(false) {
+                    let min_transport_version = self
+                        .secure_store
+                        .peer_min_transport_version(&info.app_instance_id)
+                        .ok();
+                    let needs_bootstrap = super::state_machine::needs_v4_bootstrap(
+                        self.is_peer_v4_capable(&info.app_instance_id),
+                        min_transport_version,
+                        has_key,
+                    );
+                    let upgrade_possible = min_transport_version
+                        .is_some_and(|v| v >= MAX_TRANSPORT_VERSION)
+                        || needs_bootstrap;
+                    let non_self_http_host = if upgrade_possible {
+                        info.connect_host_address
+                            .as_deref()
+                            .filter(|host| !self.is_self_endpoint(host, port(info)))
+                    } else {
+                        None
+                    };
+                    (min_transport_version, needs_bootstrap, non_self_http_host)
+                } else {
+                    (None, false, None)
+                };
             let action = decide_connected_ws_verify(
                 has_key,
                 ws_is_tls,
                 min_transport_version,
-                self.needs_v4_bootstrap(&info.app_instance_id),
+                needs_bootstrap,
                 info.connect_host_address.is_some(),
                 non_self_http_host.is_some(),
                 self.is_pending_heartbeat_advertise(&info.app_instance_id),

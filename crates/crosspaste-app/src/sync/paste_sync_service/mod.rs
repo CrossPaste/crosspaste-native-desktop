@@ -1,8 +1,8 @@
 //! Local and relayed clipboard delivery over the same HTTP and WebSocket routes used by Kotlin.
 //!
 //! Pure routing, retry scheduling, reverse-channel failover caching, receipt deduplication, and
-//! cross-subnet relay target/host resolution live in [`policy`] (Sans-I/O); [`delivery`] and
-//! [`relay`] execute the async HTTP, WebSocket, DNS, and SQLite work.
+//! cross-subnet relay target/host resolution live in `policy` (Sans-I/O); `delivery` and
+//! `relay` execute the async HTTP, WebSocket, DNS, and SQLite work.
 
 mod delivery;
 mod policy;

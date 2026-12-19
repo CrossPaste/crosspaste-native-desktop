@@ -28,7 +28,7 @@ pub(crate) struct PollSchedule {
     next_execution: Option<Duration>,
 }
 
-/// Pure wait decision returned by [`PollSchedule::poll_step`].
+/// Pure wait decision returned by [`PollSchedule::next_wait`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PollWait {
     Due,

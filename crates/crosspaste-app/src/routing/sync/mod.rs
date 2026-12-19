@@ -5,7 +5,7 @@
 //! this device's acceptance window.
 //!
 //! Pure security validation, QR TLS-binding verification, and self-peer filtering rules live in
-//! [`policy`] (Sans-I/O); this module and [`control`]/[`pairing`] adapt Axum HTTP requests and
+//! `policy` (Sans-I/O); this module and `control`/`pairing` adapt Axum HTTP requests and
 //! responses.
 
 mod control;
