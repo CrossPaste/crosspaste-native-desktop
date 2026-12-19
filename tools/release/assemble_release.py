@@ -42,6 +42,7 @@ SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$")
 REVISION_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 FULL_VERSION_RE = re.compile(r"^(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)\.(0|[1-9][0-9]*)$")
+PRODUCTION_RELEASE_TAG_RE = re.compile(r"^\d+\.\d+\.\d+\.(?:0|[1-9][0-9]*)$")
 RELEASE_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 CHANGELOG_HEADING_RE = re.compile(r"^#\s+\[([^\]]+)\](?:\s*-\s*(.+))?$")
 
@@ -947,9 +948,11 @@ def validate_release_tag(tag: str, *, channel: str, full_version: str) -> str:
             f"Production GitHub Release tag must match full_version '{full_version}' "
             f"(got '{clean}') so website and mirror download URLs resolve consistently."
         )
-    if channel == "native-preview" and clean == full_version:
+    if channel == "native-preview" and (
+        clean == full_version or PRODUCTION_RELEASE_TAG_RE.fullmatch(clean)
+    ):
         raise ValueError(
-            f"Preview GitHub Release tag must not reuse bare production tag '{full_version}' "
+            f"Preview GitHub Release tag '{clean}' must not use a bare production version tag "
             f"(use e.g. '{full_version}-preview' or 'v{full_version.rsplit('.', 1)[0]}-beta.1')."
         )
     return clean

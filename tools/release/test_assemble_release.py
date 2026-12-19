@@ -900,13 +900,22 @@ class TestGitHubReleaseHelpers(unittest.TestCase):
         self.assertTrue(beta.prerelease)
         self.assertFalse(beta.draft)
 
-        # Preview must not squat the bare production tag.
-        with self.assertRaises(ValueError):
-            ar.plan_github_release(
-                full_version="3.0.0.1",
-                channel="native-preview",
-                tag="3.0.0.1",
-            )
+        beta_no_v = ar.plan_github_release(
+            full_version="3.0.0.1",
+            channel="native-preview",
+            tag="3.0.0-beta.1",
+        )
+        self.assertEqual(beta_no_v.tag, "3.0.0-beta.1")
+        self.assertTrue(beta_no_v.prerelease)
+
+        # Preview must not squat any bare production version tag (same or different revision/version).
+        for prod_tag in ("3.0.0.1", "3.0.0.2", "3.0.1.0"):
+            with self.assertRaises(ValueError):
+                ar.plan_github_release(
+                    full_version="3.0.0.1",
+                    channel="native-preview",
+                    tag=prod_tag,
+                )
 
         # Invalid git tags and multiline titles must be rejected.
         for bad_tag in ("../evil", "v3..0", "v3.0.", "v3.0.lock", "-leading-dash", "has space"):
