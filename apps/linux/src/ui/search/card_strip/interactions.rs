@@ -71,11 +71,66 @@ impl HorizontalCardStrip {
     }
 
     pub(super) fn clear_dragging_visual(&self) {
+        self.stop_xdnd_heartbeat();
         if let Some(weak) = self.active_drag_widget.borrow_mut().take()
             && let Some(widget) = weak.upgrade()
         {
             widget.remove_css_class("cp-dragging");
         }
+    }
+
+    pub(super) fn stop_xdnd_heartbeat(&self) {
+        self.xdnd_heartbeat_epoch
+            .set(self.xdnd_heartbeat_epoch.get().wrapping_add(1));
+        if let Some(source_id) = self.xdnd_heartbeat_source.borrow_mut().take() {
+            source_id.remove();
+        }
+    }
+
+    fn stop_xdnd_heartbeat_for_epoch(&self, epoch: u64) {
+        if self.xdnd_heartbeat_epoch.get() == epoch {
+            self.stop_xdnd_heartbeat();
+        }
+    }
+
+    fn start_x11_xdnd_heartbeat(self: &Rc<Self>, drag: &gdk::Drag) -> Option<u64> {
+        self.stop_xdnd_heartbeat();
+        if drag.display().type_().name() != "GdkX11Display" {
+            return None;
+        }
+        // Sync GDK's X11 socket so the X server has processed `XSetSelectionOwner(XdndSelection)`
+        // before `x11rb` queries the active `ipc_window`.
+        drag.display().sync();
+        let mut heartbeat = X11XdndHeartbeat::capture_active_drag(std::process::id())?;
+        let epoch = self.xdnd_heartbeat_epoch.get().wrapping_add(1);
+        self.xdnd_heartbeat_epoch.set(epoch);
+
+        let strip_weak = Rc::downgrade(self);
+        let drag_weak = drag.downgrade();
+        let source_id = glib::timeout_add_local(X11_XDND_HEARTBEAT_INTERVAL, move || {
+            let Some(strip) = strip_weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if strip.xdnd_heartbeat_epoch.get() != epoch {
+                return glib::ControlFlow::Break;
+            }
+            let Some(drag) = drag_weak.upgrade() else {
+                strip.xdnd_heartbeat_source.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            };
+            if !drag.actions().contains(gdk::DragAction::COPY) || !drag.selected_action().is_empty()
+            {
+                heartbeat.reset_stationary();
+                return glib::ControlFlow::Continue;
+            }
+            if !heartbeat.tick() {
+                strip.xdnd_heartbeat_source.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+        *self.xdnd_heartbeat_source.borrow_mut() = Some(source_id);
+        Some(epoch)
     }
 
     pub(super) fn open_card_context_menu_for_index(
@@ -279,10 +334,12 @@ impl HorizontalCardStrip {
                 outer.add_css_class("cp-dragging");
                 let outer_weak = outer.downgrade();
                 *strip.active_drag_widget.borrow_mut() = Some(outer_weak.clone());
+                let heartbeat_epoch = strip.start_x11_xdnd_heartbeat(drag);
 
                 // Wayland / XWayland drop targets often emit `drop-performed` without ever
                 // sending `dnd-finished`, in which case GTK4 never emits `GtkDragSource::drag-end`.
-                // Restore `.cp-dragging` on every drag termination signal so the card never sticks dimmed.
+                // Restore `.cp-dragging` and stop any X11 XDND heartbeat on every drag termination
+                // signal so the card never sticks dimmed and no timer lingers.
                 let restore_outer = {
                     let strip_weak = Rc::downgrade(&strip);
                     let outer_weak = outer_weak.clone();
@@ -291,6 +348,9 @@ impl HorizontalCardStrip {
                             w.remove_css_class("cp-dragging");
                         }
                         if let Some(s) = strip_weak.upgrade() {
+                            if let Some(epoch) = heartbeat_epoch {
+                                s.stop_xdnd_heartbeat_for_epoch(epoch);
+                            }
                             let mut slot = s.active_drag_widget.borrow_mut();
                             if slot.as_ref().and_then(glib::WeakRef::upgrade)
                                 == outer_weak.upgrade()
