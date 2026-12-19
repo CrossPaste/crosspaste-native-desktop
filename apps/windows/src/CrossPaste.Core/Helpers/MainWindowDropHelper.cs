@@ -43,12 +43,8 @@ public static class MainWindowDropHelper
             || !string.IsNullOrEmpty(payload.Rtf)
             || !string.IsNullOrEmpty(payload.Url)
             || (payload.ImageBytes is { Length: > 0 });
-        var singleFileIsRegular = false;
-        if (payload.FilePaths.Length == 1 && !string.IsNullOrWhiteSpace(payload.FilePaths[0]))
-        {
-            var checkFile = isRegularFile ?? File.Exists;
-            singleFileIsRegular = checkFile(payload.FilePaths[0]);
-        }
+        var singleFileIsRegular = onImportPage
+            && ResolveSingleImportArchivePath(payload.FilePaths, isRegularFile) is not null;
 
         return CrosspasteFfiMethods.DecideMainWindowDrop(
             hasNonFileContent: hasNonFileContent,

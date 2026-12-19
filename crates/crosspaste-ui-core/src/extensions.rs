@@ -3,6 +3,7 @@
 //!
 //! Centralizes stateless rules that were previously duplicated across macOS, Windows, and Linux.
 
+use std::borrow::Cow;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
@@ -177,11 +178,25 @@ fn is_valid_ipv6_with_optional_numeric_scope(value: &str) -> bool {
 }
 
 fn is_valid_dns_hostname(host: &str) -> bool {
-    if host.is_empty() || host.len() > 253 {
+    if host.is_empty() {
         return false;
     }
-    // Reject leading/trailing dots and empty labels (`..`).
-    let labels: Vec<&str> = host.split('.').collect();
+    let ascii: Cow<'_, str> = if host.is_ascii() {
+        Cow::Borrowed(host)
+    } else {
+        let Ok(converted) = idna::domain_to_ascii(host) else {
+            return false;
+        };
+        Cow::Owned(converted)
+    };
+
+    // Allow a single trailing root dot (FQDN, e.g. `proxy.example.com.`), while still rejecting
+    // bare `.`, leading dots, internal empty labels (`..`), and double trailing dots (`..`).
+    let normalized = ascii.strip_suffix('.').unwrap_or(ascii.as_ref());
+    if normalized.is_empty() || normalized.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = normalized.split('.').collect();
     if labels.iter().any(|l| l.is_empty() || l.len() > 63) {
         return false;
     }
@@ -414,9 +429,30 @@ mod tests {
             build_manual_proxy_url("HTTP", "proxy.internal.example", "7890").as_deref(),
             Some("http://proxy.internal.example:7890/")
         );
+        assert_eq!(
+            build_manual_proxy_url("HTTP", "proxy.example.com.", "7890").as_deref(),
+            Some("http://proxy.example.com.:7890/")
+        );
+        assert_eq!(
+            build_manual_proxy_url("HTTP", "bücher.example", "7890").as_deref(),
+            Some("http://bücher.example:7890/")
+        );
+        assert_eq!(
+            build_manual_proxy_url("SOCKS", "bücher.example.", "1080").as_deref(),
+            Some("socks5://bücher.example.:1080/")
+        );
+        assert_eq!(
+            build_manual_proxy_url("HTTP", "代理.example", "7890").as_deref(),
+            Some("http://代理.example:7890/")
+        );
 
         for bad in [
             "",
+            ".",
+            "..",
+            ".example.com",
+            "proxy.example.com..",
+            "127.0.0.1.",
             "127.0.0.1/admin",
             "http://127.0.0.1",
             "127.0.0.1:8080",
@@ -431,8 +467,10 @@ mod tests {
             "fe80::1%12%3",
             "127.0.0.1%12",
             "999.999.999.999",
+            "999.999.999.999.",
             "-bad.example.com",
             "bad..example.com",
+            "bücher..example",
         ] {
             assert!(
                 validate_manual_proxy(bad, "7890").is_none(),

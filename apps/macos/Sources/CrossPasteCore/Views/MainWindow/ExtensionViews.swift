@@ -259,7 +259,7 @@ private struct ProxySectionCard: View {
             rawPort: port
         ) else {
             notificationStore.pushLocal(
-                title: localeStore.t("invalid_port"),
+                title: localeStore.t("add_device_check_address"),
                 messageType: .error,
                 durationMs: 3_000
             )

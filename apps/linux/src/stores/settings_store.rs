@@ -315,6 +315,11 @@ pub struct ProxySettingsHelper;
 impl ProxySettingsHelper {
     pub fn validate_manual_proxy(raw_host: &str, raw_port: &str) -> Option<(String, String)> {
         let validated = crosspaste_ui_core::validate_manual_proxy(raw_host, raw_port)?;
+        // `DesktopResourcesClient` constructs proxies via `reqwest::Proxy::all`, which rejects
+        // IPv6 zone/scope IDs (`%...`) and would otherwise fall back to a direct connection.
+        if validated.host.contains('%') {
+            return None;
+        }
         Some((validated.host, validated.port))
     }
 }
@@ -669,6 +674,30 @@ mod tests {
         assert_eq!(
             ProxySettingsHelper::validate_manual_proxy(" 127.0.0.1 ", " 7890 "),
             Some(("127.0.0.1".into(), "7890".into()))
+        );
+        assert_eq!(
+            ProxySettingsHelper::validate_manual_proxy("::1", "1080"),
+            Some(("::1".into(), "1080".into()))
+        );
+        assert_eq!(
+            ProxySettingsHelper::validate_manual_proxy("[::1]", "1080"),
+            Some(("::1".into(), "1080".into()))
+        );
+        assert_eq!(
+            ProxySettingsHelper::validate_manual_proxy("proxy.example.com.", "7890"),
+            Some(("proxy.example.com.".into(), "7890".into()))
+        );
+        assert_eq!(
+            ProxySettingsHelper::validate_manual_proxy("bücher.example", "7890"),
+            Some(("bücher.example".into(), "7890".into()))
+        );
+        assert_eq!(
+            ProxySettingsHelper::validate_manual_proxy("fe80::1%12", "7890"),
+            None
+        );
+        assert_eq!(
+            ProxySettingsHelper::validate_manual_proxy("[fe80::1%12]", "7890"),
+            None
         );
         assert_eq!(
             ProxySettingsHelper::validate_manual_proxy("http://127.0.0.1", "7890"),
