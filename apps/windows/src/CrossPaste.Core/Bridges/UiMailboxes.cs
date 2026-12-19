@@ -312,6 +312,12 @@ public sealed class ManagedSubscription<THandle> : IDisposable
 
     public void Dispose() => Detach();
 
+    /// <summary>
+    /// Best-effort cancels and disposes a detached or uncommitted subscription handle using the
+    /// same teardown path as <see cref="Detach"/> and <see cref="TryCommitAsync"/>.
+    /// </summary>
+    public void CancelAndDispose(THandle handle) => SafeCancelAndDispose(handle);
+
     private void SafeCancelAndDispose(THandle handle)
     {
         try

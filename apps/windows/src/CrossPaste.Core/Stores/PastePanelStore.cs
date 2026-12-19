@@ -143,13 +143,13 @@ public sealed class PastePanelStore : IDisposable
                         || !_isSubscribed
                         || Interlocked.Read(ref _subscriptionEpoch) != epoch)
                     {
-                        SafeCancel(handle);
+                        _historySubscription.CancelAndDispose(handle);
                         return;
                     }
                     _historySubscription.TryCommitAsync(bridge, handle);
                 }))
                 {
-                    SafeCancel(handle);
+                    _historySubscription.CancelAndDispose(handle);
                 }
             }
             catch
@@ -652,16 +652,4 @@ public sealed class PastePanelStore : IDisposable
     }
 
     private void RaiseStateChanged() => StateChanged?.Invoke();
-
-    private static void SafeCancel(ISubscriptionHandle handle)
-    {
-        try
-        {
-            handle.Cancel();
-        }
-        catch
-        {
-            // Ignore shutdown races.
-        }
-    }
 }
